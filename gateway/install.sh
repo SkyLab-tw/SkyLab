@@ -20,6 +20,9 @@ skylab_PUBKEY="${1:-}"
 # 對外 port 自動配號池（與 SkyLab「IP 管理」子網設定的 forward_port_start/end 一致），
 # UFW 會放行這段 TCP/UDP；手動填其他 port 的轉發要自己再 ufw allow
 FORWARD_PORT_RANGE="${FORWARD_PORT_RANGE:-30000:39999}"
+# 配號池外仍在使用的單一 port，格式為逗號分隔的 port/proto（例如 30000/tcp,30001/udp），
+# 由後端安裝流程帶入；重裝時一併放行，格式不正確的項目會忽略
+FORWARD_PORT_EXTRAS="${FORWARD_PORT_EXTRAS:-}"
 
 # ── 監控設定（可用同名環境變數覆寫）──────────────────────────────────────
 # Prometheus 所在主機（通常就是跑 SkyLab docker compose 的那台）的 IP／CIDR，
@@ -219,6 +222,7 @@ user www-data;
 worker_processes auto;
 pid /run/nginx.pid;
 error_log /var/log/nginx/error.log;
+worker_rlimit_nofile 65536;
 include /etc/nginx/modules-enabled/*.conf;
 
 events {
@@ -302,10 +306,23 @@ server {
     }
 }
 STATUS_EOF
+# BEGIN nginx.conf include checks
+# 重跑時保留現有 nginx.conf（見上），所以這裡要檢查關鍵 include 有沒有
+# 被手動刪掉：刪掉 stream.conf 的 include 時 nginx -t 仍會通過，
+# 但 Port 轉發會全部失效；只警告，不擅自改管理員編輯過的主設定檔。
 if ! grep -Fq "include /etc/nginx/skylab/status.conf;" "$NGINX_CONF"; then
     warn "nginx.conf 沒有 include /etc/nginx/skylab/status.conf，nginx exporter 會讀不到 stub_status；"
     warn "請在 http { } 區塊裡補上這一行後執行 nginx -t && systemctl reload nginx"
 fi
+if ! grep -Fq "include /etc/nginx/skylab/http.conf;" "$NGINX_CONF"; then
+    warn "nginx.conf 沒有 include /etc/nginx/skylab/http.conf，網域反向代理規則不會生效；"
+    warn "請在 http { } 區塊裡補上這一行後執行 nginx -t && systemctl reload nginx"
+fi
+if ! grep -Fq "include /etc/nginx/skylab/stream.conf;" "$NGINX_CONF"; then
+    warn "nginx.conf 沒有 include /etc/nginx/skylab/stream.conf，Port 轉發規則不會生效；"
+    warn "請在 stream { } 區塊裡補上這一行後執行 nginx -t && systemctl reload nginx"
+fi
+# END nginx.conf include checks
 
 # 自簽備援憑證：給 443 的 default_server，以及管理員還沒設定 HTTPS 憑證時先頂著用
 if [[ ! -s "${NGINX_MANAGED_DIR}/fallback.crt" || ! -s "${NGINX_MANAGED_DIR}/fallback.key" ]]; then
@@ -319,6 +336,18 @@ fi
 # 管理員自備 HTTPS 憑證的建議存放位置（私鑰只給 root 讀）；路徑在 SkyLab 裡填，
 # 換新憑證後 reload nginx 即可
 install -d -m 750 /etc/ssl/skylab
+
+# BEGIN nginx file descriptor limit
+# worker_rlimit_nofile 只對 worker 生效，master 開 listen socket 靠
+# nginx.service 的 LimitNOFILE；systemd 預設 soft limit 1024 時
+# worker_connections 4096 達不到。每次都寫（重跑時 nginx.conf 會保留）。
+install -d -m 755 /etc/systemd/system/nginx.service.d
+cat > /etc/systemd/system/nginx.service.d/skylab.conf <<EOF
+[Service]
+LimitNOFILE=65536
+EOF
+systemctl daemon-reload
+# END nginx file descriptor limit
 
 nginx -t
 systemctl enable nginx
@@ -444,6 +473,39 @@ net.ipv4.ip_forward = 1
 EOF
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 
+# Port 轉發配號池：預設臨時 port 範圍（32768 起）與配號池重疊，Gateway
+# 自己的對外連線可能先佔住某個 port，nginx 綁不到卻 reload 靜默成功。
+# 把配號池寫進 ip_local_reserved_ports，臨時連線就不再用這段 port
+forward_start="${FORWARD_PORT_RANGE%%:*}"
+forward_end="${FORWARD_PORT_RANGE##*:}"
+if [[ "$forward_start" =~ ^[0-9]+$ ]] && [[ "$forward_end" =~ ^[0-9]+$ ]] \
+    && (( forward_start <= forward_end )); then
+    reserved_ports="${forward_start}-${forward_end}"
+    # 配號池外仍在用的 port 也要保留，否則臨時連線先佔住時 nginx 綁不到
+    extra_seen_ports=""
+    for entry in ${FORWARD_PORT_EXTRAS//,/ }; do
+        if [[ "$entry" =~ ^([0-9]+)/(tcp|udp)$ ]]; then
+            extra_port="${BASH_REMATCH[1]}"
+            if (( extra_port < 1 || extra_port > 65535 )); then
+                continue
+            fi
+            if (( extra_port >= forward_start && extra_port <= forward_end )); then
+                continue
+            fi
+            case " ${extra_seen_ports} " in
+                *" ${extra_port} "*) continue ;;
+            esac
+            extra_seen_ports+=" ${extra_port}"
+            reserved_ports+=",${extra_port}"
+        fi
+    done
+    cat >/etc/sysctl.d/91-skylab-forward-ports.conf <<EOF
+# SkyLab Port 轉發配號池：保留給 nginx stream，不給臨時連線用
+net.ipv4.ip_local_reserved_ports = ${reserved_ports}
+EOF
+    sysctl -w "net.ipv4.ip_local_reserved_ports=${reserved_ports}" >/dev/null
+fi
+
 # 既有 UFW 規則保持不動；全新主機才建立最小安全基線。
 # ufw status 先存進變數再比對：pipefail 下 `ufw status | grep -q` 在 grep 提早結束、
 # ufw 收到 SIGPIPE 時會被當成沒比對到。
@@ -498,13 +560,70 @@ ufw route allow in on "$WG_INTERFACE" out on "$WG_VM_INTERFACE" \
     from "$WG_CLIENT_SUBNET" to "$WG_VM_SUBNET" \
     comment "$WG_UFW_FORWARD_COMMENT"
 # END managed WireGuard UFW reconciliation
-# Port 轉發配號池：nginx stream 在這段 port 監聽，外面連不進來轉發就沒用
+# Port 轉發配號池：nginx stream 在這段 port 監聽，外面連不進來轉發就沒用。
+# 先移除舊的「SkyLab port forwarding」規則再放行新範圍，否則重裝時舊範圍
+# 的規則會一直留著（UFW 啟用時才列得出編號，未啟用時直接放行即可）
 ufw_status="$(ufw status)" || error "無法讀取 UFW 狀態（ufw status 失敗）"
+if grep -Fq "Status: active" <<<"$ufw_status"; then
+    managed_ufw_numbers="$(ufw status numbered | awk '
+        /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ && /# SkyLab port forwarding[[:space:]]*$/ {
+            line = $0
+            sub(/^[[:space:]]*\[[[:space:]]*/, "", line)
+            sub(/\].*$/, "", line)
+            print line
+        }
+    ' | sort -rn)"
+    while IFS= read -r rule_number; do
+        [[ -n "$rule_number" ]] || continue
+        ufw --force delete "$rule_number"
+    done <<<"$managed_ufw_numbers"
+fi
 for proto in tcp udp; do
-    if ! grep -Fq "${FORWARD_PORT_RANGE}/${proto}" <<<"$ufw_status"; then
-        ufw allow "${FORWARD_PORT_RANGE}/${proto}" comment "SkyLab port forwarding"
+    ufw allow "${FORWARD_PORT_RANGE}/${proto}" comment "SkyLab port forwarding"
+done
+# 配號池外仍在用的單一 port 也要放行，否則重裝後既有轉發會斷線；
+# 格式不正確、落在新範圍內或重複的項目不重複放行
+extra_start="${FORWARD_PORT_RANGE%%:*}"
+extra_end="${FORWARD_PORT_RANGE##*:}"
+extra_seen=""
+for entry in ${FORWARD_PORT_EXTRAS//,/ }; do
+    if [[ "$entry" =~ ^([0-9]+)/(tcp|udp)$ ]]; then
+        extra_port="${BASH_REMATCH[1]}"
+        extra_proto="${BASH_REMATCH[2]}"
+        if (( extra_port < 1 || extra_port > 65535 )); then
+            continue
+        fi
+        if [[ "$extra_start" =~ ^[0-9]+$ ]] && [[ "$extra_end" =~ ^[0-9]+$ ]] \
+            && (( extra_port >= extra_start && extra_port <= extra_end )); then
+            continue
+        fi
+        case " ${extra_seen} " in
+            *" ${extra_port}/${extra_proto} "*) continue ;;
+        esac
+        extra_seen+=" ${extra_port}/${extra_proto}"
+        ufw allow "${extra_port}/${extra_proto}" comment "SkyLab port forwarding"
     fi
 done
+# BEGIN managed monitoring UFW reconciliation
+# 監控放行來源是可改的安裝參數：先移除舊的「SkyLab monitoring」規則再
+# 放行新來源，否則重裝時縮小來源舊規則仍會放行 exporter（UFW 啟用時
+# 才列得出編號，未啟用時直接放行即可）
+ufw_status="$(ufw status)" || error "無法讀取 UFW 狀態（ufw status 失敗）"
+if grep -Fq "Status: active" <<<"$ufw_status"; then
+    managed_ufw_numbers="$(ufw status numbered | awk '
+        /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ && /# SkyLab monitoring[[:space:]]*$/ {
+            line = $0
+            sub(/^[[:space:]]*\[[[:space:]]*/, "", line)
+            sub(/\].*$/, "", line)
+            print line
+        }
+    ' | sort -rn)"
+    while IFS= read -r rule_number; do
+        [[ -n "$rule_number" ]] || continue
+        ufw --force delete "$rule_number"
+    done <<<"$managed_ufw_numbers"
+fi
+# END managed monitoring UFW reconciliation
 # 監控 exporter：只開給 Prometheus 所在主機（重複的規則 ufw 會自己略過）
 for source in ${MONITORING_ALLOW_FROM//,/ }; do
     for port in "$NODE_EXPORTER_PORT" "$NGINX_EXPORTER_PORT"; do
@@ -527,6 +646,26 @@ else
     systemctl start skylab-wg-firewall.service
 fi
 systemctl enable --now "wg-quick@${WG_INTERFACE}.service"
+
+# BEGIN apply WireGuard listen port and address to a running wg-quick
+# systemctl enable --now 對已在執行的 unit 沒有作用：wg0.conf 改了
+# ListenPort 或 Address 後，執行中的介面仍用舊值，UFW 卻已改放行
+# 新 port，所以安裝完要主動套用。只改 port 用 wg set 即時生效；
+# 位址不同只能 restart wg-quick（restart 會讓後端的 state token 改變
+# 而重播 peer）。
+if systemctl is-active --quiet "wg-quick@${WG_INTERFACE}.service"; then
+    current_listen_port="$(wg show "$WG_INTERFACE" listen-port 2>/dev/null || true)"
+    current_address="$(ip -4 -o addr show dev "$WG_INTERFACE" 2>/dev/null | awk '{print $4}' | head -n 1)"
+    if [[ -n "$current_address" && "$current_address" != "$WG_ADDRESS" ]]; then
+        systemctl restart "wg-quick@${WG_INTERFACE}.service"
+    elif [[ "$current_listen_port" != "$WG_LISTEN_PORT" ]]; then
+        wg set "$WG_INTERFACE" listen-port "$WG_LISTEN_PORT"
+    fi
+    applied_listen_port="$(wg show "$WG_INTERFACE" listen-port 2>/dev/null || true)"
+    [[ "$applied_listen_port" == "$WG_LISTEN_PORT" ]] \
+        || error "WireGuard 監聽 port 套用失敗：設定為 ${WG_LISTEN_PORT}，實際為 ${applied_listen_port:-未知}"
+fi
+# END apply WireGuard listen port and address to a running wg-quick
 
 # Only retire the old policy once the new fail-closed policy is active.
 # A leftover legacy forward_guard would still DROP traffic accepted by SkyLab.
@@ -553,10 +692,19 @@ if [[ -n "$skylab_PUBKEY" ]]; then
     section "設定 SkyLab SSH 公鑰"
     mkdir -p /root/.ssh
     chmod 700 /root/.ssh
-    # 避免重複寫入同一把公鑰
-    if ! grep -qF "$skylab_PUBKEY" /root/.ssh/authorized_keys 2>/dev/null; then
+    # BEGIN authorized_keys append
+    # 既有檔案最後一行沒有換行時先補一個，否則新公鑰會黏在前一把
+    # 鑰匙的同一行後面、被 sshd 當成註解。$(...) 會吃掉結尾的換行，
+    # 所以最後一個位元組是換行時結果為空、不是換行時結果非空。
+    if [[ -s /root/.ssh/authorized_keys ]] \
+        && [[ -n "$(tail -c 1 /root/.ssh/authorized_keys)" ]]; then
+        printf '\n' >> /root/.ssh/authorized_keys
+    fi
+    # 整行比對，避免子字串比對誤判黏在別行後的公鑰已存在
+    if ! grep -qxF "$skylab_PUBKEY" /root/.ssh/authorized_keys 2>/dev/null; then
         echo "$skylab_PUBKEY" >> /root/.ssh/authorized_keys
     fi
+    # END authorized_keys append
     chmod 600 /root/.ssh/authorized_keys
     info "SkyLab 公鑰已加入 /root/.ssh/authorized_keys"
 else

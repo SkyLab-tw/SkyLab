@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import importlib
-from importlib.metadata import PackageNotFoundError, version
+import json
 import os
 import shutil
 import signal
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import sysconfig
 import time
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 # 確保專案根目錄在 sys.path
@@ -42,6 +43,29 @@ class _ShutdownState:
 
 _shutdown = _ShutdownState()
 
+# 啟動腳本（start_multi_model_cluster.sh／start_single_model.sh）以這個
+# 環境變數把 stopping 標記檔路徑傳給 launcher；launcher 開始停止時寫入
+# 自己的 PID，讓啟動腳本分辨「正在關閉」與「仍在服務」，不要在舊 vLLM
+# 還占著 GPU 與埠時就啟動新的。
+STOPPING_MARKER_ENV_VAR = "VLLM_STOPPING_MARKER_FILE"
+
+
+def _write_stopping_marker() -> None:
+    """把自己的 PID 寫進 stopping 標記檔，供啟動腳本等待關閉完成。
+
+    沒設環境變數時不做事；寫檔失敗只記 ERROR，不可擋住後續停止模型
+    的流程。
+    """
+    marker_path_raw = os.environ.get(STOPPING_MARKER_ENV_VAR, "").strip()
+    if not marker_path_raw:
+        return
+    try:
+        marker_path = Path(marker_path_raw)
+        marker_path.parent.mkdir(parents=True, exist_ok=True)
+        marker_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    except OSError as exc:
+        get_logger("Main").error(f"無法寫入停止標記 {marker_path_raw}: {exc}")
+
 
 def _request_shutdown(signum, frame) -> None:
     """把 SIGTERM／SIGINT 轉成 KeyboardInterrupt，讓既有 except/finally 停掉 vLLM。
@@ -53,6 +77,7 @@ def _request_shutdown(signum, frame) -> None:
     if _shutdown.requested:
         return
     _shutdown.requested = True
+    _write_stopping_marker()
     raise KeyboardInterrupt(signal.Signals(signum).name)
 
 
@@ -96,11 +121,15 @@ def pre_launch_check(settings=None, logger_name: str = "PreCheck") -> bool:
     # 檢查 GPU 記憶體
     for i in range(health.gpu_count):
         total = health.gpu_memory_total_gb[i]
+        if i < len(health.gpu_memory_used_unknown) and health.gpu_memory_used_unknown[i]:
+            # 已用量未知時佔位值不是真的 0，不可拿來算可用量或判斷是否不足。
+            logger.info(f"GPU {i}: 已用量未知（NVML 不可用） / {total:.1f} GB 總計")
+            continue
         used = health.gpu_memory_used_gb[i]
         available = total - used
-        
+
         logger.info(f"GPU {i}: {available:.1f} GB 可用 / {total:.1f} GB 總計")
-        
+
         if available < 10:
             logger.warning(f"GPU {i} 可用記憶體不足 10GB，可能無法載入大模型")
     
@@ -184,72 +213,205 @@ def check_dependency_compatibility(logger) -> bool:
     return True
 
 
+def _is_huggingface_repo_id(model_name: str) -> bool:
+    """判斷名稱是否為 HuggingFace repo id（剛好一個斜線的 ``org/name``）。
+
+    以 ``./``、``../``、``/``、``~`` 開頭、含反斜線或空白、或斜線數量
+    不剛好是一個的名稱都是本機路徑，不是 repo id：這些寫法含斜線，
+    但不存在時不會從 HuggingFace 下載。
+    """
+    name = (model_name or "").strip()
+    if not name:
+        return False
+    if name.startswith(("./", "../", "/", "\\", "~")):
+        return False
+    if len(name) >= 2 and name[1] == ":":
+        return False
+    if "\\" in name or any(char.isspace() for char in name):
+        return False
+    parts = name.split("/")
+    return len(parts) == 2 and all(parts)
+
+
+def _missing_index_shards(model_path: Path) -> list[str]:
+    """列出 ``*.safetensors.index.json`` 的 weight_map 中缺失的分片。
+
+    索引檔無法解析、weight_map 不是非空 dict，或列出非字串分片時，
+    視為不完整並回報索引檔本身，呼叫端不可把「有任何一個分片」
+    當作完整。
+    """
+    missing: list[str] = []
+    try:
+        index_files = sorted(model_path.glob("*.safetensors.index.json"))
+    except OSError:
+        return ["*.safetensors.index.json（無法讀取索引檔）"]
+    for index_path in index_files:
+        try:
+            data = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            missing.append(f"{index_path.name}（無法解析）")
+            continue
+        weight_map = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            missing.append(f"{index_path.name}（weight_map 缺失或為空）")
+            continue
+        if any(not isinstance(shard, str) for shard in weight_map.values()):
+            missing.append(f"{index_path.name}（weight_map 含非字串分片）")
+        shards = {
+            shard for shard in weight_map.values() if isinstance(shard, str)
+        }
+        for shard in sorted(shards):
+            if not (model_path / shard).is_file():
+                missing.append(shard)
+    return missing
+
+
+def _model_integrity_problems(model_path: Path):
+    """列出模型目錄缺的必要檔案，並回傳各格式權重檔清單供成功訊息使用。"""
+    problems: list[str] = []
+    if not (model_path / "config.json").exists():
+        problems.append("config.json")
+
+    has_safetensors = list(model_path.glob("*.safetensors"))
+    has_pytorch = list(model_path.glob("*.bin"))
+    has_gguf = list(model_path.glob("*.gguf"))
+    if not (has_safetensors or has_pytorch or has_gguf):
+        problems.append("模型權重檔案 (*.safetensors, *.bin, 或 *.gguf)")
+    problems.extend(_missing_index_shards(model_path))
+    return problems, has_safetensors, has_pytorch, has_gguf
+
+
+def _latest_hf_snapshot(settings) -> Path | None:
+    """找出 HF 快取中最新的一個 snapshot 目錄；找不到時回傳 None。
+
+    ``resolved_model_path`` 對不完整的快取會回傳 repo id，離線時
+    validate_model_integrity 需要回到快取裡查證 snapshot 到底缺哪些
+    檔案，而不是只說「模型不存在」。
+    """
+    hf_cache_dir = getattr(settings, "hf_cache_dir", None)
+    model_name = getattr(settings, "model_name", "") or ""
+    if not hf_cache_dir or not _is_huggingface_repo_id(model_name):
+        return None
+    model_cache_path = Path(hf_cache_dir) / f"models--{model_name.replace('/', '--')}"
+    snapshots_dir = model_cache_path / "snapshots"
+    if not snapshots_dir.is_dir():
+        return None
+    try:
+        candidates = sorted(
+            (
+                snapshot
+                for snapshot in snapshots_dir.iterdir()
+                if snapshot.is_dir()
+            ),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+    return candidates[0] if candidates else None
+
+
 def validate_model_integrity(settings, logger) -> bool:
     """驗證模型完整性和必要檔案。"""
     model_path = Path(settings.resolved_model_path)
-    
+    is_hf_repo = _is_huggingface_repo_id(settings.model_name)
+
     if not model_path.exists():
-        if "/" in settings.model_name:
+        if is_hf_repo:
             # 將從 HuggingFace 下載
             logger.warning(f"模型將從 HuggingFace 下載: {settings.model_name}")
-            
-            if settings.hf_hub_offline == 1:
+
+            if getattr(settings, "hf_hub_offline", 0) == 1:
                 logger.error("模型不存在且 HF_HUB_OFFLINE=1，無法下載")
+                snapshot = _latest_hf_snapshot(settings)
+                if snapshot is not None:
+                    problems, _, _, _ = _model_integrity_problems(snapshot)
+                    if problems:
+                        logger.error(
+                            "HF 快取中的 snapshot 可能下載不完整: "
+                            f"{snapshot} 缺少 {'、'.join(problems)}"
+                        )
+                    else:
+                        logger.error(
+                            f"HF 快取中找到 snapshot: {snapshot}，"
+                            "但它未被視為可用的本機模型，可能下載不完整"
+                        )
+                else:
+                    logger.error(
+                        "未找到 HF 快取中的 snapshot，可能尚未下載或快取不完整"
+                    )
                 logger.info("解決方案: 設置 HF_HUB_OFFLINE=0 或手動下載模型")
                 return False
-            
+
             logger.info("首次啟動將自動下載模型，請耐心等待...")
             return True
         else:
             logger.error(f"模型路徑不存在: {settings.model_name}")
+            logger.info("本機模型路徑不會從 HuggingFace 下載，請檢查路徑設定與模型目錄")
             return False
-    
-    # 模型已存在，檢查完整性
-    logger.success(f"模型已存在: {model_path}")
-    
-    # 檢查 config.json
-    config_file = model_path / "config.json"
-    if not config_file.exists():
-        logger.error("模型配置檔缺失: config.json")
-        logger.info(f"請檢查模型目錄: {model_path}")
+
+    # 模型已存在，檢查完整性：缺 config.json、沒有任何權重檔，或
+    # index.json 列出的分片不齊，都算下載到一半的半成品。
+    problems, has_safetensors, has_pytorch, has_gguf = _model_integrity_problems(
+        model_path
+    )
+
+    # Path(model_name) 存在代表本機目錄：Settings.resolved_model_path 也
+    # 優先用本機路徑，只有從 HF 快取解析出的 snapshot 才可改回 repo id
+    # 續傳；本機目錄不完整時不可假裝能從 HuggingFace 補下載。
+    is_local_dir = Path(settings.model_name).exists()
+    from_hf_cache = is_hf_repo and not is_local_dir
+
+    if problems:
+        missing = "、".join(problems)
+        if from_hf_cache and getattr(settings, "hf_hub_offline", 0) != 1:
+            # HF 快取的半成品：改以 repo id 啟動，讓 huggingface_hub 續傳，
+            # 而不是把不完整的 snapshot 路徑交給 vLLM 載入。Settings 會
+            # 快取 resolved_model_path，把快取改回 repo id 後，後續組
+            # --model 時就用 repo id。
+            if hasattr(settings, "_cached_model_path"):
+                settings._cached_model_path = settings.model_name
+            logger.warning(f"模型快取不完整: {model_path} 缺少 {missing}")
+            logger.info(
+                f"將以 HuggingFace repo id {settings.model_name} 啟動，"
+                "huggingface_hub 將續傳缺失的檔案..."
+            )
+            return True
+        logger.error(f"模型不完整: {model_path} 缺少 {missing}")
+        if from_hf_cache:
+            logger.error("HF_HUB_OFFLINE=1，無法續傳下載")
+            logger.info("解決方案: 設置 HF_HUB_OFFLINE=0 後重新啟動，讓下載續傳")
+        else:
+            logger.info(f"請檢查模型目錄: {model_path}")
         return False
-    
+
+    logger.success(f"模型已存在: {model_path}")
     logger.success("✓ config.json 存在")
-    
-    # 檢查權重檔案
-    has_safetensors = list(model_path.glob("*.safetensors"))
-    has_pytorch = list(model_path.glob("*.bin"))
-    has_gguf = list(model_path.glob("*.gguf"))
-    
     if has_safetensors:
         logger.success(f"✓ 找到 {len(has_safetensors)} 個 SafeTensors 權重檔")
     elif has_pytorch:
         logger.success(f"✓ 找到 {len(has_pytorch)} 個 PyTorch 權重檔")
     elif has_gguf:
         logger.success(f"✓ 找到 {len(has_gguf)} 個 GGUF 權重檔")
-    else:
-        logger.error("未找到模型權重檔案 (*.safetensors, *.bin, 或 *.gguf)")
-        logger.info(f"請檢查模型目錄: {model_path}")
-        return False
-    
+
     # 檢查 tokenizer 檔案
     tokenizer_files = [
         "tokenizer.json",
         "tokenizer_config.json",
         "special_tokens_map.json"
     ]
-    
+
     missing_tokenizer = []
     for tf in tokenizer_files:
         if not (model_path / tf).exists():
             missing_tokenizer.append(tf)
-    
+
     if missing_tokenizer:
         logger.warning(f"部分 tokenizer 檔案缺失: {', '.join(missing_tokenizer)}")
         logger.info("模型可能仍可正常運行，但建議檢查完整性")
     else:
         logger.success("✓ Tokenizer 檔案完整")
-    
+
     return True
 
 
@@ -463,8 +625,15 @@ def quick_start_single(
             logger.section("啟動後健康檢查")
             health = check_system_health()
             for i in range(health.gpu_count):
-                used = health.gpu_memory_used_gb[i]
                 total = health.gpu_memory_total_gb[i]
+                if i < len(health.gpu_memory_used_unknown) and health.gpu_memory_used_unknown[i]:
+                    # 已用量未知時佔位值不是真的 0，不可拿來算使用率百分比。
+                    logger.info(
+                        f"GPU {i} 記憶體使用: "
+                        f"已用量未知（NVML 不可用） / {total:.1f} GB 總計"
+                    )
+                    continue
+                used = health.gpu_memory_used_gb[i]
                 usage_percent = (used / total * 100) if total > 0 else 0
                 logger.info(
                     f"GPU {i} 記憶體使用: "
@@ -508,7 +677,7 @@ def _run_single_mode(args) -> None:
 
     exit_code = 0
     try:
-        exit_code = _supervise_single(engine, logger)
+        exit_code = _supervise_single(engine, logger, wait_ready=not args.no_wait)
     except KeyboardInterrupt:
         logger.info("收到中斷信號，正在停止單模型服務...")
     finally:
@@ -517,13 +686,30 @@ def _run_single_mode(args) -> None:
         sys.exit(exit_code)
 
 
-def _supervise_single(engine: VLLMEngine, logger) -> int:
-    """阻塞等待 vLLM 子程序；崩潰時依重啟策略重啟，超過上限回傳 1。"""
+# 輪詢子程序退出碼與 /health 的間隔（秒）：不能用 wait() 阻塞，
+# 否則載入期間無法探測就緒，uptime 會把整段載入時間算進去。
+_SUPERVISE_POLL_SECONDS = 2.0
+
+
+def _supervise_single(engine: VLLMEngine, logger, wait_ready: bool = False) -> int:
+    """阻塞等待 vLLM 子程序；崩潰時依重啟策略重啟，超過上限回傳 1。
+
+    uptime 只算第一次通過 /health 之後：首次啟動若 wait_ready=True，
+    engine.start 已等到就緒，視為已就緒；否則（--no-wait 與每次重啟）
+    輪詢 is_running() 探測，第一次成功才記 ready_at，從未就緒就以 0 計，
+    否則載入超過 reset_after_seconds 的模型每次都會重置重啟次數。
+    """
     tracker = RestartTracker(RestartPolicy.from_settings(engine.settings))
-    started = time.monotonic()
+    ready_at: float | None = time.monotonic() if wait_ready else None
     while engine._process is not None:
-        code = engine._process.wait()
-        uptime = time.monotonic() - started
+        while True:
+            code = engine.returncode()
+            if code is not None:
+                break
+            if ready_at is None and engine.is_running():
+                ready_at = time.monotonic()
+            time.sleep(_SUPERVISE_POLL_SECONDS)
+        uptime = 0.0 if ready_at is None else max(0.0, time.monotonic() - ready_at)
         logger.error(f"vLLM 程序意外結束（退出碼 {code}，已運行 {uptime:.0f}s）")
         while True:
             # 清掉殘留的 worker 子程序；主程序已結束，stop() 不會再等 30 秒
@@ -539,13 +725,14 @@ def _supervise_single(engine: VLLMEngine, logger) -> int:
                 f"{delay:.0f}s 後重新啟動 vLLM（第 {tracker.attempts}/{tracker.policy.max_attempts} 次）"
             )
             time.sleep(delay)
-            started = time.monotonic()
+            ready_at = None
             try:
                 engine.start(wait_ready=False)
                 break
             except Exception as exc:
                 logger.error(f"重新啟動 vLLM 失敗: {exc}")
                 uptime = 0.0
+                ready_at = None
     return 0
 
 

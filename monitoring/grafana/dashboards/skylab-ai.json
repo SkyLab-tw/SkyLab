@@ -48,7 +48,7 @@
       "id": 2,
       "type": "stat",
       "title": "AI Gateway",
-      "description": "後端每分鐘以 runtime key 探測 LiteLLM（與「系統監控 → 系統健康」同一份結果）",
+      "description": "最近一次系統健康檢查以 runtime key 探測 LiteLLM 的結果（與「系統監控 → 系統健康」同一份結果；排程每輪都會刷新探測，不受警告開關與警告檢查間隔影響）",
       "datasource": {
         "type": "prometheus",
         "uid": "skylab-prometheus"
@@ -294,7 +294,7 @@
       "id": 5,
       "type": "stat",
       "title": "可用模型",
-      "description": "LiteLLM 背景健康檢查通過的模型數（不健康的模型會在系統健康卡與告警出現）",
+      "description": "最近一次系統健康檢查中通過的模型數（不健康的模型會在系統健康卡與告警出現；排程每輪都會刷新探測，不受警告開關與警告檢查間隔影響）",
       "datasource": {
         "type": "prometheus",
         "uid": "skylab-prometheus"
@@ -581,7 +581,7 @@
       "id": 10,
       "type": "timeseries",
       "title": "結果類別",
-      "description": "success／client_error（呼叫端 4xx）／rate_limited／unavailable（連不到 LiteLLM）／upstream_error（5xx）／stream_error／cancelled",
+      "description": "success／client_error（呼叫端 4xx）／rate_limited／unavailable（連不到 LiteLLM）／upstream_error（5xx）／stream_error／cancelled／error（辨認不到的失敗，例如回應格式無效或逾時）",
       "datasource": {
         "type": "prometheus",
         "uid": "skylab-prometheus"

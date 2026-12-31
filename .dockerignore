@@ -35,3 +35,24 @@ backend/htmlcov
 
 # System AI 模型能力判斷的生成檔：每個環境各自判斷，不帶進映像
 backend/config/model-capabilities.json*
+
+# Python 本機產物：位元組碼、套件安裝殘留與快取容器內會重新產生，不進
+# build context，否則在本機跑過 Python 後 COPY 層與後續 uv sync 層的
+# 快取都會被這些檔案的變化弄失效。**/ 與不帶 **/ 的寫法都要有，
+# 才能涵蓋根目錄與各子目錄的產物。
+**/__pycache__
+__pycache__
+**/*.pyc
+*.pyc
+**/*.pyo
+*.pyo
+**/*.egg-info
+*.egg-info
+**/.coverage
+.coverage
+**/htmlcov
+htmlcov
+**/.pytest_cache
+.pytest_cache
+**/.mypy_cache
+**/.ruff_cache

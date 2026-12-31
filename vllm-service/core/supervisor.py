@@ -8,6 +8,7 @@ launcher 以 nohup 在背景執行，vLLM 啟動後若崩潰，沒有人會發�
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,6 +51,13 @@ class RestartTracker:
             self.attempts = 0
         if self.attempts >= self.policy.max_attempts:
             return None
-        delay = min(self.policy.backoff_seconds * (2 ** self.attempts), MAX_BACKOFF_SECONDS)
+        # 用 ldexp 做指數縮放：attempts 很大時，先算 2 ** attempts 再轉 float 會
+        # 拋 OverflowError（backoff 為 0 也一樣）。ldexp 只在結果超出 float
+        # 可表示範圍時才拋例外，那時結果必然大於 MAX_BACKOFF_SECONDS，直接封頂。
+        try:
+            delay = math.ldexp(self.policy.backoff_seconds, self.attempts)
+        except OverflowError:
+            delay = MAX_BACKOFF_SECONDS
+        delay = min(delay, MAX_BACKOFF_SECONDS)
         self.attempts += 1
         return delay

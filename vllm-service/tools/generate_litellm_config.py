@@ -165,6 +165,14 @@ def load_models(path: Path) -> list[dict[str, Any]]:
         metadata = item.get("litellm", {})
         if not isinstance(metadata, dict):
             raise ValueError(f"模型 {alias} 的 litellm 必須為物件")
+        # 只認 rpm 與 max_parallel_requests：其他鍵（例如拼錯的欄位名）不會被
+        # 寫進產生結果，若無聲丟棄就會靜靜退回預設容量，所以一律明確報錯。
+        unknown = sorted(set(metadata) - {"rpm", "max_parallel_requests"})
+        if unknown:
+            raise ValueError(
+                f"模型 {alias} 的 litellm 有不支援的欄位：{', '.join(unknown)}"
+                "（只支援 rpm、max_parallel_requests）"
+            )
         # 沒填時預設 DEFAULT_RPM。只有 false 代表不限制：不送 rpm 與同時處理數給 LiteLLM
         # （LiteLLM 不設即不限），並在 model_info 加 campus_unlimited 標記，Campus 後端只認這個標記；
         # 後端讀不到數字時一律用同樣的預設值，不會變成不限。

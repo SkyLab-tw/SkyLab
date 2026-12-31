@@ -69,10 +69,50 @@ map "$skylab_from_trusted_proxy:$http_x_forwarded_proto" $skylab_forwarded_proto
     "1:https" https;
 }
 
+# nginx 自己擋下過大的請求時（413）也回 JSON，前端才顯示得出原因；
+# 文字與後端語系檔的 error.request_body_too_large 相同，語言看前端送的 Accept-Language
+map $http_accept_language $skylab_body_too_large {
+    default "請求內容超過允許大小。";
+    ~*^en   "The request body exceeds the allowed size.";
+    ~*^ja   "リクエスト本文が許可されたサイズを超えています。";
+}
+
+# 日誌遮蔽：查詢字串與 Referer 帶有 token（重設密碼、換信箱、WebSocket
+# 握手）時只遮掉 token 與 vnc_ticket 的值，其他參數照常記錄。兩段 map
+# 分別處理兩個參數名，請求裡兩個都有時才遮得乾淨；$1 是參數名前的部分、
+# $2 是值之後的其餘字串。/ws/ 的 error log 另外在該 location 關掉，
+# 因為 nginx 的上游錯誤訊息也會附上完整請求行。
+map $request $skylab_request_no_token {
+    default $request;
+    ~^(.*?(?:token)=)[^&\s]+(.*)$ $1<redacted>$2;
+}
+
+map $skylab_request_no_token $skylab_logged_request {
+    default $skylab_request_no_token;
+    ~^(.*?(?:vnc_ticket)=)[^&\s]+(.*)$ $1<redacted>$2;
+}
+
+map $http_referer $skylab_referer_no_token {
+    default $http_referer;
+    ~^(.*?(?:token)=)[^&\s]+(.*)$ $1<redacted>$2;
+}
+
+map $skylab_referer_no_token $skylab_logged_referer {
+    default $skylab_referer_no_token;
+    ~^(.*?(?:vnc_ticket)=)[^&\s]+(.*)$ $1<redacted>$2;
+}
+
+# 轉給上游的 Host 要保留客戶端送來的埠號：$host 會去掉埠號，後端尾斜線
+# 轉址組出的 Location 就會少了 8082。沒帶 Host 標頭時退回 $host。
+map $http_host $skylab_proxy_host {
+    default $http_host;
+    '' $host;
+}
+
 # access log 帶 request id 與耗時：同一個 $request_id 會以 X-Request-ID 轉給
 # backend，並出現在後端 JSON 日誌的 request_id 欄位，三邊可以直接對上。
-log_format skylab '$remote_addr - $remote_user [$time_local] "$request" '
-                  '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
+log_format skylab '$remote_addr - $remote_user [$time_local] "$skylab_logged_request" '
+                  '$status $body_bytes_sent "$skylab_logged_referer" "$http_user_agent" '
                   'rid=$request_id rt=$request_time urt=$upstream_response_time';
 
 server {
@@ -95,21 +135,31 @@ server {
         image/svg+xml application/wasm font/ttf application/vnd.ms-fontobject;
 
     # 預設限制 body 大小，避免無上限的請求耗盡後端記憶體/磁碟；
-    # 檔案上傳只發生在 /api/，該 location 另設較高上限。
+    # /api/ 是一般 JSON 的上限，只有真的收檔案的路徑才各自放寬。各路徑的上限以後端
+    # backend/app/core/request_body_limit.py 為準（後端會再檢查一次），改了要兩邊一起改。
     # 關閉請求緩衝（邊收邊轉），大檔不會先落在 nginx 暫存。
     client_max_body_size 1m;
     proxy_request_buffering off;
+    error_page 413 @body_too_large;
 
     # 共用代理設定。到上游的 keep-alive 需要 HTTP/1.1 且清空 Connection 標頭；
     # HTTP/1.1 也是 chunked 上傳（不緩衝直送）的前提。
     proxy_http_version 1.1;
     proxy_set_header Connection "";
-    proxy_set_header Host $host;
+    proxy_set_header Host $skylab_proxy_host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $skylab_forwarded_proto;
     # 一律以 nginx 產生的 id 覆寫，客戶端自帶的 X-Request-ID 不往後傳
     proxy_set_header X-Request-ID $request_id;
+
+    # 後端（uvicorn）只信任 127.0.0.1 的代理，nginx 在另一個容器，所以
+    # X-Forwarded-Proto 不被採用，尾斜線轉址組出的 Location 永遠是 http://。
+    # 這裡只改寫同主機的 Location 協定：經 Gateway 的 https 請求改回 https，
+    # 純 http 請求改寫後不變；後端轉址到外部網址（如桌面端下載的 GitHub）
+    # 前綴不符，不受影響。所有 location 都沒有自己的 proxy_redirect，
+    # 會繼承這一行。
+    proxy_redirect http://$skylab_proxy_host/ $skylab_forwarded_proto://$skylab_proxy_host/;
 
     # 各校平台是內部工具，不讓搜尋引擎收錄（對外介紹在官網與文件站）。用標頭而不是
     # robots.txt 擋爬取：擋了爬蟲就看不到 noindex，網址仍可能被別處的連結帶進索引。
@@ -129,7 +179,13 @@ server {
         return 404;
     }
 
-    # 後端 REST API（含頭像 / 評分表 / 範本附件等上傳）
+    # 具名 location 不會再檢查一次 body 大小，不會重複觸發 413
+    location @body_too_large {
+        default_type application/json;
+        return 413 '{"detail":"$skylab_body_too_large"}';
+    }
+
+    # 後端 REST API
     location = /api/v1/ai-api {
         client_max_body_size 16k;
         client_body_timeout 10s;
@@ -146,9 +202,11 @@ server {
         proxy_send_timeout 130s;
     }
 
-    # 看的是兩次收到資料的間隔：排隊最長 120s、放行後 30s 起每 15s 有保活資料
+    # 逾時看的是兩次收到資料的間隔：排隊最長 120s、放行後 30s 起每 15s 有保活資料。
+    # body 上限是天花板（可能帶 base64 圖片或長對話）；實際上限是後端的
+    # AI_API_MAX_REQUEST_BODY_BYTES，驗證金鑰後才讀，超過時回 OpenAI 格式的 413
     location = /api/v1/ai-proxy {
-        client_max_body_size 1m;
+        client_max_body_size 16m;
         client_body_timeout 10s;
         proxy_pass http://backend_pool;
         proxy_read_timeout 250s;
@@ -156,15 +214,56 @@ server {
     }
 
     location ^~ /api/v1/ai-proxy/ {
-        client_max_body_size 1m;
+        client_max_body_size 16m;
         client_body_timeout 10s;
         proxy_pass http://backend_pool;
         proxy_read_timeout 250s;
         proxy_send_timeout 250s;
     }
 
-    # 使用者回饋：送出時可附 3 張、每張 5 MB 的圖。上限壓在這個量級，不沿用 /api/ 的 256m
+    # 以下是收檔案的端點：上限＝後端允許的檔案大小＋1m 的 multipart 額外空間
     # （後端要等整個 multipart 收完才檢查張數與大小）。
+    # 頭像 2 MB
+    location = /api/v1/users/me/avatar {
+        client_max_body_size 3m;
+        proxy_pass http://backend_pool;
+        proxy_read_timeout 130s;
+        proxy_send_timeout 130s;
+    }
+
+    # 範本附件 50 MB
+    location ~ ^/api/v1/templates/[^/]+/attachments$ {
+        client_max_body_size 51m;
+        proxy_pass http://backend_pool;
+        proxy_read_timeout 130s;
+        proxy_send_timeout 130s;
+    }
+
+    # 教學環境文件 50 MB
+    location ~ ^/api/v1/course-environments/[^/]+/files$ {
+        client_max_body_size 51m;
+        proxy_pass http://backend_pool;
+        proxy_read_timeout 130s;
+        proxy_send_timeout 130s;
+    }
+
+    # 班級每週教材 100 MB
+    location ~ ^/api/v1/teaching-classes/[^/]+/weeks/[^/]+/files$ {
+        client_max_body_size 101m;
+        proxy_pass http://backend_pool;
+        proxy_read_timeout 130s;
+        proxy_send_timeout 130s;
+    }
+
+    # AI 導師附件 10 MB（system-ai.json 的 teacher_judge.max_upload_size_mb）
+    location ~ ^/api/v1/teaching-classes/[^/]+/judge/sessions/[^/]+/attachments$ {
+        client_max_body_size 11m;
+        proxy_pass http://backend_pool;
+        proxy_read_timeout 130s;
+        proxy_send_timeout 130s;
+    }
+
+    # 使用者回饋：送出時可附 3 張、每張 5 MB 的圖
     location = /api/v1/feedback {
         client_max_body_size 16m;
         proxy_pass http://backend_pool;
@@ -181,14 +280,15 @@ server {
 
     # Teacher Judge 整輪分析 570s、瀏覽器等待 600s；僅此非串流路徑放寬代理。
     location ~ ^/api/v1/teaching-classes/[^/]+/judge/sessions/[^/]+/messages$ {
-        client_max_body_size 256m;
+        client_max_body_size 2m;
         proxy_pass http://backend_pool;
         proxy_read_timeout 610s;
         proxy_send_timeout 610s;
     }
 
+    # 其餘都是一般 JSON，加上 1 MB 以內的名單 CSV
     location /api/ {
-        client_max_body_size 256m;
+        client_max_body_size 2m;
         proxy_pass http://backend_pool;
         # 前端 AI-PVE request deadline 為 120s；代理略長以避免同刻競速。
         # （兩次讀取之間的閒置上限，不是總長；串流只要持續有片段就不會被切）
@@ -205,14 +305,17 @@ server {
 
     # VNC / Terminal WebSocket（需要 upgrade，長連線）
     location /ws/ {
-        # 握手 URL 的 query string 帶有 access token，不可寫入 access log
+        # 握手 URL 的 query string 帶有 access token，不可寫入 access log；
+        # nginx 的上游錯誤訊息也會附上完整請求行（含 token），所以這裡的
+        # error log 只留 crit 以上（寫入 /dev/null，效果等同關閉）。
         access_log off;
+        error_log /dev/null crit;
         proxy_pass http://backend_pool;
         # WebSocket 要把 Connection 改成 upgrade；location 內一旦出現
         # proxy_set_header 就不再繼承 server 層那組，所以這裡要全部重列。
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
+        proxy_set_header Host $skylab_proxy_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $skylab_forwarded_proto;
@@ -241,7 +344,7 @@ server {
         proxy_pass http://grafana_pool;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
-        proxy_set_header Host $host;
+        proxy_set_header Host $skylab_proxy_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $skylab_forwarded_proto;
@@ -255,7 +358,7 @@ server {
     location ^~ /grafana/public/ {
         proxy_pass http://grafana_pool;
         proxy_set_header Connection "";
-        proxy_set_header Host $host;
+        proxy_set_header Host $skylab_proxy_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $skylab_forwarded_proto;
@@ -269,7 +372,7 @@ server {
         proxy_pass http://grafana_pool;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
-        proxy_set_header Host $host;
+        proxy_set_header Host $skylab_proxy_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $skylab_forwarded_proto;
@@ -285,7 +388,7 @@ server {
         proxy_pass_request_body off;
         proxy_set_header Content-Length "";
         proxy_set_header Connection "";
-        proxy_set_header Host $host;
+        proxy_set_header Host $skylab_proxy_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $skylab_forwarded_proto;

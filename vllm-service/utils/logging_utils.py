@@ -31,11 +31,23 @@ RESET = "\033[0m"
 BOLD = "\033[1m"
 
 
+def _enable_line_buffering(stream) -> None:
+    """把輸出串流改成逐行緩衝，讓背景執行（stdout 導到檔案）時訊息即時寫出。
+
+    只在串流有 ``reconfigure`` 時才設定（例如測試替換的串流沒有），
+    其餘情況照常使用；各方法的 ``flush=True`` 仍保證 Logger 自己的輸出即時寫出。
+    """
+    reconfigure = getattr(stream, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(line_buffering=True)
+
+
 class Logger:
     """簡單的彩色日誌記錄器"""
     
     def __init__(self, name: str = "vLLM", enable_color: bool = True) -> None:
         self.name = name
+        _enable_line_buffering(sys.stdout)
         self.enable_color = enable_color and sys.stdout.isatty()
     
     def _format_message(
@@ -60,35 +72,40 @@ class Logger:
     
     def debug(self, message: str, prefix: str | None = None) -> None:
         """調試日誌"""
-        print(self._format_message(LogLevel.DEBUG, message, prefix))
-    
+        print(self._format_message(LogLevel.DEBUG, message, prefix), flush=True)
+
     def info(self, message: str, prefix: str | None = None) -> None:
         """資訊日誌"""
-        print(self._format_message(LogLevel.INFO, message, prefix))
-    
+        print(self._format_message(LogLevel.INFO, message, prefix), flush=True)
+
     def warning(self, message: str, prefix: str | None = None) -> None:
         """警告日誌"""
-        print(self._format_message(LogLevel.WARNING, message, prefix), file=sys.stderr)
-    
+        print(self._format_message(LogLevel.WARNING, message, prefix), file=sys.stderr, flush=True)
+
     def error(self, message: str, prefix: str | None = None) -> None:
         """錯誤日誌"""
-        print(self._format_message(LogLevel.ERROR, message, prefix), file=sys.stderr)
-    
+        print(self._format_message(LogLevel.ERROR, message, prefix), file=sys.stderr, flush=True)
+
     def success(self, message: str, prefix: str | None = None) -> None:
         """成功日誌"""
-        print(self._format_message(LogLevel.SUCCESS, message, prefix))
-    
+        print(self._format_message(LogLevel.SUCCESS, message, prefix), flush=True)
+
     def section(self, title: str, width: int = 60) -> None:
         """輸出分隔線"""
         if self.enable_color:
-            print(f"\n{BOLD}{'='*width}")
-            print(f"  {title}")
-            print(f"{'='*width}{RESET}\n")
+            print(f"\n{BOLD}{'='*width}", flush=True)
+            print(f"  {title}", flush=True)
+            print(f"{'='*width}{RESET}\n", flush=True)
         else:
-            print(f"\n{'='*width}")
-            print(f"  {title}")
-            print(f"{'='*width}\n")
+            print(f"\n{'='*width}", flush=True)
+            print(f"  {title}", flush=True)
+            print(f"{'='*width}\n", flush=True)
 
+
+
+# 匯入時就開啟逐行緩衝：main.py 匯入本模組後，core/engine.py 在同一進程裡
+# 直接用 print 的輸出也跟著即時寫出，不必等緩衝區滿或程序結束。
+_enable_line_buffering(sys.stdout)
 
 
 def get_logger(name: str = "vLLM") -> Logger:

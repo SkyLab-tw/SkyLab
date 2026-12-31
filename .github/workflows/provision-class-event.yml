@@ -10,11 +10,15 @@ name: Provision Class Event
 # 再跑一次；每一步都會先看現況，失敗後直接重跑會從中斷處接續。
 #
 # 需要的 secrets（放在 pve-test environment）：
-#   SKYLAB_ADMIN_EMAIL / SKYLAB_ADMIN_PASSWORD   核准建機用的管理員
-#   SKYLAB_ADMIN_TOTP_SECRET                     管理員有開兩步驟驗證時才需要
+#   SKYLAB_ADMIN_EMAIL                           核准建機用的管理員帳號
 #   CLASS_STUDENT_PASSWORD_PATTERN               格式 <前綴>{n:03d}<後綴>，前後綴自訂、不要寫進 repo
-#   CLASS_TEACHER_PASSWORD                       導師密碼
+#   CLASS_TEACHER_PASSWORD                       導師密碼（只用來建立導師帳號）
 # 選用的 variable：SKYLAB_API_URL（backend 不在 127.0.0.1:8000 時）
+#
+# 呼叫 API 不用密碼登入：「Issue access tokens」步驟在 backend 容器內替管理員與導師
+# 簽發短效 token。啟用 Cloudflare Turnstile 的部署上，帳密登入需要瀏覽器產生的驗證碼，
+# 腳本過不了。先前設定的 SKYLAB_ADMIN_PASSWORD、SKYLAB_ADMIN_TOTP_SECRET 已經用不到，
+# 可以從 environment 移除。
 on:
   workflow_dispatch:
     inputs:
@@ -23,7 +27,7 @@ on:
         required: true
         default: "SkyLab 課程活動"
       start_date:
-        description: "開始日 YYYY-MM-DD（空白 = 今天）；每週這一天 00:00–23:59 自動開機"
+        description: "開始日 YYYY-MM-DD；取消 dry_run 時必填，重跑要填回第一次的日期（dry-run 留白 = 今天）。每週這一天 00:00–23:59 自動開機"
         required: false
         default: ""
       end_date:
@@ -35,13 +39,13 @@ on:
         required: true
         default: "50"
       student_email_pattern:
-        description: "學生帳號樣板，{n:03d} 會換成 001、002…"
+        # 沒有預設值：帳號直接建成已啟用，信箱持有人可以用 Google 登入或忘記密碼取得它，
+        # 所以網域一定要是學校自己控制的
+        description: "學生帳號樣板，{n:03d} 會換成 001、002…，例如 student{n:03d}@<學校網域>；要用學校自己控制的網域。重跑時填第一次用的值"
         required: true
-        default: "student{n:03d}@gmail.com"
       teacher_email:
-        description: "導師帳號"
+        description: "導師帳號，要用學校自己控制的網域；重跑時填第一次用的值"
         required: true
-        default: "teacher001@gmail.com"
       lxc_image:
         description: "LXC 映像：local:vztmpl/... 或檔名關鍵字如 ubuntu-24.04（空白 = 最新 Ubuntu，沒有則 Debian）"
         required: false
@@ -83,6 +87,10 @@ jobs:
     # 建 100 多台 LXC 加上等待開機
     timeout-minutes: 150
 
+    defaults:
+      run:
+        working-directory: class-event-checkout
+
     # 輸入一律經 env 傳入，不直接內插進 shell，避免指令注入
     env:
       CLASS_NAME: ${{ inputs.class_name }}
@@ -99,7 +107,12 @@ jobs:
       SKYLAB_API_URL: ${{ vars.SKYLAB_API_URL || 'http://127.0.0.1:8000/api/v1' }}
 
     steps:
+      # 這台 runner 的工作目錄就是部署用的目錄：執行中的容器把裡面的檔案掛載進去
+      # （LiteLLM 的 config.yaml、Prometheus 的目標清單、.env 等，都不在 git 裡）。
+      # checkout 預設會清掉不在 git 裡的檔案，所以取到子目錄，不動部署的檔案。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: class-event-checkout
 
       - name: Locate backend container
         # 直接用 compose 標籤找容器，不必為了 exec 把 .env 複製進工作目錄
@@ -128,10 +141,52 @@ jobs:
             -e TEACHER_EMAIL -e TEACHER_PASSWORD -e DRY_RUN \
             "$BACKEND_CONTAINER" python - < scripts/class-event/seed-accounts.py
 
-      - name: Provision class
+      - name: Issue access tokens
+        # 在容器內用平台自己的簽發函式替管理員與導師產生短效 token（效期蓋過這個 job 的
+        # 上限），下一步用它們呼叫 API。腳本的 stdout 只有 NAME=token，說明與錯誤都在
+        # stderr；token 先遮蔽再寫進 GITHUB_ENV，只有這個 job 後面的步驟拿得到。
+        # dry-run 而導師帳號還沒建立時只會有管理員的 token。
         env:
           SKYLAB_ADMIN_EMAIL: ${{ secrets.SKYLAB_ADMIN_EMAIL }}
-          SKYLAB_ADMIN_PASSWORD: ${{ secrets.SKYLAB_ADMIN_PASSWORD }}
-          SKYLAB_ADMIN_TOTP_SECRET: ${{ secrets.SKYLAB_ADMIN_TOTP_SECRET }}
-          TEACHER_PASSWORD: ${{ secrets.CLASS_TEACHER_PASSWORD }}
+        run: |
+          tokens=$(docker exec -i \
+            -e SKYLAB_ADMIN_EMAIL -e TEACHER_EMAIL -e DRY_RUN \
+            "$BACKEND_CONTAINER" python - < scripts/class-event/issue-tokens.py)
+          admin_seen=false
+          ignored=0
+          while IFS= read -r line; do
+            name=${line%%=*}
+            value=${line#*=}
+            case "$name" in
+              SKYLAB_ADMIN_TOKEN|TEACHER_TOKEN) ;;
+              *)
+                # 不是 token 的輸出一律不印出來，只算行數
+                if [ -n "$line" ]; then
+                  ignored=$((ignored + 1))
+                fi
+                continue
+                ;;
+            esac
+            if [ -z "$value" ]; then
+              echo "issue-tokens.py 的 $name 沒有值"
+              exit 1
+            fi
+            echo "::add-mask::$value"
+            printf '%s=%s\n' "$name" "$value" >> "$GITHUB_ENV"
+            if [ "$name" = "SKYLAB_ADMIN_TOKEN" ]; then
+              admin_seen=true
+            fi
+          done <<< "$tokens"
+          if [ "$ignored" -gt 0 ]; then
+            echo "issue-tokens.py 的 stdout 有 $ignored 行不是 token，已略過"
+          fi
+          if [ "$admin_seen" != true ]; then
+            echo "issue-tokens.py 沒有輸出管理員的 token"
+            exit 1
+          fi
+
+      - name: Provision class
+        # SKYLAB_ADMIN_TOKEN、TEACHER_TOKEN 由上一步經 GITHUB_ENV 帶入
+        env:
+          SKYLAB_ADMIN_EMAIL: ${{ secrets.SKYLAB_ADMIN_EMAIL }}
         run: python3 -u scripts/class-event/provision-class.py

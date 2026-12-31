@@ -6,6 +6,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# cd 前先記下呼叫者的目錄：-d 的相對路徑相對於呼叫時的工作目錄，
+# 不是腳本自己的目錄；預設資料集才相對於 SCRIPT_DIR。
+CALLER_DIR="$PWD"
 cd "$SCRIPT_DIR"
 
 # 顏色定義
@@ -108,7 +111,11 @@ BASE_URL=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         -d|--dataset)
-            DATASET="$2"
+            if [[ "$2" = /* ]]; then
+                DATASET="$2"
+            else
+                DATASET="$CALLER_DIR/$2"
+            fi
             shift 2
             ;;
         -n|--num-samples)

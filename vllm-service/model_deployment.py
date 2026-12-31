@@ -30,6 +30,11 @@ def upstream_connection(model: dict[str, Any]) -> tuple[str, str]:
             raise ValueError("apikeys 只可用於 deployment=remote")
         if not isinstance(literal_key, str) or not literal_key.strip():
             raise ValueError("apikeys 必須為非空字串")
+        if literal_key.strip().startswith("os.environ/"):
+            raise ValueError(
+                "apikeys 必須為字面金鑰，不可使用 os.environ/ 環境變數引用；"
+                "請改用 api_key_env 指定環境變數名稱"
+            )
         if "api_key_env" in model:
             raise ValueError("apikeys 與 api_key_env 不可同時設定")
     key_name = model.get("api_key_env", "VLLM_UPSTREAM_API_KEY")
