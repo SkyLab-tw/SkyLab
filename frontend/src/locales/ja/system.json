@@ -133,6 +133,7 @@
   "AdminPage.batchDoneToast": "{{count}} 人のユーザーを{{label}}しました",
   "AdminPage.batchFailedKeptToast": "「{{label}}」は {{succeeded}} 人成功、{{failed}} 人失敗しました。失敗したアカウントは選択したままなので、もう一度実行できます",
   "AdminPage.selfEditLockedHint": "自分のロールの変更やアカウントの無効化はできません",
+  "AdminPage.selfEmailLockedHint": "自分のメールアドレスはアカウント設定で変更してください",
   "AuditPage.allActions": "すべての操作",
   "AuditPage.allUsers": "すべてのユーザー",
   "AuditPage.userOption": "{{name}}（{{email}}）",

@@ -52,11 +52,16 @@ describe("normalizeSchedule with a class time zone", () => {
 describe("pickCurrentWeek with a class time zone", () => {
   it("uses Tokyo's calendar day and clock", () => {
     const weeks = [
+      { id: "tokyo-prev", week_number: 0, session_date: "2026-09-23", start_time: "09:00:00" },
       { id: "tokyo-today", week_number: 1, session_date: "2026-09-30", start_time: "09:00:00" },
       { id: "tokyo-next", week_number: 2, session_date: "2026-10-07", start_time: "09:00:00" },
     ];
     /* 東京 9/30 08:00（23:00Z 前一天）：今天的課還沒開始，應取今天那一次 */
     expect(pickCurrentWeek(weeks, new Date("2026-09-29T23:00:00Z"), "Asia/Tokyo")?.id).toBe("tokyo-today");
+    /* 東京 9/30 00:30、台北 9/29 23:30：用東京時區應取 9/30，不帶時區（預設台北）應取 9/23 */
+    const boundary = new Date("2026-09-29T15:30:00Z");
+    expect(pickCurrentWeek(weeks, boundary, "Asia/Tokyo")?.id).toBe("tokyo-today");
+    expect(pickCurrentWeek(weeks, boundary)?.id).toBe("tokyo-prev");
   });
 });
 

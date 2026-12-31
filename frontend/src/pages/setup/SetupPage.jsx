@@ -276,6 +276,9 @@ export function AdminStep({ alreadyDone, savedEmail, onSaved, onBack, onNext }) 
           turnstileToken,
         });
         if (challenge) {
+          setLoginForm({ email: result.email, password: "" });
+          setShowLogin(true);
+          resetTurnstile();
           setTotpChallenge({
             totpToken: challenge.totpToken,
             email: result.email,
@@ -312,6 +315,7 @@ export function AdminStep({ alreadyDone, savedEmail, onSaved, onBack, onNext }) 
         turnstileToken,
       });
       if (challenge) {
+        resetTurnstile();
         setTotpChallenge({
           totpToken: challenge.totpToken,
           email: loginForm.email.trim(),
@@ -378,6 +382,7 @@ export function AdminStep({ alreadyDone, savedEmail, onSaved, onBack, onNext }) 
             onClick={() => {
               setTotpChallenge(null);
               setTotpCode("");
+              setError("");
             }}
             disabled={saving}
           >

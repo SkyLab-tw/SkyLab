@@ -133,6 +133,7 @@
   "AdminPage.batchDoneToast": "已{{label}} {{count}} 位使用者",
   "AdminPage.batchFailedKeptToast": "「{{label}}」成功 {{succeeded}} 位、失敗 {{failed}} 位；失敗的帳號保留勾選，可以再試一次",
   "AdminPage.selfEditLockedHint": "不能變更自己的角色或停用自己的帳號",
+  "AdminPage.selfEmailLockedHint": "請到帳號設定變更自己的 Email",
   "AuditPage.allActions": "全部操作",
   "AuditPage.allUsers": "全部使用者",
   "AuditPage.userOption": "{{name}}（{{email}}）",

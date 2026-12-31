@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useAuth } from "../../contexts/AuthContext";
 import { useLoadError } from "../../hooks/useQueryLoadState";
@@ -43,6 +44,8 @@ function clearParam(name) {
  */
 export default function LoginPage({ preview } = {}) {
   const { t } = useTranslation("login");
+  const location = useLocation();
+  const navigate = useNavigate();
   const { user } = useAuth();
   const [resetToken, setResetToken] = useState(() => readParam("token"));
   const [deviceCode, setDeviceCode] = useState(() => readParam("device_code"));
@@ -152,7 +155,24 @@ export default function LoginPage({ preview } = {}) {
   }, []);
 
   const finishReset = () => {
-    clearParam("token");
+    // 經 router 清掉 token：載入時的 replaceState 只改 window.location，
+    // router 的 location 還留著 token，App 會一直把 /login 當成重設連結，
+    // 登入成功後也不會導去首頁。search 與 hash 都移除 token，
+    // 其他參數（如 device_code）保留。
+    const searchParams = new URLSearchParams(location.search);
+    searchParams.delete("token");
+    const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
+    hashParams.delete("token");
+    const search = searchParams.toString() ? `?${searchParams.toString()}` : "";
+    const hashString = hashParams.toString();
+    navigate(
+      {
+        pathname: location.pathname,
+        search,
+        hash: hashString ? `#${hashString}` : "",
+      },
+      { replace: true, state: location.state },
+    );
     setResetToken("");
     goLogin();
   };

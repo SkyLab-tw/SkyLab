@@ -358,7 +358,7 @@ function UserModal({ mode, user, isSelf = false, loading, closing = false, onClo
             required
             maxLength={255}
             disabled={isEdit && isSelf}
-            title={isEdit && isSelf ? t("AdminPage.selfEditLockedHint") : undefined}
+            title={isEdit && isSelf ? t("AdminPage.selfEmailLockedHint") : undefined}
           />
         </label>
 

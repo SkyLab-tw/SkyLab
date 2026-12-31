@@ -137,6 +137,7 @@
   "AdminPage.batchDoneToast": "{{label}}d {{count}} user(s)",
   "AdminPage.batchFailedKeptToast": "\"{{label}}\" succeeded for {{succeeded}}, failed for {{failed}}; the failed ones stay selected so you can retry",
   "AdminPage.selfEditLockedHint": "You can't change your own role or deactivate your own account",
+  "AdminPage.selfEmailLockedHint": "Change your own email in Account Settings",
   "AuditPage.allActions": "All Actions",
   "AuditPage.allUsers": "All Users",
   "AuditPage.userOption": "{{name}} ({{email}})",

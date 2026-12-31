@@ -127,6 +127,18 @@ describe("AdminPage 編輯自己的帳號同步登入狀態", () => {
     expect([...dialog().querySelectorAll("button")].some((b) => b.textContent.includes("AdminPage.totpReset"))).toBe(false);
   });
 
+  test("編輯自己時 Email 欄停用，提示說明要到帳號設定變更", async () => {
+    await act(async () => { root.render(withQueryClient(<AdminPage />)); });
+    await flush();
+
+    await openEdit("me@example.edu");
+    const emailInput = dialog().querySelector('input[type="email"]');
+    expect(emailInput.disabled).toBe(true);
+    expect(emailInput.title).toBe("AdminPage.selfEmailLockedHint");
+    // 角色欄仍用原本的提示，說明的是不能改角色或停用自己的帳號
+    expect(dialog().querySelector("select").title).toBe("AdminPage.selfEditLockedHint");
+  });
+
   test("編輯別人時不動登入狀態", async () => {
     mocks.update.mockResolvedValue({ ...OTHER, full_name: "user-other" });
     await act(async () => { root.render(withQueryClient(<AdminPage />)); });

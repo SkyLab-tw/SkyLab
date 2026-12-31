@@ -234,6 +234,31 @@ it("marks only the items that wait for the teacher, not every AI-checkable item"
   ]);
 });
 
+it("picks this week's class by the class time zone from the schedule", async () => {
+  /* 東京 9/30 00:30、台北 9/29 23:30：課表回傳 Asia/Tokyo 時，本週應是 9/30 那一次，
+     不是用台北日曆日停在 9/23 那一次。開啟本週導向本週那一課的 id，拿來驗證選到的課次 */
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-29T15:30:00Z"));
+  try {
+    courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
+    courses.listSchedule.mockResolvedValue([{
+      id: "class-1", timezone: "Asia/Tokyo", state: "upcoming",
+      start_at: "2026-09-30T00:00:00Z", end_at: "2026-09-30T02:00:00Z",
+    }]);
+    courses.getWeeklyTasks.mockResolvedValue([
+      { id: "week-prev", week_number: 1, title: "Previous topic", session_date: "2026-09-23", start_time: "09:00:00", end_time: "11:00:00", checkpoints: [], files: [] },
+      { id: "week-tokyo-today", week_number: 2, title: "Tokyo today topic", session_date: "2026-09-30", start_time: "09:00:00", end_time: "11:00:00", checkpoints: [], files: [] },
+    ]);
+    await render("/courses/class-1");
+    const openThisWeek = [...host.querySelectorAll("button")]
+      .find((button) => button.textContent.includes("StudentCoursePage.openThisWeek"));
+    await act(async () => openThisWeek.click());
+    expect(host.querySelector("output").textContent).toBe("/courses/class-1/weeks/week-tokyo-today");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("shows the guide demo course without calling the course APIs", async () => {
   await render("/courses/demo");
   expect(courses.listClasses).not.toHaveBeenCalled();

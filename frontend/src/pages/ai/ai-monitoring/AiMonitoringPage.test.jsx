@@ -841,6 +841,29 @@ describe("AiMonitoringPage 匯出", () => {
   });
 });
 
+describe("AiMonitoringPage React Compiler", () => {
+  test("AiMonitoringPage 可被 React Compiler 編譯，不被整個略過", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const babelModule = await import("@babel/core");
+    const compilerModule = await import("babel-plugin-react-compiler");
+    const transformSync = babelModule.transformSync ?? babelModule.default?.transformSync;
+    const reactCompiler = compilerModule.default ?? compilerModule;
+    const sourcePath = path.join(path.dirname(fileURLToPath(import.meta.url)), "AiMonitoringPage.jsx");
+    const events = [];
+    const logger = { logEvent: (_filename, event) => { events.push(event); } };
+    transformSync(fs.readFileSync(sourcePath, "utf8"), {
+      filename: "AiMonitoringPage.jsx",
+      plugins: [[reactCompiler, { logger }]],
+      parserOpts: { plugins: ["jsx"] },
+      configFile: false,
+      babelrc: false,
+    });
+    expect(events.some((event) => event.kind === "CompileSuccess" && event.fnName === "AiMonitoringPage")).toBe(true);
+  });
+});
+
 describe("AiMonitoringPage 部署狀態不可用", () => {
   test("/health 探測失敗時部署欄顯示無法取得，而不是 0", async () => {
     mocks.overview.mockResolvedValue({

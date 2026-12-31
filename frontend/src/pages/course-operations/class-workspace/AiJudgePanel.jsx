@@ -1234,39 +1234,52 @@ export function RubricTable({ items, onChange, onDelete, disabled, needsReviewId
  * 工具呼叫結果的教師顯示文字；以後端實際執行結果為準，
  * 覆蓋模型回覆文字可能宣稱但實際未建立的狀態。
  */
-export function proposalToolCallLines(message) {
+export function proposalToolCallLines(message, existingItemIds = null) {
   const toolCalls = Array.isArray(message?.metadata_json?.tool_calls)
     ? message.metadata_json.tool_calls
     : [];
   const lines = [];
-  // 成功項合併計數：新增與修改分開，同標題重試只算一次；失敗維持逐項。
+  // 成功項合併計數：新增以標題計數（重試每次鑄新 id），修改以 item_id 計數
+  // （同名不同項目各算一項），沒有 item_id 的修改才退回標題；失敗維持逐項。
   const createdTitles = new Set();
-  const updatedTitles = new Set();
+  const updatedKeys = new Set();
+  const existingIds = new Set(
+    Array.isArray(existingItemIds) ? existingItemIds.filter(Boolean) : [],
+  );
   toolCalls.forEach((call, index) => {
     if (!call || typeof call !== "object") return;
     if (call.resolved) return;
     if (call.status === "staged") {
-      const titles = call.operation === "update" ? updatedTitles : createdTitles;
-      titles.add(call.title || `#${index}`);
+      if (call.operation === "update") {
+        updatedKeys.add(String(call.item_id || "").trim() || call.title || `#${index}`);
+      } else {
+        createdTitles.add(call.title || `#${index}`);
+      }
     } else if (call.status === "rejected" || call.status === "error") {
+      const itemId = String(call.item_id || "").trim();
       lines.push({
         icon: "cancel",
         text: jt("toolProposalRejected", { title: call.title ?? "" }),
+        // 既有項目的失敗以 id 去重：同名不同項目各自保留。新增重試每次鑄新
+        // id（不在檢查表裡），仍以文字去重合併成一筆。
+        dedupKey: itemId && existingIds.has(itemId) ? `id:${itemId}` : null,
       });
     } else if (call.status === "no_change") {
       lines.push({
         icon: "info",
         text: jt("toolProposalNoChange", { title: call.title ?? "" }),
+        dedupKey: null,
       });
     }
   });
-  // 去重保留最新：同一文字只保留最後一次（重試只顯示一次錯誤）。
+  // 去重保留最新：同一鍵只保留最後一次（重試只顯示一次錯誤）。
   const seen = new Set();
   const dedupedReversed = [];
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i];
-    if (seen.has(line.text)) continue;
-    seen.add(line.text);
+    const key = line.dedupKey ?? line.text;
+    if (seen.has(key)) continue;
+    seen.add(key);
     dedupedReversed.push(line);
   }
   const summary = [];
@@ -1276,13 +1289,16 @@ export function proposalToolCallLines(message) {
       text: jt("toolProposalCreatedCount", { count: createdTitles.size }),
     });
   }
-  if (updatedTitles.size) {
+  if (updatedKeys.size) {
     summary.push({
       icon: "check_circle",
-      text: jt("toolProposalUpdatedCount", { count: updatedTitles.size }),
+      text: jt("toolProposalUpdatedCount", { count: updatedKeys.size }),
     });
   }
-  return [...summary, ...dedupedReversed.reverse()];
+  return [
+    ...summary,
+    ...dedupedReversed.reverse().map(({ icon, text }) => ({ icon, text })),
+  ];
 }
 
 /** 待送出的附件列：沒有附件時不畫；onRemove 沒給就不顯示移除鈕 */
@@ -1329,6 +1345,7 @@ export function ChatPanel({
   onDraftChange,
   title,
   subtitle,
+  existingItemIds = null,
 }) {
   const { t } = useTranslation("teaching");
   const [input, setInput] = useState("");
@@ -1475,7 +1492,7 @@ export function ChatPanel({
                 {msg.content}
                 {msg.role === "assistant" && (
                   (() => {
-                    const toolLines = proposalToolCallLines(msg);
+                    const toolLines = proposalToolCallLines(msg, existingItemIds);
                     if (!toolLines.length) return null;
                     return (
                       <ul className={styles.chatToolCallList} aria-label={t("AiJudgePanel.toolResultsAria")}>
@@ -2938,6 +2955,7 @@ export function RubricsTab({
             <ChatPanel
               title={t("AiJudgePanel.assistantTitle")}
               messages={messages}
+              existingItemIds={items.map((item) => item?.id).filter(Boolean)}
               onSendMessage={handleSendMessage}
               onClearMessages={handleClearMessages}
               onDraftChange={setChatHasDraft}

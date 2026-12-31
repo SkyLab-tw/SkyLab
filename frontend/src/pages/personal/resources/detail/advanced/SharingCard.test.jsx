@@ -2,6 +2,7 @@
 /*
  * 轉移擁有者對話框的「保留開關機權限」：擁有者轉移時預設保留自己的權限；
  * 管理員代為轉移時保留的對象是原擁有者，預設不勾選，文案也要寫原擁有者。
+ * 快速練習的機器後端不接受轉移（409），卡片不顯示轉移列，共享仍可用。
  */
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -64,12 +65,12 @@ async function flush() {
   });
 }
 
-async function renderCard(accessRole) {
+async function renderCard(accessRole, resourceOverrides = {}) {
   await act(async () => {
     root.render(
       <SharingCard
         vmid={105}
-        resource={{ vmid: 105, name: "lab-01", access_role: accessRole }}
+        resource={{ vmid: 105, name: "lab-01", access_role: accessRole, ...resourceOverrides }}
         backTo="/my-resources"
       />,
     );
@@ -109,9 +110,24 @@ async function fillAndSubmit() {
   await submitTransfer();
 }
 
+async function submitShare(email) {
+  const form = button("SharingCard.share").closest("form");
+  const input = form.querySelector('input[type="email"]');
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  await act(async () => {
+    setValue.call(input, email);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => {
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await flush();
+}
+
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
+  service.addShare.mockResolvedValue({ message: "ok" });
   service.transferOwnership.mockResolvedValue({ message: "ok" });
   host = document.createElement("div");
   document.body.append(host);
@@ -150,4 +166,27 @@ test("admin: transfer does not keep the previous owner's access by default", asy
 
   await fillAndSubmit();
   expect(service.transferOwnership).toHaveBeenCalledWith(105, "new@example.edu", false);
+});
+
+test("quick_practice: no transfer row or dialog, sharing still works", async () => {
+  await renderCard("owner", { machine_kind: "quick_practice" });
+
+  expect(button("SharingCard.transferButton")).toBeUndefined();
+  expect(host.textContent).not.toContain("SharingCard.transferZoneDesc");
+  expect(host.textContent).not.toContain("SharingCard.transferTitle");
+  expect(dialog()).toBeNull();
+  expect(service.transferOwnership).not.toHaveBeenCalled();
+
+  await submitShare("friend@example.edu");
+  expect(service.addShare).toHaveBeenCalledWith(105, "friend@example.edu");
+});
+
+test("personal machine_kind: transfer button is shown", async () => {
+  await renderCard("owner", { machine_kind: "personal" });
+
+  expect(button("SharingCard.transferButton")).toBeDefined();
+  expect(host.textContent).toContain("SharingCard.transferZoneDesc");
+
+  await openTransfer();
+  expect(dialog()).not.toBeNull();
 });

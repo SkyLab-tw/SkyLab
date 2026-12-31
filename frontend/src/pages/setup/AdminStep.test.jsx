@@ -198,6 +198,39 @@ describe("AdminStep 建立管理員後先取得登入 token", () => {
       password: "Str0ng!Passw0rd",
     });
   });
+
+  test("TOTP 挑戰後按返回登入回到登入表單，再登入不會重建管理員", async () => {
+    mocks.apiPostForm.mockResolvedValueOnce({
+      totp_required: true,
+      totp_token: "challenge",
+    });
+    const onSaved = vi.fn();
+    await renderStep({ alreadyDone: false, onSaved });
+
+    fillCreateForm();
+    await submitForm();
+
+    expect(container.textContent).toContain("LoginPage.totpTitle");
+    act(() => {
+      buttonByText("LoginPage.backToLogin").click();
+    });
+
+    expect(container.textContent).toContain("SetupPage.adminLoginTitle");
+    expect(container.querySelector('input[type="email"]').value).toBe(
+      "admin@example.edu",
+    );
+    expect(container.querySelectorAll('input[type="password"]').length).toBe(1);
+
+    typeInto(container.querySelector('input[type="password"]'), "Str0ng!Passw0rd");
+    await submitForm();
+
+    expect(mocks.createAdmin).toHaveBeenCalledTimes(1);
+    expect(mocks.apiPostForm).toHaveBeenCalledTimes(2);
+    expect(onSaved).toHaveBeenCalledWith({
+      email: "admin@example.edu",
+      password: "Str0ng!Passw0rd",
+    });
+  });
 });
 
 describe("AdminStep 管理員已建立但沒有登入身分", () => {

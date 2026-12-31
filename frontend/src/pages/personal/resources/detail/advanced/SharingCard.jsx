@@ -89,6 +89,8 @@ export default function SharingCard({ vmid, resource, backTo }) {
   const transferPresence = useDialogPresence(showTransfer);
   /* 管理員看別人的機器時，失去設定權限的是原擁有者，不是操作者 */
   const isAdminTransfer = resource?.access_role === "admin";
+  /* 快速練習的機器後端一律拒絕轉移（409），不顯示轉移列與對話框；沒帶 machine_kind 時照一般機器處理 */
+  const isQuickPractice = resource?.machine_kind === "quick_practice";
 
   /* 載入失敗時提示，清單當成空的（輸入框照常可用） */
   const sharesQuery = useSharesQuery(vmid);
@@ -217,22 +219,25 @@ export default function SharingCard({ vmid, resource, backTo }) {
               </div>
             )}
 
-            {/* 轉移是不可逆的危險操作：不放標題列跟一般操作搶位置，收在卡片底部的白底列 */}
-            <div className={styles.transferRow}>
-              <div className={styles.transferRowText}>
-                <span className={styles.transferRowTitle}>{t("SharingCard.transferTitle")}</span>
-                <span className={styles.mutedText}>{t(isAdminTransfer ? "SharingCard.transferZoneDescAdmin" : "SharingCard.transferZoneDesc")}</span>
+            {/* 轉移是不可逆的危險操作：不放標題列跟一般操作搶位置，收在卡片底部的白底列；
+                快速練習的機器後端不接受轉移，不渲染這列（邊線在 transferRow 本身，不留多餘空白） */}
+            {!isQuickPractice && (
+              <div className={styles.transferRow}>
+                <div className={styles.transferRowText}>
+                  <span className={styles.transferRowTitle}>{t("SharingCard.transferTitle")}</span>
+                  <span className={styles.mutedText}>{t(isAdminTransfer ? "SharingCard.transferZoneDescAdmin" : "SharingCard.transferZoneDesc")}</span>
+                </div>
+                <button type="button" className={styles.btnDangerOutline} disabled={busy} onClick={() => setShowTransfer(true)}>
+                  <MIcon name="swap_horiz" size={16} />
+                  {t("SharingCard.transferButton")}
+                </button>
               </div>
-              <button type="button" className={styles.btnDangerOutline} disabled={busy} onClick={() => setShowTransfer(true)}>
-                <MIcon name="swap_horiz" size={16} />
-                {t("SharingCard.transferButton")}
-              </button>
-            </div>
+            )}
           </>
         )}
       </div>
 
-      {transferPresence.open && (
+      {!isQuickPractice && transferPresence.open && (
         <TransferModal
           resource={resource}
           closing={transferPresence.closing}

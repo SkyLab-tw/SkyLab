@@ -987,16 +987,17 @@ export default function AiMonitoringPage() {
     if (overviewFailedWithoutData) toast.error(t("AiMonitoringPage.loadError"));
   }, [overviewFailedWithoutData, toast, t]);
 
+  const overviewReady = overview !== null;
   const modelRows = useMemo(
     /* overview 為 null（還沒拿到或失敗）時用量未知，合併時填 null 而不是 0；
        /health 探測失敗（deployment_health_available 為 false）時部署數同理填 null */
     () => mergeModelRows(
       overview?.model_breakdown,
       runtime?.models,
-      overview !== null,
+      overviewReady,
       runtime?.deployment_health_available !== false,
     ),
-    [overview?.model_breakdown, overview !== null, runtime?.models, runtime?.deployment_health_available],
+    [overview?.model_breakdown, overviewReady, runtime?.models, runtime?.deployment_health_available],
   );
 
   /* 明細各分頁的資料一筆都還沒拿到就失敗時給重試（分頁數字顯示「—」）；有舊資料就照常顯示，告警列會提示。
@@ -1074,16 +1075,17 @@ export default function AiMonitoringPage() {
 
   async function handleExport() {
     if (exporting) return;
+    /* 沿用目前的區間（點下時才換算，跟查詢一樣跟著「現在」往前滑），
+       以及明細目前的狀態與模型篩選；搜尋框是表格內部的文字篩選，不套進匯出 */
+    const exportParams = {
+      ...presetToRange(preset),
+      source: "all",
+      ...(statusFilter !== "all" ? { status: statusFilter } : {}),
+      ...(drillModel ? { modelName: drillModel } : {}),
+    };
     setExporting(true);
     try {
-      /* 沿用目前的區間（點下時才換算，跟查詢一樣跟著「現在」往前滑），
-         以及明細目前的狀態與模型篩選；搜尋框是表格內部的文字篩選，不套進匯出 */
-      const blob = await AiMonitoringService.exportCsv({
-        ...presetToRange(preset),
-        source: "all",
-        ...(statusFilter !== "all" ? { status: statusFilter } : {}),
-        ...(drillModel ? { modelName: drillModel } : {}),
-      });
+      const blob = await AiMonitoringService.exportCsv(exportParams);
       downloadBlob(blob, exportFileName());
       toast.success(t("AiMonitoringPage.toastExported"));
     } catch (err) {

@@ -1399,6 +1399,45 @@ describe("proposalToolCallLines", () => {
     ]);
   });
 
+  test("同名不同既有項目的修改各計一項，失敗各自保留", () => {
+    const message = {
+      metadata_json: {
+        tool_calls: [
+          { status: "staged", operation: "update", item_id: "web", title: "服務狀態" },
+          { status: "staged", operation: "update", item_id: "db", title: "服務狀態" },
+          { status: "rejected", item_id: "web", title: "服務狀態" },
+          { status: "rejected", item_id: "db", title: "服務狀態" },
+          // 同一項目的重試只顯示一次失敗
+          { status: "rejected", item_id: "db", title: "服務狀態" },
+        ],
+      },
+    };
+
+    expect(proposalToolCallLines(message, ["web", "db"])).toEqual([
+      { icon: "check_circle", text: "已送出 2 項修改提案" },
+      { icon: "cancel", text: "提案未建立：服務狀態" },
+      { icon: "cancel", text: "提案未建立：服務狀態" },
+    ]);
+  });
+
+  test("新增重試的失敗仍合併成一筆，修改沒有 item_id 時以標題計數", () => {
+    const message = {
+      metadata_json: {
+        tool_calls: [
+          { status: "rejected", item_id: "item-aaaaaaaa", title: "新檢查" },
+          { status: "rejected", item_id: "item-bbbbbbbb", title: "新檢查" },
+          { status: "staged", operation: "update", title: "既有檢查" },
+          { status: "staged", operation: "update", title: "既有檢查" },
+        ],
+      },
+    };
+
+    expect(proposalToolCallLines(message, ["web", "db"])).toEqual([
+      { icon: "check_circle", text: "已送出 1 項修改提案" },
+      { icon: "cancel", text: "提案未建立：新檢查" },
+    ]);
+  });
+
   test("沒有 tool_calls metadata 時回傳空陣列", () => {
     expect(proposalToolCallLines({ metadata_json: {} })).toEqual([]);
     expect(proposalToolCallLines(null)).toEqual([]);

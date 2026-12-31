@@ -56,6 +56,7 @@ function createGuideDemoCourse(t) {
     hasError: false,
     tasksLoadFailed: false,
     weeklyLoadFailed: false,
+    timeZone: "Asia/Taipei",
     resources: [],
     activeCourse: {
       id: "demo",
@@ -159,6 +160,7 @@ export default function StudentCoursePage() {
         || aiAssignmentsView.error || weeklyTasksView.error || practiceMachinesView.error),
       tasksLoadFailed: Boolean(aiAssignmentsView.error || weeklyTasksView.error),
       weeklyLoadFailed: Boolean(weeklyTasksView.error),
+      timeZone: scheduleRow?.timezone || "Asia/Taipei",
       resources: asArray(resourcesQuery.data?.resources),
       activeCourse: activeCourse && scheduleRow
         ? { ...activeCourse, schedule: normalizeSchedule(scheduleRow).schedule }
@@ -173,7 +175,7 @@ export default function StudentCoursePage() {
     view.practiceMachines,
     view.resources,
   );
-  const aiAssignments = assignmentsUntilToday(view.aiAssignments);
+  const aiAssignments = assignmentsUntilToday(view.aiAssignments, new Date(), view.timeZone);
   const weekById = new Map(
     (view.weeklyTasks ?? []).map((week) => [String(week.id), week]),
   );
@@ -204,7 +206,7 @@ export default function StudentCoursePage() {
   });
   const currentSchedule = view.activeCourse?.schedule;
   // 本週進度：這週的打勾狀態、檢查通過幾項、老師回覆
-  const currentWeek = pickCurrentWeek(view.weeklyTasks);
+  const currentWeek = pickCurrentWeek(view.weeklyTasks, new Date(), view.timeZone);
   /* 時間跟標題同一課次：課表 API 回的是下一次上課，一週上多次且時段不同時會配錯。
      老師與地點仍取課表（週次資料沒有這些欄位） */
   const currentWeekTime = currentWeek?.start_time && currentWeek?.end_time

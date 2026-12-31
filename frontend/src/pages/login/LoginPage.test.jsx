@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import LoginPage from "./LoginPage";
@@ -64,7 +65,16 @@ async function advance(ms) {
 }
 
 async function renderPage() {
-  await act(async () => { root.render(withQueryClient(<LoginPage />, client)); });
+  await act(async () => {
+    root.render(
+      withQueryClient(
+        <MemoryRouter>
+          <LoginPage />
+        </MemoryRouter>,
+        client,
+      ),
+    );
+  });
   await advance(0);
 }
 

@@ -67,6 +67,19 @@ describe("群組 CSV 的學號說明寫明補網域的條件", () => {
   });
 });
 
+/* 編輯自己時 Email 欄停用：提示要說明 Email 不能在這裡改、要去帳號設定改，
+   不能只說不能改角色或停用帳號 */
+describe("編輯自己時 Email 欄的提示指向帳號設定", () => {
+  it("all three languages have a hint pointing to Account Settings", () => {
+    expect(zhTW["AdminPage.selfEmailLockedHint"]).toContain("帳號設定");
+    expect(en["AdminPage.selfEmailLockedHint"]).toContain("Account Settings");
+    expect(ja["AdminPage.selfEmailLockedHint"]).toContain("アカウント設定");
+    for (const catalog of Object.values(catalogs)) {
+      expect(Object.hasOwn(catalog, "AdminPage.selfEmailLockedHint")).toBe(true);
+    }
+  });
+});
+
 /* 寬限期從到期時的關機起算：還沒寄過關機通知的機器會先通知並關機，
    通知之後才開始算寬限期，不會因為到期日加寬限期已過就直接刪除 */
 describe("刪除寬限期從到期關機起算", () => {
