@@ -80,7 +80,6 @@ def test_influxdb_bind_address_is_visible_inside_the_container() -> None:
     assert env["INFLUXDB_BIND_ADDRESS"] == "${INFLUXDB_BIND_ADDRESS:-127.0.0.1}"
 
 
-@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="POSIX sh required")
 def _run_entrypoint(bind: str, password: str, token: str) -> subprocess.CompletedProcess[str]:
     env = {
         **os.environ,
@@ -122,9 +121,12 @@ def test_influxdb_entrypoint_explains_initialized_volume_keeps_credentials() -> 
     script = _influxdb_entrypoint_script()
     assert "already-initialized influxdb-data volume" in script
     assert "influx CLI" in script
-    assert "delete the old token" in script
+    assert "create a new operator token" in script
+    assert "switch the CLI to the new token" in script
     assert "reset the admin password" in script
-    assert "delete the volume and reinitialize" in script
+    assert "finally delete the old token" in script
+    assert "delete both the influxdb-data and influxdb-config volumes and reinitialize" in script
+    assert script.count("influxdb-config") == 2
     assert "website/guides/monitoring.md" in script
 
 
@@ -208,19 +210,22 @@ def test_env_example_smtp_and_influxdb_comments_match_compose() -> None:
     assert "拒絕啟動" in influxdb_section
     assert "初始化過的 influxdb-data volume" in influxdb_section
     assert "influx CLI" in influxdb_section
+    assert "influxdb-config" in influxdb_section
 
 
 def test_monitoring_docs_require_password_change_and_initialized_volume_steps() -> None:
-    for relative, heading, initialized_marker in (
+    for relative, heading, initialized_marker, paragraph_start in (
         (
             "website/guides/monitoring.md",
             "### Proxmox VE Metric Server setup",
             "already initialized",
+            "If the `influxdb-data` volume was already initialized",
         ),
         (
             "website/zh-TW/guides/monitoring.md",
             "### Proxmox VE Metric Server 設定",
             "已經初始化過",
+            "如果 `influxdb-data` volume 已經初始化過",
         ),
     ):
         text = _read_repo_text(relative)
@@ -230,6 +235,34 @@ def test_monitoring_docs_require_password_change_and_initialized_volume_steps() 
         assert "INFLUXDB_BIND_ADDRESS" in section
         assert initialized_marker in section
         assert "influxdb-data" in section
+        assert "influxdb-config" in section
         assert "127.0.0.1" in section
         assert "influx auth delete" in section
         assert "influx user password" in section
+        assert "influx config set" in section
+        assert section.index("influx config set") < section.index("influx auth delete")
+        assert f"\n\n   {paragraph_start}" in section
+
+
+def test_monitoring_docs_state_no_notification_when_backend_or_database_down() -> None:
+    """資料庫或整個 backend 掛掉時，要寫明不會主動通知、且 Grafana 儀表板如何顯示。"""
+    en = _read_repo_text("website/guides/monitoring.md")
+    assert 'up{job="skylab-backend"}' in en
+    assert "No notification is sent in either case" in en
+    zh = _read_repo_text("website/zh-TW/guides/monitoring.md")
+    assert "整個 backend 掛掉時，同一個儀表板會顯示 backend 停止" in zh
+    assert "這兩種情況都不會主動通知" in zh
+
+
+def test_env_example_ssh_known_hosts_comment_is_chinese() -> None:
+    """SSH_KNOWN_HOSTS_FILE 的說明要和 .env.example 其餘段落一樣用中文。"""
+    text = _read_repo_text(".env.example")
+    assert "Platform-managed known_hosts file" not in text
+    assert "平台管理的 known_hosts 檔案" in text
+    assert "首次使用信任" in text
+
+
+def test_deployment_docs_describe_mailcatcher_default_plainly() -> None:
+    zh = _read_repo_text("website/zh-TW/guides/deployment.md")
+    assert "範本預設把信送到 MailCatcher，只供本機開發" in zh
+    assert "範本預設只供本機開發的 MailCatcher" not in zh

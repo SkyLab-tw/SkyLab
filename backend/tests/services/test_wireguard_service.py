@@ -785,7 +785,7 @@ def test_reconcile_updates_acl_without_gateway_restart(monkeypatch) -> None:
     assert saved == [peer]
 
 
-# ── M-225：每人裝置上限與啟用失敗的孤兒列 ──────────────────────────────
+# ── 每人裝置上限與啟用失敗的孤兒列 ──────────────────────────────
 
 
 def test_get_or_create_peer_rejects_when_user_at_device_limit(monkeypatch) -> None:
@@ -1102,7 +1102,7 @@ def test_activate_peer_keeps_previously_activated_peer_on_sync_failure(
     assert saved == []
 
 
-# ── L-580：既有 peer 不應把配址鎖握到 SSH ──────────────────────────────
+# ── 既有 peer 不應把配址鎖握到 SSH ──────────────────────────────
 
 
 def test_get_or_create_peer_ends_transaction_when_lock_held(monkeypatch) -> None:
@@ -1145,7 +1145,7 @@ def test_get_or_create_peer_ends_transaction_when_lock_held(monkeypatch) -> None
     assert ended == [session]
 
 
-# ── M-501：擁有者停用後 reconciler 撤銷 ────────────────────────────────
+# ── 擁有者停用後 reconciler 撤銷 ────────────────────────────────
 
 
 def test_reconcile_revokes_peer_of_unusable_owner(monkeypatch) -> None:
@@ -1262,7 +1262,7 @@ def test_reconcile_purges_never_activated_orphan(monkeypatch) -> None:
     assert session.commits == 1
 
 
-# ── M-226：班級機器不受個人到期日影響 ──────────────────────────────────
+# ── 班級機器不受個人到期日影響 ──────────────────────────────────
 
 
 def test_resource_targets_keep_teaching_class_machine_after_end_date(
@@ -1291,7 +1291,7 @@ def test_resource_targets_keep_teaching_class_machine_after_end_date(
     assert [(item.vmid, item.host) for item in targets] == [(401, "10.10.1.40")]
 
 
-# ── M-227：沒有配發紀錄時回報 IP 要通過發布檢查 ─────────────────────────
+# ── 沒有配發紀錄時回報 IP 要通過發布檢查 ─────────────────────────
 
 
 def test_resource_targets_skip_unallocated_ip_held_by_other_vm(monkeypatch) -> None:
@@ -1337,11 +1337,11 @@ def test_resource_targets_skip_unallocated_ip_held_by_other_vm(monkeypatch) -> N
     assert [(item.vmid, item.host) for item in targets] == [(502, "10.10.1.80")]
 
 
-# ── M-229／L-581：reconcile 處理前要重讀最新狀態 ──────────────────────────
+# ── reconcile 處理前要重讀最新狀態 ──────────────────────────
 
 
 def test_owner_unusable_for_wireguard_covers_inactive_deleted_and_missing() -> None:
-    """停用、刪除或不存在的擁有者，reconciler 都要撤銷其 peer（M-502）。"""
+    """停用、刪除或不存在的擁有者，reconciler 都要撤銷其 peer。"""
 
     class _Session:
         def __init__(self, owner):
@@ -1947,7 +1947,7 @@ def test_sync_gateway_peer_inactive_same_key_cleanup_removes_peer(
     assert "10.250.0.8 . 10.10.1.11 . 22" in trap_line
 
 
-# ── M-503／M-230／M-231：暫時性失敗不能撤銷使用中的 peer ──────────────────
+# ── 暫時性失敗不能撤銷使用中的 peer ──────────────────
 
 
 def _reconcile_peer(**overrides) -> WireGuardPeer:

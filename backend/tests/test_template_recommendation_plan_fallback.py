@@ -220,6 +220,53 @@ def test_wanting_both_gpu_and_windows_stays_on() -> None:
     assert intent.needs_windows is True
 
 
+@pytest.mark.parametrize(
+    ("text", "flag"),
+    [
+        ("我不會架資料庫", "needs_database"),
+        ("我不會用資料庫，需要一台幫我裝好的", "needs_database"),
+        ("我不會資料庫", "needs_database"),
+        ("我不會用 GPU 跑模型，想學", "requires_gpu"),
+        ("不用 GPU 用 Windows", "needs_windows"),
+        ("不需要 GPU 用 Windows 就好", "needs_windows"),
+        ("不用 GPU Windows 就好", "needs_windows"),
+        ("不要GPU 架資料庫就好", "needs_database"),
+        ("不需要 GPU 連外網", "needs_public_web"),
+        ("不要 Windows 有 GPU 就好", "requires_gpu"),
+    ],
+)
+def test_separate_requirements_keep_their_own_negation(text: str, flag: str) -> None:
+    # 「不會」是「不懂怎麼做」不是不需要；空白或動詞隔開的後一個需求，
+    # 不可被前一個需求的否定帶走
+    intent = svc.infer_intent_from_chat(_chat(text))
+    assert getattr(intent, flag) is True
+
+
+def test_not_using_a_gpu_still_turns_gpu_off() -> None:
+    # 明確表示不需要的「不會用到／不會需要」仍算否定
+    assert svc.infer_intent_from_chat(_chat("不會用到 GPU")).requires_gpu is False
+    assert svc.infer_intent_from_chat(_chat("我不會需要 GPU")).requires_gpu is False
+
+
+@pytest.mark.parametrize(
+    ("text", "flag"),
+    [
+        ("不需要 GPU 加速卡", "requires_gpu"),
+        ("不需要 gpu 顯示卡", "requires_gpu"),
+        ("不用 MySQL 資料庫", "needs_database"),
+        ("不需要 SQL database", "needs_database"),
+        ("不用架 MySQL database", "needs_database"),
+        ("不會有 GPU 需求", "requires_gpu"),
+        ("不會使用到 GPU", "requires_gpu"),
+    ],
+)
+def test_same_group_keywords_separated_by_space_still_negate(text: str, flag: str) -> None:
+    # 同一組關鍵字之間只有空白（「GPU 加速卡」「MySQL 資料庫」）時，
+    # 否定仍算在這組需求上；「不會有」「不會使用到」也是明確的不需要
+    intent = svc.infer_intent_from_chat(_chat(text))
+    assert getattr(intent, flag) is False
+
+
 def test_prefix_negation_requires_whole_ascii_word() -> None:
     assert svc._prefix_is_negated("no") is True
     assert svc._prefix_is_negated("without") is True

@@ -173,7 +173,7 @@ def _assert_rejected(env: Any, result: tuple[int, dict[str, Any]], code: str) ->
     assert env.points == []
 
 
-# ─── H-007：逗號分隔的 model ─────────────────────────────────────────────────
+# ─── 逗號分隔的 model ─────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize("endpoint", ENDPOINTS)
@@ -205,7 +205,7 @@ async def test_single_models_still_work_and_offline_ones_stay_blocked(env: Any) 
     assert env.upstream.executed == ["ok"]
 
 
-# ─── H-014：query string ─────────────────────────────────────────────────────
+# ─── query string ─────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize("endpoint", ENDPOINTS)
@@ -245,7 +245,7 @@ async def test_model_list_does_not_forward_the_query_and_shares_one_cache(
     ]
 
 
-# ─── H-015：LiteLLM 專用欄位 ─────────────────────────────────────────────────
+# ─── LiteLLM 專用欄位 ─────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize("endpoint", ENDPOINTS)

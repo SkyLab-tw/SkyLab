@@ -348,6 +348,13 @@ def test_session_create_request_validators() -> None:
     )
     with pytest.raises(ValidationError):
         TeacherJudgeSessionCreateRequest(teaching_class_week_id=WEEK, title="x", rubric_name="   ")
+    with pytest.raises(ValidationError):
+        TeacherJudgeSessionCreateRequest(
+            teaching_class_week_id=WEEK,
+            title="x",
+            creation_mode="blank",
+            rubric_name="檢查表\x00",
+        )
     assert (
         TeacherJudgeSessionCreateRequest(
             teaching_class_week_id=WEEK, title="x", environment_keys=None

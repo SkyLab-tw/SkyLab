@@ -262,14 +262,22 @@ def _redact_bearer_token(match: re.Match[str]) -> str:
     # 後面緊接的只是一般英文單字、且整串少於 16 字元時，多半是
     # systemd 目標名之類的正常文字（如「Basic System」），不是憑證；
     # 其餘情況一律遮蔽，包括含數字或符號、或較長的未加引號值。
+    # 句末標點（例如 systemd 訊息結尾的句點）不屬於單字本身，
+    # 判斷時先去掉，再用去掉後的字判斷字母與長度，內容仍原樣回傳。
+    # 關鍵字前面緊接著「=」或「:」（中間可有空白或引號）時，
+    # 是標頭或設定值，不屬於一般文字，即使後面是短的字母也要遮蔽。
     plain = match.groupdict().get("plain")
-    if (
-        plain is not None
-        and len(match.group(0)) < 16
-        and plain.isascii()
-        and plain.isalpha()
-    ):
-        return match.group(0)
+    if plain is not None:
+        core = plain.rstrip(".!?:)")
+        prefix = match.string[: match.start()].rstrip(" \t\"'\\")
+        if (
+            core
+            and not (prefix and prefix[-1] in ("=", ":"))
+            and len(match.group(0).rstrip(".!?:)")) < 16
+            and core.isascii()
+            and core.isalpha()
+        ):
+            return match.group(0)
     return f"{match.group(1)}{_redacted_value(match)}"
 
 

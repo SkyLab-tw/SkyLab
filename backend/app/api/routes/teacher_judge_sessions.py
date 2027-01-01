@@ -160,13 +160,22 @@ def _integrity_sqlstate(exc: IntegrityError) -> str | None:
     return None
 
 
+def _integrity_message(exc: IntegrityError) -> str:
+    return str(exc.orig or exc).lower()
+
+
 def _is_selected_file_conflict(exc: IntegrityError) -> bool:
     # 只認唯一索引衝突：檔案被刪掉時的外鍵錯誤訊息裡也有
     # selected_file_id，舊判斷會把那種情況誤報成檔案已被使用。
     sqlstate = _integrity_sqlstate(exc)
+    message = _integrity_message(exc)
     if sqlstate is not None:
-        return sqlstate == "23505"
-    message = str(exc.orig or exc).lower()
+        # 有 sqlstate 時不可只看代碼：其他唯一鍵（例如週次）的衝突
+        # 也會是 23505，還要確認訊息指向選定檔案的唯一索引或欄位。
+        return sqlstate == "23505" and (
+            "uq_teacher_judge_sessions_selected_file" in message
+            or "selected_file_id" in message
+        )
     if "foreign key" in message:
         return False
     return (
@@ -182,10 +191,16 @@ def _is_selected_file_conflict(exc: IntegrityError) -> bool:
 
 def _is_selected_file_fk_violation(exc: IntegrityError) -> bool:
     """寫入時選定檔案的外鍵不成立：檔案在先前檢查後被刪掉。"""
-    if _integrity_sqlstate(exc) == "23503":
-        return True
-    message = str(exc.orig or exc).lower()
-    if "fk_teacher_judge_sessions_selected_file" in message:
+    sqlstate = _integrity_sqlstate(exc)
+    message = _integrity_message(exc)
+    if sqlstate is not None:
+        # 有 sqlstate 時不可只看代碼：其他外鍵（例如班級或使用者的）
+        # 錯誤也會是 23503，還要確認訊息指向選定檔案的外鍵或欄位。
+        return sqlstate == "23503" and (
+            "fk_teacher_judge_sessions_file_same_class" in message
+            or "selected_file_id" in message
+        )
+    if "fk_teacher_judge_sessions_file_same_class" in message:
         return True
     return "foreign key" in message and "selected_file_id" in message
 

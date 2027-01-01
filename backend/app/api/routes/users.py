@@ -107,7 +107,9 @@ def write_registration_policy(
         action=AuditAction.config_update,
         details="Updated registration policy" + (f" ({changes})" if changes else ""),
     )
-    return policy
+    # 回應要和 GET 一樣是實際生效值：前提不成立時存檔值仍是開啟，
+    # get_policy 會遮罩成關閉，前端直接用回應寫快取，否則畫面會顯示錯誤的狀態。
+    return registration_policy_service.get_policy(session)
 
 
 @router.get(

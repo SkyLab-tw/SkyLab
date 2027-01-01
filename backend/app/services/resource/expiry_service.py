@@ -33,6 +33,7 @@ from app.repositories import vm_request as vm_request_repo
 from app.schemas.resource import ResourceExpiryPublic
 from app.services.proxmox import gpu_assignment_service, proxmox_service
 from app.services.resource import deletion_service, resource_service
+from app.services.scheduling.recurrence import get_schedule_policy
 from app.services.user import audit_service
 from app.services.vm import pending_capacity
 from app.utils.timeutil import normalize_datetime
@@ -506,6 +507,23 @@ def _move_window_end(
     ):
         resource.auto_stop_at = None
         resource.auto_stop_reason = None
+    # 手動開機排的 practice_quota 期限可能被夾到舊迄點（見
+    # resource_service._set_auto_stop_for_user_start）：迄點往後推時，這次關機
+    # 同樣不再成立，但不能直接清掉——要以新的練習時數重排、並以新迄點為上限，
+    # 否則機器仍會在舊迄點被關機，或繞過練習時數的限制。
+    if (
+        old_end_at is not None
+        and resource.auto_stop_reason == "practice_quota"
+        and normalize_datetime(resource.auto_stop_at) == old_end_at
+        and (new_end_at is None or normalize_datetime(new_end_at) > old_end_at)
+    ):
+        new_auto_stop_at = _utc_now() + timedelta(
+            hours=get_schedule_policy(session=session).practice_session_hours
+        )
+        new_end = normalize_datetime(new_end_at)
+        if new_end is not None:
+            new_auto_stop_at = min(new_auto_stop_at, new_end)
+        resource.auto_stop_at = new_auto_stop_at
 
 
 def extend(

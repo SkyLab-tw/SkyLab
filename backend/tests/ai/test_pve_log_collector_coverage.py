@@ -236,7 +236,7 @@ def test_client_for_unknown_node_is_resolved_and_cached(monkeypatch) -> None:
     assert resolved == ["pve9"]
 
 
-# ── L-350：儲存空間的 enabled 欄位 ─────────────────────────────────────────
+# ── 儲存空間的 enabled 欄位 ─────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -275,7 +275,7 @@ def test_storage_enabled_prefers_enabled_over_disable(item, expected) -> None:
     assert storages[0].enabled is expected
 
 
-# ── L-352：開機磁碟不一定是 scsi0，容量不一定以 G 為單位 ────────────────────
+# ── 開機磁碟不一定是 scsi0，容量不一定以 G 為單位 ────────────────────
 
 
 def _config_for(config: dict[str, Any], resource_type: str = "qemu") -> Any:
@@ -378,7 +378,7 @@ def test_lxc_config_still_reads_rootfs_size() -> None:
     assert result.disk_size_gb == 8
 
 
-# ── L-1209：QEMU 的 cores 是每個 socket 的核心數，總數要乘 sockets ─────────
+# ── QEMU 的 cores 是每個 socket 的核心數，總數要乘 sockets ─────────
 
 
 @pytest.mark.parametrize(
@@ -410,7 +410,7 @@ def test_lxc_config_cpu_cores_uses_cpus_without_sockets() -> None:
     assert result.cpu_cores == 3
 
 
-# ── M-093：合併 quorate 只看叢集連線，單機不代表失去 quorum ──────────────
+# ── 合併 quorate 只看叢集連線，單機不代表失去 quorum ──────────────
 
 
 def _cluster_info(*, is_cluster: bool, quorate: bool, node_count: int, name=None):
@@ -486,7 +486,7 @@ def test_get_cluster_lists_each_connection_and_marks_standalone_quorate(monkeypa
     assert connections[2]["quorate"] is None
 
 
-# ── M-429：跨連線同號 VMID 不可取第一筆，明細快取要分節點 ─────────────────
+# ── 跨連線同號 VMID 不可取第一筆，明細快取要分節點 ─────────────────
 
 
 def _duplicate_vmid_api(node: str, status: str, cores: int) -> _Api:

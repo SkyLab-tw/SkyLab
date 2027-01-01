@@ -222,8 +222,8 @@ def test_create_session_selected_file_conflict_is_409(ctx, monkeypatch, free_wee
 
 _SELECTED_FILE_FK_MESSAGE = (
     'insert or update on table "teacher_judge_sessions" violates foreign '
-    'key constraint "fk_teacher_judge_sessions_selected_file_id" '
-    "Key (selected_file_id)=(x) is not present in table "
+    'key constraint "fk_teacher_judge_sessions_file_same_class" '
+    "Key (selected_file_id, teaching_class_id)=(x, y) is not present in table "
     '"teacher_judge_files"'
 )
 
@@ -271,6 +271,61 @@ def test_selected_file_integrity_error_classification() -> None:
             _integrity("uq_teacher_judge_sessions_selected_file")
         )
         is False
+    )
+    # 有 sqlstate 時不可只看代碼：其他唯一鍵或外鍵的錯誤不是選定檔案的問題。
+    assert (
+        routes._is_selected_file_conflict(
+            _integrity_with_sqlstate(
+                'duplicate key value violates unique constraint '
+                '"uq_teacher_judge_sessions_week"',
+                "23505",
+            )
+        )
+        is False
+    )
+    assert (
+        routes._is_selected_file_fk_violation(
+            _integrity_with_sqlstate(
+                'insert or update on table "teacher_judge_sessions" violates '
+                'foreign key constraint "fk_teacher_judge_sessions_week_same_class" '
+                "Key (teaching_class_week_id, teaching_class_id)=(x, y) is not "
+                'present in table "teaching_class_weeks"',
+                "23503",
+            )
+        )
+        is False
+    )
+    # 訊息只有實際約束名稱、沒有欄位名時，仍認得選定檔案的外鍵錯誤。
+    assert (
+        routes._is_selected_file_fk_violation(
+            _integrity_with_sqlstate(
+                'insert or update on table "teacher_judge_sessions" violates '
+                'foreign key constraint "fk_teacher_judge_sessions_file_same_class"',
+                "23503",
+            )
+        )
+        is True
+    )
+    # 只有 sqlstate、訊息沒有指向選定檔案時，不算選定檔案的衝突。
+    assert (
+        routes._is_selected_file_conflict(
+            _integrity_with_sqlstate(
+                "duplicate key value violates unique constraint",
+                "23505",
+            )
+        )
+        is False
+    )
+    assert (
+        routes._is_selected_file_conflict(
+            _integrity_with_sqlstate(
+                'duplicate key value violates unique constraint '
+                '"uq_teacher_judge_sessions_selected_file" '
+                "Detail: Key (selected_file_id)=(x) already exists.",
+                "23505",
+            )
+        )
+        is True
     )
 
 
@@ -1023,7 +1078,7 @@ def test_mark_dispatch_failed_marks_every_run_and_expires_session(monkeypatch) -
 
 
 # ---------------------------------------------------------------------------
-# 回歸：M-469 / L-440 / M-470 / L-441
+# 回歸
 # ---------------------------------------------------------------------------
 
 

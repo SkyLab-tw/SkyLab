@@ -40,7 +40,7 @@ _DOCUMENTED_FAIL_CLOSED = (
     "ai-proxy", "login", "login-ldap", "pwd-recovery", "pwd-reset",  # dd436ce3
     "ai-api-request", "ai-api-rotate", "signup",  # b90d0c36
     "ai-proxy-models",  # 6d4b7649／d02b904b
-    "password-change", "totp-disable",  # L-478：改密碼與停用 2FA 沒有第二道防線
+    "password-change", "totp-disable",  # 改密碼與停用 2FA 沒有第二道防線
 )
 
 scopes = st.one_of(

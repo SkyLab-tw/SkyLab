@@ -485,7 +485,7 @@ def test_messages_exist_in_every_language() -> None:
         assert key not in texts
 
 
-# ─── 從偵測到擁有者自己開機（H-027 的觸發情境） ───────────────────────────────
+# ─── 從偵測到擁有者自己開機 ───────────────────────────────
 
 
 @pytest.mark.usefixtures("quiet_mining")

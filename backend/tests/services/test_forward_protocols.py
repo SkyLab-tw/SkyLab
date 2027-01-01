@@ -1,4 +1,4 @@
-"""對外 port 轉發只接受 tcp／udp、網域只接受 tcp（審查編號 H-013、H-017）。
+"""對外 port 轉發只接受 tcp／udp、網域只接受 tcp。
 
 以前任何協定名稱都收，``sctp`` 之類的會躲過 Gateway 自用 port 的檢查（那份清單只有
 tcp／udp），寫進 stream.conf 卻是 TCP 的 listen。

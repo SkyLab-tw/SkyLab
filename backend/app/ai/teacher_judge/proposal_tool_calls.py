@@ -13,6 +13,7 @@ from app.ai.teacher_judge.chat_transport import tool_arguments
 from app.ai.teacher_judge.proposal_dispatch import (
     ToolTurnState,
     execute_checklist_tool,
+    first_nonblank_title,
 )
 from app.ai.teacher_judge.proposal_rules import normalized_title_key
 from app.ai.teacher_judge.proposal_tools import (
@@ -167,12 +168,33 @@ def _invalid_call_result(
         "retryable": False,
         "repair_hint": "此項目的有限重試已結束，請停止重試此項目。",
     }
+    snapshot = (
+        state.turn.snapshot_items
+        if isinstance(state.turn.snapshot_items, list)
+        else []
+    )
+    current = next(
+        (
+            item
+            for item in snapshot
+            if isinstance(item, dict) and item.get("id") == arguments.get("id")
+        ),
+        {},
+    )
+    title = (
+        first_nonblank_title(
+            arguments.get("title"),
+            current.get("title"),
+            arguments.get("id"),
+        )
+        or "未命名項目"
+    )
     state.turn.tool_calls.append(
         {
             "tool": tool_name,
             "status": "error",
             "item_id": arguments.get("id"),
-            "title": str(arguments.get("title") or arguments.get("id") or "未命名項目"),
+            "title": title,
             "reason": result["error"],
             "reason_code": result["reason_code"],
         }

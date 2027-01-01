@@ -165,7 +165,7 @@ def _rollback(
     )
 
 
-# ─── M-500：回滾後把 CPU／記憶體規格寫回回滾前 ───────────────────────────────
+# ─── 回滾後把 CPU／記憶體規格寫回回滾前 ───────────────────────────────
 
 
 def test_qemu_rollback_restores_pre_rollback_cpu_and_memory(pve: FakePve) -> None:
@@ -386,7 +386,7 @@ def test_running_rollback_keeps_onboot(pve: FakePve) -> None:
     assert pve.config["onboot"] == 1
 
 
-# ─── M-499：含記憶體狀態的回滾要檢查使用時段 ─────────────────────────────────
+# ─── 含記憶體狀態的回滾要檢查使用時段 ─────────────────────────────────
 
 
 def _seed_owner(session: Session) -> User:
@@ -475,7 +475,7 @@ def test_vmstate_rollback_blocked_when_class_not_active(
     assert pve.rolled_back == []
 
 
-# ─── L-1340：LXC 回滾後補回登入密碼 ──────────────────────────────────────────
+# ─── LXC 回滾後補回登入密碼 ──────────────────────────────────────────
 
 
 def _seed_lxc_resource(session: Session, **fields: Any) -> Resource:

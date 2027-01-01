@@ -1667,3 +1667,131 @@ def test_class_extension_takes_its_machines_out_of_the_ttl_queue(
     assert untouched.expiry_date == EXPIRED_ON
     assert untouched.scheduled_deletion_at is not None
     assert str(deleting.vmid) in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# 迄點改了，夾在舊迄點上的 practice_quota 期限也要跟著往後推
+# ---------------------------------------------------------------------------
+
+
+def test_move_window_end_pushes_practice_quota_stop_past_the_old_end(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """手動開機把練習時段夾到舊迄點，延期後期限要往後推到新的練習時數，
+    不能留著舊迄點讓機器提前被關；理由仍是 practice_quota，不清成 None。"""
+    teacher = _user(db, UserRole.teacher)
+    old_day = TODAY + timedelta(days=3)
+    resource, request = _machine(
+        db,
+        owner=teacher,
+        window_end=old_day,
+        auto_stop_at=_end_at(old_day),
+        auto_stop_reason="practice_quota",
+    )
+    assert request is not None
+    fixed_now = datetime.now(timezone.utc)
+    monkeypatch.setattr(expiry_service, "_utc_now", lambda: fixed_now)
+
+    new_end = _end_at(TODAY + timedelta(days=30))
+    expiry_service._move_window_end(db, resource, request, new_end)
+
+    assert request.end_at == new_end
+    assert resource.auto_stop_reason == "practice_quota"
+    assert resource.auto_stop_at == fixed_now + timedelta(hours=3)
+
+
+def test_move_window_end_caps_practice_quota_stop_at_the_new_end(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新迄點比新的練習時數還近時，期限只能排到新迄點。"""
+    teacher = _user(db, UserRole.teacher)
+    old_day = TODAY + timedelta(days=3)
+    resource, request = _machine(
+        db,
+        owner=teacher,
+        window_end=old_day,
+        auto_stop_at=_end_at(old_day),
+        auto_stop_reason="practice_quota",
+    )
+    assert request is not None
+    old_end = _end_at(old_day)
+    fixed_now = old_end - timedelta(minutes=30)
+    monkeypatch.setattr(expiry_service, "_utc_now", lambda: fixed_now)
+
+    new_end = old_end + timedelta(hours=1)
+    expiry_service._move_window_end(db, resource, request, new_end)
+
+    assert resource.auto_stop_reason == "practice_quota"
+    assert resource.auto_stop_at == new_end
+
+
+def test_move_window_end_pushes_practice_quota_stop_when_window_becomes_open(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """改成無期限（新迄點 None）時，夾在舊迄點上的期限同樣要往後推。"""
+    teacher = _user(db, UserRole.teacher)
+    old_day = TODAY + timedelta(days=3)
+    resource, request = _machine(
+        db,
+        owner=teacher,
+        window_end=old_day,
+        auto_stop_at=_end_at(old_day),
+        auto_stop_reason="practice_quota",
+    )
+    assert request is not None
+    fixed_now = datetime.now(timezone.utc)
+    monkeypatch.setattr(expiry_service, "_utc_now", lambda: fixed_now)
+
+    expiry_service._move_window_end(db, resource, request, None)
+
+    assert request.end_at is None
+    assert resource.auto_stop_reason == "practice_quota"
+    assert resource.auto_stop_at == fixed_now + timedelta(hours=3)
+
+
+def test_move_window_end_leaves_practice_quota_stop_not_pinned_to_the_old_end(
+    db: Session,
+) -> None:
+    """期限不是舊迄點（自己排的練習時數）時，改迄點不動它。"""
+    teacher = _user(db, UserRole.teacher)
+    old_day = TODAY + timedelta(days=3)
+    stop = _end_at(old_day) - timedelta(hours=2)
+    resource, request = _machine(
+        db,
+        owner=teacher,
+        window_end=old_day,
+        auto_stop_at=stop,
+        auto_stop_reason="practice_quota",
+    )
+    assert request is not None
+
+    expiry_service._move_window_end(
+        db, resource, request, _end_at(TODAY + timedelta(days=30))
+    )
+
+    # SQLite 往返會去掉 tzinfo，比較時正規化
+    assert normalize_datetime(resource.auto_stop_at) == stop
+    assert resource.auto_stop_reason == "practice_quota"
+
+
+def test_move_window_end_leaves_practice_quota_stop_when_end_moves_earlier(
+    db: Session,
+) -> None:
+    """迄點往前移時不重排：期限仍是舊迄點，往後推才有意義。"""
+    teacher = _user(db, UserRole.teacher)
+    old_day = TODAY + timedelta(days=10)
+    resource, request = _machine(
+        db,
+        owner=teacher,
+        window_end=old_day,
+        auto_stop_at=_end_at(old_day),
+        auto_stop_reason="practice_quota",
+    )
+    assert request is not None
+
+    expiry_service._move_window_end(
+        db, resource, request, _end_at(TODAY + timedelta(days=3))
+    )
+
+    assert normalize_datetime(resource.auto_stop_at) == _end_at(old_day)
+    assert resource.auto_stop_reason == "practice_quota"

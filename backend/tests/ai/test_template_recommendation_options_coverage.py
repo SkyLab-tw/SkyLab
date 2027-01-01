@@ -828,3 +828,23 @@ def test_pick_schedule_option_counts_calendar_days_from_an_afternoon_start() -> 
     )
     assert options_service._schedule_days(fourteen) == 14
     assert options_service._pick_schedule_option([fourteen, fifteen], 14) is fourteen
+
+
+def test_pick_schedule_option_counts_calendar_days_from_a_late_evening_start() -> None:
+    # 1/4 22:30～1/17 23:59:59 仍是 14 個日曆天，不可少算成 13 天挑錯時段
+    fourteen = ScheduleOptionContext(
+        start_at=datetime(2027, 1, 4, 22, 30, tzinfo=timezone.utc),
+        end_at=datetime(2027, 1, 17, 23, 59, 59, tzinfo=timezone.utc),
+    )
+    fifteen = ScheduleOptionContext(
+        start_at=datetime(2027, 1, 4, 22, 30, tzinfo=timezone.utc),
+        end_at=datetime(2027, 1, 18, 23, 59, 59, tzinfo=timezone.utc),
+    )
+    assert options_service._schedule_days(fourteen) == 14
+    assert options_service._pick_schedule_option([fourteen, fifteen], 14) is fourteen
+    # 從 00:00 開始到第 14 天的 23:59:59 也是 14 天
+    midnight = ScheduleOptionContext(
+        start_at=datetime(2027, 1, 4, 0, tzinfo=timezone.utc),
+        end_at=datetime(2027, 1, 17, 23, 59, 59, tzinfo=timezone.utc),
+    )
+    assert options_service._schedule_days(midnight) == 14

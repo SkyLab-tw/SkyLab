@@ -1777,6 +1777,13 @@ def _summary_history(
                 ),
                 None,
             )
+            if covered is None and truncated_tail and kept_rows:
+                # 沒有任何一則助理回覆完整納入時（例如第一則助理回覆
+                # 就是被截斷的那一則），退回用被截斷的那一則當界線：
+                # 回 None 會讓每次重算都停在同一個位置，摘要永遠推進不了。
+                # 被截斷的那一則若是老師訊息，仍沒有可用的助理界線。
+                if kept_rows[-1].role == TeacherJudgeMessageRole.assistant:
+                    covered = kept_rows[-1]
             if covered is None:
                 return None
             messages = tuple(

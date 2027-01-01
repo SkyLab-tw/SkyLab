@@ -617,8 +617,11 @@ def prepare_and_submit(api: Api, token: str, cfg: Config, item: dict, version_id
     refusals: list[str] = []
     # 只有帳號不存在時重跑 seed-accounts.py 才找得到人；停用、刪除、待審、
     # 被退回或角色不符的帳號重跑 seed 解決不了，要到使用者管理處理。
+    # 信箱格式錯誤的值來自 STUDENT_EMAIL_PATTERN，不是既有帳號，
+    # 使用者管理裡沒有帳號可處理，要改的是環境變數的格式。
     need_seed = False
     need_user_management = False
+    need_email_pattern = False
     if result.get("not_found"):
         refusals.append(f"找不到 {result['not_found'][:5]}…")
         need_seed = True
@@ -627,7 +630,7 @@ def prepare_and_submit(api: Api, token: str, cfg: Config, item: dict, version_id
         need_user_management = True
     if result.get("invalid_email"):
         refusals.append(f"信箱格式錯誤 {result['invalid_email'][:5]}…")
-        need_user_management = True
+        need_email_pattern = True
     if result.get("unavailable"):
         refusals.append(
             "無法加入 "
@@ -643,7 +646,9 @@ def prepare_and_submit(api: Api, token: str, cfg: Config, item: dict, version_id
         if need_seed:
             hints.append("找不到的帳號請先執行 seed-accounts.py")
         if need_user_management:
-            hints.append("其餘請到使用者管理處理帳號")
+            hints.append("停用、待審或角色不符的帳號請到使用者管理處理")
+        if need_email_pattern:
+            hints.append("信箱格式錯誤請檢查 STUDENT_EMAIL_PATTERN")
         raise ScriptError(
             "有學生無法加入班級：" + "；".join(refusals) + "（" + "；".join(hints) + "）"
         )

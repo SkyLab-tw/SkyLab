@@ -315,6 +315,28 @@ def _log_backup_if_left(env_path: Path | None) -> None:
         logger.error("備份檔 %s 也仍保留，請檢查後手動處理。", backup)
 
 
+def _log_commit_uncertain_check(staged_env: Path | None) -> None:
+    """Tell the operator how to tell whether the database committed.
+
+    The check never prints a key value: with a staged .env the key lives
+    in that file, and without one the caller prints the value itself
+    after this message.
+    """
+    if staged_env is not None:
+        logger.error(
+            "確認方法：先不要修改 .env；用原金鑰執行預覽（不加 --apply），"
+            "若預覽回報無法解密的值，表示資料庫已提交，"
+            "請把暫存檔裡的 SECRET_KEY 寫進 .env；"
+            "若沒有，表示未提交，可移除暫存檔後重新執行。"
+        )
+    else:
+        logger.error(
+            "確認方法：先不要修改 .env；用原金鑰執行預覽（不加 --apply），"
+            "若預覽回報無法解密的值，表示資料庫已提交，"
+            "請把 .env 的 SECRET_KEY 改成下面這個值："
+        )
+
+
 def prepare_env_update(env_path: Path, new_key: str) -> Path:
     """Stage the new .env (plus a backup) without touching the original.
 
@@ -355,16 +377,12 @@ def prepare_env_update(env_path: Path, new_key: str) -> Path:
         # updating only the first would leave the old key in effect.
         updated = _SECRET_KEY_LINE.sub(lambda _: f"SECRET_KEY={new_key}", original)
         _write_file_with_mode(staged, updated, original_mode, owner=owner)
-    except (KeyboardInterrupt, SystemExit, Exception) as exc:
+    except (KeyboardInterrupt, SystemExit, Exception):
         # Aborting here (e.g. a chown failure) leaves the backup and/or
         # the staged file on disk, possibly holding the only copy of a
         # new key.  Name what was left before re-raising, without
         # printing any key or other secret.
         _report_leftover_env_files(env_path)
-        try:
-            exc._rotate_leftover_reported = True  # type: ignore[attr-defined]
-        except Exception:
-            pass
         raise
     return staged
 
@@ -701,17 +719,10 @@ def main() -> int:
     ):
         env_path = find_env_file(args.env_file)
         # Stage the replacement (and the backup) before touching the
-        # database: if staging fails, nothing was rotated.
-        try:
-            staged_env = prepare_env_update(env_path, new_key)
-        except (KeyboardInterrupt, SystemExit, Exception) as exc:
-            # Staging may have left a backup and/or staged file behind
-            # (e.g. interrupted, or chown failed).  Report their paths
-            # -- never contents -- then re-raise; prepare_env_update
-            # already reported when it aborted itself.
-            if not getattr(exc, "_rotate_leftover_reported", False):
-                _report_leftover_env_files(env_path)
-            raise
+        # database: if staging fails, nothing was rotated.  A staging
+        # failure that leaves files behind is reported inside
+        # prepare_env_update before it re-raises.
+        staged_env = prepare_env_update(env_path, new_key)
 
     if not args.apply:
         logger.info("── 預覽模式（不寫入任何東西）──")
@@ -727,8 +738,10 @@ def main() -> int:
         # transaction.commit() itself failed: the database may have
         # committed before the error surfaced, so neither state can be
         # claimed.  Keep the only copy of the new key (in the staged
-        # file, and printed below) and tell the operator how to tell
-        # which state they are in before touching .env or rerunning.
+        # file when one was prepared, or printed below when
+        # --skip-env-update was used) and tell the operator how to
+        # tell which state they are in before touching .env or
+        # rerunning.
         logger.error("輪替失敗（%s）；無法確定資料庫是否已提交。", exc)
         if staged_env is not None:
             logger.error(
@@ -737,12 +750,9 @@ def main() -> int:
                 staged_env,
             )
             _log_backup_if_left(env_path)
+            _log_commit_uncertain_check(staged_env)
         elif not args.fix_legacy_salt:
-            logger.error(
-                "確認方法：先不要修改 .env；用原金鑰執行預覽（不加 --apply），"
-                "若預覽回報無法解密的值，表示資料庫已提交，"
-                "請把 .env 的 SECRET_KEY 改成下面這個值："
-            )
+            _log_commit_uncertain_check(None)
             logger.error("SECRET_KEY=%s", new_key)
         raise
     except KeyboardInterrupt:
@@ -753,11 +763,21 @@ def main() -> int:
         # is not knowable here, so do not claim either database state.
         if staged_env is not None:
             logger.error(
-                "輪替被中斷；暫存檔 %s 仍保留未生效的新金鑰與其他機密，"
-                "請檢查後手動處理。",
+                "輪替被中斷，無法確定資料庫是否已提交；暫存檔 %s 含有可能已生效的新金鑰，"
+                "確認前請勿刪除。",
                 staged_env,
             )
             _log_backup_if_left(env_path)
+            _log_commit_uncertain_check(staged_env)
+        elif args.apply and not args.fix_legacy_salt and not key_already_current:
+            # No staged .env: the new key exists only in memory.  If the
+            # interrupt landed during COMMIT the database may already use
+            # it, so report it the same way as an uncertain commit without
+            # a staged file.  Preview runs, --fix-legacy-salt and rescue
+            # runs already holding the key in .env must not print a key.
+            logger.error("輪替被中斷，無法確定資料庫是否已提交。")
+            _log_commit_uncertain_check(None)
+            logger.error("SECRET_KEY=%s", new_key)
         raise
     except Exception as exc:
         # Failures before transaction.commit() leave the database

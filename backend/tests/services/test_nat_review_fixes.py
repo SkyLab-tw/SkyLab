@@ -1,5 +1,5 @@
-"""回歸測試：M-496（配號池與保留 port）、L-570（nginx 設定鎖用獨立連線）、
-L-571（未登記機器與非唯一約束的 IntegrityError 誤報）。"""
+"""回歸測試：配號池與保留 port、nginx 設定鎖用獨立連線、未登記機器與
+非唯一約束的 IntegrityError 誤報。"""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from app.services.network import (
 )
 from app.services.network import nginx_gateway_service as nginx
 
-# ─── M-496：使用者自選的對外 port ──────────────────────────────────────────
+# ─── 使用者自選的對外 port ──────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -57,7 +57,7 @@ def test_check_port_available_enforces_the_configured_pool(
     nat_service.check_port_available(30002, "udp", session)
 
 
-# ─── L-571：未登記機器與 IntegrityError 的判讀 ─────────────────────────────
+# ─── 未登記機器與 IntegrityError 的判讀 ─────────────────────────────
 
 
 def test_apply_nat_rule_rejects_vmid_not_in_resource_list(
@@ -139,7 +139,7 @@ def test_unique_violation_detection_uses_driver_constraint_name(
     assert nat_service._is_external_port_unique_violation(IntegrityError("INSERT", {}, orig)) is expected
 
 
-# ─── L-570：鎖用獨立連線，寫完就釋放 ──────────────────────────────────────
+# ─── 鎖用獨立連線，寫完就釋放 ──────────────────────────────────────
 
 
 class _Client:
@@ -263,7 +263,7 @@ def test_sync_then_delete_holds_one_lock_across_sync_and_delete(
     assert caller.committed is False
 
 
-# ─── M-496：沿用舊 port 時略過配號池檢查 ───────────────────────────────────
+# ─── 沿用舊 port 時略過配號池檢查 ───────────────────────────────────
 
 
 def test_check_port_available_enforce_pool_false_allows_outside_pool(

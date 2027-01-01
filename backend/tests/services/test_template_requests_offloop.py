@@ -207,6 +207,11 @@ async def test_retry_checks_pve_off_the_event_loop(
     monkeypatch.setattr(template_service, "_require_owner", lambda user, tpl: None)
     monkeypatch.setattr(template_service, "_reconcile_failed_template_tasks", lambda *a, **k: None)
     monkeypatch.setattr(template_service, "_require_source_not_in_trash", lambda *a, **k: None)
+    # 拿鎖後的重查也會直接查資料庫（鎖定查詢），這支只看 PVE 查詢的執行緒，
+    # 回收桶重查的行為由範本服務的覆蓋測試負責
+    monkeypatch.setattr(
+        template_service, "_recheck_source_not_in_trash_after_lock", lambda *a, **k: None
+    )
     monkeypatch.setattr(template_service.proxmox_ops, "find_resource", fake_find_resource)
     # 轉換鎖與備份任務檢查不屬於這支測試的範圍：只留 find_resource 的執行緒
     monkeypatch.setattr(

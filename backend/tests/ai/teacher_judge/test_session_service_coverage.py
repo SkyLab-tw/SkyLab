@@ -653,6 +653,46 @@ def test_summary_history_prefix_branch_does_not_cover_truncated_assistant() -> N
     assert len(messages[-1].content) == 221
 
 
+def test_summary_history_prefix_branch_uses_truncated_first_assistant_as_boundary() -> None:
+    # 前 79 則都是老師訊息（每則 301 字，79*301=23779），第 80 則
+    # （index 79）是第一則助理回覆，只剩 221 字被截斷。前面沒有任何
+    # 完整納入的助理回覆時，不可回 None 卡住摘要：退回用被截斷的
+    # 那一則當界線，讓下一次重算從它之後開始。
+    db = make_session()
+    item = _add_session(db)
+    rows = [
+        TeacherJudgeSessionMessage(
+            session_id=item.id,
+            role=(
+                TeacherJudgeMessageRole.assistant
+                if index in {79, 129}
+                else TeacherJudgeMessageRole.user
+            ),
+            content=f"{index:03d}" + "x" * 298,
+            created_at=_T0 + timedelta(seconds=index),
+        )
+        for index in range(130)
+    ]
+    db.add_all(rows)
+    db.commit()
+    for row in rows:
+        db.refresh(row)
+
+    collected = session_service._summary_history(
+        db,
+        item.id,
+        boundary_message_id=rows[-1].id,
+        previous_through_message_id=None,
+    )
+
+    assert collected is not None
+    messages, boundary_id, assistant_count = collected
+    assert boundary_id == rows[79].id
+    assert assistant_count == 1
+    assert len(messages) == 80
+    assert len(messages[-1].content) == 221
+
+
 def test_prepare_summary_job_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     db = make_session()
     class_id = uuid.uuid4()
@@ -673,7 +713,7 @@ def test_prepare_summary_job_guards(monkeypatch: pytest.MonkeyPatch) -> None:
         return session_service._prepare_summary_job(db, **params)
 
     assert prepare(session_id=uuid.uuid4()) is None
-    # 摘要期間檢查表版本變動不應作廢摘要（L-1247）。
+    # 摘要期間檢查表版本變動不應作廢摘要。
     assert prepare(analysis_revision=999) is not None
     assert prepare(assistant_count=11) is None
     assert prepare(boundary_message_id=users[0].id) is None

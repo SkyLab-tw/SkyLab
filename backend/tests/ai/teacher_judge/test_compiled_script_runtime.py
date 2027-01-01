@@ -1,7 +1,7 @@
 """回歸測試：編譯器產生碼的 localhost 網址編碼、run_command 上限與 JSON 路徑。
 
-涵蓋 L-1223（中文網址）、M-445（輸出無上限）、M-446（逾時只殺直接子程序）、
-L-1224（stdin 未關閉）、L-1225（非 UTF-8 輸出）與 M-116（json_path 陣列索引）。
+涵蓋中文網址、輸出無上限、逾時只殺直接子程序、
+stdin 未關閉、非 UTF-8 輸出與 json_path 陣列索引。
 """
 
 from __future__ import annotations
@@ -114,7 +114,7 @@ def _run_command_check(
     return check, raw
 
 
-# ── L-1223：中文網址必須在編譯時百分號編碼 ──────────────────────────────
+# ── 中文網址必須在編譯時百分號編碼 ──────────────────────────────
 
 
 def test_render_script_percent_encodes_chinese_localhost_url() -> None:
@@ -195,7 +195,7 @@ def test_localhost_http_chinese_url_reaches_server(tmp_path: Path) -> None:
         server.server_close()
 
 
-# ── L-1224：stdin 關閉，讀輸入的程式立刻收到 EOF ───────────────────────
+# ── stdin 關閉，讀輸入的程式立刻收到 EOF ───────────────────────
 
 
 def test_command_stdin_is_closed_so_input_gets_eof_immediately(tmp_path: Path) -> None:
@@ -240,7 +240,7 @@ def test_command_stdin_is_closed_so_input_gets_eof_immediately(tmp_path: Path) -
     assert "command_timeout" not in json.dumps(payload, ensure_ascii=False)
 
 
-# ── L-1225：非 UTF-8 輸出不可把成功執行變成指令無法執行 ─────────────────
+# ── 非 UTF-8 輸出不可把成功執行變成指令無法執行 ─────────────────
 
 
 def test_command_non_utf8_output_keeps_returncode(tmp_path: Path) -> None:
@@ -254,7 +254,7 @@ def test_command_non_utf8_output_keeps_returncode(tmp_path: Path) -> None:
     assert "�" in raw["stdout"]
 
 
-# ── M-445：輸出超過上限要截斷並標記，不可無限累積 ───────────────────────
+# ── 輸出超過上限要截斷並標記，不可無限累積 ───────────────────────
 
 
 def test_command_output_over_limit_is_truncated_and_unknown(tmp_path: Path) -> None:
@@ -303,7 +303,7 @@ def test_command_output_over_limit_text_contains_stays_unknown(tmp_path: Path) -
     assert payload["checks"][0]["status"] == "unknown"
 
 
-# ── M-116：json_path_equals 支援陣列索引，找不到回 unknown ─────────────
+# ── json_path_equals 支援陣列索引，找不到回 unknown ─────────────
 
 
 @pytest.mark.parametrize(
@@ -331,7 +331,7 @@ def test_json_path_equals_array_index_and_missing(
         assert raw["error_code"] == "json_path_not_found"
 
 
-# ── M-446：逾時要連同子程序一起收掉（POSIX fork 實作）──────────────────
+# ── 逾時要連同子程序一起收掉（POSIX fork 實作）──────────────────
 
 
 @pytest.mark.skipif(os.name != "posix", reason="fork/killpg 實作只在 POSIX 執行端使用")

@@ -596,8 +596,9 @@ def test_user_registration_routes_delegate(monkeypatch: pytest.MonkeyPatch) -> N
             ),
             current_user=_USER,
         )
-        is policy_service.update_policy.return_value
+        is policy_service.get_policy.return_value
     )
+    policy_service.update_policy.assert_called_once()
     policy_service.update_policy.assert_called_once_with(
         session,
         signup_enabled=True,

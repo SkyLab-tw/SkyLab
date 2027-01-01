@@ -87,6 +87,26 @@ def sess(eng: Engine) -> Session:
 
 
 @pytest.fixture()
+def file_eng(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Engine:
+    # 檔案型 SQLite：兩個 Session 用不同連線連到同一個檔案，另一個請求的
+    # commit 才看得到對方的寫入（記憶體 StaticPool 會共用同一條連線）
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'x.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(ts, "engine", engine)
+    monkeypatch.setattr(ts, "report_progress", lambda *a: None)
+    return engine
+
+
+@pytest.fixture()
+def file_sess(file_eng: Engine) -> Session:
+    with Session(file_eng) as session:
+        yield session
+
+
+@pytest.fixture()
 def files_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     directory = tmp_path / "template_files"
     monkeypatch.setattr(template_files, "ATTACHMENT_DIR", directory)
@@ -883,9 +903,13 @@ def test_prepare_retry_rejects_source_in_recycle_bin(
 
 
 def _trash_source_on_lock(
-    monkeypatch: pytest.MonkeyPatch, sess: Session, resource: Resource
+    monkeypatch: pytest.MonkeyPatch, engine: Engine, sess: Session
 ) -> list[bool]:
-    """拿交易鎖的當下把來源移進回收桶，模擬首次檢查與拿鎖之間的空窗。"""
+    """拿交易鎖的當下用另一個 Session 把來源移進回收桶。
+
+    模擬另一個請求在首次檢查與拿鎖之間寫入回收桶標記：另一個 Session 的
+    commit 必須讓鎖內重查看到，而不是改同一個 session 裡的物件。
+    """
     rollbacks: list[bool] = []
     real_rollback = sess.rollback
 
@@ -897,50 +921,125 @@ def _trash_source_on_lock(
 
     def lock(_session: Session, vmid: int) -> None:
         assert vmid == PVE_VMID
-        resource.trashed_at = datetime.now(UTC)
-        _session.add(resource)
-        _session.commit()
+        with Session(engine) as other:
+            trashed = get_with_trashed(other, Resource, PVE_VMID)
+            assert trashed is not None
+            trashed.trashed_at = datetime.now(UTC)
+            other.add(trashed)
+            other.commit()
 
     monkeypatch.setattr(ts.reset_service, "_lock_reset_enqueue", lock)
     return rollbacks
 
 
 def test_prepare_create_rechecks_trash_after_lock(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
+    file_sess: Session, file_eng: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """首次檢查通過後、拿鎖之前被移進回收桶，鎖內重查要擋下並先放鎖。"""
+    """首次檢查通過後、拿鎖之前被另一個請求移進回收桶，鎖內重查要擋下並先放鎖。"""
     owner = _user()
     _find(monkeypatch, {PVE_VMID: {}})
-    resource = _resource(sess, vmid=PVE_VMID, user_id=owner.id)
-    rollbacks = _trash_source_on_lock(monkeypatch, sess, resource)
+    _resource(file_sess, vmid=PVE_VMID, user_id=owner.id)
+    rollbacks = _trash_source_on_lock(monkeypatch, file_eng, file_sess)
     with pytest.raises(NotFoundError) as excinfo:
         ts._prepare_create(
-            sess, owner, VMTemplateCreate(source_vmid=PVE_VMID, name="x")
+            file_sess, owner, VMTemplateCreate(source_vmid=PVE_VMID, name="x")
         )
     assert excinfo.value.message == t(
         "template.sourceVmNotFound", vmid=PVE_VMID
     )
     assert rollbacks
-    assert sess.exec(select(VMTemplate)).all() == []
+    assert file_sess.exec(select(VMTemplate)).all() == []
 
 
 def test_prepare_retry_rechecks_trash_after_lock(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
+    file_sess: Session, file_eng: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """重試轉換鎖內重查也要擋回收桶裡的母機，並先放鎖。"""
     owner = _user()
-    template = _template(sess, owner_id=owner.id, status=VMTemplateStatus.failed)
+    template = _template(file_sess, owner_id=owner.id, status=VMTemplateStatus.failed)
     _find(monkeypatch, {PVE_VMID: {}})
-    resource = _resource(sess, vmid=PVE_VMID, user_id=owner.id)
-    rollbacks = _trash_source_on_lock(monkeypatch, sess, resource)
+    _resource(file_sess, vmid=PVE_VMID, user_id=owner.id)
+    rollbacks = _trash_source_on_lock(monkeypatch, file_eng, file_sess)
     with pytest.raises(NotFoundError) as excinfo:
-        ts._prepare_retry(sess, owner, template.id)
+        ts._prepare_retry(file_sess, owner, template.id)
     assert excinfo.value.message == t(
         "template.sourceVmNotFound", vmid=PVE_VMID
     )
     assert rollbacks
-    sess.refresh(template)
+    file_sess.refresh(template)
     assert template.status == VMTemplateStatus.failed
+
+
+def _record_lock_order(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> tuple[list[str], Any]:
+    """記錄 FOR UPDATE 查詢與 advisory lock 的相對順序。
+
+    刪除路徑是先拿 advisory lock、再鎖資源列；轉範本這邊也要一樣，
+    否則查 PVE 的空窗會卡住別人更新資源列、還可能和刪除路徑死結。
+    """
+    from sqlalchemy import event
+
+    events: list[str] = []
+
+    def _record(state: Any) -> None:
+        if getattr(state.statement, "_for_update_arg", None) is not None:
+            events.append("for_update")
+
+    event.listen(session, "do_orm_execute", _record)
+
+    def _advisory(_session: Session, vmid: int) -> None:
+        assert vmid == PVE_VMID
+        events.append("advisory")
+
+    monkeypatch.setattr(ts.reset_service, "_lock_reset_enqueue", _advisory)
+    return events, _record
+
+
+def _assert_lock_order(events: list[str]) -> None:
+    assert events.count("advisory") == 1
+    advisory_at = events.index("advisory")
+    assert "for_update" not in events[:advisory_at]
+    assert "for_update" in events[advisory_at + 1 :]
+
+
+def test_prepare_create_locks_row_only_after_advisory_lock(
+    file_sess: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """建立範本時資源列的鎖定查詢只能出現在 advisory lock 之後。"""
+    from sqlalchemy import event
+
+    owner = _user()
+    _find(monkeypatch, {PVE_VMID: {}})
+    _resource(file_sess, vmid=PVE_VMID, user_id=owner.id)
+    events, listener = _record_lock_order(monkeypatch, file_sess)
+    try:
+        template = ts._prepare_create(
+            file_sess, owner, VMTemplateCreate(source_vmid=PVE_VMID, name="x")
+        )
+    finally:
+        event.remove(file_sess, "do_orm_execute", listener)
+    assert template.status == VMTemplateStatus.creating
+    _assert_lock_order(events)
+
+
+def test_prepare_retry_locks_row_only_after_advisory_lock(
+    file_sess: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """重試轉換時資源列的鎖定查詢只能出現在 advisory lock 之後。"""
+    from sqlalchemy import event
+
+    owner = _user()
+    template = _template(file_sess, owner_id=owner.id, status=VMTemplateStatus.failed)
+    _find(monkeypatch, {PVE_VMID: {}})
+    _resource(file_sess, vmid=PVE_VMID, user_id=owner.id)
+    events, listener = _record_lock_order(monkeypatch, file_sess)
+    try:
+        result, _record = ts._prepare_retry(file_sess, owner, template.id)
+    finally:
+        event.remove(file_sess, "do_orm_execute", listener)
+    assert result.status == VMTemplateStatus.creating
+    _assert_lock_order(events)
 
 
 def test_prepare_retry_requires_failed_status(sess: Session) -> None:
@@ -1359,7 +1458,7 @@ def test_is_update_temp_vm_edge_cases(
 def test_is_update_temp_vm_propagates_connection_unavailable(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """連線列不出清單時不可回 False（M-321）。
+    """連線列不出清單時不可回 False。
 
     非嚴格查詢會把連不上那條連線上的暫存母機當成不存在，取消更新會刪
     掉平台紀錄卻把機器留在 PVE；嚴格查詢拋出例外讓任務失敗、範本留在
@@ -2006,7 +2105,7 @@ def test_run_delete_task_failure_keeps_status(
 def test_run_delete_task_fails_when_connection_unavailable(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """連線列不出清單時不可誤判「母機已不存在」（M-321）。
+    """連線列不出清單時不可誤判「母機已不存在」。
 
     嚴格查詢回 ProxmoxConnectionUnavailableError 時任務要失敗、範本
     移出回收桶回到清單，等連線恢復再刪，不可把範本標成 deleted 卻把
@@ -2037,7 +2136,7 @@ def test_run_delete_task_fails_when_connection_unavailable(
 def test_run_delete_task_reprotects_on_delete_failure(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """刪除失敗時把已解除的 protection 設回去（L-1385）。
+    """刪除失敗時把已解除的 protection 設回去。
 
     母機仍在 PVE 上、範本仍可用，但保護沒補回來之後，PVE 介面隨便
     誰都能刪掉母機。
@@ -2073,7 +2172,7 @@ def test_run_delete_task_reprotects_on_delete_failure(
 def test_run_delete_task_reports_failed_reprotect(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """重新保護也失敗時記 ERROR 並寫進錯誤訊息（L-1385）。"""
+    """重新保護也失敗時記 ERROR 並寫進錯誤訊息。"""
     template = _template(sess)
     _trash_template(sess, template)
     monkeypatch.setattr(
@@ -2106,7 +2205,7 @@ def test_run_delete_task_reports_failed_reprotect(
 def test_run_delete_task_purges_backups(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """永久刪除範本後清掉母機留下的 SkyLab 備份（M-543）。"""
+    """永久刪除範本後清掉母機留下的 SkyLab 備份。"""
     template = _template(sess)
     _trash_template(sess, template)
     monkeypatch.setattr(
@@ -2358,8 +2457,31 @@ def test_purge_backups_best_effort_without_user_does_not_record_pending(
     assert recorded == []
 
 
+def test_purge_backups_best_effort_logs_error_on_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """清備份整個失敗時要記 ERROR，不能只記 WARNING 就放過去。"""
+    monkeypatch.setattr(
+        backup_service,
+        "purge_backups_for_removed_machine_report",
+        _raise(RuntimeError("backup storage unreachable")),
+    )
+    with caplog.at_level("ERROR", logger=ts.__name__):
+        ts._purge_backups_best_effort(node="pve1", vmid=PVE_VMID)
+    assert any(
+        record.levelname == "ERROR"
+        and "Failed to purge backups of removed resource" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any(
+        record.levelname == "WARNING"
+        and "Failed to purge backups of removed resource" in record.getMessage()
+        for record in caplog.records
+    )
+
+
 def test_purge_backups_best_effort_owner_token_read_recovers_session(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
+    sess: Session, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """讀 owner_token 出錯時只回滾這一步：同一個 session 之後仍能查詢與 commit。
 
@@ -2395,9 +2517,20 @@ def test_purge_backups_best_effort_owner_token_read_recovers_session(
 
     event.listen(sess, "do_orm_execute", _add_duplicate)
     try:
-        ts._purge_backups_best_effort(node="pve1", vmid=PVE_VMID, session=sess)
+        with caplog.at_level("WARNING", logger=ts.__name__):
+            ts._purge_backups_best_effort(node="pve1", vmid=PVE_VMID, session=sess)
     finally:
         event.remove(sess, "do_orm_execute", _add_duplicate)
+    assert any(
+        record.levelname == "ERROR"
+        and "Could not read owner token for pending backup purge" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any(
+        record.levelname == "WARNING"
+        and "Could not read owner token for pending backup purge" in record.getMessage()
+        for record in caplog.records
+    )
     assert len(sess.exec(select(TrashedBackup)).all()) == 1
     sess.commit()
 
@@ -2501,7 +2634,7 @@ def test_run_update_clone_task_qemu_registers_owner_resource(
 def test_run_update_clone_task_discards_leftover_when_clone_raises(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """克隆任務成功後、後續步驟失敗時也要清掉已建出的暫存母機（M-322）。
+    """克隆任務成功後、後續步驟失敗時也要清掉已建出的暫存母機。
 
     clone_vm／clone_lxc 在 PVE 克隆任務完成後還會讀寫設定，任一步失敗
     時機器已完整建好；只把範本改回 ready 會留下帶 protection 的副本，
@@ -2558,7 +2691,7 @@ def test_run_update_clone_task_discards_leftover_when_clone_raises(
 def test_run_update_clone_task_reports_leftover_when_discard_fails(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """殘留清不掉時錯誤訊息要寫出 VMID，讓管理員知道要人工處理（M-322）。"""
+    """殘留清不掉時錯誤訊息要寫出 VMID，讓管理員知道要人工處理。"""
     template = _template(sess, owner_id=uuid.uuid4(), status=VMTemplateStatus.updating)
     _stub_update_clone(monkeypatch)
     monkeypatch.setattr(
@@ -2648,7 +2781,7 @@ def test_run_update_convert_task_tolerates_old_delete_failure(
 def test_run_update_convert_task_purges_old_mother_backups(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """完成更新刪掉舊母機後清掉它的 SkyLab 備份（M-543）。"""
+    """完成更新刪掉舊母機後清掉它的 SkyLab 備份。"""
     owner_id = uuid.uuid4()
     template = _template(
         sess,
@@ -2831,7 +2964,7 @@ def _updating_template(
 def test_run_update_convert_task_keeps_old_mother_when_db_switch_fails(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """新 VMID 寫不進資料庫時舊母機不能先刪，否則範本會指向已不存在的機器（M-544）。"""
+    """新 VMID 寫不進資料庫時舊母機不能先刪，否則範本會指向已不存在的機器。"""
     owner_id = uuid.uuid4()
     template = _updating_template(sess, owner_id=owner_id)
     calls = _stub_update_convert(monkeypatch)
@@ -2854,7 +2987,7 @@ def test_run_update_convert_task_keeps_old_mother_when_db_switch_fails(
 def test_run_update_convert_task_old_delete_failure_logs_and_reprotects(
     sess: Session, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """舊母機刪不掉要記 ERROR 並把 protection 設回去（L-653）。"""
+    """舊母機刪不掉要記 ERROR 並把 protection 設回去。"""
     owner_id = uuid.uuid4()
     template = _updating_template(sess, owner_id=owner_id)
     calls = _stub_update_convert(
@@ -2883,7 +3016,7 @@ def test_run_update_convert_task_old_delete_failure_logs_and_reprotects(
 def test_run_update_convert_task_repoints_custom_source_references(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """以 VMID 填「自訂來源」的教學環境、班級節點與未結束批次工作要跟著換號（M-324）。"""
+    """以 VMID 填「自訂來源」的教學環境、班級節點與未結束批次工作要跟著換號。"""
     owner_id = uuid.uuid4()
     template = _updating_template(sess, owner_id=owner_id)
     environment = CourseEnvironment(
@@ -3067,7 +3200,7 @@ def test_run_convert_task_trashed_template_failure_marks_failed(
 def test_run_convert_task_removes_trashed_source_resource(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """轉換期間母機被移進回收桶，收尾仍要把資源列刪掉（M-320）。
+    """轉換期間母機被移進回收桶，收尾仍要把資源列刪掉。
 
     收尾用 ``session.get`` 時回收桶過濾會回 None，資源列留在回收桶裡、
     範本卻已 ready，之後還原或永久刪除都會和範本打架。
@@ -3091,7 +3224,7 @@ def test_run_convert_task_removes_trashed_source_resource(
 def test_run_convert_task_purges_backups(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """轉成範本後清掉這台留下的 SkyLab 備份（M-543）。
+    """轉成範本後清掉這台留下的 SkyLab 備份。
 
     資源列一刪，備份清單與刪除就再也沒有入口；不補這一步，備份檔會
     一直留在備份儲存空間，只能管理員登入 PVE 逐一刪除。
@@ -3118,7 +3251,7 @@ def test_run_convert_task_purges_backups(
 def test_run_convert_task_cancels_open_spec_change_requests(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """轉成範本前作廢這台未結的規格調整申請（L-1384）。
+    """轉成範本前作廢這台未結的規格調整申請。
 
     資源列刪除後外鍵 SET NULL，核准與套用只會以機器不存在拒絕，
     申請單卻停在待審；VMID 之後被新機器回收時，殘單還會擋住新機器的調整。
@@ -3528,7 +3661,7 @@ def test_run_update_cancel_task_ready_template_keeps_error(
 def test_run_update_cancel_task_purges_temp_backups(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """取消更新刪掉暫存母機後清掉它的 SkyLab 備份（M-543）。"""
+    """取消更新刪掉暫存母機後清掉它的 SkyLab 備份。"""
     owner_id = uuid.uuid4()
     template = _template(
         sess,

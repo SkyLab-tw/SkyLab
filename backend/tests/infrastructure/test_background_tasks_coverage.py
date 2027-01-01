@@ -439,7 +439,7 @@ async def test_module_helpers_with_runner() -> None:
 async def test_submit_sync_uses_dedicated_executor_not_loop_default() -> None:
     """A saturated loop default pool must not block submit_sync work.
 
-    Regression test for M-175: submit_sync previously used
+    Regression test: submit_sync previously used
     ``asyncio.to_thread``, so long tasks could exhaust the loop's
     default executor shared with readiness/VNC/terminal lookups.
     """

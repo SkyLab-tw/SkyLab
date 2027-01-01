@@ -359,6 +359,6 @@ def test_env_example_documents_ssh_known_hosts_file_for_shared_deployments() -> 
     section = text.split("# 【10】", 1)[1].split("# 【11】", 1)[0]
     assert "# SSH_KNOWN_HOSTS_FILE=" in section
     assert "SSH_KNOWN_HOSTS_FILE" not in _active_values(section)
-    assert "multi-host" in section
-    assert "do not share /app/data" in section
-    assert "must point at the same file" in section
+    assert "多主機部署" in section
+    assert "不共用 /app/data" in section
+    assert "必須指向同一個檔案" in section

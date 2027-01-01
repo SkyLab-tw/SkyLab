@@ -56,8 +56,8 @@ EXPORT_CSV_HEADER = [
 # 引號開頭的值結尾引號可省略（例如上游錯誤被截斷），一直遮到同種引號、
 # 行尾或字串結尾；內容允許另一種引號與反斜線跳脫，引號本身也可能被
 # 反斜線跳脫（巢狀 JSON）。未加引號的值寧可多遮結尾的 } 或 ]，不可少遮。
-_DOUBLE_QUOTED_VALUE = r'\\?"(?:\\.|[^"\\\r\n])*(?:\\?"|(?=[\r\n])|\\?$)'
-_SINGLE_QUOTED_VALUE = r"\\?'(?:\\.|[^'\\\r\n])*(?:\\?'|(?=[\r\n])|\\?$)"
+_DOUBLE_QUOTED_VALUE = r'\\?"(?:\\.|[^"\\\r\n])*(?:\\?"|\\?(?=[\r\n])|\\?$)'
+_SINGLE_QUOTED_VALUE = r"\\?'(?:\\.|[^'\\\r\n])*(?:\\?'|\\?(?=[\r\n])|\\?$)"
 _UNQUOTED_VALUE = r"[^\s,;]+"
 _AUTH_SCHEME_VALUE = (
     rf"(?:bearer|basic|token|digest|negotiate|ntlm)\s+"

@@ -802,7 +802,7 @@ async def test_non_stream_usage_handles_recursion_from_usage_details(
     assert queue.active == 0
 
 
-# ---- L-539：落單 surrogate 不得排隊後才變 500 ---------------------------
+# ---- 落單 surrogate 不得排隊後才變 500 ---------------------------
 
 
 def test_payload_utf8_encodability_detects_lone_surrogates() -> None:
@@ -864,7 +864,7 @@ async def test_relay_attempts_rejects_unencodable_payload_before_queueing(
     assert queue.active == queue.waiting == 0
 
 
-# ---- M-204：probe 不得長時間封鎖其他請求 -------------------------------
+# ---- probe 不得長時間封鎖其他請求 -------------------------------
 
 
 def _fake_clock_queue(now: list[float]) -> relay.AdmissionQueue:
@@ -993,7 +993,7 @@ async def test_probe_with_non_429_4xx_is_treated_as_recovered(
     assert queue.active == 0
 
 
-# ---- L-540：上游連線錯誤的日誌要帶例外資訊 -----------------------------
+# ---- 上游連線錯誤的日誌要帶例外資訊 -----------------------------
 
 
 async def test_relay_attempts_logs_upstream_error_with_exception(
@@ -1069,7 +1069,7 @@ async def test_usage_task_done_logs_exception_details(
     )
 
 
-# ---- L-541：模型清單濾掉下線（上限 0）模型 -------------------------------
+# ---- 模型清單濾掉下線（上限 0）模型 -------------------------------
 
 
 def _fake_models_response() -> JSONResponse:

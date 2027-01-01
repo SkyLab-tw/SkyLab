@@ -167,7 +167,7 @@ def test_admin_reset_unknown_user(db: Session) -> None:
         svc.admin_reset(session=db, user_id=uuid.uuid4(), actor=actor)
 
 
-# --- L-1390：begin／confirm 要鎖列重讀，不能用認證階段載入的舊物件 ---------
+# --- begin／confirm 要鎖列重讀，不能用認證階段載入的舊物件 ---------
 
 
 @pytest.fixture()
@@ -240,7 +240,7 @@ def test_confirm_setup_enables_in_one_transaction(
     assert security.decrypt_value(user.totp_secret_encrypted) == setup.secret
 
 
-# --- L-1391：管理員不可重設自己的兩步驟驗證 ---------------------------------
+# --- 管理員不可重設自己的兩步驟驗證 ---------------------------------
 
 
 def test_admin_reset_rejects_self(db: Session) -> None:

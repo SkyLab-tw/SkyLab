@@ -601,7 +601,7 @@ def test_process_alerts_creates_resolves_and_notifies(
     )
     # 前一輪已看過一次 → 這輪確認
     shs._alert_state.streaks = {"component:worker": 1, "component:pve:9": 1}
-    # 寄信在 Session 關閉後用純資料進行（L-553），不再呼叫 _notify_admins
+    # 寄信在 Session 關閉後用純資料進行，不再呼叫 _notify_admins
     notified: list[list[str]] = []
     monkeypatch.setattr(
         "app.services.monitoring.alert_service.list_active_admin_emails",

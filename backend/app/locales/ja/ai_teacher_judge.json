@@ -7,6 +7,7 @@
   "schemas.title_blank": "title を空白にすることはできません",
   "schemas.title_contains_null_character": "タイトルに保存できない文字（NUL）が含まれています。削除して再試行してください。",
   "schemas.rubric_name_blank": "rubric_name を空白にすることはできません",
+  "schemas.rubric_name_contains_null_character": "評価表名に保存できない文字（NUL）が含まれています。削除して再試行してください。",
   "schemas.environment_keys_unsupported": "environment_keys にサポートされていない環境が含まれています",
   "schemas.blank_creation_no_file": "空白作成では selected_file_id を含めることはできません",
   "schemas.blank_creation_requires_rubric_name": "空白作成には rubric_name が必要です",

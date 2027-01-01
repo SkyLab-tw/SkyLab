@@ -670,7 +670,7 @@ def test_restore_linked_request_noop_and_restore_failure() -> None:
 
 def test_cleanup_after_resource_removed_all_steps_fail(monkeypatch) -> None:
     # Gateway 規則清理失敗時要中止：資源列與 IP 都還在，重試時才找得到
-    # 規則再同步一次（M-271），不可刪列或釋放 IP。
+    # 規則再同步一次，不可刪列或釋放 IP。
     def boom(*a, **kw):
         raise RuntimeError("step failed")
 
@@ -739,7 +739,7 @@ def test_cleanup_after_resource_removed_clears_batch_refs(monkeypatch) -> None:
 
 
 def test_cleanup_ip_release_failure_aborts_before_row_delete(monkeypatch) -> None:
-    # IP 釋放失敗時資源列還在，重試時才有機會釋放（M-271）。
+    # IP 釋放失敗時資源列還在，重試時才有機會釋放。
     monkeypatch.setattr(
         reverse_proxy_service, "remove_reverse_proxy_rules_for_vmid", lambda s, v: None
     )
@@ -815,7 +815,7 @@ def test_mark_class_reclaimed_if_empty(monkeypatch) -> None:
     # 資源回收桶裡的班級機器還在 PVE 上，也要算進「還沒回收完」
     assert asked == [True, True]
 
-    # 未封存班級清空時不寫回收時間，舊版寫入的殘值也要清掉（M-524）
+    # 未封存班級清空時不寫回收時間，舊版寫入的殘值也要清掉
     active_empty = SimpleNamespace(
         status=TeachingClassStatus.active,
         updated_at=None,
@@ -917,7 +917,7 @@ def test_delete_unexpected_error_wrapped(monkeypatch) -> None:
 
 def test_delete_skips_pve_delete_when_vm_already_gone(monkeypatch) -> None:
     # PVE 機器已刪、只剩資料庫收尾沒做完時，重試應直接走收尾，
-    # 不可再對不存在的機器送刪除、不可還原申請單（M-269）。
+    # 不可再對不存在的機器送刪除、不可還原申請單。
     _patch_get_resource(monkeypatch, None)
     monkeypatch.setattr(
         resource_service, "mark_linked_request_consumed", lambda **kw: None
@@ -968,7 +968,7 @@ def test_delete_skips_pve_delete_when_vm_already_gone(monkeypatch) -> None:
 
 def test_delete_falls_through_to_cleanup_when_delete_reports_vm_gone(monkeypatch) -> None:
     # 刪除送出後 PVE 回報機器已不存在（前一次已刪完）：嚴格確認後
-    # 直接走收尾，不可還原申請單（M-269）。
+    # 直接走收尾，不可還原申請單。
     _patch_get_resource(monkeypatch, None)
     monkeypatch.setattr(
         resource_service, "mark_linked_request_consumed", lambda **kw: None
@@ -1836,7 +1836,7 @@ def test_direct_update_spec_releases_allocation_lock_before_pve_ops(
     spec_env, monkeypatch
 ) -> None:
     # 容量分配鎖只護檢查開放申請那段：commit 放鎖必須發生在
-    # update_config／resize_disk 之前（L-617）。
+    # update_config／resize_disk 之前。
     events: list[str] = []
 
     class _TrackingSession(FakeSession):
@@ -1877,7 +1877,7 @@ def test_direct_update_spec_resize_failure_audits_partial_change(
     spec_env, monkeypatch
 ) -> None:
     # CPU／記憶體已寫入、磁碟放大失敗時，要先記部分生效的稽核，
-    # 錯誤訊息也要說明已生效的部分（L-618）。
+    # 錯誤訊息也要說明已生效的部分。
     def boom_resize(node, vmid, rtype, disk, size):
         raise ProxmoxError("storage full")
 
@@ -1986,6 +1986,21 @@ def test_set_auto_stop_clamps_practice_quota_to_approved_window_end(
     resource_service._set_auto_stop_for_user_start(session=FakeSession(), vmid=1)
     assert calls[0]["auto_stop_reason"] == "practice_quota"
     assert calls[0]["auto_stop_at"] == NOW + timedelta(minutes=30)
+
+
+def test_set_auto_stop_ignores_window_end_of_closed_request(autostop_env) -> None:
+    """來源申請單已結案（機器刪除標記）時，開機檢查放行，自動關機也不能用
+    它的 end_at 夾住：那個時間可能已過，寫進去下一輪排程就會立刻關機。"""
+    state, calls = autostop_env
+    state["request"] = SimpleNamespace(
+        next_window_start=None,
+        next_window_end=None,
+        end_at=NOW - timedelta(hours=1),
+        resource_warning=RESOURCE_DELETED_BY_USER_MARKER,
+    )
+    resource_service._set_auto_stop_for_user_start(session=FakeSession(), vmid=1)
+    assert calls[0]["auto_stop_reason"] == "practice_quota"
+    assert calls[0]["auto_stop_at"] == NOW + timedelta(hours=3)
 
 
 def test_set_auto_stop_keeps_practice_quota_when_window_end_is_farther(

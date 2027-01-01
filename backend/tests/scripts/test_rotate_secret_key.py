@@ -675,6 +675,7 @@ def test_main_commit_uncertain_with_staged_file_hides_key(
         with pytest.raises(rsk.CommitUncertainError):
             rsk.main()
     assert "K" * 32 not in caplog.text
+    assert "確認方法" in caplog.text
     assert ".rotate-tmp" in caplog.text
     assert (tmp_path / ".env.rotate-tmp").exists()
     assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
@@ -702,8 +703,55 @@ def test_main_prints_staged_file_and_reraises_on_keyboard_interrupt(
             rsk.main()
     assert ".rotate-tmp" in caplog.text
     assert ".env.bak" in caplog.text
+    assert "未生效" not in caplog.text
+    assert "確認方法" in caplog.text
+    assert "N" * 32 not in caplog.text
     assert (tmp_path / ".env.rotate-tmp").exists()
     assert env.read_text(encoding="utf-8") == "SECRET_KEY=old\n"
+
+
+def test_main_keyboard_interrupt_without_staged_file_prints_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # With --skip-env-update there is no staged .env, so an interrupt
+    # during COMMIT leaves the only copy of the new key in memory: it
+    # must be printed together with how to tell whether the database
+    # committed, instead of ending silently.
+    def _rotate_interrupted(**_kwargs: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rsk, "rotate", _rotate_interrupted)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["rotate", "--apply", "--skip-env-update", "--new-key", "N" * 32],
+    )
+    with caplog.at_level(logging.INFO, logger="rotate_secret_key"):
+        with pytest.raises(KeyboardInterrupt):
+            rsk.main()
+    assert "輪替被中斷，無法確定資料庫是否已提交。" in caplog.text
+    assert "確認方法" in caplog.text
+    assert "SECRET_KEY=" + "N" * 32 in caplog.text
+
+
+def test_main_keyboard_interrupt_in_preview_does_not_print_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A preview writes nothing, so an interrupt there must not print
+    # the new key: nothing has been committed under it.
+    def _rotate_interrupted(**_kwargs: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rsk, "rotate", _rotate_interrupted)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["rotate", "--skip-env-update", "--new-key", "N" * 32],
+    )
+    with caplog.at_level(logging.INFO, logger="rotate_secret_key"):
+        with pytest.raises(KeyboardInterrupt):
+            rsk.main()
+    assert "N" * 32 not in caplog.text
 
 
 def test_main_commit_uncertain_prints_new_key_and_reraises(
@@ -889,20 +937,28 @@ def test_prepare_env_update_reports_leftovers_when_write_aborts(
 def test_main_reports_leftovers_and_reraises_when_prepare_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    # The second write (the staged file) is interrupted after creating
+    # the file, so both the backup and the staged file are left behind
+    # by the real prepare_env_update; main must only let the
+    # KeyboardInterrupt through, without rotating.
     env = tmp_path / ".env"
     env.write_text("SECRET_KEY=old\n", encoding="utf-8")
+    original_write = rsk._write_file_with_mode
+    calls = {"count": 0}
 
-    def _prepare_interrupted(_env_path: Path, _new_key: str) -> Path:
-        (tmp_path / ".env.bak").write_text("SECRET_KEY=old\n", encoding="utf-8")
-        (tmp_path / ".env.rotate-tmp").write_text(
-            "SECRET_KEY=" + "N" * 32 + "\n", encoding="utf-8"
-        )
-        raise KeyboardInterrupt
+    def _write_interrupted_on_second(
+        path: Path, content: str, mode: int, *, owner: object = None
+    ) -> None:
+        calls["count"] += 1
+        if calls["count"] >= 2:
+            path.write_text(content, encoding="utf-8")
+            raise KeyboardInterrupt
+        original_write(path, content, mode, owner=owner)  # type: ignore[arg-type]
 
     def _rotate_must_not_run(**_kwargs: object) -> int:
         raise AssertionError("staging 中斷後不應輪替")
 
-    monkeypatch.setattr(rsk, "prepare_env_update", _prepare_interrupted)
+    monkeypatch.setattr(rsk, "_write_file_with_mode", _write_interrupted_on_second)
     monkeypatch.setattr(rsk, "rotate", _rotate_must_not_run)
     monkeypatch.setattr(
         sys,

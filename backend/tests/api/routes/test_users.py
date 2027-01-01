@@ -862,6 +862,10 @@ def test_write_registration_policy_writes_audit_with_old_and_new_values(
         "update_policy",
         lambda _session, **_kw: after,
     )
+    # 路由回傳的是 get_policy 的生效值，測試替換成與存檔值相同的 after。
+    monkeypatch.setattr(
+        registration_policy_service, "get_policy", lambda _session: after
+    )
     audited: list[dict[str, Any]] = []
     monkeypatch.setattr(
         audit_service,
@@ -950,6 +954,60 @@ def test_write_registration_policy_audit_uses_stored_value_not_masked(
 
     assert len(audited) == 1
     assert "signup_enabled: True -> False" in audited[0]["details"]
+
+
+def test_write_registration_policy_returns_effective_value_not_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """存檔值是開啟但前提不成立時，回應要和 GET 一樣是遮罩後的關閉，稽核不記變動。"""
+    from app.api.routes import users as users_route
+    from app.schemas.registration import RegistrationPolicyUpdate
+    from app.services.user import audit_service, registration_policy_service
+
+    stored = SimpleNamespace(
+        signup_enabled=True,
+        approval_required=False,
+        google_signup_enabled=True,
+        student_email_domain="school.edu.tw",
+    )
+    effective = SimpleNamespace(
+        signup_enabled=False,
+        approval_required=False,
+        google_signup_enabled=True,
+        student_email_domain="school.edu.tw",
+    )
+    monkeypatch.setattr(
+        registration_policy_service, "get_stored_policy", lambda _session: stored
+    )
+    monkeypatch.setattr(
+        registration_policy_service, "get_policy", lambda _session: effective
+    )
+    monkeypatch.setattr(
+        registration_policy_service,
+        "update_policy",
+        lambda _session, **_kw: stored,
+    )
+    audited: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        audit_service,
+        "log_action",
+        lambda **kw: audited.append(kw),
+    )
+
+    result = users_route.write_registration_policy(
+        session=object(),
+        body=RegistrationPolicyUpdate(
+            signup_enabled=False,
+            approval_required=False,
+            google_signup_enabled=True,
+            student_email_domain="school.edu.tw",
+        ),
+        current_user=SimpleNamespace(id=uuid.uuid4()),
+    )
+
+    assert result.signup_enabled is False
+    assert len(audited) == 1
+    assert "signup_enabled" not in audited[0]["details"]
 
 
 async def test_email_change_rate_limit_is_per_user(monkeypatch: pytest.MonkeyPatch) -> None:

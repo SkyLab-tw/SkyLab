@@ -266,7 +266,7 @@ def test_update_user_refuses_email_change_for_managed_auth_source(
     db: Session,
 ) -> None:
     # LDAP／Google 登入以目錄或 Google 給的信箱找帳號，管理員改信箱會讓
-    # 對方下次登入查無此帳號（L-663）；local 帳號不受此限。
+    # 對方下次登入查無此帳號；local 帳號不受此限。
     for auth_source in ("ldap", "google"):
         target = _user(db, auth_source=auth_source)
         original_email = target.email

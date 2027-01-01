@@ -1326,7 +1326,7 @@ def test_append_review_note_without_note_keeps_extra() -> None:
     )
 
 
-# ── M-530：快照逾時鎖著機器時先等鎖解除、重試只補做暫停 ────────────────────
+# ── 快照逾時鎖著機器時先等鎖解除、重試只補做暫停 ────────────────────
 
 
 def test_respond_existing_snapshot_skips_snapshot_but_halts(
@@ -1376,7 +1376,7 @@ def test_respond_snapshot_timeout_waits_for_lock_before_halt(
     assert incident.status is MiningIncidentStatus.suspended
 
 
-# ── M-531：暫停與快照名稱要在警告與通知之前落地 ─────────────────────────────
+# ── 暫停與快照名稱要在警告與通知之前落地 ─────────────────────────────
 
 
 def test_respond_commits_snapshot_name_before_halt(
@@ -1440,7 +1440,7 @@ def test_respond_notify_failure_keeps_suspended_committed(
     assert MiningIncidentStatus.suspended in statuses_at_alert
 
 
-# ── L-637：對未暫停的 detected 事件停權也要停機 ────────────────────────────
+# ── 對未暫停的 detected 事件停權也要停機 ────────────────────────────
 
 
 def test_ban_requires_machine_lease(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1502,7 +1502,7 @@ def test_ban_detected_halt_failure_records_note_but_still_bans(
     assert "仍在執行" in (result.review_note or "")
 
 
-# ── M-289／L-1368：停權和一般停用同一套保護，token 也要作廢 ──────────────────
+# ── 停權和一般停用同一套保護，token 也要作廢 ──────────────────
 
 
 def test_ban_rejects_deactivating_self(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1612,7 +1612,7 @@ def test_ban_keeps_push_subscriptions_when_already_inactive(
     assert deleted == []
 
 
-# ── M-290：結案之後只用結案後的樣本判定 ─────────────────────────────────────
+# ── 結案之後只用結案後的樣本判定 ─────────────────────────────────────
 
 
 class _RowsSession(_FakeSession):
@@ -1743,7 +1743,7 @@ def test_fetch_cpu_stats_filters_by_since(monkeypatch: pytest.MonkeyPatch) -> No
     assert [point["cpu"] for point in seen[0]] == [0.99, 0.5]
 
 
-# ── M-291：VMID 被新機器沿用時，舊事件不碰新機器 ─────────────────────────────
+# ── VMID 被新機器沿用時，舊事件不碰新機器 ─────────────────────────────
 
 
 def test_dismiss_stale_incident_only_closes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1854,7 +1854,7 @@ def test_ban_after_ownership_transfer_still_halts(
     assert calls["owner"].is_active is False
 
 
-# ── L-1369：恢復與刪快照用機器目前所在的節點 ────────────────────────────────
+# ── 恢復與刪快照用機器目前所在的節點 ────────────────────────────────
 
 
 def test_dismiss_uses_current_node_for_resume_and_snapshot(

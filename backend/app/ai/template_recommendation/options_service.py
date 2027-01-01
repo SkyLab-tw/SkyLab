@@ -308,10 +308,10 @@ def resolve_resource_options(
 
 
 def _schedule_days(option: Any) -> int:
-    # 與 recommendation_service._schedule_days 相同：起始日是今天時
-    # start_at 是「現在」，先扣 2 小時容許時區誤差再進位
+    # 與 recommendation_service._schedule_days 相同：時段的結束時間固定是
+    # 當地 23:59:59，當天任何時刻開始都算同一個日曆天，直接進位即可
     seconds = (option.end_at - option.start_at).total_seconds()
-    return max(math.ceil((seconds - 7200) / 86400), 1)
+    return max(math.ceil(seconds / 86400), 1)
 
 
 def _pick_schedule_option(options: list[Any], days: int | None) -> Any | None:

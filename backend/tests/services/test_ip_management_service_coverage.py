@@ -446,7 +446,7 @@ def test_quick_reservation_round_trip(db: Session, forgotten: list[str]) -> None
     assert svc.release_reservations_by_prefix(db, "quick:s1:") == 2
 
 
-# ---------------------------------------------------------------- L-567
+# ---------------------------------------------------------------- 網段位址檢查：網路與廣播位址、/31
 
 
 @pytest.mark.parametrize(
@@ -478,7 +478,7 @@ def test_upsert_allows_both_addresses_of_a_slash31(db: Session) -> None:
     assert config.gateway == "10.20.0.0"
 
 
-# ---------------------------------------------------------------- L-568
+# ---------------------------------------------------------------- 建立與刪除網段設定時鎖住 subnet_config 列
 
 
 def _compiled_statements(monkeypatch: pytest.MonkeyPatch):
@@ -509,7 +509,7 @@ def test_upsert_and_delete_lock_the_subnet_config_row(
     )
 
 
-# ---------------------------------------------------------------- M-495
+# ---------------------------------------------------------------- DNS 伺服器位址的分配與重複設定檢查
 
 
 def test_allocation_skips_dns_and_pve_host_addresses(db: Session) -> None:
@@ -556,7 +556,7 @@ def test_upsert_allows_dns_server_equal_to_platform_ip_twice(db: Session) -> Non
     svc.upsert_subnet_config(db, **BASE, **kwargs)
 
 
-# ---------------------------------------------------------------- M-217 / M-494
+# ---------------------------------------------------------------- 孤兒預留回收與釋放預留的租約檢查
 
 
 def test_reclaim_orphan_logs_original_vmid(

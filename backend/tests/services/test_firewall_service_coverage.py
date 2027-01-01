@@ -1832,7 +1832,7 @@ def test_delete_connection_to_gateway(del_env: SimpleNamespace) -> None:
         }
     ]
     # 刪整條往網關連線時把出站預設改成 DROP，否則 policy_out=ACCEPT
-    # 還在，機器照樣能上網（M-491）
+    # 還在，機器照樣能上網
     assert del_env.options_put == [(100, {"policy_out": "DROP"})]
 
 
@@ -1911,7 +1911,7 @@ def test_delete_connection_vm_to_vm_reports_an_end_it_could_not_look_up(
 def test_delete_connection_vm_to_vm_failures_are_reported(
     del_env: SimpleNamespace,
 ) -> None:
-    """任一方向刪不掉就拋錯，但四個方向都要先試完（M-492）。"""
+    """任一方向刪不掉就拋錯，但四個方向都要先試完。"""
     del_env.fail_calls = {2, 3, 4}
 
     with pytest.raises(RuntimeError, match="delete matching boom"):
@@ -2011,7 +2011,7 @@ def test_delete_matching_vm_to_vm_rules_and_failures(
 def test_delete_matching_raises_when_rules_unreadable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """讀不到規則就拋錯，不可當成沒有規則回報刪除成功（M-215）。"""
+    """讀不到規則就拋錯，不可當成沒有規則回報刪除成功。"""
 
     def unreadable(node: str, vmid: int, rtype: str) -> list:
         raise ProxmoxError("rules boom")
@@ -2093,7 +2093,7 @@ def test_edges_from_rules_handles_every_rule_kind() -> None:
         (53, "udp")
     ]
     assert edges[(200, None, False)].ports == []
-    # 100→200 的受管（class-net 8080）與手動（22）拆成兩條 edge（M-493）：
+    # 100→200 的受管（class-net 8080）與手動（22）拆成兩條 edge：
     # 手動那條不標 topology_managed，介面才給刪除鈕
     assert [(p.port, p.protocol) for p in edges[(100, 200, True)].ports] == [
         (8080, "tcp")
@@ -2104,7 +2104,7 @@ def test_edges_from_rules_handles_every_rule_kind() -> None:
 
 
 def test_edges_split_managed_and_manual_ports() -> None:
-    """同一對機器已有環境模板連線時，手動加的 port 不併進受管 edge（M-493）。"""
+    """同一對機器已有環境模板連線時，手動加的 port 不併進受管 edge。"""
     edges = fw._edges_from_rules(
         {
             100: [
@@ -2611,7 +2611,7 @@ def test_replace_vm_service_restore_failure_is_logged(
 def test_replace_vm_service_restores_when_unpublish_fails(
     replace_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """撤下中途失敗也要還原原本的服務，不可直接往外拋（M-216）。"""
+    """撤下中途失敗也要還原原本的服務，不可直接往外拋。"""
 
     def failing_unpublish(vmid: int, ref: Any, session: Any) -> None:
         raise ProxmoxError("unpublish boom")
@@ -2630,7 +2630,7 @@ def test_replace_vm_service_restores_when_unpublish_fails(
 def test_replace_vm_service_blocks_when_gateway_unreachable(
     replace_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """撤下前 Gateway 連不上就先擋下，不撤舊服務（M-216）。"""
+    """撤下前 Gateway 連不上就先擋下，不撤舊服務。"""
 
     def unreachable(session: Any) -> None:
         raise ProxmoxError("gateway unreachable")

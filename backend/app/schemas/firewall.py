@@ -315,7 +315,7 @@ class TopologyNode(BaseModel):
     firewall_enabled: bool = False
     firewall_read_failed: bool = Field(
         default=False,
-        description="讀不到這台的防火牆選項或規則；True 時 firewall_enabled 與邊都不可信，不是真的關閉或沒有規則",
+        description="未取得這台的防火牆選項或規則；True 時 firewall_enabled 與邊都不可信，不是真的關閉或沒有規則",
     )
     position_x: float = 100.0
     position_y: float = 100.0

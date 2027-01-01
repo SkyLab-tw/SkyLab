@@ -690,7 +690,7 @@ def test_verify_power_retries_transient_usage_errors(monkeypatch):
     assert mod.verify_power(api, "tok", cfg, item) is True
 
 
-# ─── L-1633：沿用既有班級時比對結束日與名單 ────────────────────────────────────
+# ─── 沿用既有班級時比對結束日與名單 ────────────────────────────────────
 
 
 def test_ensure_class_refuses_active_class_with_different_end_date():
@@ -844,7 +844,7 @@ def test_ensure_class_planning_allows_missing_student_for_prepare():
     assert not api.called("PATCH", "/teaching-classes/cls-1")
 
 
-# ─── M-374：建立班級與課程環境的請求對照後端 schema ─────────────────────────────
+# ─── 建立班級與課程環境的請求對照後端 schema ─────────────────────────────
 
 
 def test_ensure_class_create_body_validates_against_class_create():
@@ -885,7 +885,7 @@ def test_environment_body_validates_against_environment_create():
     assert all(node.custom_unprivileged for node in parsed.nodes)
 
 
-# ─── M-375：加入學生時不可漏掉 unavailable／invalid_email ─────────────────────
+# ─── 加入學生時不可漏掉 unavailable／invalid_email ─────────────────────
 
 
 def _prepare_api(student_result):
@@ -934,7 +934,8 @@ def test_prepare_and_submit_rejects_unavailable_student():
     assert "student002@example.com" in str(caught.value)
     assert "inactive" in str(caught.value)
     # 停用帳號重跑 seed 解決不了，要到使用者管理處理，不要誤導操作者。
-    assert "使用者管理" in str(caught.value)
+    assert "停用、待審或角色不符的帳號請到使用者管理處理" in str(caught.value)
+    assert "其餘請到使用者管理" not in str(caught.value)
     assert "seed-accounts.py" not in str(caught.value)
     assert not api.called("PUT", "/teaching-classes/cls-1/instructor-machine")
     assert not api.called("POST", "/teaching-classes/cls-1/provision")
@@ -979,7 +980,8 @@ def test_prepare_and_submit_invalid_role_points_to_user_management():
             api, "tok", cfg, {"id": "cls-1", "course_version_id": "v1"}, "v1"
         )
     assert "student002@example.com" in str(caught.value)
-    assert "使用者管理" in str(caught.value)
+    assert "停用、待審或角色不符的帳號請到使用者管理處理" in str(caught.value)
+    assert "其餘請到使用者管理" not in str(caught.value)
     assert "seed-accounts.py" not in str(caught.value)
     assert not api.called("POST", "/teaching-classes/cls-1/provision")
 
@@ -996,10 +998,40 @@ def test_prepare_and_submit_rejects_invalid_email():
             "class": {"member_count": 1},
         }
     )
-    with pytest.raises(mod.ScriptError, match="not-an-email"):
+    with pytest.raises(mod.ScriptError) as caught:
         mod.prepare_and_submit(
             api, "tok", cfg, {"id": "cls-1", "course_version_id": "v1"}, "v1"
         )
+    message = str(caught.value)
+    assert "not-an-email" in message
+    assert "STUDENT_EMAIL_PATTERN" in message
+    assert "使用者管理" not in message
+    assert "seed-accounts.py" not in message
+    assert not api.called("POST", "/teaching-classes/cls-1/provision")
+
+
+def test_prepare_and_submit_invalid_email_and_unavailable_show_separate_hints():
+    cfg = _make_cfg()
+    api = _prepare_api(
+        {
+            "added": 0,
+            "not_found": [],
+            "invalid_role": [],
+            "invalid_email": ["not-an-email"],
+            "unavailable": [
+                {"email": "student002@example.com", "reason": "inactive"}
+            ],
+            "class": {"member_count": 0},
+        }
+    )
+    with pytest.raises(mod.ScriptError) as caught:
+        mod.prepare_and_submit(
+            api, "tok", cfg, {"id": "cls-1", "course_version_id": "v1"}, "v1"
+        )
+    message = str(caught.value)
+    assert "STUDENT_EMAIL_PATTERN" in message
+    assert "停用、待審或角色不符的帳號請到使用者管理處理" in message
+    assert "seed-accounts.py" not in message
     assert not api.called("POST", "/teaching-classes/cls-1/provision")
 
 
@@ -1041,7 +1073,7 @@ def test_prepare_and_submit_submits_when_all_students_added():
     assert api.called("POST", "/teaching-classes/cls-1/provision")
 
 
-# ─── L-1634：partial_failed 但工作還在跑時不可提早離開等待 ─────────────────────
+# ─── partial_failed 但工作還在跑時不可提早離開等待 ─────────────────────
 
 
 def test_wait_until_provisioned_keeps_waiting_while_partial_failed_jobs_in_flight(
@@ -1112,7 +1144,7 @@ def test_wait_until_provisioned_returns_partial_failed_once_jobs_finished(monkey
     assert len(api.calls) == 1
 
 
-# ─── L-872：partial_failed 重跑要真的呼叫 retry-failed ─────────────────────────
+# ─── partial_failed 重跑要真的呼叫 retry-failed ─────────────────────────
 
 
 def _run_past_cfg():

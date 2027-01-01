@@ -441,6 +441,22 @@ def test_redact_sensitive_text_keeps_short_plain_word_after_basic_or_bearer() ->
         "Reached target Basic System"
     )
     assert redact_sensitive_text("Bearer System") == "Bearer System"
+    # systemd 訊息結尾的句點不影響判斷，整句應原樣保留。
+    for text in [
+        "systemd[1]: Reached target Basic System.",
+        "Reached target basic.target - Basic System.",
+        "Stopped target Basic System.",
+    ]:
+        assert redact_sensitive_text(text) == text
+
+    # 關鍵字出現在標頭或設定值後面時，即使後面是短的字母也要遮蔽。
+    for text in [
+        "token=Bearer hunterpw",
+        "X-Auth: Bearer hunterpw",
+    ]:
+        redacted = redact_sensitive_text(text)
+        assert "hunterpw" not in redacted, text
+        assert "[REDACTED]" in redacted, text
 
     # 含數字或符號、或整串達 16 字元以上的未加引號值仍要遮蔽。
     for text, secret in [

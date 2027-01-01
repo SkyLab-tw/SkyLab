@@ -628,6 +628,9 @@ class TeacherJudgeSessionCreateRequest(BaseModel):
     def validate_rubric_name(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        if "\x00" in value:
+            # PostgreSQL text 欄位不接受 NUL，寫入時會變成 500；先在這裡擋下。
+            raise ValueError(t("schemas.rubric_name_contains_null_character"))
         name = value.strip()
         if not name:
             raise ValueError(t("schemas.rubric_name_blank"))

@@ -834,7 +834,7 @@ def test_run_convert_task_release_ip_db_error_still_finishes(
 def test_run_convert_task_warns_when_cloud_init_and_hostpci_not_cleaned(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """L-652：cloud-init 未重設、直通裝置未移除不阻擋轉換，但要寫進
+    """cloud-init 未重設、直通裝置未移除不阻擋轉換，但要寫進
     任務結果的 warning 與範本的 error_message。"""
     from app.core.i18n import t
 
@@ -880,7 +880,7 @@ def test_run_convert_task_warns_when_cloud_init_and_hostpci_not_cleaned(
 def test_run_convert_task_nat_failure_keeps_ip_and_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """M-318／M-319：撤 NAT 失敗時任務失敗、IP 不釋放、Resource 不刪，
+    """撤 NAT 失敗時任務失敗、IP 不釋放、Resource 不刪，
     範本標 failed 讓擁有者重試；NAT 一定在 release_ip 之前。"""
     template_id = uuid.uuid4()
     template = SimpleNamespace(

@@ -177,7 +177,7 @@ async def test_init_disabled_redis_nonlocal_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """非 local 設 REDIS_ENABLED=false 時啟動就應失敗，而不是啟動成功卻
-    讓登入 503、已登入請求 401（M-170）。"""
+    讓登入 503、已登入請求 401。"""
     monkeypatch.setattr(client, "_redis_enabled", False)
     monkeypatch.setattr(client, "redis_failures_are_fatal", lambda: True)
 
@@ -197,7 +197,7 @@ async def test_init_disabled_redis_local_is_allowed(
 async def test_fatal_connection_error_message_does_not_suggest_disabling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """連線失敗的錯誤訊息不可建議設 REDIS_ENABLED=false（M-170）：照做會讓
+    """連線失敗的錯誤訊息不可建議設 REDIS_ENABLED=false：照做會讓
     非 local 環境啟動成功但所有登入與已登入請求都被拒。"""
 
     class _BoomPool:
@@ -220,7 +220,7 @@ async def test_init_uses_blocking_pool_with_bounded_timeouts(
 ) -> None:
     """連線池要排隊等連線（BlockingConnectionPool + timeout），而不是用盡
     50 條就拋 MaxConnectionsError；逾時縮到 2 秒，避免 Redis 變黑洞時每個
-    請求等滿 5 秒（M-171、L-477）。"""
+    請求等滿 5 秒。"""
     captured: dict[str, object] = {}
 
     class _Pool:

@@ -471,7 +471,7 @@ def create_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         svc.vm_template_repo, "is_pve_vmid_in_trash", lambda **_k: False
     )
-    # 未註冊基礎映像的磁碟下限（M-558）：create_env 的 template_id 都是
+    # 未註冊基礎映像的磁碟下限：create_env 的 template_id 都是
     # 未註冊的，送單前會查下限；固定回 20，讓既有測試不打 PVE。
     monkeypatch.setattr(
         provisioning_service, "template_disk_floor_gb", lambda _tid: 20

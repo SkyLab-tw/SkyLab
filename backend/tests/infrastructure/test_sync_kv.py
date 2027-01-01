@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 
 import pytest
 
@@ -84,6 +86,29 @@ class _WriteBackRaceRedis(_FakeRedis):
             callback = self.on_first_set
             self.on_first_set = None
             callback()
+        super().set(key, value, ex=ex)
+
+
+class _BlockingFirstSetRedis(_FakeRedis):
+    """啟用後第一次 set 停住，模擬寫回送出前核准方插隊。"""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        super().__init__(fail=fail)
+        self.block_next_set = False
+        self.first_set_entered = threading.Event()
+        self.release_first_set = threading.Event()
+        self._block_guard = threading.Lock()
+        self._blocked = False
+
+    def set(self, key: str, value: str, *, ex: int) -> None:
+        should_block = False
+        with self._block_guard:
+            if self.block_next_set and not self._blocked:
+                self._blocked = True
+                should_block = True
+        if should_block:
+            self.first_set_entered.set()
+            self.release_first_set.wait(timeout=10)
         super().set(key, value, ex=ex)
 
 
@@ -194,7 +219,7 @@ def test_pending_memory_value_wins_over_stale_redis_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """更新既有 key 時寫入失敗落到記憶體，Redis 裡留著舊值時讀取仍要回
-    較新的備援值，並在 Redis 恢復後把新值寫回（L-479）。"""
+    較新的備援值，並在 Redis 恢復後把新值寫回。"""
     monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
     fake = _FakeRedis()
     kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
@@ -228,7 +253,7 @@ def test_successful_set_clears_memory_fallback(
 
 
 def test_delete_reports_redis_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Redis 刪不掉時 delete 要回報失敗，且 key 仍留在 Redis（L-480）。"""
+    """Redis 刪不掉時 delete 要回報失敗，且 key 仍留在 Redis。"""
     monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
     fake = _FakeRedis()
     kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
@@ -245,7 +270,7 @@ def test_delete_reports_redis_failure(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_pop_takes_value_once_from_redis(monkeypatch: pytest.MonkeyPatch) -> None:
-    """一次性取用：pop 用 GETDEL 原子取走，第二次取不到（L-480）。"""
+    """一次性取用：pop 用 GETDEL 原子取走，第二次取不到。"""
     monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
     fake = _FakeRedis()
     kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
@@ -434,3 +459,57 @@ def test_write_back_keeps_newer_memory_value_updated_during_write(
         "token": "abc",
         "created_at": 1.0,
     }
+
+
+def test_write_back_does_not_overwrite_concurrent_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """寫回送出前核准方讀取並條件更新時，寫回不可把核准覆蓋回待核准。"""
+    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
+    fake = _BlockingFirstSetRedis(fail=True)
+    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
+    monkeypatch.setattr(kv, "_redis", lambda: fake)
+    old_value = {"token": None, "created_at": 1.0}
+    approved_value = {"token": "abc", "created_at": 1.0}
+    kv.set("code1", old_value)  # 只落到記憶體
+
+    fake.fail = False
+    fake.block_next_set = True
+
+    results: dict[str, object] = {}
+    errors: list[BaseException] = []
+
+    def poller() -> None:
+        try:
+            results["poller"] = kv.get("code1")
+        except BaseException as exc:  # noqa: BLE001 - 收集到主執行緒再斷言
+            errors.append(exc)
+
+    def approver() -> None:
+        try:
+            results["approver_get"] = kv.get("code1")
+            results["approved"] = kv.compare_and_set(
+                "code1", old_value, approved_value
+            )
+        except BaseException as exc:  # noqa: BLE001 - 收集到主執行緒再斷言
+            errors.append(exc)
+
+    first = threading.Thread(target=poller, daemon=True)
+    first.start()
+    assert fake.first_set_entered.wait(timeout=5)
+    second = threading.Thread(target=approver, daemon=True)
+    second.start()
+    # 讓核准方先走到寫回或條件更新，再放行第一次寫回
+    time.sleep(0.3)
+    fake.release_first_set.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+    assert results["poller"] == old_value
+    assert results["approver_get"] == old_value
+    assert results["approved"] is True
+    assert kv.get("code1") == approved_value
+    assert json.loads(fake.data["kv:device:code1"]) == approved_value

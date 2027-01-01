@@ -812,6 +812,52 @@ def test_error_outcome_uses_current_title_when_edit_title_is_blank() -> None:
     assert tool_calls[0]["title"] == "舊標題"
 
 
+def test_retry_exhausted_keeps_snapshot_title_when_edit_title_is_blank() -> None:
+    turn = ToolTurnState(
+        snapshot_items=[{"id": "i1", "title": "舊標題", "detectable": "manual"}],
+        analysis_revision=1,
+        template_key="linux",
+        template_commands=[],
+        machine_entries=None,
+        ready_only=False,
+        read_ids={"i1"},
+        staged_ops=[],
+        rejected_ops=[],
+        tool_calls=[],
+    )
+    state = proposal_tool_calls.LoopState(
+        turn=turn,
+        base_request={},
+        messages=[],
+        metrics={},
+        chat_mode=False,
+        rubric_available=True,
+        require_rubric=False,
+        reply_format=None,
+        main_completion_budget=4096,
+        per_call_max_tokens=4096,
+    )
+    for attempt in range(3):
+        proposal_tool_calls.run_tool_call(
+            state,
+            {
+                "id": f"call_{attempt}",
+                "type": "function",
+                "function": {
+                    "name": "edit_checklist_item",
+                    "arguments": json.dumps(
+                        {"id": "i1", "title": "   "}, ensure_ascii=False
+                    ),
+                },
+            },
+        )
+    assert turn.tool_calls[-1]["reason_code"] == "tool_retry_exhausted"
+    assert turn.tool_calls[-1]["title"] == "舊標題"
+    reply = proposal_replies.tool_error_reply(list(state.pending_errors.values()))
+    assert "舊標題" in reply
+    assert "「   」" not in reply
+
+
 def test_guard_error_constants_are_shared_between_loop_layers() -> None:
     assert proposal_tool_loop._UNKNOWN_TOOL_ERROR is (
         proposal_tool_calls._UNKNOWN_TOOL_ERROR

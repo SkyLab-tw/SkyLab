@@ -53,7 +53,7 @@ def _result(
     )
 
 
-# ── L-855：fairness 的錯誤訊息不要用 total 算金鑰數 ──────────
+# ── fairness 的錯誤訊息不要用 total 算金鑰數 ──────────
 def test_fairness_limit_error_does_not_suggest_more_keys():
     credentials = tuple(_cred(i) for i in range(1, 6))
     for total in (100, 0):
@@ -76,7 +76,7 @@ def test_burst_limit_error_still_suggests_more_keys():
     assert "use at least 50 keys" in str(caught.value)
 
 
-# ── L-1612：fairness 先送 key 01 的全部請求 ──────────────────
+# ── fairness 先送 key 01 的全部請求 ──────────────────
 def test_fairness_cases_send_first_key_first():
     credentials = tuple(_cred(i) for i in range(1, 6))
     cases = load.scenario_cases(
@@ -119,7 +119,7 @@ def test_fairness_fair_order_passes_the_judge():
     assert qc.judge_fairness(results, first_key=1, leaked=[]).status == PASS
 
 
-# ── L-1612：run_simultaneous 的 lead 階段 ─────────────────────
+# ── run_simultaneous 的 lead 階段 ─────────────────────
 async def test_run_simultaneous_lead_waits_before_rest(monkeypatch):
     cases = tuple(LoadCase(i, "m", False, _cred(i + 1)) for i in range(5))
     started_order: list[int] = []
@@ -227,7 +227,7 @@ async def test_wait_first_key_in_progress_detects_early_completion(monkeypatch):
         )
 
 
-# ── L-856：run_simultaneous 被取消時要等所有子工作收尾 ────────
+# ── run_simultaneous 被取消時要等所有子工作收尾 ────────
 async def test_run_simultaneous_waits_for_slow_child_after_first_cancels(monkeypatch):
     cases = (
         LoadCase(0, "m", False, _cred(1)),
@@ -271,7 +271,7 @@ async def test_run_simultaneous_fills_all_slots_on_success(monkeypatch):
     assert all(slot is not None and slot.ok for slot in slots)
 
 
-# ── L-1613：retry-storm 遇到 429／503 以外的失敗也要退避 ─────
+# ── retry-storm 遇到 429／503 以外的失敗也要退避 ─────
 async def test_retry_storm_backs_off_on_502(monkeypatch):
     async def fake_request(_client, _proxy_url, case, **_kwargs):
         return _result(case.sequence, key=1, status=502, ok=False, error="http_502")

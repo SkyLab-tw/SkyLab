@@ -222,7 +222,7 @@ def test_removing_the_last_regular_machine_of_an_active_class_does_not_record_re
     db: Session,
 ) -> None:
     # 未封存的班級中途清空不算回收：之後重建機器、封存時回收失敗時，
-    # 排程還要能重試（M-524）。
+    # 排程還要能重試。
     room = _classroom(db, TeachingClassStatus.active)
     db.delete(db.get(Resource, LATE_JOINER_VMID))
     db.commit()

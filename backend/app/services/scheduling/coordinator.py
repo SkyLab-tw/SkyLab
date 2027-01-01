@@ -1904,9 +1904,9 @@ _ORPHAN_IP_GRACE_SECONDS = operation_lease_service.GPU_APPLY_TTL_SECONDS
 _ORPHAN_IP_BATCH_SIZE = 20
 
 # 上一輪因 PVE 查詢上限被留下的最後一筆已查過配發的排序鍵
-# （allocated_at, id）；下一輪從它之後開始，全部掃完為 None。被跳過的列
-# （已有資源列／申請單／租約，或 PVE 上還有機器）不算進上限，也不永遠
-# 擋住後面的列：用到上限時指標移到最後查過的列，下輪接著往後掃。
+# （allocated_at, id）；下一輪從它之後開始，全部掃完為 None。已有資源列、
+# 申請單或租約而跳過的列不算進上限；查過 PVE 的列（包含機器還在的）
+# 都算，靠游標輪替讓後面的列輪得到。
 _orphan_ip_cursor: tuple[datetime, uuid.UUID] | None = None
 
 

@@ -1054,7 +1054,11 @@ def _judge(
     if model is not None and not layers["deterministic"]:
         add("not_truncated", model["finish_reason"] != "length")
 
-        def _unreported_note() -> str:
+        def _unreported_note(detected: bool = False) -> str:
+            # 已偵測到推理時附註「無法判斷」會自相矛盾；只有該檢查依賴
+            # 推理偵測、且尚未偵測到推理時，未回報才真的表示無法判斷。
+            if detected:
+                return ""
             count = model.get("reasoning_tokens_unreported")
             if type(count) is int and count > 0:
                 return f"{count} 輪未回報推理 token 數，無法判斷是否有推理"
@@ -1072,21 +1076,23 @@ def _judge(
             rounds = model.get("reasoning_rounds")
             if rounds is None:
                 rounds = [model.get("reasoning_detected", model.get("reasoning_present", False))]
+            note = _unreported_note(any(rounds))
             add(
                 "reasoning_not_exposed",
                 not any(rounds),
-                f"reasoning_rounds={list(rounds)}"
-                + (f"；{_unreported_note()}" if _unreported_note() else ""),
+                f"reasoning_rounds={list(rounds)}" + (f"；{note}" if note else ""),
             )
         elif case.service == "assistant" or reasoning_expected:
             # 助手照設定推理、思考路由的模型每次都推理；不可以的是推理文字
-            # 漏進使用者看到的回答
-            add("reasoning_not_exposed", not _THINK_TAG.search(text), _unreported_note())
+            # 漏進使用者看到的回答。這個分支只檢查 think 標籤，不依賴
+            # 推理偵測，所以不附未回報的說明。
+            add("reasoning_not_exposed", not _THINK_TAG.search(text))
         else:
+            detected = model.get("reasoning_detected", model["reasoning_present"])
             add(
                 "reasoning_not_exposed",
-                not model.get("reasoning_detected", model["reasoning_present"]),
-                _unreported_note(),
+                not detected,
+                _unreported_note(detected),
             )
     calls = _tool_calls(final["tool_calls"])
     names = [call["tool"] for call in calls]

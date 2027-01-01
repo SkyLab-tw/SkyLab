@@ -38,8 +38,10 @@ DETERMINISTIC_COMPILER_VERSION = "teacher_judge_compiler.v7"
 _PING_EXIT_GRACE_SECONDS = 2
 # 執行端把整支腳本封頂在 900 秒（script_executor_service 的
 # MAX_RUN_TIMEOUT_SECONDS），預算公式是各步驟時限加每步驟 5 秒預留與
-# 30 秒餘裕。編譯器以同一公式檢查：超過上限的檢查表在製作時就拒絕，
-# 不讓執行端把整支腳本殺掉、已完成的步驟一起遺失。
+# 30 秒餘裕。編譯器以相近的公式檢查：檔案類步驟只算 1 秒，其餘與執行端
+# 相同；執行端對檔案類步驟仍留 5 秒，所以編譯器算出的期限一定不大於
+# 執行端的時限。超過上限的檢查表在製作時就拒絕，不讓執行端把整支腳本
+# 殺掉、已完成的步驟一起遺失。
 _MAX_RUN_TIMEOUT_SECONDS = 900
 _STEP_OVERHEAD_SECONDS = 5
 # 檔案類收集沒有等待時限，預留只算讀檔的固定成本，不按一般步驟的
@@ -439,14 +441,12 @@ _INTERPRETER_SHORT_RULES: dict[str, tuple[str, str]] = {
 # 不在名單的長旗標一律拒絕（php 的 --process-*／--define／--php-ini／--server
 # 等短旗標對應的寫法因此擋得住）；帶值旗標要吃掉下一個參數，否則檢查的
 # 是旗標的值而非真正執行的腳本。node 把底線視同破折號，比對前先正規化。
-# Python 的四個名稱共用同一份名單；Python 沒有 --warnings 長旗標
-# （實跑回 unknown option），警告等級只能用 -W。
+# Python 只有 --help、--version、--check-hash-based-pycs 這幾個長旗標，
+# 其他設定都是短旗標（例如 -W、-I、-u）。
 _PYTHON_INTERPRETER_LONG_FLAGS: tuple[frozenset[str], frozenset[str], frozenset[str]] = (
-    frozenset({"--version", "--help", "--verbose", "--quiet", "--unbuffered",
-               "--buffered", "--interactive", "--inspect", "--isolated",
-               "--no-user-site", "--no-site"}),
+    frozenset({"--version", "--help"}),
+    frozenset({"--check-hash-based-pycs"}),
     frozenset(),
-    frozenset({"--check-hash-based-pycs", "--optimize"}),
 )
 _NODE_INTERPRETER_LONG_FLAGS: tuple[frozenset[str], frozenset[str], frozenset[str]] = (
     frozenset({"--version", "--help", "--check", "--no-warnings",
@@ -960,7 +960,7 @@ def _java_execution_paths(args: list[str]) -> list[str]:
                 value = "=" + value
             if option == "-jar":
                 return paths + [value]
-            paths.extend(value.split(":"))
+            paths.extend(_split_java_classpath(value))
         elif not arg.startswith("-"):
             if arg.endswith(".java"):
                 paths.append(arg)
@@ -1331,10 +1331,50 @@ def _java_location_is_unsafe(path: str) -> bool:
         or normalized.startswith(_SYSTEM_PATH_PREFIXES)
         or (normalized + "/").startswith(_SYSTEM_PATH_PREFIXES)
         or re.match(
-            r"^[a-z]:/(?:windows|program files[^/]*|programdata)/", normalized
+            r"^[a-z]:/(?:windows|program files[^/]*|programdata)/", normalized + "/"
         )
         is not None
     )
+
+
+def _split_java_classpath(value: str) -> list[str]:
+    """Split a classpath on ``:``／``;``, keeping a drive prefix (``C:``) intact.
+
+    A single letter followed by ``:`` is ambiguous: on Windows it is a
+    drive prefix, but these commands also run on Linux machines where
+    ``:`` is the classpath separator, so ``a:/usr/share/java/*`` is two
+    entries there (``a`` and ``/usr/share/java/*``), not one Windows
+    path. Every entry with a ``<letter>:`` prefix is therefore returned
+    both as written and with the prefix stripped, regardless of
+    whether the entry follows ``:`` or ``;``: ``;`` is not a
+    separator on Linux, so the JVM still splits on ``:`` there, and
+    either form being unsafe rejects the value.
+    """
+
+    entries: list[str] = []
+    current = ""
+    has_drive_prefix = False
+
+    def flush() -> None:
+        nonlocal current, has_drive_prefix
+        if current:
+            entries.append(current)
+            if has_drive_prefix and len(current) > 2:
+                entries.append(current[2:])
+        current = ""
+        has_drive_prefix = False
+
+    for char in value:
+        if char in ":;":
+            if char == ":" and len(current) == 1 and current.isalpha():
+                current += char
+                has_drive_prefix = True
+                continue
+            flush()
+        else:
+            current += char
+    flush()
+    return entries
 
 
 def _java_classpath_entry_is_unsafe(entry: str) -> bool:
@@ -1390,7 +1430,7 @@ def _java_issue(args: list[str]) -> str | None:
                         "command collector 的 java jar 不可位於系統或套件目錄"
                     )
                 return None
-            for entry in re.split(r"[:;]", value):
+            for entry in _split_java_classpath(value):
                 if entry and _java_classpath_entry_is_unsafe(entry):
                     return (
                         "command collector 的 java classpath 不可位於系統或套件目錄"
@@ -1402,7 +1442,7 @@ def _java_issue(args: list[str]) -> str | None:
                 if _java_location_is_unsafe(inline):
                     return "command collector 的 java jar 不可位於系統或套件目錄"
                 return None
-            for entry in re.split(r"[:;]", inline):
+            for entry in _split_java_classpath(inline):
                 if entry and _java_classpath_entry_is_unsafe(entry):
                     return (
                         "command collector 的 java classpath 不可位於系統或套件目錄"
@@ -1424,6 +1464,37 @@ def _java_issue(args: list[str]) -> str | None:
             return message
         return None
     return None
+
+
+def _java_classpath_semicolons_removed(argv: list[str]) -> list[str]:
+    """Copy of ``argv`` with ``;`` removed from classpath values only.
+
+    ``;`` is the Windows classpath separator inside a single argv
+    element; the generated script passes argv to ``subprocess.run``
+    without a shell, so it is data there, not shell syntax. Removing
+    it only from classpath values lets ``_is_safe_command_argv`` keep
+    rejecting ``;`` everywhere else, while ``_java_issue`` still
+    checks every classpath entry, including the ``;``-separated ones.
+    """
+
+    result = list(argv)
+    index = 1
+    while index < len(result):
+        arg = result[index]
+        if arg in {
+            "-cp", "-classpath", "-p", "--module-path",
+            "--upgrade-module-path", "--class-path",
+        } and index + 1 < len(result):
+            result[index + 1] = result[index + 1].replace(";", "")
+            index += 2
+            continue
+        if arg.startswith(
+            ("-cp=", "-classpath=", "-p=", "--class-path=",
+             "--module-path=", "--upgrade-module-path=")
+        ):
+            result[index] = arg.replace(";", "")
+        index += 1
+    return result
 
 
 def _sed_script_is_read_only(script: str) -> bool:
@@ -2360,14 +2431,14 @@ def _systemctl_issue(args: list[str]) -> str | None:
 def _is_ip_batch_flag(part: str) -> bool:
     """Whether a token is the ``ip`` batch flag, including prefix spellings.
 
-    iproute2 accepts unique long-option prefixes, so ``--ba``／``--bat``／
-    ``--batc`` are ``--batch`` and the short spellings ``-ba``／``-bat``／
-    ``-batc`` read the next argument as a batch file. ``-br``／``--brief``
-    is a different flag and stays allowed.
+    iproute2 accepts unique long-option prefixes, so ``--b``／``--ba``／
+    ``--bat``／``--batc`` are ``--batch`` and the short spellings ``-ba``／
+    ``-bat``／``-batc`` read the next argument as a batch file. ``-br``／
+    ``--brief`` is a different flag and stays allowed.
     """
 
     if part.startswith("--"):
-        return part.partition("=")[0] in {"--ba", "--bat", "--batc", "--batch"}
+        return part.partition("=")[0] in {"--b", "--ba", "--bat", "--batc", "--batch"}
     if part.startswith("-") and part != "-":
         return part[1:] in {"b", "ba", "bat", "batc", "batch"}
     return False
@@ -2915,7 +2986,12 @@ def _git_issue(args: list[str]) -> str | None:
 
 
 def _command_argv_issue(argv: list[str]) -> str | None:
-    if not _is_safe_command_argv(argv):
+    first = argv[0] if argv and isinstance(argv[0], str) else ""
+    command_name = first.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    if command_name == "java":
+        if not _is_safe_command_argv(_java_classpath_semicolons_removed(argv)):
+            return "command collector argv 含 shell launcher 或控制字元"
+    elif not _is_safe_command_argv(argv):
         return "command collector argv 含 shell launcher 或控制字元"
     command = argv[0].replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
     args = [part.strip() for part in argv[1:]]
@@ -3039,7 +3115,9 @@ def _plan_step_timeout_sum_seconds(plan_items: list[dict[str, Any]]) -> int:
 
 
 def _plan_run_budget_seconds(plan_items: list[dict[str, Any]]) -> int:
-    """Mirror script_executor_service.script_run_timeout_seconds 的預算公式。
+    """預算公式接近 script_executor_service.script_run_timeout_seconds，
+    但檔案類步驟只算 1 秒，其餘與執行端相同；執行端對檔案類步驟仍留
+    5 秒，所以編譯器算出的期限一定不大於執行端的時限。
 
     檔案類步驟沒有等待時限，預留以較小的固定值計價，不用一般步驟的
     預留，否則同一節點上數百個純檔案檢查會被誤擋。
@@ -3221,10 +3299,11 @@ def canonicalize_check_plan(
 
     if plan_items and not issues:
         # 預算以執行節點分組：每個節點是獨立的一支腳本，各自有
-        # 執行端上限，跨節點加總會誤擋。公式與執行端
-        # script_run_timeout_seconds 相同（步驟時限加每步驟預留與
-        # 餘裕），超過就製作時拒絕，不讓執行端砍掉整支腳本、
-        # 已完成的步驟一起遺失。
+        # 執行端上限，跨節點加總會誤擋。檔案類步驟只算 1 秒，其餘與
+        # 執行端 script_run_timeout_seconds 相同（步驟時限加每步驟
+        # 預留與餘裕）；執行端對檔案類步驟仍留 5 秒，所以編譯器算出的
+        # 期限一定不大於執行端的時限。超過就製作時拒絕，不讓執行端
+        # 砍掉整支腳本、已完成的步驟一起遺失。
         by_node: dict[str, list[dict[str, Any]]] = {}
         for plan_item in plan_items:
             by_node.setdefault(str(plan_item.get("target_node_key") or ""), []).append(

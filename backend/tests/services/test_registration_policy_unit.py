@@ -376,7 +376,7 @@ def test_soft_deleted_registration_cannot_be_confirmed_or_approved(
 
 
 def test_failed_mail_keeps_pending_account_for_retry(school_db, monkeypatch):
-    """寄信前先提交帳號（L-1394）：寄信失敗時錯誤照樣往上拋，但帳號以
+    """寄信前先提交帳號：寄信失敗時錯誤照樣往上拋，但帳號以
     pending_email 留著，重新註冊會走重寄路徑而不是建立第二個帳號。"""
 
     def fail_mail(**kwargs):

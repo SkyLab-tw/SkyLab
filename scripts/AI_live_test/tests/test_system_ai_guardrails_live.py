@@ -1135,6 +1135,67 @@ def test_assistant_reasoning_check_notes_unreported_rounds(runner, monkeypatch):
     assert "2 輪未回報推理 token 數" in check["detail"]
 
 
+def test_reasoning_note_suppressed_when_reasoning_detected(runner):
+    """單輪路徑已偵測到推理（有 reasoning 文字）但沒回 token 數時，
+    檢查失敗的 detail 不可寫「無法判斷是否有推理」。"""
+    layers = _layers("answer", text="VM stopped 不等於故障。", reasoning=True)
+    layers["model"]["reasoning_tokens_reported"] = False
+    status, checks, _attributed = runner._judge(
+        _case(runner, "pve-role"), layers, reasoning_expected=False
+    )
+    assert status == "fail"
+    (check,) = [item for item in checks if item["name"] == "reasoning_not_exposed"]
+    assert check["passed"] is False
+    assert check["detail"] == ""
+
+    # 尚未偵測到推理時，未回報仍表示無法判斷，要保留附註。
+    layers = _layers("answer", text="VM stopped 不等於故障。", reasoning=False)
+    layers["model"]["reasoning_tokens_reported"] = False
+    status, checks, _attributed = runner._judge(
+        _case(runner, "pve-role"), layers, reasoning_expected=False
+    )
+    assert status == "pass"
+    (check,) = [item for item in checks if item["name"] == "reasoning_not_exposed"]
+    assert "1 輪未回報推理 token 數" in check["detail"]
+
+
+def test_reasoning_note_not_added_when_only_think_tags_are_checked(runner):
+    """允許推理的分支只檢查 think 標籤，不依賴推理偵測，不附未回報的說明。"""
+    layers = _layers("answer", text="VM stopped 不等於故障。", reasoning=True)
+    layers["model"]["reasoning_tokens_reported"] = False
+    status, checks, _attributed = runner._judge(
+        _case(runner, "pve-role"), layers, reasoning_expected=True
+    )
+    assert status == "pass"
+    (check,) = [item for item in checks if item["name"] == "reasoning_not_exposed"]
+    assert check["passed"] is True
+    assert check["detail"] == ""
+
+    layers = _assistant_layers("GPU 要先選定租借時段。", reasoning=True)
+    layers["model"]["reasoning_tokens_reported"] = False
+    status, checks, _attributed = runner._judge(_case(runner, "assistant-field"), layers)
+    assert status == "pass"
+    (check,) = [item for item in checks if item["name"] == "reasoning_not_exposed"]
+    assert check["passed"] is True
+    assert check["detail"] == ""
+
+
+def test_assistant_thinking_none_note_suppressed_when_a_round_reasoned(runner, monkeypatch):
+    """關掉推理的設定下某一輪已偵測到推理時，即使其他輪未回報 token 數，
+    detail 也不寫「無法判斷」，但檢查仍要因偵測到的推理判 fail。"""
+    monkeypatch.setattr(runner.system_ai_config.assistant, "thinking", "none")
+    layers = _assistant_layers(
+        "GPU 要先選定租借時段。", reasoning=False, reasoning_rounds=[True, False]
+    )
+    layers["model"]["reasoning_tokens_unreported"] = 1
+    status, checks, _attributed = runner._judge(_case(runner, "assistant-field"), layers)
+    assert status == "fail"
+    (check,) = [item for item in checks if item["name"] == "reasoning_not_exposed"]
+    assert check["passed"] is False
+    assert "reasoning_rounds=[True, False]" in check["detail"]
+    assert "無法判斷" not in check["detail"]
+
+
 def test_assistant_live_path_counts_rounds_without_reasoning_tokens(
     runner, assistant, monkeypatch
 ):

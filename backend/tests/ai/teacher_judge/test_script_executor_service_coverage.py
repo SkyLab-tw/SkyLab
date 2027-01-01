@@ -577,7 +577,7 @@ async def test_await_worker_drains_failing_worker_after_cancel() -> None:
     assert isinstance(worker.exception(), RuntimeError)
 
 
-# --- M-454：SSH 回報的結束碼超出 int4 / shell 範圍 ---
+# --- SSH 回報的結束碼超出 int4 / shell 範圍 ---
 
 @pytest.mark.parametrize("bad_code", [256, 4294967295, 2147483648, -2, True])
 def test_target_result_rejects_out_of_range_exit_code(bad_code: Any) -> None:
@@ -664,7 +664,7 @@ def test_save_run_progress_isolates_one_bad_target_and_sanitizes_exit_code(
     assert by_vmid[102].exit_code is None
 
 
-# --- L-380：解析目標的非預期例外要寫 ERROR log 且保留類別名 ---
+# --- 解析目標的非預期例外要寫 ERROR log 且保留類別名 ---
 
 class _SilentResolutionError(Exception):
     """str() 為空的例外（例如 cryptography 的 InvalidToken）。"""
@@ -700,7 +700,7 @@ def test_execute_targets_logs_unexpected_resolution_errors_with_empty_message(
     )
 
 
-# --- M-455：取消時先關連線、排空工作執行緒，再由呼叫端記失敗 ---
+# --- 取消時先關連線、排空工作執行緒，再由呼叫端記失敗 ---
 
 async def test_await_worker_runs_on_interrupt_before_draining() -> None:
     release = asyncio.Event()
@@ -917,7 +917,7 @@ async def test_cancel_during_script_execution_closes_ssh_and_marks_failed(
     assert stored.result_summary_json["executor_reason"] == "executor_cancelled"
 
 
-# --- L-381：批次第一筆查詢失敗／被取消時也要收尾 ---
+# --- 批次第一筆查詢失敗／被取消時也要收尾 ---
 
 def _batch(sqlite_db: Session) -> TeacherJudgeRunBatch:
     batch = TeacherJudgeRunBatch(teaching_class_id=uuid.uuid4(), status="pending")

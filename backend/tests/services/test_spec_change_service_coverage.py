@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -530,18 +530,21 @@ def test_review_rejects(db: Session) -> None:
 def test_review_approves_expiry_immediately(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    today = date.today()
+    current_expiry = today + timedelta(days=30)
+    requested_expiry = today + timedelta(days=90)
     user = _user(db)
     reviewer = _user(db, admin=True)
     vmid = _vmid()
-    _resource(db, user=user, vmid=vmid, expiry_date=date(2026, 11, 1))
+    _resource(db, user=user, vmid=vmid, expiry_date=current_expiry)
     request = _request(
         db,
         user=user,
         vmid=vmid,
         change_type=SpecChangeType.expiry,
         requested_cpu=None,
-        current_expiry_date=date(2026, 11, 1),
-        requested_expiry_date=date(2027, 1, 1),
+        current_expiry_date=current_expiry,
+        requested_expiry_date=requested_expiry,
     )
     monkeypatch.setattr(svc.expiry_service, "window_request", lambda _s, _v: None)
     _fake_pve(monkeypatch)
@@ -553,7 +556,7 @@ def test_review_approves_expiry_immediately(
     assert result.applied_at is not None
     assert result.apply_status == "applied"
     db.expire_all()
-    assert db.get(Resource, vmid).expiry_date == date(2027, 1, 1)
+    assert db.get(Resource, vmid).expiry_date == requested_expiry
 
 
 def test_review_rejects_disk_change_when_current_disk_unknown(

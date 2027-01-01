@@ -388,10 +388,10 @@ _VALID_THRESHOLDS = {
 @pytest.mark.parametrize(
     ("override", "expected"),
     [
-        ({"loadavg_max": 0.5}, "每核心 loadavg 上限必須大於警戒閾值"),
-        ({"disk_high": 0.5}, "磁碟競爭高佔比必須大於警戒閾值"),
-        ({"cpu_peak_high": 0.7}, "CPU 尖峰高佔比必須大於警戒閾值"),
-        ({"memory_peak_high": 0.8}, "記憶體尖峰高佔比必須大於警戒閾值"),
+        ({"loadavg_max": 0.5}, "LoadAvg 上限 / 核必須大於警戒閾值"),
+        ({"disk_high": 0.5}, "磁碟爭用上限占比必須大於警戒閾值"),
+        ({"cpu_peak_high": 0.7}, "CPU 峰值高位占比必須大於警戒閾值"),
+        ({"memory_peak_high": 0.8}, "RAM 峰值高位占比必須大於警戒閾值"),
     ],
 )
 def test_threshold_ordering_messages_are_translated(override, expected) -> None:
@@ -1080,7 +1080,7 @@ def test_sync_connection_reports_failed_nodes_as_warnings(
 
 
 # ---------------------------------------------------------------------------
-# connection create/update guards (L-432 / L-1261 / L-433)
+# connection create/update guards
 # ---------------------------------------------------------------------------
 
 

@@ -1344,7 +1344,7 @@ def test_create_vm_initial_clone_and_cleanup_stay_leased(
 
 def test_create_vm_writes_sockets_one(stack: SimpleNamespace) -> None:
     # clone 會沿用範本的 sockets，總 vCPU 是 sockets × cores；只寫 cores 會讓
-    # 多 socket 範本開出好幾倍的 vCPU（M-508）
+    # 多 socket 範本開出好幾倍的 vCPU
     stack.pm.clone_vm.return_value = "UPID:clone"
     vm_data = SimpleNamespace(
         hostname="vm-sockets",
@@ -1611,7 +1611,7 @@ def test_plan_provision_lxc_ostemplate(plan_env: SimpleNamespace) -> None:
 def test_plan_provision_vm_fallback_rejects_disabled_template_node(
     plan_env: SimpleNamespace,
 ) -> None:
-    # 目標節點沒有共享儲存時要退回範本節點，範本節點被停用就不能退回（L-1349）
+    # 目標節點沒有共享儲存時要退回範本節點，範本節點被停用就不能退回
     plan_env.stack.pm.admin_disabled_node_names.return_value = {"pve1"}
     with pytest.raises(ProxmoxError, match="pve1"):
         svc.plan_provision(session=_FakeSession(), db_request=_db_request())
@@ -1842,7 +1842,7 @@ def test_execute_provision_qemu_cross_node_fallback_cleans_leftover_first(
     monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
 ) -> None:
     # 跨節點 clone 可能已在目標節點留下半成品，退回範本節點重來前要先清掉，
-    # 否則同一個 VMID 會被 PVE 以已存在拒絕（M-243）
+    # 否則同一個 VMID 會被 PVE 以已存在拒絕
     events: list[str] = []
 
     def fake_clone(*_args: object, **_kwargs: object) -> str:
@@ -1866,7 +1866,7 @@ def test_execute_provision_qemu_cross_node_fallback_cleans_leftover_first(
 def test_execute_provision_qemu_cross_node_fallback_rejects_disabled_template_node(
     monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
 ) -> None:
-    # 跨節點 clone 失敗、要退回範本節點時，範本節點被停用就不能退回（L-1349）
+    # 跨節點 clone 失敗、要退回範本節點時，範本節點被停用就不能退回
     monkeypatch.setattr(svc, "undo_failed_creation", lambda *_a, **_k: True)
     discarded: list[int] = []
     monkeypatch.setattr(svc, "discard_failed_attempt", lambda vmid: discarded.append(vmid))
@@ -1886,7 +1886,7 @@ def test_execute_provision_qemu_cross_node_fallback_rejects_disabled_template_no
 
 def test_execute_provision_writes_sockets_one(stack: SimpleNamespace) -> None:
     # clone 會沿用範本的 sockets，總 vCPU 是 sockets × cores；只寫 cores 會讓
-    # 多 socket 範本開出好幾倍的 vCPU（M-508）
+    # 多 socket 範本開出好幾倍的 vCPU
     plan = _vm_plan(target_node="pve2", start_immediately=False, disk_size=None)
     assert svc.execute_provision(plan) == (900, "pve2")
     updates = stack.pm.update_config.call_args.kwargs

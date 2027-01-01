@@ -345,6 +345,42 @@ async def test_start_session_propagates_unexpected_recheck_error(
     assert manager._vmid_index == {}
 
 
+async def test_start_session_discarded_when_class_stopped_during_recheck() -> None:
+    """複查 await 期間班級被停掉時，pending 還在才標記得到：不要放進 _sessions。
+
+    複查剛好在封存 commit 前讀到 active 時，第二次確認要擋下，
+    並清掉 pending、失效標記與 vmid 佔位、關掉上游。
+    """
+    manager = VncSessionManager()
+    upstream = _ScriptedUpstream()
+
+    async def succeed(_vmid: int) -> Any:
+        return upstream, INIT
+
+    manager._connect_upstream = succeed  # type: ignore[method-assign]
+    class_id = uuid.uuid4()
+
+    async def stop_during_recheck(*, class_id: uuid.UUID) -> None:
+        # 複查 await 期間封存路徑進來：pending 還沒 pop 才標記得到
+        await manager.stop_sessions_for_class(class_id)
+
+    manager._recheck_class_still_watchable = stop_during_recheck  # type: ignore[method-assign]
+
+    with pytest.raises(BadRequestError) as exc_info:
+        await manager.start_session(
+            vmid=16,
+            mode=SessionMode.broadcast,
+            class_id=class_id,
+            started_by=uuid.uuid4(),
+        )
+    assert exc_info.value.status_code == 400
+    assert upstream.closed is True
+    assert manager.list_sessions() == []
+    assert manager._vmid_index == {}
+    assert manager._pending_starts == {}
+    assert manager._invalidated_starts == set()
+
+
 def test_class_still_watchable_rejects_missing_and_inactive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -154,7 +154,10 @@ _NEGATIONS = (
     "取消",
     "沒有要",
     "用不到",
-    "不會",
+    "不會用到",
+    "不會需要",
+    "不會有",
+    "不會使用到",
     "no",
     "without",
     "don't need",
@@ -217,12 +220,15 @@ _NEGATION_FILLERS = (
     "用",
     "架",
     "連",
-    "或",
-    "和",
-    "及",
-    "與",
     "a",
 )
+# 兩個需求之間的連接詞：前一個需求的否定可以經由連接詞帶到後一個需求
+# （「不需要 GPU 或 Windows」）。只有空白隔開同一組關鍵字時（「不需要 GPU
+# 加速卡」）仍可往前看；動詞填充字（用／架／連／有）是另一個需求的開始，
+# 不可把前面的否定帶過去（「不用 GPU 用 Windows」）
+_CONJUNCTIONS = ("或", "和", "及", "與", "or", "and")
+# 動詞填充字：剝掉後不可再剝前面的關鍵字，否則會把前一個需求的否定誤帶過來
+_NEGATION_VERB_FILLERS = ("用", "架", "連", "有")
 _SUFFIX_NEGATION_PHRASES = ("not needed", "not required", "no need", "no longer needed")
 # 否定詞後面只剩語尾時才算否定前面的關鍵字（「GPU 不需要了」）；後面還接受詞
 # 或形容（「不要 Windows」「不用太好」）時，否定的是那個受詞或程度，不是關鍵字
@@ -246,27 +252,60 @@ def _ends_with_negation_word(remaining: str) -> bool:
     return False
 
 
-def _prefix_is_negated(prefix: str) -> bool:
+def _prefix_is_negated(prefix: str, keywords: tuple[str, ...] = ()) -> bool:
     remaining = prefix
+    # 剝掉關鍵字時能往前看的程度：True 可剝任何關鍵字；"same_group" 只可
+    # 剝與這次判斷同一組（keywords）的關鍵字；False 不可剝。空白分隔時降為
+    # "same_group"（「不需要 GPU 加速卡」兩個詞是同一個需求），動詞填充字
+    # （用／架／連／有）隔開時降為 False（另一個需求的開始，不可帶否定過去）
+    peel_mode: bool | str = True
     while remaining:
+        if remaining != remaining.rstrip():
+            remaining = remaining.rstrip()
+            peel_mode = "same_group"
+            continue
         if _ends_with_negation_word(remaining):
             return True
         # 先直接比對否定詞；比對不到時才剝掉夾在中間的字再看一次，
         # 避免「不用」被剝成「不」而漏判
-        for filler in _NEGATION_FILLERS:
-            if remaining.endswith(filler) and len(remaining) > len(filler):
-                remaining = remaining[: -len(filler)].rstrip()
+        for conjunction in sorted(_CONJUNCTIONS, key=len, reverse=True):
+            if remaining.endswith(conjunction) and (
+                not conjunction.isascii()
+                or len(remaining) == len(conjunction)
+                or not (
+                    remaining[-len(conjunction) - 1].isascii()
+                    and remaining[-len(conjunction) - 1].isalnum()
+                )
+            ):
+                remaining = remaining[: -len(conjunction)].rstrip()
+                peel_mode = True
                 break
         else:
-            # 關鍵字前面可能還隔著同句提到的其他需求（「不需要 GPU 或 Windows」
-            # 查 Windows 時前文有 gpu、「不需要GPU加速卡」查加速卡時前文有 gpu）：
-            # 把結尾的關鍵字也剝掉再看一次
-            for keyword in _DEMAND_KEYWORDS_BY_LENGTH:
-                if remaining.endswith(keyword) and len(remaining) > len(keyword):
-                    remaining = remaining[: -len(keyword)].rstrip()
+            for filler in _NEGATION_FILLERS:
+                if remaining.endswith(filler) and len(remaining) > len(filler):
+                    remaining = remaining[: -len(filler)].rstrip()
+                    if filler in _NEGATION_VERB_FILLERS:
+                        peel_mode = False
                     break
             else:
-                return False
+                # 關鍵字前面可能還隔著同句提到的其他需求（「不需要 GPU 或 Windows」
+                # 查 Windows 時前文有 gpu、「不需要 GPU 加速卡」查加速卡時前文有 gpu）：
+                # 把結尾的關鍵字也剝掉再看一次；空白隔開時只剝同一組的關鍵字，
+                # 動詞填充字隔開時不可剝（「不用 GPU Windows」不可把 GPU 的
+                # 否定帶到 Windows）
+                for keyword in _DEMAND_KEYWORDS_BY_LENGTH:
+                    if remaining.endswith(keyword) and len(remaining) > len(keyword):
+                        if peel_mode is False:
+                            return False
+                        if peel_mode == "same_group" and keyword not in keywords:
+                            return False
+                        had_space_before = remaining[-len(keyword) - 1].isspace()
+                        remaining = remaining[: -len(keyword)].rstrip()
+                        if had_space_before:
+                            peel_mode = "same_group"
+                        break
+                else:
+                    return False
     return False
 
 
@@ -338,9 +377,11 @@ def _last_mention_is_negated(text: str, keywords: tuple[str, ...]) -> bool:
         position = text.find(delimiter, mention_end)
         if position != -1:
             clause_end = min(clause_end, position)
-    prefix = text[clause_start:mention_start].strip()
+    # 保留結尾的空白：它代表前一個關鍵字與這個關鍵字之間有分隔，
+    # _prefix_is_negated 要據此決定能不能把前面的否定帶過來
+    prefix = text[clause_start:mention_start].lstrip()
     suffix = text[mention_end:clause_end].strip()
-    return _prefix_is_negated(prefix) or _suffix_is_negated(suffix)
+    return _prefix_is_negated(prefix, keywords) or _suffix_is_negated(suffix)
 
 
 def _apply_intake_facts(
@@ -431,11 +472,10 @@ def parse_duration_days(text: str | None) -> int | None:
 
 
 def _schedule_days(option: Any) -> int:
-    # 起始日是今天時 start_at 是「現在」（例如 14:00），到結束日 23:59:59
-    # 只有 13 天多一點點，round 會算成 13 天。後端不知道使用者時區，
-    # 先扣 2 小時容許時區誤差再進位：14 個日曆天仍算 14，剛好整天也不多算
+    # 時段的結束時間固定是當地 23:59:59，當天任何時刻開始都算同一個日曆天：
+    # 直接進位即可，晚上 22:00 後開始的 14 天時段也還是 14 天，不扣時區誤差
     seconds = (option.end_at - option.start_at).total_seconds()
-    return max(math.ceil((seconds - 7200) / 86400), 1)
+    return max(math.ceil(seconds / 86400), 1)
 
 
 def _schedule_for_duration(options: list[Any], days: int | None) -> Any | None:
@@ -453,7 +493,7 @@ def _schedule_for_duration(options: list[Any], days: int | None) -> Any | None:
 
 def _period_days(start_at: datetime, end_at: datetime) -> int:
     """表單時段的長度（天），與 _schedule_days 的取整方式一致。"""
-    return max(math.ceil(((end_at - start_at).total_seconds() - 7200) / 86400), 1)
+    return max(math.ceil((end_at - start_at).total_seconds() / 86400), 1)
 
 
 def _schedule_starting_at(
@@ -477,17 +517,43 @@ def _end_after_days(start_at: datetime, days: int) -> datetime:
     return start_at + timedelta(days=days) - timedelta(seconds=1)
 
 
-def _end_of_day_after_days(start_at: datetime, days: int) -> datetime:
-    """第 days 個日曆天的 23:59:59（預約模式用，與 schedule_options 慣例一致）。
+def _end_of_day_after_days(
+    start_at: datetime, days: int, reference_end_at: datetime | None = None
+) -> datetime:
+    """第 days 個日曆天的當地日尾（預約模式用，與 schedule_options 慣例一致）。
 
     以開始日的「日曆日」為準：start_at 是「現在」（例如 14:00）時，直接加
     天數再扣一秒會把結束時間落在第 days+1 個日曆天，前端再推到當天
-    23:59 就多一天（90 天還可能碰到表單的範圍上限）。先對齊到開始日
-    23:59:59，再往後加 days-1 天。
+    23:59 就多一天（90 天還可能碰到表單的範圍上限）。
+
+    後端不知道使用者時區，前端送來的 start_at／end_at 都是 UTC，固定對齊
+    到 UTC 的 23:59:59 會讓台北時間多出一個日曆天。因此把參考日尾的時分秒
+    套到 start_at 的日期，若結果早於或等於 start_at 就加一天，得到開始日
+    當地的日尾，再往後加 days-1 天。參考日尾優先用 schedule_options[0] 的
+    end_at（前端組這些時段時結束一定是當地 23:59:59），沒有 schedule_options
+    時才用表單原本的 end_at（預約模式手填的任意時刻），都要先轉成 UTC 再取
+    時分秒；start_at 有時區時也先轉成 UTC，避免把 UTC 的時分秒套到當地日期。
+    完全沒有參考值時無法得知時區，不猜 UTC 日尾，退回 _end_after_days 的
+    「經過 days 天再扣一秒」。
     """
-    return start_at.replace(
-        hour=23, minute=59, second=59, microsecond=0
-    ) + timedelta(days=max(days - 1, 0))
+    if reference_end_at is None:
+        return _end_after_days(start_at, days)
+    if start_at.tzinfo is not None:
+        start_at = start_at.astimezone(timezone.utc)
+    reference_utc = (
+        reference_end_at
+        if reference_end_at.tzinfo is None
+        else reference_end_at.astimezone(timezone.utc)
+    )
+    candidate = start_at.replace(
+        hour=reference_utc.hour,
+        minute=reference_utc.minute,
+        second=reference_utc.second,
+        microsecond=0,
+    )
+    if candidate <= start_at:
+        candidate += timedelta(days=1)
+    return candidate + timedelta(days=max(days - 1, 0))
 
 
 def infer_intent_from_chat(
@@ -1173,7 +1239,15 @@ def normalize_ai_result(
                 end_at = (
                     anchored.end_at
                     if anchored
-                    else _end_of_day_after_days(start_at, request.duration_days)
+                    else _end_of_day_after_days(
+                        start_at,
+                        request.duration_days,
+                        # 時段的結束時間一定是當地日尾；表單的 end_at 是
+                        # 手填的任意時刻，優先用 schedule_options[0] 的日尾
+                        reference_end_at=(
+                            schedule_options[0].end_at if schedule_options else end_at
+                        ),
+                    )
                 )
         elif start_at:
             # 只填了開始時間（學生只選開始日、或老師勾選預約無期限時
@@ -1186,7 +1260,13 @@ def normalize_ai_result(
                 end_at = (
                     anchored.end_at
                     if anchored
-                    else _end_of_day_after_days(start_at, request.duration_days)
+                    else _end_of_day_after_days(
+                        start_at,
+                        request.duration_days,
+                        reference_end_at=(
+                            schedule_options[0].end_at if schedule_options else None
+                        ),
+                    )
                 )
         else:
             requested_start = _parse_datetime(raw_prefill.get("start_at"))

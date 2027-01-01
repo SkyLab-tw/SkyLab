@@ -804,6 +804,18 @@ def test_java_flags_are_whitelisted() -> None:
         ["java", "-cp", "/usr/*", "Main"],
         ["java", "-cp", "/etc", "Main"],
         ["java", "-cp", "/usr", "Main"],
+        ["java", "-cp", "C:/Windows/*", "Main"],
+        ["java", "-cp", "C:/Windows", "Main"],
+        ["java", "-cp", "a:/usr/share/java/*", "Main"],
+        ["java", "-cp", "x:/etc", "Main"],
+        ["java", "-cp", "/srv/app:b:/usr/lib/jvm", "Main"],
+        ["java", "-cp", "C:/app;C:/Windows/x", "Main"],
+        ["java", "-cp", "C:/app;a:/usr/share/java/*", "Main"],
+        ["java", "-cp", "/srv/app;a:/etc", "Main"],
+        ["java", "-cp=x;a:/usr/share/java/*", "Main"],
+        ["java", "-cp", "C:/app;D:/lib", "Main"],
+        ["java", "-cp", ";a:/etc", "Main"],
+        ["java", "-Dname=a;b", "-version"],
         ["java", "-Xmx", "512m", "Main"],
     ]
     for argv in rejected:
@@ -815,6 +827,9 @@ def test_java_flags_are_whitelisted() -> None:
          "com.example.Main"],
         ["java", "-cp", "/home/student/lib/*:/home/student", "Main"],
         ["java", "-cp=/home/student/lib/*", "Main"],
+        ["java", "-cp", "C:/app", "Main"],
+        ["java", "-cp", "C:/app;D:/classes", "Main"],
+        ["java", "-cp=C:/app;D:/classes", "Main"],
         ["java", "-jar", "/srv/app.jar"],
         ["java", "/srv/Main.java"],
     ]
@@ -914,6 +929,7 @@ def test_ip_actions_must_be_full_read_words() -> None:
         ["ip", "link", "set", "eth0", "down"],
         ["ip", "tunnel", "add", "x"],
         # 批次旗標的前綴縮寫也會把下一個參數當成批次檔讀取執行
+        ["ip", "--b", "addr"],
         ["ip", "-ba", "addr"],
         ["ip", "-bat", "addr", "show"],
         ["ip", "-batc", "addr", "show"],
@@ -961,9 +977,9 @@ def test_interpreter_long_flags_are_whitelisted() -> None:
 
     allowed = [
         ["python3", "--version"],
-        ["python3", "--isolated", "/srv/main.py"],
-        ["python", "--check-hash-based-pycs=always", "/srv/main.py"],
-        ["py", "--isolated", "/srv/main.py"],
+        ["python3", "-I", "/srv/main.py"],
+        ["python", "--check-hash-based-pycs", "always", "/srv/main.py"],
+        ["py", "-I", "/srv/main.py"],
         ["node", "--enable-source-maps", "/srv/main.js"],
         ["node", "--experimental-strip-types", "/srv/main.js"],
         ["node", "--no-deprecation", "/srv/main.js"],
@@ -975,6 +991,10 @@ def test_interpreter_long_flags_are_whitelisted() -> None:
         # Python 沒有 --warnings 長旗標，誤放行會讓檢查的腳本不是真正執行的那支
         ["python3", "--warnings", "default", "/srv/main.py"],
         ["python3", "--warnings=default", "/srv/main.py"],
+        ["python3", "--isolated", "/srv/main.py"],
+        ["python3", "--unbuffered", "/srv/main.py"],
+        ["python3", "--optimize=1", "/srv/main.py"],
+        ["python3", "--check-hash-based-pycs", "always", "/usr/lib/python3/x.py"],
         ["node", "--experimental-vm-modules", "/srv/main.js"],
         ["python3", "--eval", "print(1)"],
     ]

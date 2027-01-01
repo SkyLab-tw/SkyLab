@@ -71,6 +71,10 @@ class ExpiringKV:
         # 舊值，讀取時以記憶體的較新值為準，並在 Redis 恢復後寫回。
         self._pending: set[str] = set()
         self._lock = threading.Lock()
+        # 寫回 Redis 的專用鎖：從重新確認記憶體到寫入、再到清掉備援之間
+        # 持有它，核准方的讀取／條件更新要等寫回完成才重新檢查，避免寫回
+        # 的舊值覆蓋已核准的值。
+        self._write_back_lock = threading.Lock()
 
     # ─── Redis 端 ─────────────────────────────────────────────────────────
 
@@ -303,23 +307,27 @@ class ExpiringKV:
         remaining = int(deadline - time.monotonic())
         if remaining < 1:
             return
-        with self._lock:
-            current = self._memory.get(key)
-            if current is None or current[0] != deadline or current[1] != value:
+        # 整段持有寫回鎖，讓核准方的寫回等待本次寫回完成後再重新檢查：
+        # 寫回鎖只包住重新確認、寫入與清備援，內層仍短暫取 self._lock，
+        # 不拿 self._lock 包住網路呼叫。
+        with self._write_back_lock:
+            with self._lock:
+                current = self._memory.get(key)
+                if current is None or current[0] != deadline or current[1] != value:
+                    return
+            try:
+                client.set(self._key(key), json.dumps(value), ex=remaining)
+            except Exception:
+                logger.warning(
+                    "Redis KV write-back failed (namespace=%s); keeping in-memory fallback",
+                    self._namespace, exc_info=True,
+                )
                 return
-        try:
-            client.set(self._key(key), json.dumps(value), ex=remaining)
-        except Exception:
-            logger.warning(
-                "Redis KV write-back failed (namespace=%s); keeping in-memory fallback",
-                self._namespace, exc_info=True,
-            )
-            return
-        with self._lock:
-            current = self._memory.get(key)
-            if current is not None and current[0] == deadline and current[1] == value:
-                self._memory.pop(key, None)
-                self._pending.discard(key)
+            with self._lock:
+                current = self._memory.get(key)
+                if current is not None and current[0] == deadline and current[1] == value:
+                    self._memory.pop(key, None)
+                    self._pending.discard(key)
 
     def _memory_take(self, key: str) -> dict[str, Any] | None:
         self._memory_sweep()

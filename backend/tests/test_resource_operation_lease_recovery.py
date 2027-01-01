@@ -463,7 +463,7 @@ def _user(session: Session) -> User:
     return user
 
 
-# ─── 送出失敗：任務有沒有開始（C-001、H-009、H-025）─────────────────────────
+# ─── 送出失敗：任務有沒有開始─────────────────────────
 
 
 def _requests_error(reason: Exception) -> requests.exceptions.ConnectionError:
@@ -592,7 +592,7 @@ def test_unreachable_node_fails_before_a_fence_is_written(
             assert _row(engine) is None
 
 
-# ─── 等待上限（H-010、H-022、H-026）────────────────────────────────────────
+# ─── 等待上限────────────────────────────────────────
 
 
 class _FakeClock:
@@ -871,7 +871,7 @@ def test_waiting_shortens_the_lease_and_completion_does_not_restore_it(
     assert 0 < after <= leases.POLL_TTL_SECONDS
 
 
-# ─── 行程中斷後的接手（H-024）──────────────────────────────────────────────
+# ─── 行程中斷後的接手──────────────────────────────────────────────
 
 
 def _killed_during(pve: FakePve, engine: Engine, kind: str = "qmstart") -> str:
@@ -988,7 +988,7 @@ def test_other_errors_about_a_task_do_not_count_as_finished(
     assert _acquire(engine) is False
 
 
-# ─── 結果不明的圍欄自己會清掉（C-001、H-009、H-012）─────────────────────────
+# ─── 結果不明的圍欄自己會清掉─────────────────────────
 
 
 def test_unknown_fence_is_not_settled_before_pve_had_time(
@@ -1061,13 +1061,13 @@ def test_legacy_fence_waits_for_any_running_clone(engine: Engine, pve: FakePve) 
     assert _acquire(engine) is True
 
 
-# ─── VMID 配發（C-001、H-012）──────────────────────────────────────────────
+# ─── VMID 配發──────────────────────────────────────────────
 
 
 def test_failed_clone_does_not_block_the_next_creation(
     engine: Engine, pve: FakePve
 ) -> None:
-    """C-001：137 送出後斷線，下一台要拿到 138，不能一直撞在 137。"""
+    """137 送出後斷線，下一台要拿到 138，不能一直撞在 137。"""
     pve.fail_with["qmclone"] = requests.exceptions.ReadTimeout("read timed out")
     with Session(engine) as session:
         with leases.lease(session, VMID, "provision"):
@@ -1141,7 +1141,7 @@ def test_settling_skips_rows_it_cannot_settle(
     assert _row(engine, 138) is None
 
 
-# ─── 建到一半的機器（H-010、H-022、H-026）──────────────────────────────────
+# ─── 建到一半的機器──────────────────────────────────
 
 
 def _time_out_a_clone(engine: Engine, pve: FakePve) -> None:

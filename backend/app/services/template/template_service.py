@@ -523,9 +523,27 @@ def _recheck_source_not_in_trash_after_lock(session: Session, vmid: int) -> None
 
     首次檢查到拿鎖之間來源可能剛被移進回收桶；鎖內重查才能把那段空窗擋住。
     擋下時先 rollback，放掉 ``_lock_against_gpu_apply`` 拿的交易鎖。
+
+    鎖的順序一律是先 advisory lock、再鎖資源列，和刪除路徑一致，所以不可以在
+    拿 advisory lock 之前鎖列。資源列要用鎖定查詢並 ``populate_existing``
+    強制重讀：呼叫端在鎖內重查之前已經用 ``session.get`` 載入來源列，
+    ``session.get`` 的重查只會回 identity map 裡的舊物件，看不到別的交易
+    剛寫入的 ``trashed_at``。列鎖握到呼叫端的 commit，期間移進回收桶的
+    UPDATE 會等待。查不到列時維持現況：未登記的機器由管理員轉換。
     """
     try:
-        _require_source_not_in_trash(session, vmid)
+        if template_repo.is_pve_vmid_in_trash(session=session, pve_vmid=vmid):
+            raise NotFoundError(t("template.sourceVmNotFound", vmid=vmid))
+        trashed_source = session.exec(
+            with_trashed(
+                select(Resource)
+                .where(Resource.vmid == vmid)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).first()
+        if trashed_source is not None and trashed_source.trashed_at is not None:
+            raise NotFoundError(t("template.sourceVmNotFound", vmid=vmid))
     except NotFoundError:
         session.rollback()
         raise
@@ -2090,7 +2108,7 @@ def _purge_backups_best_effort(
                     if resource is not None and getattr(resource, "created_at", None):
                         owner_token = backup_service._owner_token(resource.created_at)
                 except Exception:
-                    logger.warning(
+                    logger.error(
                         "Could not read owner token for pending backup purge "
                         "of vmid=%s",
                         vmid,
@@ -2115,7 +2133,7 @@ def _purge_backups_best_effort(
                         exc_info=True,
                     )
     except Exception:
-        logger.warning(
+        logger.error(
             "Failed to purge backups of removed resource %s", vmid, exc_info=True
         )
 

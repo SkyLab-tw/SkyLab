@@ -2132,7 +2132,11 @@ def _body_only(
         if sse and message["type"] == "http.response.body" and message.get("body"):
             message = {
                 **message,
-                "body": b"data: " + _sse_error_body(message["body"], status_code) + b"\n\n",
+                "body": (
+                    b"data: "
+                    + _sse_error_body(message["body"], status_code)
+                    + b"\n\n"
+                ),
             }
         await send(message)
 

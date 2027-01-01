@@ -7,6 +7,7 @@
   "schemas.title_blank": "title 不可空白",
   "schemas.title_contains_null_character": "標題含有無法儲存的字元（NUL），請移除後再送出。",
   "schemas.rubric_name_blank": "rubric_name 不可空白",
+  "schemas.rubric_name_contains_null_character": "檢查表名稱含有無法儲存的字元（NUL），請移除後再送出。",
   "schemas.environment_keys_unsupported": "environment_keys 含有不支援的環境",
   "schemas.blank_creation_no_file": "從空白建立時不可帶 selected_file_id",
   "schemas.blank_creation_requires_rubric_name": "從空白建立時必須提供 rubric_name",

@@ -2291,7 +2291,7 @@ def _purge_backups_best_effort(
                     owner_token=owner_token,
                 )
     except Exception:
-        logger.warning(
+        logger.error(
             "Failed to purge backups of deleted resource %s", vmid, exc_info=True
         )
 
@@ -2729,8 +2729,14 @@ def _set_auto_stop_for_user_start(*, session: Session, vmid: int) -> None:
     # Outside any window: enforce practice-quota auto-stop.
     auto_stop_at = now + timedelta(hours=policy.practice_session_hours)
     # 核准時段剩沒多久時，自動關機不能排到時段結束之後：顯示的倒數要和
-    # 時段檢查擋下開機的界線一致，接近結束時前端才會跳警告。
-    if request is not None and getattr(request, "end_at", None) is not None:
+    # 時段檢查擋下開機的界線一致，接近結束時前端才會跳警告。已結案（機器刪除／
+    # 轉範本）的申請單 start_window_state 會略過、開機會放行，它的 end_at
+    # 可能已過，不能拿來夾住，否則寫進去的時間是過去、下一輪排程立刻關機。
+    if (
+        request is not None
+        and getattr(request, "resource_warning", None) not in RESOURCE_DELETED_MARKERS
+        and getattr(request, "end_at", None) is not None
+    ):
         window_end = _ensure_utc(request.end_at)
         if window_end is not None:
             auto_stop_at = min(auto_stop_at, window_end)

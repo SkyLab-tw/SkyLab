@@ -103,7 +103,7 @@ _CLEANUP_ORDER = [
 def test_orphan_cleanup_consumes_request_first_then_runs_shared_steps(
     monkeypatch: pytest.MonkeyPatch, cleanup_calls: list[str]
 ) -> None:
-    # 比照 delete()：先標記申請單已消耗並 commit，再做外部清理（M-270）
+    # 比照 delete()：先標記申請單已消耗並 commit，再做外部清理
     monkeypatch.setattr(
         resource_service.resource_repo,
         "get_resource_by_vmid",
@@ -179,7 +179,7 @@ def test_delete_consumes_request_first_then_runs_shared_steps(
 def test_cleanup_gateway_failure_aborts_before_ip_release_and_row_delete(
     monkeypatch: pytest.MonkeyPatch, cleanup_calls: list[str]
 ) -> None:
-    # Gateway 同步失敗時不可釋放 IP、不可刪資源列（M-271）：規則還在 DB
+    # Gateway 同步失敗時不可釋放 IP、不可刪資源列：規則還在 DB
     # 裡，重試時才找得到再同步一次。
     from app.services.network import nat_service
 

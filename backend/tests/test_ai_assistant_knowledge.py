@@ -1200,3 +1200,76 @@ def test_rejected_registration_reapproval_in_assistant_and_manuals() -> None:
         text = (root / relative).read_text(encoding="utf-8")
         for phrase in phrases:
             assert phrase in text, (relative, phrase)
+
+
+def test_jobs_status_list_includes_rejected_and_blocked_means_interrupted() -> None:
+    """狀態清單要含「已駁回」；「受阻」只指套用中斷，已核准等套用是「等待中」。"""
+    surface = _surface("jobs")
+    status_features = [
+        feature
+        for feature in surface.features
+        if "「狀態」篩選" in feature
+    ]
+    assert status_features
+    joined = "\n".join(status_features)
+    assert "已駁回" in joined
+    assert "失敗、已駁回、受阻" in joined
+
+    blocked = find_element(surface, "jobs.status_blocked")
+    assert blocked is not None
+    assert "套用中斷" in blocked.help
+    assert "等待中" in blocked.help
+
+    rejected = find_element(surface, "jobs.status_rejected")
+    assert rejected is not None
+    assert rejected.label == "已駁回"
+
+    failed = find_element(surface, "jobs.status_failed")
+    assert failed is not None
+    assert "被拒絕" not in failed.help
+    assert "駁回" not in failed.help
+
+
+def test_gpu_mgmt_mentions_vgpu_and_unknown_type() -> None:
+    """GPU mapping 類型不只 SR-IOV 與 Passthrough，還有 vGPU 與類型不明。"""
+    surface = _surface("gpu-mgmt")
+    assert any(
+        "SR-IOV、Passthrough、vGPU 或類型不明" in feature
+        and "不走 SR-IOV 的 mdev 卡" in feature
+        and "mdev 查詢失敗" in feature
+        for feature in surface.features
+    )
+    mapping = find_element(surface, "gpu.col_mapping")
+    assert mapping is not None
+    assert "SR-IOV、Passthrough、vGPU 或類型不明" in mapping.help
+
+
+def test_my_resources_vnc_paste_shortcut_mentions_macos() -> None:
+    """VNC 貼上快捷鍵在 macOS 是 Cmd+V，不是 Ctrl+Shift+V。"""
+    surface = _surface("my-resources")
+    paste_features = [
+        feature
+        for feature in surface.features
+        if "Ctrl+Shift+V" in feature
+    ]
+    assert paste_features
+    assert any("macOS 按 Cmd+V" in feature for feature in paste_features)
+
+
+def test_gateway_install_keeps_existing_nginx_conf_on_reinstall() -> None:
+    """重新安裝保留現有 nginx.conf，只有初次安裝才寫入。"""
+    surface = _surface("gateway")
+    install_features = [
+        feature
+        for feature in surface.features
+        if feature.startswith("「安裝服務」：確認安裝參數")
+    ]
+    assert install_features
+    for feature in install_features:
+        assert "監控 exporter，初次安裝會寫入 nginx.conf" in feature
+        assert "初次安裝會寫入 nginx.conf，重新安裝時保留現有的" in feature
+        assert "重寫 nginx.conf" not in feature
+    start = find_element(surface, "gateway.install_start")
+    assert start is not None
+    assert "初次安裝會寫入 nginx.conf，重新安裝時保留現有的" in start.help
+    assert "重寫 nginx.conf" not in start.help

@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 from app.ai.template_recommendation.recommendation_service import (
     _end_of_day_after_days,
@@ -606,23 +606,50 @@ def test_period_days_counts_calendar_days_from_an_afternoon_start() -> None:
     assert _period_days(start, end) == 14
 
 
+def test_schedule_days_counts_calendar_days_from_a_late_evening_start() -> None:
+    # 1/4 22:30～1/17 23:59:59 經過只有 13 天多一點點，仍是 14 個日曆天
+    option = ScheduleOptionContext(
+        start_at=datetime(2027, 1, 4, 22, 30, tzinfo=UTC),
+        end_at=datetime(2027, 1, 17, 23, 59, 59, tzinfo=UTC),
+    )
+    assert _schedule_days(option) == 14
+    assert _period_days(option.start_at, option.end_at) == 14
+    # 從 00:00 開始到第 14 天的 23:59:59 也是 14 天
+    assert _period_days(
+        datetime(2027, 1, 4, 0, tzinfo=UTC),
+        datetime(2027, 1, 17, 23, 59, 59, tzinfo=UTC),
+    ) == 14
+
+
 def test_end_of_day_after_days_ends_at_the_last_calendar_day_from_an_afternoon_start() -> None:
-    # 開始日是 14:00 的「現在」時，14 天的結束日仍是第 14 個日曆天
-    # （1/17 23:59:59），不可落在第 15 個日曆天
-    assert _end_of_day_after_days(datetime(2027, 1, 4, 14, tzinfo=UTC), 14) == datetime(
-        2027, 1, 17, 23, 59, 59, tzinfo=UTC
-    )
-    assert _end_of_day_after_days(datetime(2027, 1, 4, 0, tzinfo=UTC), 14) == datetime(
-        2027, 1, 17, 23, 59, 59, tzinfo=UTC
-    )
-    assert _end_of_day_after_days(datetime(2027, 1, 4, 14, tzinfo=UTC), 1) == datetime(
-        2027, 1, 4, 23, 59, 59, tzinfo=UTC
+    # 參考日尾是台北時間的 23:59:59（UTC 15:59:59）時，14 天的結束日仍是
+    # 第 14 個日曆天（台北 1/17 23:59:59），不可落在第 15 個日曆天
+    reference = datetime(2027, 1, 6, 15, 59, 59, tzinfo=UTC)
+    assert _end_of_day_after_days(
+        datetime(2027, 1, 4, 14, tzinfo=UTC), 14, reference_end_at=reference
+    ) == datetime(2027, 1, 17, 15, 59, 59, tzinfo=UTC)
+    assert _end_of_day_after_days(
+        datetime(2027, 1, 4, 0, tzinfo=UTC), 14, reference_end_at=reference
+    ) == datetime(2027, 1, 17, 15, 59, 59, tzinfo=UTC)
+    assert _end_of_day_after_days(
+        datetime(2027, 1, 4, 14, tzinfo=UTC), 1, reference_end_at=reference
+    ) == datetime(2027, 1, 4, 15, 59, 59, tzinfo=UTC)
+    # 參考日尾早於開始時間（台北 1/4 00:00）時，先進到開始日當地再往後加
+    assert _end_of_day_after_days(
+        datetime(2027, 1, 3, 16, tzinfo=UTC), 14, reference_end_at=reference
+    ) == datetime(2027, 1, 17, 15, 59, 59, tzinfo=UTC)
+
+
+def test_end_of_day_after_days_without_reference_keeps_elapsed_days() -> None:
+    # 沒有參考日尾就不知道使用者時區：不猜 UTC 日尾，維持經過 days 天再扣一秒
+    assert _end_of_day_after_days(datetime(2027, 1, 4, 14, tzinfo=UTC), 14) == (
+        datetime(2027, 1, 4, 14, tzinfo=UTC) + timedelta(days=14) - timedelta(seconds=1)
     )
 
 
 def test_normalizer_computes_end_from_start_only_without_extra_day() -> None:
-    # 只填開始日（1/4 14:00）、沒填結束日、duration_days 14：補出的
-    # 結束日要是第 14 個日曆天的 23:59:59，不可多算一天
+    # 只填開始日（台北 1/4 14:00）、沒填結束日、duration_days 14：補出的
+    # 結束日要是第 14 個日曆天的當地 23:59:59（UTC 15:59:59），不可多算一天
     result = normalize_ai_result(
         {"form_prefill": {"resource_type": "vm", "mode": "scheduled"}},
         RecommendationRequest(
@@ -631,7 +658,13 @@ def test_normalizer_computes_end_from_start_only_without_extra_day() -> None:
             form_context=RecommendationFormContext(
                 resource_type="vm",
                 mode="scheduled",
-                start_at=datetime(2027, 1, 4, 14, tzinfo=UTC),
+                start_at=datetime(2027, 1, 4, 6, tzinfo=UTC),
+                schedule_options=[
+                    ScheduleOptionContext(
+                        start_at=datetime(2027, 1, 4, 6, tzinfo=UTC),
+                        end_at=datetime(2027, 1, 6, 15, 59, 59, tzinfo=UTC),
+                    )
+                ],
             ),
         ),
         [],
@@ -643,10 +676,107 @@ def test_normalizer_computes_end_from_start_only_without_extra_day() -> None:
         },
     )
     prefill = result["final_plan"]["form_prefill"]
-    assert prefill["start_at"] == datetime(2027, 1, 4, 14, tzinfo=UTC).isoformat()
+    assert prefill["start_at"] == datetime(2027, 1, 4, 6, tzinfo=UTC).isoformat()
     assert prefill["end_at"] == datetime(
-        2027, 1, 17, 23, 59, 59, tzinfo=UTC
+        2027, 1, 17, 15, 59, 59, tzinfo=UTC
     ).isoformat()
+
+
+def _normalize_end_with_reference(
+    *,
+    start_at: datetime,
+    end_at: datetime | None,
+    schedule_options: list[ScheduleOptionContext] | None = None,
+) -> str:
+    result = normalize_ai_result(
+        {"form_prefill": {"resource_type": "vm", "mode": "scheduled"}},
+        RecommendationRequest(
+            goal="想要一台機器",
+            duration_days=14,
+            form_context=RecommendationFormContext(
+                resource_type="vm",
+                mode="scheduled",
+                start_at=start_at,
+                end_at=end_at,
+                schedule_options=schedule_options or [],
+            ),
+        ),
+        [],
+        resource_options={
+            "lxc_os_images": [],
+            "vm_operating_systems": [{"template_id": 9001, "label": "Ubuntu 24.04"}],
+            "application_templates": [],
+            "gpu_options": [],
+        },
+    )
+    return result["final_plan"]["form_prefill"]["end_at"]
+
+
+def test_normalizer_uses_local_day_end_from_reference_end_at() -> None:
+    # 參考日尾是台北時間的 23:59:59（UTC 15:59:59）：開始日是台北 1/4 時
+    # 14 天的結束日要是台北 1/17 23:59:59，不可對齊到 UTC 日尾多出一天
+    expected = datetime(2027, 1, 17, 15, 59, 59, tzinfo=UTC).isoformat()
+    reference_end = datetime(2027, 1, 6, 15, 59, 59, tzinfo=UTC)
+    # 只有開始日、從 schedule_options 取參考日尾
+    assert _normalize_end_with_reference(
+        start_at=datetime(2027, 1, 4, 6, tzinfo=UTC),
+        end_at=None,
+        schedule_options=[
+            ScheduleOptionContext(
+                start_at=datetime(2027, 1, 4, 6, tzinfo=UTC),
+                end_at=reference_end,
+            )
+        ],
+    ) == expected
+    # 表單已有起訖、長度改成 14 天時，從原本的 end_at 取參考日尾
+    assert _normalize_end_with_reference(
+        start_at=datetime(2027, 1, 4, 6, tzinfo=UTC),
+        end_at=reference_end,
+    ) == expected
+    # 開始時間剛過台北半夜：參考日尾在開始時間之前時，要先進到開始日當地
+    assert _normalize_end_with_reference(
+        start_at=datetime(2027, 1, 3, 16, tzinfo=UTC),
+        end_at=None,
+        schedule_options=[
+            ScheduleOptionContext(
+                start_at=datetime(2027, 1, 3, 16, tzinfo=UTC),
+                end_at=reference_end,
+            )
+        ],
+    ) == expected
+    assert _normalize_end_with_reference(
+        start_at=datetime(2027, 1, 3, 23, 30, tzinfo=UTC),
+        end_at=None,
+        schedule_options=[
+            ScheduleOptionContext(
+                start_at=datetime(2027, 1, 3, 23, 30, tzinfo=UTC),
+                end_at=reference_end,
+            )
+        ],
+    ) == expected
+    # 表單 end_at 是手填的任意時刻（台北 10:00）時，優先用 schedule_options
+    # 的日尾當參考，不可用表單 end_at 的時分秒（否則會推到 1/18 02:00）
+    assert _normalize_end_with_reference(
+        start_at=datetime(2027, 1, 4, 6, tzinfo=UTC),
+        end_at=datetime(2027, 1, 6, 2, tzinfo=UTC),
+        schedule_options=[
+            ScheduleOptionContext(
+                start_at=datetime(2027, 1, 3, 16, tzinfo=UTC),
+                end_at=datetime(2027, 1, 5, 15, 59, 59, tzinfo=UTC),
+            )
+        ],
+    ) == expected
+
+
+def test_end_of_day_after_days_converts_offset_start_to_utc() -> None:
+    # start_at 帶 +08:00（台北 1/4 14:00）時，先轉成 UTC 再套參考日尾的
+    # 時分秒，不可把 UTC 的 15:59:59 套到當地日期（會變成台北 15:59:59）
+    reference = datetime(2027, 1, 6, 15, 59, 59, tzinfo=UTC)
+    assert _end_of_day_after_days(
+        datetime(2027, 1, 4, 14, tzinfo=timezone(timedelta(hours=8))),
+        14,
+        reference_end_at=reference,
+    ) == datetime(2027, 1, 17, 15, 59, 59, tzinfo=UTC)
 
 
 def test_schedule_for_duration_picks_the_14_day_option_from_an_afternoon_start() -> None:

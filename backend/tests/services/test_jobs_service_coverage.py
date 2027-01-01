@@ -376,7 +376,7 @@ def test_fetch_task_records_queue_kind_for_student() -> None:
     assert [i.user_email for i in items] == ["o@campus.edu", "o@campus.edu"]
     assert items[0].meta["template_name"] == "tpl"
     assert items[1].meta["template_name"] is None
-    # 進行中與歷史各查一次 TaskRecord（M-200），重複的列去重後仍是兩筆
+    # 進行中與歷史各查一次 TaskRecord，重複的列去重後仍是兩筆
     assert session.entities == [TaskRecord, TaskRecord, User, VMTemplate]
 
 
@@ -827,7 +827,7 @@ def test_get_job_detail_dispatch_and_errors() -> None:
     assert detail.item.title == "還原備份：VMID 9"
 
 
-# ─── 套用逾時鎖定期（L-526）───────────────────────────────────────────────
+# ─── 套用逾時鎖定期───────────────────────────────────────────────
 
 
 def test_spec_apply_past_lock_is_interrupted_not_running(
@@ -876,7 +876,7 @@ def test_spec_apply_active_in_process_is_running_past_lock(
     assert jobs_service._spec_change_job_status(req)[0] == JobStatus.running
 
 
-# ─── 開機申請：重試後還欠一次開機（L-1311）──────────────────────────────────
+# ─── 開機申請：重試後還欠一次開機──────────────────────────────────
 
 
 def test_retry_pending_with_vmid_is_running_not_completed() -> None:
@@ -924,7 +924,7 @@ def test_gpu_wait_with_vmid_shows_waiting_gpu(warning: str) -> None:
     assert item.message == "正在等待 GPU 釋出，機器尚未開機"
 
 
-# ─── 排程超時：立即模式與已開始建置（L-1312）──────────────────────────────
+# ─── 排程超時：立即模式與已開始建置──────────────────────────────
 
 
 def test_immediate_pending_request_is_not_overdue(
@@ -977,7 +977,7 @@ def test_failed_after_provisioning_started_keeps_overdue_without_not_started(
     assert "仍未開始建立" not in (item.message or "")
 
 
-# ─── 建機失敗訊息優先序（M-198）─────────────────────────────────────────
+# ─── 建機失敗訊息優先序─────────────────────────────────────────
 
 
 def test_failed_provisioning_message_prefers_error_over_review_comment() -> None:
@@ -1006,7 +1006,7 @@ def test_rejected_request_message_keeps_review_comment() -> None:
     assert item.message == "規格超出配額"
 
 
-# ─── 標題與訊息依語言產生（M-197）───────────────────────────────────────
+# ─── 標題與訊息依語言產生───────────────────────────────────────
 
 
 def test_vm_request_title_translated_by_lang() -> None:
@@ -1058,7 +1058,7 @@ def test_overdue_message_translated_by_lang(
     )
 
 
-# ─── 建機錯誤原文只給管理員（L-527）───────────────────────────────────────
+# ─── 建機錯誤原文只給管理員───────────────────────────────────────
 
 
 def _failed_provisioning_request() -> VMRequest:
@@ -1125,7 +1125,7 @@ def test_fetch_vm_requests_masks_error_for_student_but_not_admin() -> None:
     assert "pve1.example.edu" in (admin_items[0].message or "")
 
 
-# ─── 開機申請的完成時間（M-199）────────────────────────────────────────────
+# ─── 開機申請的完成時間────────────────────────────────────────────
 
 
 def test_vm_request_times_use_provision_finished_at() -> None:
@@ -1248,7 +1248,7 @@ def test_detail_vm_request_without_provision_record_has_no_completed_at() -> Non
     assert detail.item.completed_at is None
 
 
-# ─── detail_url 指向前端真的有的路徑（L-528）──────────────────────────────
+# ─── detail_url 指向前端真的有的路徑──────────────────────────────
 
 
 def test_detail_urls_use_jobs_job_param() -> None:
@@ -1268,7 +1268,7 @@ def test_detail_urls_use_jobs_job_param() -> None:
     assert task_item.detail_url == f"/jobs?job={task_item.id}"
 
 
-# ─── 規格調整的取消與套用失敗時間（L-529）─────────────────────────────────
+# ─── 規格調整的取消與套用失敗時間─────────────────────────────────
 
 
 def test_cancelled_spec_change_uses_cancelled_at() -> None:
@@ -1342,7 +1342,7 @@ def test_rejected_spec_change_completed_at_is_reviewed_at() -> None:
     assert item.completed_at == T0 + timedelta(hours=1)
 
 
-# ─── 進行中的任務不受建立時間視窗與歷史上限影響（M-200）──────────────────
+# ─── 進行中的任務不受建立時間視窗與歷史上限影響──────────────────
 
 
 class _WindowSession:
@@ -1580,7 +1580,7 @@ def test_fetch_vm_requests_keeps_recently_failed_over_older_history() -> None:
     assert f"vm_request:{recent.id}" in {item.id for item in items}
 
 
-# ─── 篩選值全都不認得時回空結果（L-530）───────────────────────────────────
+# ─── 篩選值全都不認得時回空結果───────────────────────────────────
 
 
 def test_aggregate_empty_kinds_returns_no_items(
@@ -1615,7 +1615,7 @@ def test_list_jobs_empty_statuses_returns_no_items(
     assert resp.active_count == 2
 
 
-# ─── 進行中超過 limit 時仍保留已結束任務（M-202）──────────────────────────
+# ─── 進行中超過 limit 時仍保留已結束任務──────────────────────────
 
 
 def test_build_recent_keeps_finished_when_actives_exceed_limit(
@@ -1755,7 +1755,7 @@ def test_detail_spec_change_non_gpu_has_no_gpu_extra() -> None:
     assert "target_node" not in detail.extra
 
 
-# ─── 任務詳情不外流克隆密碼（M-202）──────────────────────────────────────
+# ─── 任務詳情不外流克隆密碼──────────────────────────────────────
 
 
 def test_detail_task_record_strips_clone_password_secrets() -> None:

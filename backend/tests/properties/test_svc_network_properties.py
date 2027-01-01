@@ -139,7 +139,7 @@ def test_reserved_and_gateway_ports_are_always_refused(port: int, protocol: str)
 def test_other_protocols_can_never_be_forwarded(port: int, protocol: str) -> None:
     """schema 收得下的任何協定名稱，只要不是 tcp／udp 就不能轉發，不論 port 有沒有人用。
 
-    Regression: H-013／H-017 sctp 比對不到 Gateway 自用 port（清單只有 tcp／udp），
+    Regression: sctp 比對不到 Gateway 自用 port（清單只有 tcp／udp），
     寫進 stream.conf 卻是 TCP 的 listen，讓全平台的 nginx reload 靜默失敗。
     """
     with ExitStack() as stack:

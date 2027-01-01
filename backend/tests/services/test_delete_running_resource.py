@@ -14,6 +14,7 @@ fallback, and deletion is aborted (raises) if the resource never stops.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from types import SimpleNamespace
 from typing import Any
@@ -322,3 +323,29 @@ def test_backup_purge_failure_never_fails_the_deletion(
     )
 
     _REAL_PURGE_BACKUPS(node="pve1", vmid=150)  # 不可拋出
+
+
+def test_backup_purge_failure_logs_error_not_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """清備份拋例外時要記 ERROR 並附例外資訊，不能只記 WARNING。"""
+    from app.services.resource import backup_service
+
+    def _boom(**kwargs: Any) -> tuple[int, list]:
+        raise RuntimeError("backup storage offline")
+
+    monkeypatch.setattr(
+        backup_service, "purge_backups_for_removed_machine_report", _boom
+    )
+
+    with caplog.at_level(
+        logging.WARNING, logger="app.services.resource.resource_service"
+    ):
+        _REAL_PURGE_BACKUPS(node="pve1", vmid=150)
+
+    assert any(
+        record.levelno == logging.ERROR
+        and "Failed to purge backups of deleted resource 150" in record.getMessage()
+        and record.exc_info is not None
+        for record in caplog.records
+    )

@@ -53,6 +53,17 @@ class ToolTurnState:
     finalizer: bool = False
 
 
+def first_nonblank_title(*candidates: Any) -> str:
+    """First candidate that is non-blank after stripping, or ``""``."""
+    for candidate in candidates:
+        if not candidate:
+            continue
+        stripped = str(candidate).strip()
+        if stripped:
+            return stripped
+    return ""
+
+
 def execute_checklist_tool(
     name: str,
     arguments: dict[str, Any],
@@ -81,18 +92,11 @@ def execute_checklist_tool(
         )
         # 先去空白再取第一個非空白的標題：只有空白的 title 是 truthy，
         # 不能擋住目前項目的標題，讓老師看到空白的錯誤紀錄。
-        title = ""
-        for candidate_title in (
+        title = first_nonblank_title(
             arguments.get("title"),
             current.get("title"),
             recorded.get("title"),
-        ):
-            if not candidate_title:
-                continue
-            stripped = str(candidate_title).strip()
-            if stripped:
-                title = stripped
-                break
+        )
         error = str(result["error"])
         if title and title not in error:
             result["error"] = f"「{title}」：{error}"

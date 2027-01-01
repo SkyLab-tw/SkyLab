@@ -1,4 +1,4 @@
-"""機器只能用平台配發的 IP（PVE ipfilter）：該套的套、不該套的不能害它斷網（H-037）。
+"""機器只能用平台配發的 IP（PVE ipfilter）：該套的套、不該套的不能害它斷網。
 
 配發紀錄、資源列、範本放在真的 SQLite 裡，網卡與 cloud-init 設定用正式程式組，
 PVE 的防火牆端點是照 IPSet.pm 行為寫的替身。
@@ -230,7 +230,7 @@ class Lab:
             )
 
     def record_legacy_password_change(self, vmid: int) -> None:
-        """模擬修復 M-250 前留下的密碼紀錄：來源範本設不了密碼時平台也按得了
+        """模擬修復前留下的密碼紀錄：來源範本設不了密碼時平台也按得了
         重設，留下密碼紀錄與 credential_update 稽核列。現在 reset_password
         會擋下這種機器，所以直接寫紀錄，ip_filter 不能把這筆紀錄誤認成
         「建機時有 cloud-init」。"""

@@ -586,7 +586,7 @@ def test_findings_need_two_consecutive_rounds() -> None:
     system_health_service.reset_alert_state()
 
 
-# ─── DB 探測卡住不能拖垮 Redis 檢查（L-1329） ─────────────────────────────
+# ─── DB 探測卡住不能拖垮 Redis 檢查 ─────────────────────────────
 
 
 def test_hung_database_probe_does_not_starve_redis_check(
@@ -752,7 +752,7 @@ def test_stuck_task_record_counts_does_not_block_database_check(
         system_health_service._task_record_counts_future = None
 
 
-# ─── 系統告警信：跳脫 HTML 與失敗記錄（L-551、L-552） ─────────────────────
+# ─── 系統告警信：跳脫 HTML 與失敗記錄 ─────────────────────
 
 
 def _payload(**overrides: Any) -> system_health_service._SystemAlertPayload:
@@ -846,7 +846,7 @@ def test_system_alert_email_payload_escapes_html(monkeypatch: pytest.MonkeyPatch
     assert "<script>" not in sent[0]
 
 
-# ─── 告警 tick 的探測與寄信不佔用資料庫交易（L-553） ─────────────────────
+# ─── 告警 tick 的探測與寄信不佔用資料庫交易 ─────────────────────
 
 
 def test_process_alerts_probes_and_emails_outside_session(

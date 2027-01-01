@@ -1077,7 +1077,7 @@ def test_tick_finalize_failure_is_logged(monkeypatch: pytest.MonkeyPatch) -> Non
     assert session.commits == 0
 
 
-# ── 認領與重試分開（M-253）─────────────────────────────────────────────────
+# ── 認領與重試分開─────────────────────────────────────────────────
 
 
 def test_execute_deletion_running_without_own_retry_skips_delete(
@@ -1261,7 +1261,7 @@ def test_process_one_request_conflict_exhaustion_does_not_touch_taken_over(
     assert final_req.started_at == _NOW + timedelta(hours=1)
 
 
-# ── 殭屍接手條件式更新（M-255／M-256）──────────────────────────────────────
+# ── 殭屍接手條件式更新──────────────────────────────────────
 
 
 def test_execute_deletion_takeover_loses_when_started_at_changed(
@@ -1372,7 +1372,7 @@ def test_tick_skips_pending_held_by_a_lease_without_claiming(
     assert session.commits == 0
 
 
-# ── PVE 已刪但收尾失敗的孤兒清理（M-254）───────────────────────────────────
+# ── PVE 已刪但收尾失敗的孤兒清理───────────────────────────────────
 
 
 def test_execute_deletion_orphan_cleanup_when_machine_already_gone(

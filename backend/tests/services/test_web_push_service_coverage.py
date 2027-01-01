@@ -426,7 +426,7 @@ def test_run_push_notifier_returns_when_package_missing(
     asyncio.run(web_push_service.run_push_notifier(asyncio.Event()))
 
 
-# ---------------------------------------------------------------- L-1342：長度限制
+# ---------------------------------------------------------------- 長度限制
 
 
 def test_bounded_payload_truncates_long_chinese_text_by_utf8_bytes() -> None:
@@ -491,7 +491,7 @@ def test_send_messages_413_does_not_count_as_failure(
     assert session.updates == []
 
 
-# ---------------------------------------------------------------- L-582：逐筆隔離
+# ---------------------------------------------------------------- 逐筆隔離
 
 
 def test_send_messages_one_subscription_exception_does_not_block_others(
@@ -618,7 +618,7 @@ def test_is_orm_deleted_only_tolerates_no_inspection(
         web_push_service._is_orm_deleted(object())
 
 
-# ---------------------------------------------------------------- M-232：提醒語言
+# ---------------------------------------------------------------- 提醒語言
 
 
 def test_process_user_reminder_messages_are_per_subscription_language(

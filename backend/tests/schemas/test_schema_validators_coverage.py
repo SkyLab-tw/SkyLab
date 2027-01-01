@@ -377,7 +377,7 @@ def test_week_title_is_capped_at_255_chars() -> None:
         WeekIn(id=uuid.uuid4(), title="x" * 256)
 
 
-# --- 共享與轉移的信箱（M-180） ------------------------------------------------
+# --- 共享與轉移的信箱 ------------------------------------------------
 
 
 def test_share_and_transfer_accept_local_domain_emails() -> None:
@@ -399,7 +399,7 @@ def test_share_and_transfer_reject_malformed_emails() -> None:
         ResourceShareCreate(email="a" * 252 + "@x.co")
 
 
-# --- session-status 與 RRD（M-181、M-480） -----------------------------------
+# --- session-status 與 RRD -----------------------------------
 
 
 def test_session_status_accepts_all_db_auto_stop_reasons() -> None:

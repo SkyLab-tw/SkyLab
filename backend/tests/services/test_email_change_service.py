@@ -124,7 +124,7 @@ def test_request_email_change_does_not_send_link_when_old_notice_fails() -> None
 
 def test_email_change_token_cannot_be_replayed_after_email_changed_back() -> None:
     # 確認成功時 token_version 遞增：即使信箱之後被改回原值，舊連結的
-    # old_email 再次相符也因 ver 不符而無法重放（L-664）。
+    # old_email 再次相符也因 ver 不符而無法重放。
     user = User(email="old@example.com", hashed_password=get_password_hash("Str0ng!Passw0rd"))
     session = Mock()
     session.get.return_value = user

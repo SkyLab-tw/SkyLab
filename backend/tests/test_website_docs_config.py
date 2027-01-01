@@ -110,7 +110,7 @@ def test_strip_types_removes_annotations_from_extracted_functions() -> None:
     assert "filePath?: string" not in edit_link
 
 
-# ── M-388：中文斷詞 ────────────────────────────────────────────────────────
+# ── 中文斷詞 ────────────────────────────────────────────────────────
 
 
 def test_tokenize_finds_word_in_middle_of_chinese_run() -> None:
@@ -157,7 +157,7 @@ def test_search_config_uses_tokenize_and_zh_tw_translations() -> None:
         assert key in text, key
 
 
-# ── L-895：產生頁的編輯連結 ────────────────────────────────────────────────
+# ── 產生頁的編輯連結 ────────────────────────────────────────────────
 
 
 def _edit_link(file_path: str, relative_path: str = "") -> str:
@@ -285,7 +285,7 @@ console.log('ok')
     assert result.stdout.strip() == "ok"
 
 
-# ── L-894：只有繁體中文的頁面 ──────────────────────────────────────────────
+# ── 只有繁體中文的頁面 ──────────────────────────────────────────────
 
 
 def _page_path(relative_path: str) -> str:

@@ -318,20 +318,27 @@ class VncSessionManager:
             self._drop_pending_start(session_id)
             self._vmid_index.pop(vmid, None)
             raise
-        self._pending_starts.pop(session_id, None)
         # 連線完成、放進 _sessions 之前再確認一次：連線期間班級可能被
         # 封存（stop_sessions_for_class 當時還看不到這個 session），
         # 或開場時的權限檢查已經過時。確認不過就關掉剛開的上游並
         # 回錯誤，不要把一個已經不該存在的 session 放進 _sessions。
+        # _pending_starts 要留到複查完成才 pop：複查期間 stop_sessions_for_class
+        # 才能標記它失效，否則複查剛好讀到 active 就會把 session 留在已封存的班級。
         try:
             self._ensure_start_still_valid(session_id)
             await self._recheck_class_still_watchable(class_id=class_id)
+            # 複查回來之後再確認一次（複查期間可能被標記失效），
+            # 之後不經任何 await 就 pop 並放進 _sessions
+            self._ensure_start_still_valid(session_id)
+            self._pending_starts.pop(session_id, None)
         except AppError:
+            self._drop_pending_start(session_id)
             await self._discard_upstream(
                 upstream, vmid=vmid, session_id=session_id
             )
             raise
         except Exception:
+            self._drop_pending_start(session_id)
             logger.exception(
                 "Classroom session %s start revalidation failed", session_id
             )
@@ -341,6 +348,7 @@ class VncSessionManager:
             raise
         except BaseException:
             # 取消也要清掉佔位，否則這個 vmid 會永遠回 409 卻沒有任何 session
+            self._drop_pending_start(session_id)
             with contextlib.suppress(asyncio.CancelledError):
                 await self._discard_upstream(
                     upstream, vmid=vmid, session_id=session_id

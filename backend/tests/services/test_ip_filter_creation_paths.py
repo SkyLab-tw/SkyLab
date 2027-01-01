@@ -1,5 +1,5 @@
 # ruff: noqa: F811  (pytest fixtures 從另一個測試檔借來)
-"""三條 VM 建機路徑要告訴防火牆來源有沒有 cloud-init（H-037）。
+"""三條 VM 建機路徑要告訴防火牆來源有沒有 cloud-init。
 
 母機的 PVE 設定一律帶著 cloud-init 磁碟與密碼，克隆會原樣抄過去，所以只看 PVE 設定分不
 出來。三條路徑都走正式程式，PVE 是會記住機器、設定與防火牆的替身，資料庫是真的 SQLite。

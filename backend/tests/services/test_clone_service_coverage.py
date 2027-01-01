@@ -149,7 +149,7 @@ def test_reconfigure_qemu_sets_dns_and_grows_disk(
 def test_reconfigure_qemu_writes_sockets_one_for_total_cores(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # M-538：cores 是總 vCPU 數，PVE 的 cores 是每個 socket 的核心數；
+    # cores 是總 vCPU 數，PVE 的 cores 是每個 socket 的核心數；
     # 範本 sockets=2 時只寫 cores=8 會變成 16 個 vCPU
     updates: list[dict[str, Any]] = []
     monkeypatch.setattr(cs.nic_config, "qemu_net0", lambda cfg: "virtio,bridge=vmbr0")
@@ -177,7 +177,7 @@ def test_reconfigure_qemu_writes_sockets_one_for_total_cores(
 @pytest.mark.parametrize(
     ("balloon", "memory", "expected_balloon"),
     [
-        # L-1377：範本 balloon 高於新的 memory 時一併降下來，PVE 才不會整筆拒絕
+        # 範本 balloon 高於新的 memory 時一併降下來，PVE 才不會整筆拒絕
         ("4096", 2048, 2048),
         (8192, 2048, 2048),
         # balloon 不高於新的 memory 時不動它
@@ -283,7 +283,7 @@ def test_reconfigure_lxc(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_reconfigure_lxc_grows_rootfs_when_disk_larger_than_template(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # M-308：LXC 克隆出來的 rootfs 是範本大小，節點要大於範本時開機前要放大
+    # LXC 克隆出來的 rootfs 是範本大小，節點要大於範本時開機前要放大
     resizes: list[tuple[Any, ...]] = []
     monkeypatch.setattr(
         cs.nic_config, "lxc_net0", lambda cfg, ip: f"name=eth0,ip={ip}/24"
@@ -315,7 +315,7 @@ def test_reconfigure_lxc_grows_rootfs_when_disk_larger_than_template(
 def test_reconfigure_lxc_does_not_shrink_rootfs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # M-308：要求的磁碟不大於現況時不動 rootfs（PVE 也不接受縮小）
+    # 要求的磁碟不大於現況時不動 rootfs（PVE 也不接受縮小）
     monkeypatch.setattr(
         cs.nic_config, "lxc_net0", lambda cfg, ip: f"name=eth0,ip={ip}/24"
     )
@@ -356,7 +356,7 @@ def test_inject_lxc_platform_key_blank_key() -> None:
 def test_exec_lxc_with_retry_logs_string_vmid(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # L-645：vmid 常是字串，日誌用 %d 會格式化失敗、整則 warning 遺失
+    # vmid 常是字串，日誌用 %d 會格式化失敗、整則 warning 遺失
     from app.infrastructure.proxmox import guest
 
     monkeypatch.setattr(cs.time, "sleep", lambda s: None)
@@ -372,7 +372,7 @@ def test_exec_lxc_with_retry_logs_string_vmid(
 
 
 def test_lxc_platform_key_script_guards_trailing_newline_and_exit_code() -> None:
-    # M-305／L-646：附加前要補檔尾換行；寫入失敗不能被後面的 chmod 蓋過去
+    # 附加前要補檔尾換行；寫入失敗不能被後面的 chmod 蓋過去
     script = cs._lxc_platform_key_script(
         "ssh-ed25519 AAAA platform", login_script="true"
     )
@@ -403,7 +403,7 @@ def _run_key_script(home: Path, existing: str | None) -> subprocess.CompletedPro
 def test_lxc_platform_key_script_separates_key_after_missing_newline(
     tmp_path: Path,
 ) -> None:
-    # M-305：原檔檔尾沒有換行時，新公鑰必須落在自己的行上
+    # 原檔檔尾沒有換行時，新公鑰必須落在自己的行上
     result = _run_key_script(tmp_path, "ssh-ed25519 AAAA teacher@pc")
     assert result.returncode == 0, result.stderr
     lines = (tmp_path / ".ssh" / "authorized_keys").read_text().splitlines()
@@ -437,7 +437,7 @@ def test_lxc_platform_key_script_does_not_duplicate_existing_key(
 def test_lxc_platform_key_script_fails_when_append_is_not_writable(
     tmp_path: Path,
 ) -> None:
-    # L-646：檔案存在但唯讀時，printf 失敗必須讓整支腳本失敗，
+    # 檔案存在但唯讀時，printf 失敗必須讓整支腳本失敗，
     # 而不是由後面的 chmod 成功把結束碼蓋掉
     ssh_dir = tmp_path / ".ssh"
     ssh_dir.mkdir(parents=True)
@@ -634,7 +634,7 @@ def _set_owner(eng: Engine, **changes: Any) -> None:
 def test_run_clone_task_rejects_inactive_owner(
     eng: Engine, stubs: dict[str, list]
 ) -> None:
-    # L-1378：入列後帳號被停用時，克隆不能替他建機器
+    # 入列後帳號被停用時，克隆不能替他建機器
     template = _template(eng)
     _set_owner(eng, is_active=False)
     with pytest.raises(NotFoundError):
@@ -1012,7 +1012,7 @@ def test_undo_failed_creation_logs_rollback_failure(
 def test_run_clone_task_releases_allocation_lock_before_clone_and_leases_first(
     eng: Engine, stubs: dict[str, list], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # M-306／M-539：配號鎖只保護配號、拿租約與配 IP，複製時已放開；
+    # 配號鎖只保護配號、拿租約與配 IP，複製時已放開；
     # 租約要在 IP 配發提交前就取得，提交後被殺掉時對帳才找得到這筆。
     template = _template(eng)
     lock_held = {"value": False}
@@ -1051,14 +1051,14 @@ def test_run_clone_task_releases_allocation_lock_before_clone_and_leases_first(
 def test_run_clone_task_lxc_passes_disk_to_reconfigure(
     eng: Engine, stubs: dict[str, list]
 ) -> None:
-    # M-308：run_clone_task 要把 disk 帶進 LXC 重配置
+    # run_clone_task 要把 disk 帶進 LXC 重配置
     template = _template(eng, resource_type="lxc")
     cs.run_clone_task(uuid.uuid4(), _payload(template, disk=30))
     assert stubs["reconfigure_lxc"][0]["disk"] == 30
 
 
 def test_record_allocated_vmid_writes_task_payload(eng: Engine) -> None:
-    # M-539：IP 提交後把配到的 VMID 寫進任務紀錄
+    # IP 提交後把配到的 VMID 寫進任務紀錄
     with Session(eng) as session:
         record = TaskRecord(
             task_type=cs.TASK_CLONE,
@@ -1084,7 +1084,7 @@ def test_record_allocated_vmid_writes_task_payload(eng: Engine) -> None:
 def test_attach_gpu_under_allocation_lock_checks_before_writing(
     eng: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # L-647：檢查名額與寫入 hostpci0 必須在同一把容量分配鎖內
+    # 檢查名額與寫入 hostpci0 必須在同一把容量分配鎖內
     from app.services.proxmox import gpu_service
     from app.services.vm import pending_capacity
 
@@ -1153,7 +1153,7 @@ def _gpu_detail(**overrides: Any) -> SimpleNamespace:
 def test_ensure_gpu_slots_for_batch_rejects_count_above_free_slots(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # L-647：入列前先確認名額夠開 count 台
+    # 入列前先確認名額夠開 count 台
     from app.services.proxmox import gpu_assignment_service, gpu_service
 
     monkeypatch.setattr(

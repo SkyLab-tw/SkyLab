@@ -1,14 +1,14 @@
 """manual-shots 場景假資料與真實後端／語系的契約回歸測試：
 
-- L-014：monitoring.mjs 的 TASKS 要與 coordinator.run_scheduler 登記的
+- monitoring.mjs 的 TASKS 要與 coordinator.run_scheduler 登記的
   ScheduledTask 完全一致（名稱與順序），否則手冊的排程工作清單會比真實
   平台少項。
-- L-015：my-requests.mjs 的延期規格調整要用後端 SpecChangeType 的
+- my-requests.mjs 的延期規格調整要用後端 SpecChangeType 的
   ``expiry``，不是後端沒有的 ``extend``。
-- L-016／L-017：my-resources.mjs 的按鈕名稱要跟 en／zh-TW 語系檔一致
+- my-resources.mjs 的按鈕名稱要跟 en／zh-TW 語系檔一致
   （``Launch``、``Clear screen``／``清除畫面``、``Reset terminal``／
   ``重設終端機``），否則重拍時 getByRole 找不到按鈕。
-- L-018：pve-connections.mjs 找欄位要用 ``s.t`` 依語言取名稱，不能寫死
+- pve-connections.mjs 找欄位要用 ``s.t`` 依語言取名稱，不能寫死
   英文 label，否則 zh-TW 版找不到欄位。
 
 這些場景檔沒有可匯入的純函式，這裡用純文字與語系 JSON 檢查契約，
@@ -34,7 +34,7 @@ def _locale(lang: str, name: str) -> dict:
     return json.loads((LOCALES / lang / name).read_text(encoding="utf-8"))
 
 
-# ── L-014 ────────────────────────────────────────────────────────────────────
+# ── monitoring TASKS 與 coordinator 登記一致 ────────────────────────────────────
 
 
 def test_monitoring_tasks_match_coordinator_registration() -> None:
@@ -57,7 +57,7 @@ def test_monitoring_tasks_match_coordinator_registration() -> None:
     )
 
 
-# ── L-015 ────────────────────────────────────────────────────────────────────
+# ── my-requests 延期規格調整用後端 SpecChangeType 的 expiry ────────────────────────────────────
 
 
 def test_my_requests_expiry_change_uses_backend_enum_value() -> None:
@@ -78,7 +78,7 @@ def test_my_requests_expiry_change_uses_backend_enum_value() -> None:
     assert "extend" not in values
 
 
-# ── L-016 ────────────────────────────────────────────────────────────────────
+# ── my-resources 啟動按鈕名稱與語系一致 ────────────────────────────────────
 
 
 def test_my_resources_launch_button_uses_current_locale_names() -> None:
@@ -89,7 +89,7 @@ def test_my_resources_launch_button_uses_current_locale_names() -> None:
     assert _locale("zh-TW", "personal.json")["ResourceRow.launchStartAndEnter"] == "啟動並進入"
 
 
-# ── L-017 ────────────────────────────────────────────────────────────────────
+# ── my-resources 終端機按鈕名稱與語系一致 ────────────────────────────────────
 
 
 def test_my_resources_terminal_buttons_use_current_locale_names() -> None:
@@ -105,7 +105,7 @@ def test_my_resources_terminal_buttons_use_current_locale_names() -> None:
     assert _locale("zh-TW", "personal.json")["TerminalDialog.reset"] == "重設終端機"
 
 
-# ── L-018 ────────────────────────────────────────────────────────────────────
+# ── pve-connections 欄位以 s.t 依語言取名稱 ────────────────────────────────────
 
 
 def test_pve_connections_fields_use_localized_labels() -> None:

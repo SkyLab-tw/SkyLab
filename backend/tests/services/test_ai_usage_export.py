@@ -218,6 +218,8 @@ def test_standalone_known_api_key_is_redacted() -> None:
         ("password: 'say \"hi", ('say "hi',)),
         ('password="my secret\\', ("my secret\\", "secret\\")),
         ("password='my secret\\", ("my secret\\", "secret\\")),
+        ('password="my secret\\\nnext"', ("my secret\\", "secret\\")),
+        ("password='my secret\\\nnext'", ("my secret\\", "secret\\")),
     ],
 )
 def test_sensitive_assignment_redacts_schemes_and_quoted_values(
