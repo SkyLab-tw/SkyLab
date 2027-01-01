@@ -15,7 +15,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
   useTranslation: () => ({ t: (key) => key }),
 }));
-vi.mock("react-router-dom", async (importOriginal) => ({
+vi.mock("react-router", async (importOriginal) => ({
   ...await importOriginal(),
   useNavigate: () => mocks.navigate,
 }));

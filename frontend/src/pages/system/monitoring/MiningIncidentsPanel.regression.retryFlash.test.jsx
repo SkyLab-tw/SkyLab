@@ -7,7 +7,7 @@
  * 不能把讀取失敗說成沒有事件，也不能閃回載入中。
  */
 import { act } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";

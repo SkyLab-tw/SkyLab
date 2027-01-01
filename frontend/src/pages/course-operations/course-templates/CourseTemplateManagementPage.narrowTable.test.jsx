@@ -3,7 +3,7 @@
    名稱、狀態、操作永遠在，整列點下去照樣開啟、操作鈕的導覽錨點還在；
    收到底仍放不下（手機）改成卡片：名稱＋版本、狀態、操作，點卡片進編輯頁 */
 import { act } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../../../services/courseEnvironments", () => ({ CourseEnvironmentsService: { list: mocks.list, remove: vi.fn() } }));
 vi.mock("react-i18next", async (importOriginal) => ({ ...await importOriginal(), useTranslation: () => ({ t: mocks.t }) }));
-vi.mock("react-router-dom", async (importOriginal) => ({ ...await importOriginal(), useNavigate: () => mocks.navigate }));
+vi.mock("react-router", async (importOriginal) => ({ ...await importOriginal(), useNavigate: () => mocks.navigate }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => vi.fn() }));
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => null }));

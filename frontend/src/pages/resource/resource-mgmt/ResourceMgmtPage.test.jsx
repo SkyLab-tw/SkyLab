@@ -41,7 +41,7 @@ vi.mock("../../../utils/environmentGroups", () => ({
     vmids: new Set(groups.flatMap((g) => g.machines.map((m) => m.vmid))),
   }),
 }));
-vi.mock("react-router-dom", () => ({ useNavigate: () => mocks.navigate }));
+vi.mock("react-router", () => ({ useNavigate: () => mocks.navigate }));
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
   useTranslation: () => ({ t: mocks.t }),

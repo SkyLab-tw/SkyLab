@@ -5,7 +5,7 @@
  * 同一條規則在兩頁編號不同（一頁寫 #0、一頁寫第 1 條）。
  */
 import { act } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const fw = vi.hoisted(() => ({

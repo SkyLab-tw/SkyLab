@@ -7,7 +7,7 @@
 SkyLab is a Proxmox VE management platform for campuses: VM/LXC lifecycle, VNC/terminal consoles, request review and scheduled provisioning, teaching classes and multi-machine environments with batch provisioning, firewall/NAT/gateway networking, governance (TTL, idle detection, quotas, mining detection), platform health monitoring, AI-assisted operations and an OpenAI-compatible AI API through LiteLLM.
 
 - **Backend:** FastAPI + SQLModel + PostgreSQL (via PgBouncer) + Redis + arq worker + Proxmox API + SSH (paramiko), managed with `uv`
-- **Frontend:** React 19 (JSX, React Compiler) + Vite + react-router-dom 7 + TanStack Query / Table + SCSS Modules + react-i18next, managed with `bun`
+- **Frontend:** React 19 (JSX, React Compiler) + Vite + React Router 8 + TanStack Query / Table + SCSS Modules + react-i18next, managed with `bun`
 - **Desktop client:** [SkyLab-Connect](https://github.com/SkyLab-tw/SkyLab-Connect), maintained in a separate repository (Electron + Vue 3 + Element Plus), managed with `npm`
 - **Infra:** Docker Compose, nginx entry point on `:8082`, optional monitoring profile
 

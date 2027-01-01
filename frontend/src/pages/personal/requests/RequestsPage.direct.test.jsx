@@ -3,7 +3,7 @@
    擁有者看得到「管理員直接調整」、可以重新套用但不能撤銷（誰能撤銷只看 canCancelSpecRequest）；
    後端寫在 reason 的固定英文句子不出現在畫面上。顯卡申請按「套用」的確認訊息與規格分頁同一套 */
 import { act } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { flush, host, root, setupRoot } from "../../../testUtils";
 

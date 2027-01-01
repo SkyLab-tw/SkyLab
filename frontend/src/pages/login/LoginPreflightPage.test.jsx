@@ -19,7 +19,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
   useTranslation: () => ({ t: mocks.t }),
 }));
-vi.mock("react-router-dom", () => ({ useNavigate: () => mocks.navigate }));
+vi.mock("react-router", () => ({ useNavigate: () => mocks.navigate }));
 vi.mock("../../contexts/AuthContext", () => ({
   useAuth: () => ({
     user: mocks.user,

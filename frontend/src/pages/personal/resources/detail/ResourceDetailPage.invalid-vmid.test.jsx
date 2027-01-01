@@ -4,7 +4,7 @@
  * 不打 API、不畫分頁，直接顯示找不到，不能出現「#NaN」加一句通用錯誤。
  */
 import { act } from "react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, expect, test, vi } from "vitest";
 import ResourceDetailPage from "./ResourceDetailPage";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";

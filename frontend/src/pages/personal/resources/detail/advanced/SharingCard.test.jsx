@@ -21,7 +21,7 @@ vi.mock("react-i18next", async (original) => ({
   ...await original(),
   useTranslation: () => ({ t: (key) => key, i18n: { language: "zh-TW" } }),
 }));
-vi.mock("react-router-dom", () => ({ useNavigate: () => navigate }));
+vi.mock("react-router", () => ({ useNavigate: () => navigate }));
 vi.mock("../../../../../services/resources", () => ({ ResourcesService: service }));
 vi.mock("../../../../../hooks/useToast", () => ({ useToast: () => toastApi }));
 vi.mock("../../../../../hooks/useDialogPresence", () => ({

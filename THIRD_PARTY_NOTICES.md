@@ -59,7 +59,7 @@ Development tooling (uv, pytest, pytest-xdist, Hypothesis, ruff, mypy, prek, cov
 | Package | License | Link |
 | --- | --- | --- |
 | React, React DOM | MIT | https://github.com/facebook/react |
-| react-router-dom | MIT | https://github.com/remix-run/react-router |
+| react-router | MIT | https://github.com/remix-run/react-router |
 | i18next, react-i18next | MIT | https://github.com/i18next/i18next |
 | @novnc/novnc (noVNC) | MPL-2.0 | https://github.com/novnc/noVNC |
 | @xterm/xterm, addon-fit, addon-web-links | MIT | https://github.com/xtermjs/xterm.js |

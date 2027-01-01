@@ -7,7 +7,7 @@ const confirmMock = vi.hoisted(() => vi.fn());
 const navigateMock = vi.hoisted(() => vi.fn());
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
-vi.mock("react-router-dom", () => ({ useNavigate: () => navigateMock }));
+vi.mock("react-router", () => ({ useNavigate: () => navigateMock }));
 vi.mock("../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => confirmMock }));
 
 import { UnsavedChangesProvider, useUnsavedChanges, useUnsavedChangesGuard } from "./UnsavedChangesContext";

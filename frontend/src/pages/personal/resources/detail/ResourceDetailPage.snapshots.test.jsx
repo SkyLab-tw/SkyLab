@@ -4,7 +4,7 @@
  * 備份分頁的顯示條件：快照不能用、而且所屬叢集有開放備份時，才以備份分頁取代。
  */
 import { act } from "react";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import ResourceDetailPage from "./ResourceDetailPage";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";

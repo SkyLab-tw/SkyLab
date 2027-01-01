@@ -7,7 +7,7 @@
  */
 
 import React, { act } from "react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { flush, host, root, setupRoot } from "../../../../testUtils";
 

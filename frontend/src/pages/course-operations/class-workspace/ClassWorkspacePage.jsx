@@ -1,7 +1,7 @@
 import { memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Background, BackgroundVariant, Controls, Panel, ReactFlow, useNodesState } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { useLocation, useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import ActionMenu from "../../../components/ActionMenu/ActionMenu";

@@ -39,7 +39,7 @@ flowchart LR
 | Component | Path | Role |
 | --- | --- | --- |
 | Backend | `backend/` | FastAPI + SQLModel + PostgreSQL + Redis; talks to the Proxmox API and serves REST + WebSocket |
-| Frontend | `frontend/` | React 19 (JSX) + Vite + react-router-dom 7 + SCSS Modules; hand-written API services |
+| Frontend | `frontend/` | React 19 (JSX) + Vite + React Router 8 + SCSS Modules; hand-written API services |
 | nginx | `nginx/` | Single entry point (`:8082` by default): `/api`, `/ws` → backend, everything else → frontend |
 | Gateway installer | `gateway/` | `install.sh` for the campus egress gateway VM: nginx (port forwarding, domain reverse proxy), WireGuard, nftables ACL |
 | Desktop client | [SkyLab-Connect](https://github.com/SkyLab-tw/SkyLab-Connect) (separate repository) | SkyLab Connect (Electron): device login and WireGuard tunnel to the gateway |
@@ -51,7 +51,7 @@ flowchart LR
 ## Tech stack
 
 - **Backend:** FastAPI, SQLModel, Alembic, PostgreSQL (via PgBouncer), Redis, arq worker, proxmoxer, Paramiko, PyJWT, cryptography, httpx, websockets, Sentry
-- **Frontend:** React 19 (React Compiler), Vite, react-router-dom 7, TanStack Query / Table / Virtual, SCSS Modules, react-i18next (en / zh-TW / ja), noVNC, xterm.js, @xyflow/react, Recharts, Monaco Editor, sonner, Vitest
+- **Frontend:** React 19 (React Compiler), Vite, React Router 8, TanStack Query / Table / Virtual, SCSS Modules, react-i18next (en / zh-TW / ja), noVNC, xterm.js, @xyflow/react, Recharts, Monaco Editor, sonner, Vitest
 - **Infrastructure:** Docker Compose, nginx, PgBouncer, PostgreSQL, Redis, MailCatcher (dev), optional Prometheus / Grafana / Loki / Alloy / InfluxDB
 - **AI:** vLLM (OpenAI-compatible API) behind LiteLLM, plus built-in placement advice and template recommendation in the backend
 - **Package managers:** uv (Python), Bun (frontend)

@@ -15,7 +15,7 @@ const state = vi.hoisted(() => ({ user: null, updateUser: vi.fn(), markSeen: vi.
 const route = vi.hoisted(() => ({ pathname: "/my-resources" }));
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => state }));
 vi.mock("../../services/account", () => ({ AccountService: { markUserGuideSeen: state.markSeen } }));
-vi.mock("react-router-dom", () => ({
+vi.mock("react-router", () => ({
   useLocation: () => ({ pathname: route.pathname }),
   useSearchParams: () => [new URLSearchParams(""), vi.fn()],
 }));
