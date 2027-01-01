@@ -9,11 +9,10 @@
  */
 
 import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
-import { useStoreApi } from "@xyflow/react";
+import { useReactFlowStoreApi } from "@xyflow/react";
 
-/* 一張畫布（一個 ReactFlow store）一份。
-   key 用 store 的 getState：useStoreApi() 每次呼叫都會 useMemo 出一個新的包裝物件，
-   拿它當 key 會變成每條線各一份登記表，標籤彼此看不到、照樣疊在一起 */
+/* 一張畫布一份。key 要用同一張畫布上每條線都拿到同一個的物件（這裡用 edgesStore）：
+   每次呼叫才包出來的物件當 key，會變成每條線各一份登記表，標籤彼此看不到、照樣疊在一起 */
 const registries = new WeakMap();
 
 const sameRect = (a, b) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
@@ -45,7 +44,7 @@ function registryFor(storeKey) {
 
 /** 目前這張畫布的登記表（同一個 ReactFlowProvider 底下的每條線拿到同一份） */
 function useRegistry() {
-  return registryFor(useStoreApi().getState);
+  return registryFor(useReactFlowStoreApi().edgesStore);
 }
 
 /**

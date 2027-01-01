@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useState } from "react";
-import { EdgeLabelRenderer, getBezierPath, useStore } from "@xyflow/react";
+import { EdgeLabelRenderer, getBezierPath, useEdgesStore, useEqualSelector, useNodesStore } from "@xyflow/react";
 import { useTranslation } from "react-i18next";
 import styles from "../FirewallPage.module.scss";
 import { parsePath, placeEdgeLabel } from "../utils/edgeLabelPlacement";
@@ -51,7 +51,7 @@ function selectNodeRects(state) {
   return rects;
 }
 
-/* 平移縮放畫布也會觸發 store 更新：節點沒動就回同一份，標籤不必重算 */
+/* 選取、重新量尺寸也會觸發 store 更新：節點沒動就回同一份，標籤不必重算 */
 function sameRects(a, b) {
   return a.length === b.length
     && a.every((r, i) => r.x === b[i].x && r.y === b[i].y && r.w === b[i].w && r.h === b[i].h);
@@ -152,8 +152,8 @@ export default function ConnectionEdge(props) {
 
   /* 機器拖得太近或剛好擋在線上時，標籤會被節點蓋掉：避開所有節點與前面已排好的標籤找空位
      （見 edgeLabelPlacement、labelRegistry） */
-  const nodeRects = useStore(selectNodeRects, sameRects);
-  const rank = useStore((state) => state.edges.findIndex((e) => e.id === id));
+  const nodeRects = useNodesStore(useEqualSelector(selectNodeRects, sameRects));
+  const rank = useEdgesStore((state) => state.edges.findIndex((e) => e.id === id));
   /* 只有常駐的標籤佔位、依順序排；滑過、選取才浮出的不推開別人，但要避開所有常駐標籤 */
   const persistentLabel = Boolean(data?.showLabel) && !routineOutbound;
   const earlierLabels = useEarlierLabelRects(id, persistentLabel ? rank : Infinity);

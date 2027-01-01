@@ -570,8 +570,10 @@ function MachineEditor({ value, edges, publications, onChange, onEdgesChange, on
             maxZoom={1.5}
             fitView
             /* 自動置中最多放大到 1 倍：機器少時才不會被放大、卡片比其他拓撲大一圈；手動仍可拉近 */
-            fitViewOptions={{ padding: 0.2, maxZoom: 1 }}
-            colorMode={theme}
+            fitViewOptions={{ padding: "8.33%", maxZoom: 1 }}
+            /* 選到的連線維持原本的層次，不浮到卡片上面 */
+            elevateEdgesOnSelect={false}
+            forceColorMode={theme}
             proOptions={{ hideAttribution: true }}
           >
             <Background variant={BackgroundVariant.Dots} gap={20} size={1} />

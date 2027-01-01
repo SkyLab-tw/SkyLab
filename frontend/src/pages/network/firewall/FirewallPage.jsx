@@ -933,7 +933,9 @@ export default function FirewallPage() {
               deleteKeyCode={null}
               fitView
               fitViewOptions={{ padding: FIT_PADDING, maxZoom: FIT_MAX_ZOOM }}
-              colorMode={theme}
+              /* 選到的連線維持原本的層次，不浮到卡片上面 */
+              elevateEdgesOnSelect={false}
+              forceColorMode={theme}
               proOptions={{ hideAttribution: true }}
             >
               <Background variant={BackgroundVariant.Dots} gap={20} size={1} />

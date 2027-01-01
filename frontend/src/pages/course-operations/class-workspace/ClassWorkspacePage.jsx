@@ -938,10 +938,10 @@ function TopologyPreview({ item }) {
       deleteKeyCode={null}
       fitView
       /* 自動置中最多放大到 1 倍：機器少時才不會被放到 1.5 倍、字比編輯器大一圈；手動仍可拉近 */
-      fitViewOptions={{ padding: 0.2, maxZoom: 1 }}
+      fitViewOptions={{ padding: "8.33%", maxZoom: 1 }}
       minZoom={0.5}
       maxZoom={1.5}
-      colorMode={theme}
+      forceColorMode={theme}
       proOptions={{ hideAttribution: true }}
     >
       <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
