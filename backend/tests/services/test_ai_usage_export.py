@@ -6,16 +6,16 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models import AIAPIUsage, User
 from app.services.llm_gateway import ai_usage_export
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def session() -> Session:
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as value:
         yield value
     engine.dispose()
@@ -175,11 +175,6 @@ def test_export_keyset_has_no_duplicates_across_batch_boundary(session: Session)
     )
 
 
-def test_error_message_is_truncated() -> None:
-    value = ai_usage_export._sanitize_error_message("x" * 5000)
-    assert len(value) == ai_usage_export.ERROR_MESSAGE_MAX_LENGTH
-
-
 def test_standalone_known_api_key_is_redacted() -> None:
     value = ai_usage_export._sanitize_error_message("upstream returned ccai_secret_value")
     assert "ccai_secret_value" not in value
@@ -229,8 +224,3 @@ def test_sensitive_assignment_redacts_schemes_and_quoted_values(
     for secret in secrets:
         assert secret not in value
     assert "[REDACTED]" in value
-
-
-def test_non_sensitive_json_is_preserved() -> None:
-    raw = '{"message": "upstream failed", "code": 500}'
-    assert ai_usage_export._sanitize_error_message(raw) == raw

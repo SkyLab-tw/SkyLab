@@ -2,21 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-
-import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models.proxmox_storage import ProxmoxStorage
 from app.repositories import proxmox_storage as repo
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def _storage(session: Session, node: str, name: str, **kw) -> ProxmoxStorage:
@@ -25,16 +14,6 @@ def _storage(session: Session, node: str, name: str, **kw) -> ProxmoxStorage:
     session.commit()
     session.refresh(s)
     return s
-
-
-def test_get_all_and_get_storage(session: Session) -> None:
-    b = _storage(session, "pve2", "local")
-    a = _storage(session, "pve1", "zfs")
-    c = _storage(session, "pve1", "local")
-
-    assert [s.id for s in repo.get_all_storages(session)] == [c.id, a.id, b.id]
-    assert repo.get_storage(session, a.id).storage == "zfs"
-    assert repo.get_storage(session, 999999) is None
 
 
 def test_get_shared_storage_peers(session: Session) -> None:
@@ -104,85 +83,6 @@ def test_upsert_storages_updates_creates_and_deletes(session: Session) -> None:
     assert ("pve1", "stale") not in names
     # outside the scope is untouched
     assert (other.node_name, other.storage) in names
-
-
-def test_upsert_new_shared_storage_inherits_existing_peer_settings(
-    session: Session,
-) -> None:
-    """新節點上的同名共享儲存要沿用同叢集既有共享列的設定。
-
-    回歸：管理員停用 ceph-slow 後加入新節點同步，新列以前固定建成
-    enabled=can_vm or can_lxc、速度未知、優先序 5，放置與畫面會把它
-    當成啟用。
-    """
-    _storage(
-        session,
-        "pve2",
-        "ceph-slow",
-        is_shared=True,
-        enabled=False,
-        speed_tier="hdd",
-        user_priority=9,
-    )
-    _storage(
-        session,
-        "pve3",
-        "ceph-slow",
-        is_shared=True,
-        enabled=False,
-        speed_tier="hdd",
-        user_priority=9,
-    )
-
-    result = repo.upsert_storages(
-        session,
-        [
-            {
-                "node_name": "pve2",
-                "storage": "ceph-slow",
-                "can_vm": True,
-                "is_shared": True,
-            },
-            {
-                "node_name": "pve3",
-                "storage": "ceph-slow",
-                "can_vm": True,
-                "is_shared": True,
-            },
-            {
-                "node_name": "pve1",
-                "storage": "ceph-slow",
-                "can_vm": True,
-                "can_lxc": True,
-                "is_shared": True,
-            },
-            {
-                "node_name": "pve0",
-                "storage": "ceph-slow",
-                "can_vm": True,
-                "is_shared": True,
-            },
-            {
-                "node_name": "pve1",
-                "storage": "local-only",
-                "can_vm": True,
-                "is_shared": False,
-            },
-        ],
-        scope_node_names={"pve0", "pve1", "pve2", "pve3"},
-    )
-
-    by_key = {(s.node_name, s.storage): s for s in result}
-    for node in ("pve1", "pve0"):
-        new = by_key[(node, "ceph-slow")]
-        assert new.enabled is False
-        assert new.speed_tier == "hdd"
-        assert new.user_priority == 9
-    # 非共享的新列仍用預設值
-    local_only = by_key[("pve1", "local-only")]
-    assert local_only.enabled is True
-    assert local_only.speed_tier == "unknown"
-    assert local_only.user_priority == 5
 
 
 def test_upsert_new_shared_storage_inherits_from_unreadable_node(

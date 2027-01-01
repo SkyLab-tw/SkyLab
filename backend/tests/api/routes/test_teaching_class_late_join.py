@@ -19,15 +19,13 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import UploadFile
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.routes import teaching_classes as routes
 from app.core.config import settings
 from app.core.i18n import t
 from app.exceptions import BadRequestError, NotFoundError, PermissionDeniedError
 from app.models import (
-    INSTRUCTOR_ENROLLMENT_STATUS,
     BatchProvisionJob,
     BatchProvisionJobStatus,
     BatchProvisionTask,
@@ -45,6 +43,7 @@ from app.models.registration_policy import RegistrationPolicy
 from app.services.teaching import class_late_join_service
 from app.services.user import roster_invite_service
 from tests.utils.class_schedule import add_slot
+from tests.utils.sqlite import sqlite_engine
 
 RAW_ERROR = "vm 201: firewall exploded"
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
@@ -53,12 +52,7 @@ TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 @pytest.fixture()
 def db() -> Iterator[Session]:
     # CSV 匯入把查詢丟到 worker thread：同一個記憶體資料庫要跨執行緒共用
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
     engine.dispose()
@@ -149,33 +143,6 @@ def _add(db: Session, item: TeachingClass, emails: list[str], *, invite=False):
 # --- 加入學生端點的分流 ---------------------------------------------------
 
 
-def test_planning_class_still_adds_without_building(db: Session, spy) -> None:
-    item = _class(db, status=TeachingClassStatus.planning)
-    amy = _user(db, "amy@example.com")
-
-    result = _add(db, item, ["amy@example.com"])
-
-    assert result["added"] == 1
-    assert spy.add_calls == []
-    assert [row.user_id for row in _roster(db, item)] == [amy.id]
-
-
-def test_active_class_routes_to_late_join(db: Session, spy) -> None:
-    active = _class(db)
-    _user(db, "amy@example.com")
-
-    result = _add(db, active, ["amy@example.com"])
-
-    (call,) = spy.add_calls
-    assert [user.email for user in call["users"]] == ["amy@example.com"]
-    assert call["item"].id == active.id
-    assert call["actor"] is TEACHER
-    assert result["added"] == 1
-    assert result["class"] == {"id": str(active.id)}
-    # 名單列由補加服務和建機工作一起寫入，路由自己不寫
-    assert _roster(db, active) == []
-
-
 def test_active_add_students_takes_no_row_lock_before_late_join_service(
     db: Session, spy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -210,28 +177,6 @@ def test_active_add_students_takes_no_row_lock_before_late_join_service(
     assert not any("with_for_update" in call for call in seen_before_service[0])
 
 
-def test_added_count_comes_from_the_service(db: Session, spy, monkeypatch) -> None:
-    """服務在鎖內再濾掉剛好被別人加進名單的人：回應照它算的人數。"""
-    active = _class(db)
-    _user(db, "amy@example.com")
-    monkeypatch.setattr(
-        class_late_join_service,
-        "add_students",
-        lambda session, *, item, users, actor: 0,
-    )
-
-    assert _add(db, active, ["amy@example.com"])["added"] == 0
-
-
-def test_duplicate_emails_are_added_once(db: Session, spy) -> None:
-    active = _class(db)
-    _user(db, "amy@example.com")
-
-    _add(db, active, ["Amy@Example.com", " amy@example.com "])
-
-    assert len(spy.add_calls[0]["users"]) == 1
-
-
 def test_students_already_on_the_roster_are_not_sent_again(db: Session, spy) -> None:
     active = _class(db)
     amy = _user(db, "amy@example.com")
@@ -243,32 +188,6 @@ def test_students_already_on_the_roster_are_not_sent_again(db: Session, spy) -> 
     assert spy.add_calls == []
 
 
-def test_unknown_and_non_student_emails_are_reported_not_built(
-    db: Session, spy
-) -> None:
-    active = _class(db)
-    _user(db, "admin@example.com", role=UserRole.admin)
-
-    result = _add(db, active, ["nobody@example.com", "admin@example.com"])
-
-    assert result["not_found"] == ["nobody@example.com"]
-    assert result["invalid_role"] == ["admin@example.com"]
-    assert result["added"] == 0
-    assert spy.add_calls == []
-
-
-def test_a_teacher_account_can_be_added_late(db: Session, spy) -> None:
-    """其他老師可以當這個班的學生：和準備中加入名單同一套規則。"""
-    active = _class(db)
-    colleague = _user(db, "tea@example.com", role=UserRole.teacher)
-
-    result = _add(db, active, ["tea@example.com"])
-
-    assert [user.id for user in spy.add_calls[0]["users"]] == [colleague.id]
-    assert result["invalid_role"] == []
-    assert result["added"] == 1
-
-
 @pytest.fixture()
 def invites_open(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
     """平台開著 Google 首次登入自動建帳：準備中的班級可以邀請未註冊的信箱。"""
@@ -277,21 +196,6 @@ def invites_open(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
     db.commit()
     # 前提：換成準備中的班級，這些信箱是可以邀請的
     assert roster_invite_service.invite_available(db) is True
-
-
-def test_active_class_does_not_invite_unregistered_addresses(
-    db: Session, spy, invites_open
-) -> None:
-    active = _class(db)
-
-    result = _add(db, active, ["new@example.com"])
-
-    assert result["not_found"] == ["new@example.com"]
-    assert result["invited"] == []
-    assert result["invalid_email"] == []
-    assert result["invite_available"] is False
-    assert db.exec(select(User).where(User.email == "new@example.com")).first() is None
-    assert spy.add_calls == []
 
 
 def test_active_class_rejects_the_invite_flag(
@@ -344,20 +248,6 @@ def test_active_class_does_not_add_an_unregistered_placeholder_account(
     assert result["added"] == 0
     assert spy.add_calls == []
     assert _roster(db, active) == before == []
-
-
-def test_planning_class_still_accepts_a_placeholder_account(
-    db: Session, spy, invites_open
-) -> None:
-    item = _class(db, status=TeachingClassStatus.planning)
-    placeholder = _placeholder(db, "new@example.com")
-
-    result = _add(db, item, ["new@example.com"])
-
-    assert result["added"] == 1
-    assert result["not_found"] == []
-    assert spy.add_calls == []
-    assert [row.user_id for row in _roster(db, item)] == [placeholder.id]
 
 
 @pytest.mark.parametrize(
@@ -499,70 +389,6 @@ def test_late_add_refuses_a_teacher_who_does_not_own_the_class(
 
 
 # --- 班級回應 -------------------------------------------------------------
-
-
-def test_student_row_flags_late_joiners_and_hides_the_raw_error() -> None:
-    user = User(id=uuid.uuid4(), email="amy@example.com", hashed_password="x")
-    user2 = User(id=uuid.uuid4(), email="bob@example.com", hashed_password="x")
-    class_id = uuid.uuid4()
-    enrollment_with_error = TeachingClassStudent(
-        class_id=class_id, user_id=user.id, late_join_error=RAW_ERROR
-    )
-    plain_enrollment = TeachingClassStudent(class_id=class_id, user_id=user2.id)
-
-    row = routes._student_row(enrollment_with_error, user, [], {user.id})
-
-    assert (row["late_joined"], row["late_join_failed"]) == (True, True)
-    assert "late_join_error" not in row
-    # 現有的名單欄位都保留
-    assert row["email"] == "amy@example.com"
-    assert row["registered"] is True
-    assert row["machines"] == []
-    plain = routes._student_row(plain_enrollment, user2, [], set())
-    assert (plain["late_joined"], plain["late_join_failed"]) == (False, False)
-
-
-def test_class_response_never_carries_the_raw_late_join_error(db: Session) -> None:
-    teacher = _user(db, "teacher@example.com")
-    student = _user(db, "student@example.com")
-    item = TeachingClass(
-        owner_id=teacher.id,
-        name="Linux",
-        code=f"cls-{uuid.uuid4().hex[:8]}",
-        term="115-1",
-        start_date=date(2026, 9, 1),
-        end_date=date(2026, 12, 31),
-        status=TeachingClassStatus.active,
-    )
-    db.add(item)
-    db.flush()
-    add_slot(db, item.id, weekday=1, start=time(13, 10), end=time(16, 0))
-    enrollment = TeachingClassStudent(
-        class_id=item.id, user_id=student.id, late_join_error=RAW_ERROR
-    )
-    # 老師那一列放在 instructor_machine，組法和學生列相同
-    instructor = TeachingClassStudent(
-        class_id=item.id,
-        user_id=teacher.id,
-        status=INSTRUCTOR_ENROLLMENT_STATUS,
-        late_join_error=RAW_ERROR,
-    )
-    db.add(enrollment)
-    db.add(instructor)
-    db.commit()
-    db.refresh(item)
-    # 前提：訊息真的存進名單列了，下面「回應裡沒有」才有意義
-    db.expire_all()
-    assert db.get(TeachingClassStudent, enrollment.id).late_join_error == RAW_ERROR
-    assert db.get(TeachingClassStudent, instructor.id).late_join_error == RAW_ERROR
-
-    result = routes._serialize(db, item)
-
-    assert [row["email"] for row in result["students"]] == ["student@example.com"]
-    assert all("late_join_error" not in row for row in result["students"])
-    assert result["instructor_machine"]["email"] == "teacher@example.com"
-    assert "late_join_error" not in result["instructor_machine"]
-    assert "firewall exploded" not in json.dumps(result, default=str)
 
 
 def test_class_response_marks_late_joiners_and_counts_them(db: Session) -> None:

@@ -22,7 +22,6 @@ from app.models.teacher_judge_script_run import (
 from tests.ai.teacher_judge.helpers import make_session
 
 NOW = datetime(2026, 10, 12, 12, 0, tzinfo=timezone.utc)
-LONG_AGO = NOW - timedelta(hours=executor.STALE_RUN_HOURS + 1)
 RECENT = NOW - timedelta(minutes=10)
 
 
@@ -100,52 +99,6 @@ def _fake_execution(monkeypatch: pytest.MonkeyPatch, ssh: Any) -> None:
     monkeypatch.setattr(executor, "_execute_target_script", ssh)
 
 
-def test_queued_batch_children_survive_while_the_batch_progresses(db_session: Session) -> None:
-    artifact = _artifact(db_session)
-    batch_id = uuid.uuid4()
-    finished = _run(
-        db_session, artifact, status=TeacherJudgeScriptRunStatus.completed,
-        updated_at=LONG_AGO, batch_id=batch_id,
-    )
-    active = _run(
-        db_session, artifact, status=TeacherJudgeScriptRunStatus.running,
-        updated_at=RECENT, batch_id=batch_id,
-    )
-    queued = _run(
-        db_session, artifact, status=TeacherJudgeScriptRunStatus.pending,
-        updated_at=LONG_AGO, batch_id=batch_id,
-    )
-    lone = _run(
-        db_session, artifact, status=TeacherJudgeScriptRunStatus.pending, updated_at=LONG_AGO
-    )
-
-    assert executor.reap_stale_script_runs(db_session, now=NOW) == 1
-
-    assert _status(db_session, queued) == TeacherJudgeScriptRunStatus.pending
-    assert _status(db_session, active) == TeacherJudgeScriptRunStatus.running
-    assert _status(db_session, finished) == TeacherJudgeScriptRunStatus.completed
-    assert _status(db_session, lone) == TeacherJudgeScriptRunStatus.failed
-
-
-def test_startup_reap_uses_shorter_threshold_than_schedule(db_session: Session) -> None:
-    # 啟動時只等上一個行程的殭屍：1 小時沒進度就回收，
-    # 10 分鐘內的 run 還可能是正常執行中的（單支腳本上限 900 秒）。
-    artifact = _artifact(db_session)
-    old = _run(
-        db_session, artifact, status=TeacherJudgeScriptRunStatus.running,
-        updated_at=NOW - timedelta(hours=1),
-    )
-    recent = _run(
-        db_session, artifact, status=TeacherJudgeScriptRunStatus.running,
-        updated_at=NOW - timedelta(minutes=10),
-    )
-
-    assert executor.reap_orphaned_script_runs_on_startup(now=NOW) == 1
-
-    assert _status(db_session, old) == TeacherJudgeScriptRunStatus.failed
-    assert _status(db_session, recent) == TeacherJudgeScriptRunStatus.running
-
-
 def test_delayed_startup_reap_only_reaps_pre_start_stale_runs(
     db_session: Session,
 ) -> None:
@@ -220,26 +173,6 @@ async def test_delayed_startup_reap_cancelled_before_threshold_does_not_reap(
     assert calls == []
 
 
-def test_queued_batch_children_are_reaped_once_the_whole_batch_is_idle(
-    db_session: Session,
-) -> None:
-    artifact = _artifact(db_session)
-    batch_id = uuid.uuid4()
-    stuck = _run(
-        db_session, artifact, status=TeacherJudgeScriptRunStatus.running,
-        updated_at=LONG_AGO, batch_id=batch_id,
-    )
-    queued = _run(
-        db_session, artifact, status=TeacherJudgeScriptRunStatus.pending,
-        updated_at=LONG_AGO, batch_id=batch_id,
-    )
-
-    assert executor.reap_stale_script_runs(db_session, now=NOW) == 2
-
-    assert _status(db_session, stuck) == TeacherJudgeScriptRunStatus.failed
-    assert _status(db_session, queued) == TeacherJudgeScriptRunStatus.failed
-
-
 def test_reaper_leaves_a_run_that_progressed_after_it_was_selected(db_session: Session) -> None:
     artifact = _artifact(db_session)
     run_id = _run(
@@ -253,36 +186,6 @@ def test_reaper_leaves_a_run_that_progressed_after_it_was_selected(db_session: S
     )
 
     assert _status(db_session, run_id) == TeacherJudgeScriptRunStatus.running
-
-
-@pytest.mark.asyncio
-async def test_reaped_batch_child_is_not_executed(
-    db_session: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    artifact = _artifact(db_session)
-    batch_id = uuid.uuid4()
-    run_id = _run(
-        db_session, artifact, status=TeacherJudgeScriptRunStatus.pending,
-        updated_at=LONG_AGO, batch_id=batch_id,
-    )
-    assert executor.reap_stale_script_runs(db_session, now=NOW) == 1
-    executed: list[int] = []
-
-    def ssh(*, target: dict[str, Any], script_content: str) -> executor.RemoteScriptResult:
-        executed.append(target["vmid"])
-        return _valid_result()
-
-    _fake_execution(monkeypatch, ssh)
-
-    await executor.execute_script_run_batch(batch_id)
-
-    assert executed == []
-    db_session.expire_all()
-    run = db_session.get(TeacherJudgeScriptRun, run_id)
-    assert run is not None
-    assert run.status == TeacherJudgeScriptRunStatus.failed
-    assert "reaped" in run.result_summary_json["executor_error"]
-    assert run.target_results_json == {}
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.domain.placement.schemas import NodeCapacity
 from app.exceptions import ProxmoxError
@@ -43,6 +43,7 @@ from app.services.vm import (
     placement_service,
     placement_support,
 )
+from tests.utils.sqlite import sqlite_engine
 
 GIB = 1024**3
 VMID = 150
@@ -318,8 +319,7 @@ class World(SimpleNamespace):
 
 def memory_session() -> Iterator[Session]:
     """記憶體 SQLite，已有 pve-a／b／c 三個節點列。"""
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as s:
         for name in ("pve-a", "pve-b", "pve-c"):
             s.add(ProxmoxNode(name=name, host=f"{name}.example"))

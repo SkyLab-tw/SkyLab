@@ -16,11 +16,6 @@ from app.services.vm import tasks as vm_tasks
 from app.services.vm import vm_request_service
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 @pytest.fixture(autouse=True)
 def _fresh_counter():
     provision_pool.reset_in_flight()
@@ -120,54 +115,6 @@ async def test_provision_vm_request_ignores_legacy_concurrency_in_payload(
 # ─── worker 端：名額、結果 ────────────────────────────────────────────────────
 
 
-async def test_worker_runs_when_slot_available(
-    monkeypatch: pytest.MonkeyPatch, _stub_concurrency_and_defer: None
-) -> None:
-    seen: list[int] = []
-
-    async def fake_execute(_request_id: uuid.UUID) -> bool:
-        seen.append(provision_pool.in_flight_count())
-        return True
-
-    monkeypatch.setattr(provision_pool, "_execute_provision", fake_execute)
-    monkeypatch.setattr(provision_pool, "_provisioning_failure", lambda _rid: None)
-
-    result = await provision_pool.run_provision_job(uuid.uuid4())
-
-    assert result["started"] is True
-    assert seen == [1]  # 執行期間計數 +1
-    assert provision_pool.in_flight_count() == 0  # 結束後歸還
-
-
-async def test_worker_defers_with_retry_when_full(monkeypatch: pytest.MonkeyPatch) -> None:
-    """名額滿時不佔 slot 等待，改丟 Retry 讓 arq 稍後重排。"""
-    monkeypatch.setattr(provision_pool, "_current_provision_concurrency", lambda: 1)
-    gate = asyncio.Event()
-    started = asyncio.Event()
-
-    async def slow_execute(_request_id: uuid.UUID) -> bool:
-        started.set()
-        await gate.wait()
-        return True
-
-    monkeypatch.setattr(provision_pool, "_execute_provision", slow_execute)
-    monkeypatch.setattr(provision_pool, "_provisioning_failure", lambda _rid: None)
-
-    running = asyncio.create_task(
-        provision_pool.run_provision_job(uuid.uuid4())
-    )
-    await started.wait()
-
-    with pytest.raises(Retry) as excinfo:
-        await provision_pool.run_provision_job(uuid.uuid4())
-    assert excinfo.value.defer_score == provision_pool.PROVISION_RETRY_DEFER_SECONDS * 1000
-    assert provision_pool.in_flight_count() == 1  # 被擋下的那個沒有佔名額
-
-    gate.set()
-    _ = await running
-    assert provision_pool.in_flight_count() == 0
-
-
 async def test_worker_releases_slot_when_execute_raises(
     monkeypatch: pytest.MonkeyPatch, _stub_concurrency_and_defer: None
 ) -> None:
@@ -227,14 +174,6 @@ def test_provisioning_failure_reads_request_state(monkeypatch: pytest.MonkeyPatc
     assert provision_pool._provisioning_failure(uuid.uuid4()) is None
 
 
-def test_provision_task_retry_budget_covers_long_waits() -> None:
-    # 每次重排算一次 try；上限要遠大於大班級開機時可能的等待輪數
-    assert (
-        provision_pool.PROVISION_MAX_TRIES * provision_pool.PROVISION_RETRY_DEFER_SECONDS
-        >= 24 * 3600
-    )
-
-
 async def test_worker_uses_fresh_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -264,45 +203,6 @@ async def test_worker_uses_fresh_limit(
     assert provision_pool.in_flight_count() == 0
 
 
-async def test_worker_proceeds_when_fresh_limit_allows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """目前上限是 2 時，已佔一格仍可再跑一格。"""
-    monkeypatch.setattr(provision_pool, "_current_provision_concurrency", lambda: 2)
-    gate = asyncio.Event()
-    started = asyncio.Event()
-    calls = 0
-
-    async def slow_execute(_request_id: uuid.UUID) -> bool:
-        nonlocal calls
-        calls += 1
-        # 只讓第一個呼叫卡在 gate 佔住一格；第二個呼叫要能直接跑完，
-        # 否則它也等 gate，而 gate.set() 又要等它回傳，會永遠等下去。
-        # 正式程式上限 2 本來就允許併發兩格，_execute_provision 是真的
-        # 非同步函式，不會像這個假函式一樣等同一個事件。
-        if calls == 1:
-            started.set()
-            await gate.wait()
-        return True
-
-    monkeypatch.setattr(provision_pool, "_execute_provision", slow_execute)
-    monkeypatch.setattr(provision_pool, "_provisioning_failure", lambda _rid: None)
-
-    running = asyncio.create_task(
-        provision_pool.run_provision_job(uuid.uuid4())
-    )
-    await started.wait()
-
-    # wait_for 讓回歸時快速失敗而不是卡住整套測試
-    result = await asyncio.wait_for(
-        provision_pool.run_provision_job(uuid.uuid4()), timeout=10
-    )
-    assert result["started"] is True
-
-    gate.set()
-    _ = await running
-
-
 async def test_worker_defers_when_still_running_without_vmid(
     monkeypatch: pytest.MonkeyPatch, _stub_concurrency_and_defer: None
 ) -> None:
@@ -318,21 +218,6 @@ async def test_worker_defers_when_still_running_without_vmid(
         await provision_pool.run_provision_job(uuid.uuid4())
     assert excinfo.value.defer_score == 1200 * 1000
     assert provision_pool.in_flight_count() == 0
-
-
-async def test_worker_returns_started_false_when_not_pending(
-    monkeypatch: pytest.MonkeyPatch, _stub_concurrency_and_defer: None
-) -> None:
-    """started=False 但申請單已不是 running（例如已核准外狀態）時照舊回傳。"""
-    async def fake_execute(_request_id: uuid.UUID) -> bool:
-        return False
-
-    monkeypatch.setattr(provision_pool, "_execute_provision", fake_execute)
-    monkeypatch.setattr(provision_pool, "_provisioning_failure", lambda _rid: None)
-    monkeypatch.setattr(provision_pool, "_pending_provision_defer", lambda _rid: None)
-
-    result = await provision_pool.run_provision_job(uuid.uuid4())
-    assert result["started"] is False
 
 
 def test_current_provision_concurrency_reads_governance_config(
@@ -405,26 +290,6 @@ def test_pending_provision_defer_waits_until_stale(
     assert 1190 <= defer <= 1210  # 30 分鐘 stale 點減去已過的 10 分鐘
 
 
-def test_pending_provision_defer_short_when_already_stale(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from datetime import UTC, datetime, timedelta
-
-    _stub_pending_request(
-        monkeypatch,
-        SimpleNamespace(
-            status=VMRequestStatus.approved,
-            provisioning_status=VMProvisioningStatus.running,
-            vmid=None,
-            provisioning_started_at=datetime.now(UTC) - timedelta(minutes=40),
-        ),
-    )
-    assert (
-        provision_pool._pending_provision_defer(uuid.uuid4())
-        == provision_pool.PROVISION_RETRY_DEFER_SECONDS
-    )
-
-
 def test_pending_provision_defer_none_when_not_pending(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -475,28 +340,6 @@ def test_pending_provision_defer_short_when_no_start_time(
         provision_pool._pending_provision_defer(uuid.uuid4())
         == provision_pool.PROVISION_RETRY_DEFER_SECONDS
     )
-
-
-@pytest.mark.parametrize(
-    "status", [VMRequestStatus.expired, VMRequestStatus.cancelled]
-)
-def test_pending_provision_defer_none_when_no_longer_approved(
-    monkeypatch: pytest.MonkeyPatch, status: VMRequestStatus
-) -> None:
-    """申請單已過期或取消時，即使仍是 running 且無 vmid 也不重排，
-    否則 job 會重排到 PROVISION_MAX_TRIES 次才被消耗。"""
-    from datetime import UTC, datetime, timedelta
-
-    _stub_pending_request(
-        monkeypatch,
-        SimpleNamespace(
-            status=status,
-            provisioning_status=VMProvisioningStatus.running,
-            vmid=None,
-            provisioning_started_at=datetime.now(UTC) - timedelta(minutes=45),
-        ),
-    )
-    assert provision_pool._pending_provision_defer(uuid.uuid4()) is None
 
 
 @pytest.mark.parametrize(

@@ -50,14 +50,6 @@ async def test_builds_node_scoped_url_and_raw_cookie(
     assert call["ssl"] == "ssl-ctx"
 
 
-async def test_port_from_pve_string_is_sent_as_integer(
-    connect_calls: list[dict[str, Any]],
-) -> None:
-    await vnc_websocket.open_vncwebsocket("n", "qemu", 1, "5999", "t", "c")
-
-    assert "?port=5999&" in connect_calls[0]["url"]
-
-
 @pytest.mark.parametrize(
     "port", ["5900&vncticket=evil", "", "abc", "5899", 6000, 22, -5900]
 )

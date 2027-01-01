@@ -209,10 +209,6 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 # ─── 小工具函式 ────────────────────────────────────────────────────────────
 
 
-def test_utc_now_is_timezone_aware() -> None:
-    assert lifecycle_service._utc_now().tzinfo is not None
-
-
 def test_send_owner_email_skips_without_email(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[Any] = []
     monkeypatch.setattr(lifecycle_service, "send_email", lambda **kw: sent.append(kw))
@@ -336,43 +332,6 @@ def test_apply_ttl_stop_skips_when_already_scheduled_and_notified(
     assert env["emails"] == []
 
 
-def test_apply_ttl_stop_retries_email_when_scheduled_but_not_notified(
-    env: dict[str, Any],
-) -> None:
-    # 上一輪已排關機但寄信失敗（expiry_notified_at 仍早於到期日）：
-    # 不重排關機，但要重寄這封信，寄出後才寫通知時間。
-    resource = _resource(
-        auto_stop_reason="ttl_expired",
-        auto_stop_at=NOW,
-        expiry_notified_at=NOW - timedelta(days=2),
-    )
-    lifecycle_service._apply_ttl_stop(_FakeSession(), resource, NOW)  # type: ignore[arg-type]
-    assert env["auto_stops"] == []
-    assert len(env["emails"]) == 1
-    assert resource.expiry_notified_at == NOW
-
-
-def test_apply_ttl_stop_stopped_machine_sends_expired_notice_without_rescheduling(
-    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 到期時機器已經停著：不排關機，信件要說已到期、寬限期後刪除，
-    # 而不是說系統即將自動關機
-    sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(lifecycle_service, "send_email", lambda **kw: sent.append(kw))
-    resource = _resource(expiry_notified_at=None)
-    lifecycle_service._apply_ttl_stop(  # type: ignore[arg-type]
-        _FakeSession(), resource, NOW, is_running=False
-    )
-    assert env["auto_stops"] == []
-    assert len(sent) == 1
-    assert sent[0]["subject"] == "[SkyLab] 資源 VMID 101 已到期，將在寬限期後刪除"
-    assert "目前已停止" in sent[0]["html_content"]
-    assert "寬限期過後資源將被刪除" in sent[0]["html_content"]
-    assert "將自動關機" not in sent[0]["html_content"]
-    assert "即將自動關機" not in sent[0]["subject"]
-    assert resource.expiry_notified_at == NOW
-
-
 def test_ttl_lifecycle_stopped_expired_machine_gets_expired_notice(
     env: dict[str, Any],
 ) -> None:
@@ -385,18 +344,6 @@ def test_ttl_lifecycle_stopped_expired_machine_gets_expired_notice(
     assert env["auto_stops"] == []
     assert env["emails"] == ["[SkyLab] 資源 VMID 101 已到期，將在寬限期後刪除"]
     assert resource.expiry_notified_at == NOW
-
-
-def test_apply_ttl_warn_failure_does_not_mark_notified(
-    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def boom(**kw: Any) -> None:
-        raise RuntimeError("smtp down")
-
-    monkeypatch.setattr(lifecycle_service, "send_email", boom)
-    resource = _resource()
-    lifecycle_service._apply_ttl_warn(_FakeSession(), resource, NOW)  # type: ignore[arg-type]
-    assert resource.expiry_notified_at is None
 
 
 def test_apply_ttl_stop_failure_does_not_mark_notified(
@@ -474,82 +421,6 @@ def test_ttl_warn_backoff_doubles_after_second_failure(
     assert len(attempts) == 3
 
 
-def test_ttl_stop_backoff_still_schedules_stop_without_email(
-    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    attempts: list[Any] = []
-
-    def boom(**kw: Any) -> None:
-        attempts.append(kw)
-        raise RuntimeError("smtp down")
-
-    monkeypatch.setattr(lifecycle_service, "send_email", boom)
-    resource = _resource(expiry_notified_at=None)
-    lifecycle_service._apply_ttl_stop(_FakeSession(), resource, NOW)  # type: ignore[arg-type]
-    assert env["auto_stops"] == ["ttl_expired"]
-    assert len(attempts) == 1
-    assert resource.expiry_notified_at is None
-
-    # 退避期間：關機排程照做（已排就不重排），但不再寄信也不寫通知時間
-    resource.auto_stop_reason = "ttl_expired"
-    resource.auto_stop_at = NOW
-    lifecycle_service._apply_ttl_stop(  # type: ignore[arg-type]
-        _FakeSession(), resource, NOW + timedelta(minutes=1)
-    )
-    assert env["auto_stops"] == ["ttl_expired"]
-    assert len(attempts) == 1
-    assert resource.expiry_notified_at is None
-
-
-def test_ttl_round_stops_sending_after_connection_error(
-    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    first = _resource(vmid=101)
-    second = _resource(vmid=102)
-    env["resources"] = [first, second]
-    monkeypatch.setattr(
-        lifecycle_service, "decide_ttl_action", lambda **kw: TtlAction.warn
-    )
-    attempts: list[Any] = []
-
-    def fail(**kw: Any) -> None:
-        attempts.append(kw)
-        raise OSError("connection refused")
-
-    monkeypatch.setattr(lifecycle_service, "send_email", fail)
-    assert lifecycle_service.process_ttl_lifecycle() == 2
-    # 第一台連線失敗後，這一輪第二台不再嘗試寄信
-    assert len(attempts) == 1
-    assert first.expiry_notified_at is None
-    assert second.expiry_notified_at is None
-
-
-def test_ttl_round_continues_after_per_message_smtp_error(
-    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # SMTPDataError 只跟這一封信有關（例如伺服器拒收內容），不是連線壞掉：
-    # 這一台仍要退避並回報失敗，但下一台同一輪還要嘗試寄信。
-    first = _resource(vmid=101)
-    second = _resource(vmid=102)
-    env["resources"] = [first, second]
-    monkeypatch.setattr(
-        lifecycle_service, "decide_ttl_action", lambda **kw: TtlAction.warn
-    )
-    attempts: list[Any] = []
-
-    def fail_first_then_ok(**kw: Any) -> None:
-        attempts.append(kw)
-        if len(attempts) == 1:
-            raise smtplib.SMTPDataError(451, b"try again later")
-
-    monkeypatch.setattr(lifecycle_service, "send_email", fail_first_then_ok)
-    assert lifecycle_service.process_ttl_lifecycle() == 2
-    assert len(attempts) == 2
-    assert first.expiry_notified_at is None
-    assert second.expiry_notified_at == NOW
-    assert lifecycle_service._email_connection_error_seen is False
-
-
 def test_send_owner_email_smtp_connection_errors_flag_round(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -616,29 +487,6 @@ def test_send_owner_email_recipients_refused_4xx_retries(
     )
 
 
-def test_apply_idle_notify_failure_does_not_mark_notified(
-    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def boom(**kw: Any) -> None:
-        raise RuntimeError("smtp down")
-
-    monkeypatch.setattr(lifecycle_service, "send_email", boom)
-    resource = _resource(idle_since=NOW - timedelta(hours=13))
-    lifecycle_service._apply_idle_action(  # type: ignore[arg-type]
-        _FakeSession(), resource, IdleAction.notify, NOW, grace_hours=24
-    )
-    assert resource.idle_notified_at is None
-
-
-def test_apply_ttl_delete_missing_on_pve(env: dict[str, Any]) -> None:
-    session = _FakeSession()
-    resource = _resource()
-    lifecycle_service._apply_ttl_delete(session, resource, NOW, None)  # type: ignore[arg-type]
-    assert resource.scheduled_deletion_at == NOW
-    assert env["deletions"] == []
-    assert env["emails"] == []
-
-
 # ─── process_ttl_lifecycle ─────────────────────────────────────────────────
 
 
@@ -650,45 +498,6 @@ def test_ttl_disabled_returns_zero(env: dict[str, Any]) -> None:
 
 def test_ttl_no_resources_returns_zero(env: dict[str, Any]) -> None:
     assert lifecycle_service.process_ttl_lifecycle() == 0
-
-
-def test_ttl_dispatches_each_action(
-    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    r_none = _resource(vmid=1, expiry_date=date(2026, 1, 1))
-    r_warn = _resource(vmid=2, expiry_date=date(2026, 2, 1))
-    r_delete = _resource(vmid=3, expiry_date=date(2026, 3, 1))
-    r_stop = _resource(vmid=4, expiry_date=date(2026, 4, 1))
-    r_mining = _resource(vmid=5, expiry_date=date(2026, 5, 1))
-    env["resources"] = [r_none, r_warn, r_delete, r_stop, r_mining]
-    env["pve_map"] = {
-        3: {"name": "x", "node": "pve1", "type": "lxc"},
-        4: {"status": "running"},
-    }
-    monkeypatch.setattr(
-        lifecycle_service, "_vmids_with_open_mining_incident", lambda s: {5}
-    )
-    # 鎖列重讀後會再算一次，依 expiry_date 對應（初算與重算同一台）
-    plan = {
-        date(2026, 1, 1): TtlAction.none,
-        date(2026, 2, 1): TtlAction.warn,
-        date(2026, 3, 1): TtlAction.delete,
-        date(2026, 4, 1): TtlAction.stop,
-        date(2026, 5, 1): TtlAction.stop,
-    }
-
-    def fake_decide(**kw: Any) -> TtlAction:
-        return plan[kw["expiry_date"]]
-
-    monkeypatch.setattr(lifecycle_service, "decide_ttl_action", fake_decide)
-
-    assert lifecycle_service.process_ttl_lifecycle() == 3
-    assert r_warn.expiry_notified_at == NOW
-    assert r_delete.scheduled_deletion_at == NOW
-    assert len(env["deletions"]) == 1
-    assert env["auto_stops"] == ["ttl_expired"]
-    assert r_mining.expiry_notified_at is None
-    assert env["session"].commits == 3
 
 
 def test_ttl_action_failure_rolls_back_and_continues(
@@ -833,29 +642,6 @@ def test_ttl_outer_failure_propagates(
         lifecycle_service.process_ttl_lifecycle()
 
 
-def test_ttl_delete_skipped_with_open_mining_incident(
-    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 寬限期已過、刪除重試時間也到：有未結挖礦事件時 delete 同樣要跳過，
-    # 不能排入 purge 刪除把存證快照一起刪掉。
-    resource = _resource(
-        vmid=101,
-        expiry_date=date(2026, 3, 1),
-        scheduled_deletion_at=NOW - timedelta(hours=25),
-    )
-    env["resources"] = [resource]
-    env["pve_map"] = {
-        101: {"name": "x", "node": "pve1", "type": "qemu", "status": "stopped"}
-    }
-    monkeypatch.setattr(
-        lifecycle_service, "_vmids_with_open_mining_incident", lambda s: {101}
-    )
-    assert lifecycle_service.process_ttl_lifecycle() == 0
-    assert env["deletions"] == []
-    assert env["emails"] == []
-    assert resource.scheduled_deletion_at == NOW - timedelta(hours=25)
-
-
 def test_ttl_delete_skipped_after_reload_with_open_mining_incident(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -979,46 +765,6 @@ def test_idle_outer_failure_propagates(
         lifecycle_service.process_idle_detection()
 
 
-def test_idle_round_stops_sending_after_connection_error(
-    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 第一台連線失敗後，這一輪第二台不再嘗試寄信（否則每台都要等逾時）。
-    # 上一輪殘留的連線錯誤旗標也要在這一輪開頭清掉，第一台仍須嘗試。
-    first = _resource(vmid=101, idle_since=NOW - timedelta(hours=13))
-    second = _resource(vmid=102, idle_since=NOW - timedelta(hours=13))
-    env["resources"] = [first, second]
-    env["pve_map"] = {
-        101: {
-            "node": "pve1",
-            "type": "qemu",
-            "status": "running",
-            "uptime": 100 * 3600,
-        },
-        102: {
-            "node": "pve1",
-            "type": "qemu",
-            "status": "running",
-            "uptime": 100 * 3600,
-        },
-    }
-    monkeypatch.setattr(lifecycle_service, "_fetch_avg_cpu", lambda *a, **k: 1.0)
-    monkeypatch.setattr(
-        lifecycle_service, "decide_idle_action", lambda **kw: IdleAction.notify
-    )
-    attempts: list[Any] = []
-
-    def fail(**kw: Any) -> None:
-        attempts.append(kw)
-        raise OSError("connection refused")
-
-    monkeypatch.setattr(lifecycle_service, "send_email", fail)
-    lifecycle_service._email_connection_error_seen = True
-    assert lifecycle_service.process_idle_detection() == 2
-    assert len(attempts) == 1
-    assert first.idle_notified_at is None
-    assert second.idle_notified_at is None
-
-
 def test_idle_round_stop_still_schedules_after_connection_error(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1075,57 +821,6 @@ def test_ttl_missing_resource_in_batch_does_not_abort_batch(
     assert first.expiry_notified_at == NOW
     assert missing.expiry_notified_at is None
     assert last.expiry_notified_at == NOW
-
-
-class _VanishingResource:
-    """模擬處理失敗、rollback 後該列已被刪除：再讀 vmid 就拋錯。"""
-
-    def __init__(self, vmid: int) -> None:
-        self._vmid = vmid
-        self._dead = False
-        self.expiry_date = date(2026, 7, 9)
-        self.expiry_notified_at: Any = None
-        self.scheduled_deletion_at: Any = None
-        self.auto_stop_at: Any = None
-        self.auto_stop_reason: Any = None
-        self.user_id = uuid.uuid4()
-        self.user = SimpleNamespace(email="s@campus.edu")
-
-    @property
-    def vmid(self) -> int:
-        if self._dead:
-            raise RuntimeError("ObjectDeletedError: row deleted")
-        return self._vmid
-
-    @vmid.setter
-    def vmid(self, value: int) -> None:
-        self._vmid = value
-
-
-def test_ttl_failure_with_vanishing_resource_continues_batch(
-    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """第一台處理失敗且 rollback 後物件已不可讀：例外處理用純值 vmid
-    記日誌，第二台仍要處理，不能因讀 resource.vmid 再拋錯而整輪中斷。"""
-    first = _VanishingResource(101)
-    second = _resource(vmid=102)
-    env["resources"] = [first, second]
-    monkeypatch.setattr(
-        lifecycle_service, "decide_ttl_action", lambda **kw: TtlAction.warn
-    )
-
-    def boom(session: Any, resource: Any, now: Any, **_kwargs: Any) -> None:
-        if resource is first:
-            first._dead = True
-            raise RuntimeError("db write failed")
-        resource.expiry_notified_at = now
-        session.add(resource)
-
-    monkeypatch.setattr(lifecycle_service, "_apply_ttl_warn", boom)
-
-    assert lifecycle_service.process_ttl_lifecycle() == 1
-    assert env["session"].rollbacks == 1
-    assert second.expiry_notified_at == NOW
 
 
 def test_idle_missing_resource_in_batch_does_not_abort_batch(

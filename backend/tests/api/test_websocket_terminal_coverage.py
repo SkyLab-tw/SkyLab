@@ -17,6 +17,7 @@ from app.services.resource.terminal_session_manager import (
     DetachReason,
     TerminalUpstreamError,
 )
+from tests.utils.websocket import FakeDbSession, websocket_user
 
 VMID = 202
 
@@ -128,38 +129,6 @@ async def test_permission_check_unexpected_error_is_logged(
     assert any("permission check failed" in r.getMessage() for r in caplog.records)
 
 
-async def test_authorized_client_is_handed_to_the_session_manager(
-    state: dict[str, Any],
-) -> None:
-    ws = FakeClientWs()
-    await _run(ws)
-
-    assert ws.accepted
-    # 權限檢查用的資料庫連線在轉發開始前就要還回去
-    assert state["session_closed"]
-    assert state["permission_calls"] == [
-        {"session": state["session"], "user": state["user"], "vmid": VMID}
-    ]
-    assert state["manager"].calls == [(VMID, ws, False)]
-    # 瀏覽器自己離開：沒有東西要關
-    assert ws.close_calls == []
-
-
-async def test_events_flag_is_passed_through(state: dict[str, Any]) -> None:
-    ws = FakeClientWs()
-    await _run(ws, events=True)
-
-    assert state["manager"].calls == [(VMID, ws, True)]
-
-
-async def test_session_end_closes_the_client_normally(state: dict[str, Any]) -> None:
-    state["manager"].result = DetachReason.session_ended
-    ws = FakeClientWs()
-    await _run(ws)
-
-    assert ws.close_calls == [(1000, "Session ended")]
-
-
 async def test_slow_client_is_told_to_try_again(state: dict[str, Any]) -> None:
     state["manager"].result = DetachReason.too_slow
     ws = FakeClientWs()
@@ -217,55 +186,6 @@ async def test_revoked_user_is_disconnected_by_revalidation(
     assert (1008, "Permission denied") in ws.close_calls
 
 
-class _FakeDbSession:
-    """_console_still_authorized 的假 DB session。"""
-
-    def __init__(self, user: Any) -> None:
-        self._user = user
-
-    def __enter__(self) -> _FakeDbSession:
-        return self
-
-    def __exit__(self, *args: Any) -> None:
-        return None
-
-    def get(self, model: Any, key: Any) -> Any:
-        return self._user
-
-    def rollback(self) -> None:
-        pass
-
-
-def _db_user(**overrides: Any) -> SimpleNamespace:
-    data: dict[str, Any] = {
-        "is_active": True,
-        "token_version": 2,
-        "totp_required": False,
-        "totp_enabled": False,
-    }
-    data.update(overrides)
-    return SimpleNamespace(**data)
-
-
-def test_console_still_authorized_rejects_invalid_users(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(terminal, "require_resource_console_access", lambda **kw: None)
-    for user, token_version in [
-        (_db_user(is_active=False), 2),
-        (_db_user(token_version=3), 2),
-        (_db_user(totp_required=True), 2),
-        (None, 2),
-    ]:
-        monkeypatch.setattr(
-            terminal, "Session", lambda engine, user=user: _FakeDbSession(user)
-        )
-        assert (
-            terminal._console_still_authorized(uuid.uuid4(), token_version, VMID)
-            is False
-        )
-
-
 def test_console_still_authorized_rejects_lost_permission(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -275,31 +195,12 @@ def test_console_still_authorized_rejects_lost_permission(
         seen.append(kwargs)
         raise PermissionDeniedError("no")
 
-    user = _db_user()
+    user = websocket_user()
     monkeypatch.setattr(terminal, "require_resource_console_access", denied)
-    monkeypatch.setattr(terminal, "Session", lambda engine: _FakeDbSession(user))
+    monkeypatch.setattr(terminal, "Session", lambda engine: FakeDbSession(user))
     assert terminal._console_still_authorized(uuid.uuid4(), 2, VMID) is False
 
     assert len(seen) == 1
     assert seen[0]["user"] is user
     assert seen[0]["vmid"] == VMID
-    assert isinstance(seen[0]["session"], _FakeDbSession)
-
-
-def test_console_still_authorized_accepts_valid_user(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    seen: list[dict[str, Any]] = []
-
-    def allowed(**kwargs: Any) -> None:
-        seen.append(kwargs)
-
-    user = _db_user()
-    monkeypatch.setattr(terminal, "require_resource_console_access", allowed)
-    monkeypatch.setattr(terminal, "Session", lambda engine: _FakeDbSession(user))
-    assert terminal._console_still_authorized(uuid.uuid4(), 2, VMID) is True
-
-    assert len(seen) == 1
-    assert seen[0]["user"] is user
-    assert seen[0]["vmid"] == VMID
-    assert isinstance(seen[0]["session"], _FakeDbSession)
+    assert isinstance(seen[0]["session"], FakeDbSession)

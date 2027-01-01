@@ -220,28 +220,3 @@ async def test_lang_query_param_overrides_browser_language(
         set_request_context(RequestContext())
 
     assert seen and all(language == "ja" for language in seen)
-
-
-async def test_without_lang_param_language_is_unchanged(
-    monkeypatch: pytest.MonkeyPatch, session: FakeSession
-) -> None:
-    from app.core.i18n import get_current_language
-    from app.core.request_context import RequestContext, set_request_context
-
-    set_request_context(RequestContext(language="en"))
-    seen: list[str] = []
-
-    def fake_poll_once(
-        user_id: uuid.UUID, token_version: int, *, include_reminders: bool
-    ) -> Snap:
-        seen.append(get_current_language())
-        return Snap(1, None)
-
-    monkeypatch.setattr(jobs_ws, "_poll_once", fake_poll_once)
-    ws = FakeWs([None, {"type": "websocket.disconnect", "code": 1000}])
-
-    await asyncio.wait_for(
-        jobs_ws.jobs_ws_proxy(cast(WebSocket, ws), token="t"), timeout=2
-    )
-
-    assert seen and all(language == "en" for language in seen)

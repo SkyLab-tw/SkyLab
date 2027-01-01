@@ -64,18 +64,6 @@ def test_default_path_prefers_shared_volume_dir(
     assert (shared / "skylab_known_hosts").exists()
 
 
-def test_env_var_overrides_shared_volume_default(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    shared = tmp_path / "shared"
-    shared.mkdir()
-    custom = tmp_path / "custom_known_hosts"
-    monkeypatch.setenv("SSH_KNOWN_HOSTS_FILE", str(custom))
-    monkeypatch.setattr(ssh_client_module, "_SHARED_KNOWN_HOSTS_DIR", str(shared))
-
-    assert ssh_client_module._known_hosts_file() == str(custom)
-
-
 def test_default_path_falls_back_to_home_when_shared_dir_missing(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

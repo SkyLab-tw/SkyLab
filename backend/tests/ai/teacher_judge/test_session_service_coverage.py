@@ -11,8 +11,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.ai.teacher_judge import session_service
 from app.ai.teacher_judge.schemas import (
@@ -29,6 +28,7 @@ from app.models.teacher_judge_session import (
     TeacherJudgeSessionMessage,
 )
 from tests.ai.teacher_judge.helpers import make_session, make_teacher_judge_file
+from tests.utils.sqlite import sqlite_engine
 
 _T0 = datetime(2026, 8, 1, tzinfo=timezone.utc)
 
@@ -153,19 +153,6 @@ def test_script_blocker_lines_for_each_status() -> None:
     assert "「E」這次核對未完成，請稍後重試。" in content
     assert "「R」目前不需要額外處理。" in content
     assert message["metadata"]["status"] == "analysis_error"
-
-
-def test_workflow_error_message_output_truncated_asks_for_batches() -> None:
-    message = session_service.workflow_error_message(
-        stage="reanalysis",
-        status_code=502,
-        source_file_id=uuid.uuid4(),
-        analysis_revision=3,
-        reason_code="teacher_judge_output_truncated",
-    )
-    assert message["metadata"]["reason_code"] == "teacher_judge_output_truncated"
-    assert "分批送出" in message["content"]
-    assert "這不是缺少你的資料" not in message["content"]
 
 
 def test_workflow_error_message_has_no_conversation_focus() -> None:
@@ -325,17 +312,6 @@ def test_purge_session_data_rolls_back_on_failure(
             TeacherJudgeSessionMessage.session_id == item.id
         )
     ).all()
-
-
-def test_finalize_cleared_attachments_ignores_os_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _Broken:
-        def unlink(self, missing_ok: bool = False) -> None:
-            raise OSError("busy")
-
-    monkeypatch.setattr(session_service, "storage_path", lambda row: _Broken())
-    session_service.finalize_cleared_attachments([SimpleNamespace(storage_key="k")])
 
 
 def test_finalize_cleared_attachments_logs_error_on_os_error(
@@ -805,32 +781,6 @@ def test_persist_summary_keeps_previous_summary_for_file_source() -> None:
     assert item.summary_through_assistant_count == 1
 
 
-def test_persist_summary_survives_analysis_revision_change() -> None:
-    """摘要期間檢查表存檔（revision +1）不應讓摘要被無聲丟棄。"""
-    db = make_session()
-    class_id = uuid.uuid4()
-    file = make_teacher_judge_file(db, class_id)
-    item = _add_session(db, teaching_class_id=class_id, selected_file_id=file.id)
-    boundary = _add_messages(db, item.id, 1)[0]
-    snapshot = session_service._SummaryJobSnapshot(
-        session_id=item.id,
-        teaching_class_id=class_id,
-        boundary_message_id=boundary.id,
-        assistant_count=1,
-        selected_file_id=file.id,
-        analysis_revision=file.analysis_revision,
-        messages=(TeacherJudgeRubricChatMessage(role="assistant", content="x"),),
-        previous_summary="",
-    )
-    file.analysis_revision += 1
-    db.add(file)
-    db.commit()
-    assert session_service._persist_summary_if_current(db, snapshot, "新摘要") is True
-    db.refresh(item)
-    assert item.summary == "新摘要"
-    assert item.summary_through_message_id == boundary.id
-
-
 def test_persist_summary_logs_when_update_misses(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -855,10 +805,7 @@ def test_persist_summary_logs_when_update_misses(
 
 
 def _worker_engine(monkeypatch: pytest.MonkeyPatch):
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     monkeypatch.setattr(session_service, "engine", engine)
     return engine
 

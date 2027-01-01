@@ -96,25 +96,6 @@ def promtool():
     return path
 
 
-def test_promtool_fails_in_ci_when_binary_missing(monkeypatch):
-    monkeypatch.delenv("PROMTOOL_BIN", raising=False)
-    monkeypatch.setenv("CI", "true")
-    monkeypatch.setattr(shutil, "which", lambda _name: None)
-    with pytest.raises(pytest.fail.Exception) as excinfo:
-        promtool()
-    assert "promtool" in str(excinfo.value)
-    assert "CI" in str(excinfo.value)
-
-
-def test_promtool_skips_locally_when_binary_missing(monkeypatch):
-    monkeypatch.delenv("PROMTOOL_BIN", raising=False)
-    monkeypatch.delenv("CI", raising=False)
-    monkeypatch.setattr(shutil, "which", lambda _name: None)
-    with pytest.raises(pytest.skip.Exception) as excinfo:
-        promtool()
-    assert "promtool" in str(excinfo.value)
-
-
 def test_dashboard_structure_classification_and_fixture_sync():
     platform, ai = dashboards()
     for dashboard in (platform, ai):

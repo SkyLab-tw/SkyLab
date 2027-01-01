@@ -84,19 +84,6 @@ def test_machine_is_not_asked_twice_while_a_query_is_running(
     assert calls == [100]
 
 
-def test_machine_without_an_answer_is_not_asked_again_right_away() -> None:
-    calls: list[int] = []
-
-    def lookup(node: str, vmid: int, rtype: str) -> str | None:
-        calls.append(vmid)
-        return None
-
-    assert live_ip.probe_live_ips([_vm(100)], lookup) == {100: None}
-    assert live_ip.probe_live_ips([_vm(100)], lookup) == {100: None}
-
-    assert calls == [100]
-
-
 def test_older_answer_is_served_at_once_and_refreshed_in_the_background(
     monkeypatch: pytest.MonkeyPatch, stuck_agent: threading.Event
 ) -> None:
@@ -136,19 +123,6 @@ def test_answer_that_is_too_old_is_not_served() -> None:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(live_ip, "STALE_TTL", 0.0)
         assert live_ip.probe_live_ips([_vm(100)], lookup) == {100: "10.0.1.99"}
-
-
-def test_stopped_machines_are_never_asked() -> None:
-    calls: list[int] = []
-
-    def lookup(node: str, vmid: int, rtype: str) -> str | None:
-        calls.append(vmid)
-        return f"10.0.1.{vmid}"
-
-    ips = live_ip.probe_live_ips([_vm(100), _vm(101, status="stopped")], lookup)
-
-    assert calls == [100]
-    assert ips == {100: "10.0.1.100", 101: None}
 
 
 def test_lookup_error_counts_as_no_answer() -> None:

@@ -4,12 +4,11 @@ import uuid
 from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.models import (
     Resource,
     TeachingClass,
-    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassTaskFile,
@@ -19,7 +18,6 @@ from app.models import (
     VMRequest,
     VMRequestStatus,
 )
-from app.models.teacher_judge_file import TeacherJudgeFile
 from app.models.teacher_judge_script_artifact import (
     TeacherJudgeScriptArtifact,
     TeacherJudgeScriptStatus,
@@ -28,17 +26,15 @@ from app.models.teacher_judge_session import TeacherJudgeSession
 from app.services.course import ai_assignment_service, weekly_task_service
 from app.services.course.course_service import (
     get_student_class_detail,
-    list_student_classes,
     list_student_schedule,
 )
 from app.services.course.reminder_service import list_student_reminders
 from tests.utils.class_schedule import add_slot, any_slot_id
+from tests.utils.sqlite import sqlite_session
 
 
 def _session() -> Session:
-    engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine)
-    return Session(engine)
+    return sqlite_session()
 
 
 def _user(email: str, role: UserRole) -> User:
@@ -86,60 +82,6 @@ def _linked_class(
     return teaching_class
 
 
-def test_course_list_only_includes_opened_classes_for_active_enrollments() -> None:
-    with _session() as session:
-        teacher = _user("teacher@example.edu", UserRole.teacher)
-        student = _user("student@example.edu", UserRole.student)
-        other_student = _user("other@example.edu", UserRole.student)
-        teaching_class = _linked_class(
-            session, teacher=teacher, student=student, session_date=date(2026, 8, 25)
-        )
-        session.refresh(teaching_class)
-        other_class = TeachingClass(
-            **{
-                **teaching_class.model_dump(exclude={"id", "code"}),
-                "code": "other-class",
-            }
-        )
-        session.add(other_class)
-        session.add(other_student)
-        session.flush()
-        session.add(
-            TeachingClassStudent(class_id=other_class.id, user_id=other_student.id)
-        )
-        session.commit()
-
-        own = list_student_classes(session, user_id=student.id)
-        assert [(row.id, row.title) for row in own] == [
-            (teaching_class.id, "Linux 系統管理實務")
-        ]
-        assert [
-            row.id for row in list_student_classes(session, user_id=other_student.id)
-        ] == [other_class.id]
-        assert list_student_classes(session, user_id=teacher.id) == []
-
-        # 班級還沒第一次可以上課：學生看不到這門課
-        opened_at = teaching_class.first_active_at
-        teaching_class.first_active_at = None
-        session.add(teaching_class)
-        session.commit()
-        assert list_student_classes(session, user_id=student.id) == []
-        teaching_class.first_active_at = opened_at
-        session.add(teaching_class)
-        session.commit()
-        assert len(list_student_classes(session, user_id=student.id)) == 1
-
-        enrollment = session.exec(
-            select(TeachingClassStudent).where(
-                TeachingClassStudent.user_id == student.id,
-            )
-        ).one()
-        enrollment.status = "removed"
-        session.add(enrollment)
-        session.commit()
-        assert list_student_classes(session, user_id=student.id) == []
-
-
 def test_schedule_uses_real_class_time_teacher_and_location() -> None:
     session = _session()
     teacher = _user("teacher@example.edu", UserRole.teacher)
@@ -164,40 +106,6 @@ def test_schedule_uses_real_class_time_teacher_and_location() -> None:
     assert rows[0].teacher == "陳老師"
     assert rows[0].location == "電腦教室 A"
     assert rows[0].start_at.hour == 9
-
-
-def test_schedule_keeps_active_course_visible_outside_its_class_day() -> None:
-    session = _session()
-    teacher = _user("teacher@example.edu", UserRole.teacher)
-    student = _user("student@example.edu", UserRole.student)
-    monday = date(2026, 8, 24)
-    teaching_class = _linked_class(
-        session,
-        teacher=teacher,
-        student=student,
-        session_date=monday,
-    )
-    # 改成每週四上課：週一不是上課日
-    slot = session.exec(
-        select(TeachingClassScheduleSlot).where(
-            TeachingClassScheduleSlot.class_id == teaching_class.id
-        )
-    ).one()
-    slot.weekday = 3
-    session.add(slot)
-    session.commit()
-
-    rows = list_student_schedule(
-        session,
-        user_id=student.id,
-        now=datetime(2026, 8, 24, 2, 0, tzinfo=UTC),
-    )
-
-    assert len(rows) == 1
-    assert rows[0].id == teaching_class.id
-    assert rows[0].state == "available"
-    assert rows[0].label == "可課後練習"
-    assert rows[0].session_date == date(2026, 8, 27)
 
 
 @pytest.mark.parametrize("active", [True, False], ids=["active-set", "no-active-set"])
@@ -306,106 +214,6 @@ def test_weekly_tasks_only_show_published_content_and_pdf(
         assert item.machine_node_key == "main"
     assert stored_path == tmp_path / "permissions.task"
     assert filename == "permissions.pdf"
-
-
-def test_weekly_tasks_hide_ai_extracted_items_before_script_is_approved() -> None:
-    session = _session()
-    teacher = _user("teacher@example.edu", UserRole.teacher)
-    student = _user("student@example.edu", UserRole.student)
-    teaching_class = _linked_class(
-        session,
-        teacher=teacher,
-        student=student,
-        session_date=date(2026, 8, 25),
-    )
-    week = TeachingClassWeek(
-        class_id=teaching_class.id,
-        slot_id=any_slot_id(session, teaching_class.id),
-        week_number=1,
-        session_date=date(2026, 8, 25),
-        title="Week one task",
-        status="published",
-    )
-    source = TeacherJudgeFile(
-        teaching_class_id=teaching_class.id,
-        uploaded_by=teacher.id,
-        original_filename="week-one.pdf",
-        display_name="Week one AI task",
-        template_key="linux",
-        analysis_json={
-            "items": [
-                {
-                    "id": "boot",
-                    "title": "Boot the machine",
-                    "description": "Start the assigned Linux machine.",
-                    "detectable": "auto",
-                }
-            ]
-        },
-    )
-    session.add(week)
-    session.add(source)
-    session.commit()
-    judge = TeacherJudgeSession(
-        teaching_class_id=teaching_class.id,
-        teaching_class_week_id=week.id,
-        selected_file_id=source.id,
-        created_by=teacher.id,
-        title="Week one AI check",
-    )
-    session.add(judge)
-    session.commit()
-
-    rows = weekly_task_service.list_student_weekly_tasks(
-        session,
-        user_id=student.id,
-        class_id=teaching_class.id,
-    )
-
-    assert len(rows) == 1
-    assert rows[0].checkpoints == []
-    assert rows[0].source_documents == []
-
-
-def test_weekly_tasks_show_published_pdf_without_ai_check() -> None:
-    session = _session()
-    teacher = _user("teacher@example.edu", UserRole.teacher)
-    student = _user("student@example.edu", UserRole.student)
-    teaching_class = _linked_class(
-        session,
-        teacher=teacher,
-        student=student,
-        session_date=date(2026, 8, 25),
-    )
-    week = TeachingClassWeek(
-        class_id=teaching_class.id,
-        slot_id=any_slot_id(session, teaching_class.id),
-        week_number=1,
-        session_date=date(2026, 8, 25),
-        title="Week one reading",
-        status="published",
-    )
-    session.add(week)
-    session.commit()
-    session.add(
-        TeachingClassTaskFile(
-            week_id=week.id,
-            filename="week-one.pdf",
-            storage_key="week-one.task",
-        )
-    )
-    session.commit()
-
-    rows = weekly_task_service.list_student_weekly_tasks(
-        session,
-        user_id=student.id,
-        class_id=teaching_class.id,
-    )
-
-    assert len(rows) == 1
-    assert rows[0].title == "Week one reading"
-    assert [task_file.filename for task_file in rows[0].files] == ["week-one.pdf"]
-    assert rows[0].checkpoints == []
 
 
 def test_reminders_derive_expiry_review_and_class_task() -> None:

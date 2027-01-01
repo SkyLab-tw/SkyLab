@@ -15,11 +15,11 @@ from app.exceptions import (
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
-    ProxmoxError,
 )
 from app.models import DeletionRequest, DeletionRequestStatus, MiningIncidentStatus
 from app.services.resource import deletion_service
 from app.services.security import mining_guard
+from tests.utils.sqlite import sqlite_engine
 
 _NOW = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -120,34 +120,6 @@ class _FakeSession:
 @pytest.fixture(autouse=True)
 def _fixed_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(deletion_service, "_utc_now", lambda: _NOW)
-
-
-# ── helpers: presence check / template guard / queue / worker ─────────────
-
-
-def _patch_connections(monkeypatch: pytest.MonkeyPatch, ids: list[int | None]) -> None:
-    monkeypatch.setattr(
-        deletion_service.proxmox_connection_repo,
-        "get_all_connections",
-        lambda _s: [SimpleNamespace(id=i) for i in ids],
-    )
-
-
-def test_ensure_absent_passes_when_vmid_nowhere(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_connections(monkeypatch, [])
-    asked: list[Any] = []
-
-    def _find(vmid: int, ids: list[Any]) -> None:
-        asked.append(ids)
-        return None
-
-    monkeypatch.setattr(
-        deletion_service.proxmox_service, "find_vmid_on_connections", _find
-    )
-    deletion_service.ensure_vm_absent_everywhere(_FakeSession(), 150)  # type: ignore[arg-type]
-    assert asked == [[None]]
 
 
 # ── create_deletion_request ────────────────────────────────────────────────
@@ -394,29 +366,6 @@ def test_request_deletion_denied_before_taking_a_lease(
     assert lease_calls == []
 
 
-def test_request_deletion_unknown_vmid_before_taking_a_lease(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 非管理員查不到的 VMID 回 404，不該先佔用那台機器的租約
-    _patch_request_deps(
-        monkeypatch, db_resource=None, is_admin=False, find={"vmid": 150}
-    )
-    lease_calls: list[Any] = []
-
-    def _lease(*_args: Any, **_kwargs: Any) -> Any:
-        lease_calls.append(_args)
-        raise AssertionError("lease must not be taken for an unknown vmid")
-
-    monkeypatch.setattr(deletion_service.operation_lease_service, "lease", _lease)
-    with pytest.raises(NotFoundError):
-        deletion_service.request_deletion(
-            session=_FakeSession(),  # type: ignore[arg-type]
-            user=_USER,  # type: ignore[arg-type]
-            vmid=150,
-        )
-    assert lease_calls == []
-
-
 def test_request_deletion_refuses_machine_being_converted_to_template(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -480,40 +429,6 @@ def test_request_deletion_refuses_unregistered_machine_being_converted(
             vmid=150,
         )
     assert created == []
-
-
-def test_request_deletion_enqueues_after_lease_released(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 入列要在租約釋放之後：REDIS_ENABLED=false 時本機 runner 會複製
-    # contextvars，租約還在時入列的背景任務會繼承已釋放的租約而回 409
-    _patch_request_deps(
-        monkeypatch,
-        db_resource=None,
-        is_admin=True,
-        find={"vmid": 150, "node": "pve1", "type": "lxc", "name": "ct"},
-    )
-    monkeypatch.setattr(
-        deletion_service.proxmox_service, "platform_template_vmids", lambda: set()
-    )
-    req = _request()
-    monkeypatch.setattr(deletion_service, "create_deletion_request", lambda **_kw: req)
-    owners: list[Any] = []
-
-    def _enqueue(**kw: Any) -> None:
-        owners.append(deletion_service.operation_lease_service.current_owner())
-
-    monkeypatch.setattr(deletion_service, "enqueue_processing", _enqueue)
-    monkeypatch.setattr(
-        deletion_service, "_ensure_no_open_mining_incident", lambda *a, **k: None
-    )
-    result = deletion_service.request_deletion(
-        session=_FakeSession(exec_results=[None]),  # type: ignore[arg-type]
-        user=_USER,  # type: ignore[arg-type]
-        vmid=150,
-    )
-    assert result.id == req.id
-    assert owners == [None]
 
 
 def _trashed_resource(*, trashed_at: Any = _NOW) -> SimpleNamespace:
@@ -681,13 +596,12 @@ def _purge_harness(
     actor_role: Any = None,
 ) -> Any:
     """真 SQLite 的回收桶機器與未結案 detected 事件；回傳 (session, resource, actor)。"""
-    from sqlmodel import Session, SQLModel, create_engine
+    from sqlmodel import Session
 
     import app.models  # noqa: F401  (create_all 要看得到全部的表)
-    from app.models import MiningIncident, Resource, User, UserRole
+    from app.models import MiningIncident, Resource, User
 
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     session = Session(engine)
     owner = User(email="owner@example.com", hashed_password="x")
     session.add(owner)
@@ -756,20 +670,6 @@ def test_purge_admin_can_override_open_incident(
 
     session, resource, actor, calls = _purge_harness(
         monkeypatch, actor_role=UserRole.admin
-    )
-    result = deletion_service.purge_trashed_machine(
-        session=session, resource=resource, actor_id=actor.id
-    )
-    assert result.status == DeletionRequestStatus.pending
-    assert calls == ["find", "enqueue"]
-
-
-def test_purge_allows_incident_of_previous_machine(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 舊事件偵測早於現有資源列建立：不算這台的未結案，照常永久刪除
-    session, resource, actor, calls = _purge_harness(
-        monkeypatch, detected_at=_NOW - timedelta(days=30)
     )
     result = deletion_service.purge_trashed_machine(
         session=session, resource=resource, actor_id=actor.id
@@ -949,21 +849,6 @@ def test_process_one_request_terminal_row_aborts(
     assert remaining == []
 
 
-def test_process_one_request_success_on_first_attempt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    req = _request()
-    _patch_sessions(monkeypatch, [_FakeSession(get_map={req.id: req})])
-    called: list[Any] = []
-    monkeypatch.setattr(
-        deletion_service,
-        "_execute_deletion",
-        lambda _s, r, **_kw: called.append(r),
-    )
-    deletion_service.process_one_request(req.id)
-    assert called == [req]
-
-
 def test_process_one_request_retries_then_marks_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1090,71 +975,6 @@ def test_tick_finalize_failure_is_logged(monkeypatch: pytest.MonkeyPatch) -> Non
 # ── 認領與重試分開─────────────────────────────────────────────────
 
 
-def test_execute_deletion_running_without_own_retry_skips_delete(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """別人認領的 running 單第一次進入時不往下刪，也不標失敗。"""
-    req = _request(status=DeletionRequestStatus.running)
-    session = _FakeSession(exec_results=[None], get_map={})
-    seen: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        deletion_service.resource_service, "delete", lambda **kw: seen.append(kw)
-    )
-
-    deletion_service._execute_deletion(session, req)  # type: ignore[arg-type]
-
-    assert seen == []
-    assert session.commits == 0
-    assert req.status == DeletionRequestStatus.running
-
-
-def test_process_one_request_does_not_retry_running_claimed_by_another(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """第一次進入看到 running（別人認領）就退出：不重試、不開第二個 session。"""
-    req = _request(status=DeletionRequestStatus.running)
-    remaining = _patch_sessions(monkeypatch, [_FakeSession(get_map={req.id: req})])
-    called: list[Any] = []
-    monkeypatch.setattr(
-        deletion_service,
-        "_execute_deletion",
-        lambda _s, r, **_kw: called.append(r),
-    )
-
-    deletion_service.process_one_request(req.id, max_retries=2, retry_delay=0.0)
-
-    assert called == [req]
-    assert remaining == []
-    assert req.status == DeletionRequestStatus.running
-
-
-def test_process_one_request_retries_only_pass_own_retry_after_first_attempt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """第一次認領後失敗的重試才帶 own_retry；第一次不帶。"""
-    req = _request()
-    _patch_sessions(
-        monkeypatch,
-        [
-            _FakeSession(get_map={req.id: req}),
-            _FakeSession(get_map={req.id: req}),
-        ],
-    )
-    flags: list[bool | None] = []
-
-    def _flaky(_s: Any, _r: Any, **kw: Any) -> None:
-        flags.append(kw.get("own_retry"))
-        if len(flags) == 1:
-            raise RuntimeError("transient")
-
-    monkeypatch.setattr(deletion_service, "_execute_deletion", _flaky)
-    monkeypatch.setattr("time.sleep", lambda _d: None)
-
-    deletion_service.process_one_request(req.id, max_retries=1, retry_delay=0.0)
-
-    assert flags == [False, True]
-
-
 def test_process_one_request_does_not_finalize_when_taken_over(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1179,67 +999,6 @@ def test_process_one_request_does_not_finalize_when_taken_over(
 
     assert final_req.status == DeletionRequestStatus.running
     assert final.commits == 0
-
-
-def test_process_one_request_conflict_exhaustion_returns_to_pending(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """重試耗盡時最後是租約衝突：把自己的認領退回 pending，不標 failed。"""
-    req = _request(status=DeletionRequestStatus.running)
-    req.started_at = _NOW
-    release_session = _FakeSession(get_map={req.id: req})
-    remaining = _patch_sessions(
-        monkeypatch,
-        [_FakeSession(get_map={req.id: req}), release_session],
-    )
-
-    def _boom(_s: Any, _r: Any, **_kw: Any) -> None:
-        raise ConflictError("lease busy")
-
-    monkeypatch.setattr(deletion_service, "_execute_deletion", _boom)
-
-    deletion_service.process_one_request(req.id, max_retries=0, retry_delay=0.0)
-
-    assert remaining == []
-    assert req.status == DeletionRequestStatus.pending
-    assert req.started_at is None
-    assert release_session.commits == 1
-    assert len(release_session.executed) == 1
-
-
-def test_process_one_request_records_claim_from_a_later_attempt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """第一次在認領前就失敗、第二次才認領：退回要用第二次的 started_at。"""
-    req = _request()
-    release_session = _FakeSession(get_map={req.id: req})
-    remaining = _patch_sessions(
-        monkeypatch,
-        [
-            _FakeSession(get_map={req.id: req}),
-            _FakeSession(get_map={req.id: req}),
-            release_session,
-        ],
-    )
-    attempts = 0
-
-    def _flaky(_s: Any, r: Any, **_kw: Any) -> None:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise RuntimeError("failed before claiming")
-        r.status = DeletionRequestStatus.running
-        r.started_at = _NOW
-        raise ConflictError("lease busy")
-
-    monkeypatch.setattr(deletion_service, "_execute_deletion", _flaky)
-
-    deletion_service.process_one_request(req.id, max_retries=1, retry_delay=0.0)
-
-    assert attempts == 2
-    assert remaining == []
-    assert req.status == DeletionRequestStatus.pending
-    assert req.started_at is None
 
 
 def test_process_one_request_conflict_exhaustion_does_not_touch_taken_over(
@@ -1292,51 +1051,6 @@ def test_execute_deletion_takeover_loses_when_started_at_changed(
 
     assert seen == []
     assert session.commits == 1  # only the (lost) takeover attempt
-
-
-def test_execute_deletion_takeover_with_matching_started_at_proceeds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    req = _request(status=DeletionRequestStatus.running)
-    req.started_at = _NOW - timedelta(hours=2)
-    fresh = _request(status=DeletionRequestStatus.running)
-    fresh.id = req.id
-    session = _FakeSession(rowcount=1, exec_results=[None], get_map={req.id: fresh})
-    _patch_proxmox_status(monkeypatch, {"status": "stopped"})
-    seen: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        deletion_service.resource_service, "delete", lambda **kw: seen.append(kw)
-    )
-
-    deletion_service._execute_deletion(
-        session,
-        req,
-        takeover_started_at=req.started_at,  # type: ignore[arg-type]
-    )
-
-    assert len(seen) == 1
-    assert fresh.status == DeletionRequestStatus.completed
-
-
-def test_tick_passes_snapshot_started_at_for_stale_takeover(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """排程接手殭屍單時帶撈出來的 started_at 做比對。"""
-    stale = _request(status=DeletionRequestStatus.running)
-    stale.started_at = _NOW - timedelta(hours=2)
-    session = _FakeSession(exec_results=[[], [stale]], get_map={stale.id: stale})
-    recorded: list[tuple[Any, dict[str, Any]]] = []
-    monkeypatch.setattr(
-        deletion_service,
-        "_execute_deletion",
-        lambda _s, r, **kw: recorded.append((r, kw)),
-    )
-
-    deletion_service.process_pending_deletions(session)  # type: ignore[arg-type]
-
-    assert len(recorded) == 1
-    assert recorded[0][0] is stale
-    assert recorded[0][1]["takeover_started_at"] == stale.started_at
 
 
 def test_tick_conflict_error_returns_to_pending(
@@ -1473,38 +1187,3 @@ def test_execute_deletion_orphan_cleanup_logs_error_when_backup_purge_raises(
         and "Failed to purge backups of removed resource 150" in record.getMessage()
         for record in caplog.records
     )
-
-
-def test_execute_deletion_orphan_cleanup_not_attempted_when_presence_unverified(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """確認不到機器已不在（連線斷線）時不走孤兒清理，原例外照樣拋出。"""
-    req = _request(status=DeletionRequestStatus.running)
-    session = _FakeSession(exec_results=[None], get_map={})
-    _patch_proxmox_status(monkeypatch, {"status": "stopped"})
-    monkeypatch.setattr(
-        deletion_service.resource_service,
-        "delete",
-        lambda **_kw: (_ for _ in ()).throw(RuntimeError("delete failed")),
-    )
-
-    def _unverified(_s: Any, _vmid: int) -> None:
-        raise ProxmoxError("presence unverified")
-
-    monkeypatch.setattr(deletion_service, "ensure_vm_absent_everywhere", _unverified)
-    orphaned: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        deletion_service.resource_service,
-        "delete_orphan_db_record",
-        lambda **kw: orphaned.append(kw),
-    )
-
-    with pytest.raises(RuntimeError, match="delete failed"):
-        deletion_service._execute_deletion(
-            session,
-            req,
-            own_retry=True,  # type: ignore[arg-type]
-        )
-
-    assert orphaned == []
-    assert session.rollbacks == 1

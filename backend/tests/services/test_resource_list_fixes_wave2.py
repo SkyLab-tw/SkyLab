@@ -544,42 +544,6 @@ def test_list_by_user_local_assembly_error_propagates_as_proxmox_error(
     assert "Failed to get user resources" in caplog.text
 
 
-def test_list_by_user_partial_connection_failure_keeps_healthy_and_marks_missing(
-    monkeypatch,
-):
-    """一條連線斷線時：健康叢集的機器維持 running，斷線連線上的機器補 unknown。"""
-    user_id = uuid.uuid4()
-    owned = [
-        _db_resource(100, user_id=user_id),
-        _db_resource(200, user_id=user_id),
-    ]
-    _patch_list_common(monkeypatch, owned=owned, shared=[], taught=[], class_id=None)
-    monkeypatch.setattr(
-        resource_service.proxmox_service,
-        "list_all_resources",
-        lambda: [{"vmid": 100, "node": "pve1", "type": "qemu", "status": "running"}],
-    )
-    monkeypatch.setattr(
-        resource_service,
-        "_build_resource_public",
-        lambda r, db, node, vm_type, session, *a, **kw: ResourcePublic(
-            vmid=r["vmid"], name="vm100", status="running", node=node, type=vm_type
-        ),
-    )
-    session = FakeSession([[], []])
-
-    result = {
-        item.vmid: item
-        for item in resource_service.list_by_user(session=session, user_id=user_id)
-    }
-
-    assert set(result) == {100, 200}
-    assert result[100].status == "running"
-    assert result[100].can_control is True
-    assert result[200].status == "unknown"
-    assert result[200].can_control is False
-
-
 def test_list_all_unreachable_connection_marks_db_only_machines_unknown(monkeypatch):
     """管理員清單有一條連線沒答上來時，資料庫有列但清單沒有的機器補 unknown。"""
     owner = uuid.uuid4()

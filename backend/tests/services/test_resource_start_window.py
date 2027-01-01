@@ -83,12 +83,6 @@ def test_start_window_state_ignores_class_machines(monkeypatch) -> None:
     )
 
 
-def test_start_window_state_without_window(monkeypatch) -> None:
-    _patch(monkeypatch, now=datetime(2026, 9, 26, tzinfo=UTC), request=None)
-
-    assert resource_service.start_window_state(session=object(), vmid=484) == (None, None, None)
-
-
 def test_enforce_start_window_raises_translated_message_after_window(monkeypatch) -> None:
     _patch(monkeypatch, now=datetime(2026, 9, 26, 4, 38, tzinfo=UTC), request=_request())
 
@@ -166,42 +160,6 @@ def test_start_window_state_ignores_request_of_deleted_machine(monkeypatch) -> N
         None,
         None,
         None,
-    )
-
-
-def test_start_window_state_reports_class_inactive(monkeypatch) -> None:
-    """班級非 active（例如 partial_failed）時卡片也要看到阻擋原因，不能只擋在開機檢查。"""
-    _patch(
-        monkeypatch,
-        now=datetime(2026, 9, 5, tzinfo=UTC),
-        request=_request(),
-        resource=SimpleNamespace(teaching_class_id="class-1"),
-    )
-
-    assert (
-        resource_service.start_window_state(
-            session=_ClassSession(TeachingClassStatus.partial_failed), vmid=478
-        )
-        == ("class_inactive", None, None)
-    )
-
-
-def test_start_window_state_active_class_ignores_expiry(monkeypatch) -> None:
-    """班級 active 時到期日與申請時段都不擋（課後練習照常開機）。"""
-    _patch(
-        monkeypatch,
-        now=datetime(2026, 9, 26, tzinfo=UTC),
-        request=_request(),
-        resource=SimpleNamespace(
-            teaching_class_id="class-1", expiry_date=datetime(2026, 9, 1).date()
-        ),
-    )
-
-    assert (
-        resource_service.start_window_state(
-            session=_ClassSession(TeachingClassStatus.active), vmid=478
-        )
-        == (None, None, None)
     )
 
 

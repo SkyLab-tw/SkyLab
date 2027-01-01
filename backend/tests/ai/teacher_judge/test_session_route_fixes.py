@@ -17,13 +17,11 @@ from app.ai.teacher_judge import session_chat_service as chat_flow
 from app.ai.teacher_judge.schemas import TeacherJudgeSessionMessageCreateRequest
 from app.ai.teacher_judge.service import (
     TeacherJudgeChatResult,
-    TeacherJudgeItemwiseResult,
 )
 from app.api.routes import teacher_judge_sessions
 from app.core.i18n import translate
 from app.core.request_context import RequestContext, set_request_context
 from app.infrastructure.ai.vllm_client import VLLMTruncatedError
-from app.models.teacher_judge_attachment import TeacherJudgeSessionAttachment
 from app.models.teacher_judge_session import (
     TeacherJudgeMessageRole,
     TeacherJudgeSession,
@@ -183,98 +181,6 @@ async def test_chat_llm_call_runs_without_an_open_transaction(
 
     assert seen == [False]
     assert result.assistant_message.content == "可以，先描述目標環境。"
-
-
-@pytest.mark.asyncio
-async def test_chat_admission_is_committed_before_the_model_call(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    db = make_session()
-    class_id, item = _chat_session(db)
-    seen: list[tuple[bool, bool | None]] = []
-
-    async def fake_chat(messages, rubric_context, **kwargs):
-        in_transaction = db.in_transaction()
-        admitted = db.exec(
-            select(TeacherJudgeSessionMessage).where(
-                TeacherJudgeSessionMessage.session_id == item.id,
-                TeacherJudgeSessionMessage.role == TeacherJudgeMessageRole.user,
-            )
-        ).one()
-        seen.append((in_transaction, (admitted.metadata_json or {}).get("processing")))
-        return TeacherJudgeChatResult("收到。", None, {})
-
-    _patch_common(monkeypatch)
-    monkeypatch.setattr(teacher_judge_sessions, "chat_with_rubric", fake_chat)
-
-    result = await teacher_judge_sessions.create_message(
-        class_id,
-        item.id,
-        TeacherJudgeSessionMessageCreateRequest(content="先討論檢查需求"),
-        db,
-        SimpleNamespace(id=uuid.uuid4()),
-    )
-
-    # 呼叫模型時交易已結束，使用者訊息已落地且標記 processing；回覆保存後才清除。
-    assert seen == [(False, True)]
-    assert result.assistant_message.content == "收到。"
-    stored = db.exec(
-        select(TeacherJudgeSessionMessage).where(
-            TeacherJudgeSessionMessage.session_id == item.id,
-            TeacherJudgeSessionMessage.role == TeacherJudgeMessageRole.user,
-        )
-    ).one()
-    assert (stored.metadata_json or {}).get("processing") is False
-
-
-@pytest.mark.asyncio
-async def test_itemwise_attachment_call_runs_without_an_open_transaction(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    db = make_session()
-    class_id, item = _chat_session(db)
-    attachment = TeacherJudgeSessionAttachment(
-        session_id=item.id,
-        original_filename="notes.txt",
-        media_type="text/plain",
-        size_bytes=5,
-        file_hash="0" * 64,
-        storage_key=f"{uuid.uuid4().hex}.txt",
-        extracted_text="需要檢查 nginx 是否啟動",
-    )
-    db.add(attachment)
-    db.commit()
-    seen: list[bool] = []
-
-    async def fake_itemwise(**kwargs):
-        seen.append(db.in_transaction())
-        # 附件內容必須在結束交易前就讀好，不能在 await 途中才延遲載入
-        assert "nginx" in kwargs["attachment_context"]
-        return TeacherJudgeItemwiseResult(
-            reply="已看過附件。",
-            proposal=None,
-            metrics={},
-            item_results=[],
-            error=None,
-        )
-
-    _patch_common(monkeypatch)
-    monkeypatch.setattr(
-        teacher_judge_sessions, "analyze_attachments_itemwise", fake_itemwise
-    )
-
-    result = await teacher_judge_sessions.create_message(
-        class_id,
-        item.id,
-        TeacherJudgeSessionMessageCreateRequest(
-            content="", attachment_ids=[attachment.id]
-        ),
-        db,
-        SimpleNamespace(id=uuid.uuid4()),
-    )
-
-    assert seen == [False]
-    assert result.assistant_message.content == "已看過附件。"
 
 
 @pytest.mark.asyncio

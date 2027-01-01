@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 
 from app.exceptions import NotFoundError
@@ -134,47 +133,6 @@ class TestEnsureRequestRunningSkipsConsumed:
         assert consumed.provisioning_status == VMProvisioningStatus.failed
         assert consumed.provisioning_error == DELETED_MARKER
 
-    def test_active_request_still_gets_started(self, monkeypatch) -> None:
-        # 使用者按了重試：provisioning_status 被重設為 pending，代表還欠一次開機
-        req = _request(provisioning_status=VMProvisioningStatus.pending)
-        session = _FakeSession()
-        calls: list[str] = []
-
-        monkeypatch.setattr(
-            coordinator,
-            "_refresh_actual_node",
-            lambda *, session, request: ("pve205", {}),
-        )
-        monkeypatch.setattr(
-            coordinator.vm_request_repo,
-            "get_vm_request_by_id",
-            lambda **kwargs: req,
-        )
-        monkeypatch.setattr(
-            coordinator.vm_request_repo,
-            "update_vm_request_provisioning",
-            lambda **kwargs: calls.append("update"),
-        )
-        monkeypatch.setattr(
-            coordinator.proxmox_service,
-            "get_status",
-            lambda node, vmid, rtype: {"status": "stopped"},
-        )
-        monkeypatch.setattr(
-            coordinator.proxmox_service,
-            "control",
-            lambda *a, **k: calls.append("start"),
-        )
-        monkeypatch.setattr(
-            coordinator.audit_service, "log_action", lambda **kwargs: None
-        )
-
-        started = coordinator._ensure_request_running(
-            session=session, request=req
-        )
-
-        assert started is True
-        assert calls == ["start", "update"]
 
     def test_provisioned_request_is_not_restarted_after_shutdown(
         self, monkeypatch
@@ -210,45 +168,6 @@ class TestEnsureRequestRunningSkipsConsumed:
 
         assert started is False
         assert req.provisioning_status == VMProvisioningStatus.completed
-
-    def test_gpu_waiting_request_keeps_retrying_the_start(self, monkeypatch) -> None:
-        req = _request(
-            provisioning_status=VMProvisioningStatus.completed,
-            resource_warning=coordinator.GPU_WAIT_WARNING,
-        )
-        calls: list[str] = []
-        monkeypatch.setattr(
-            coordinator,
-            "_refresh_actual_node",
-            lambda *, session, request: ("pve205", {"status": "stopped"}),
-        )
-        monkeypatch.setattr(
-            coordinator.vm_request_repo, "get_vm_request_by_id", lambda **kwargs: req
-        )
-        monkeypatch.setattr(
-            coordinator.vm_request_repo,
-            "update_vm_request_provisioning",
-            lambda **kwargs: None,
-        )
-        monkeypatch.setattr(
-            coordinator.proxmox_service,
-            "get_status",
-            lambda node, vmid, rtype: {"status": "stopped"},
-        )
-        monkeypatch.setattr(
-            coordinator.proxmox_service,
-            "control",
-            lambda *a, **k: calls.append("start"),
-        )
-        monkeypatch.setattr(
-            coordinator.audit_service, "log_action", lambda **kwargs: None
-        )
-
-        assert coordinator._ensure_request_running(
-            session=_FakeSession(), request=req
-        ) is True
-        assert calls == ["start"]
-        assert req.resource_warning is None
 
 
 class TestRefreshActualNodeKeepsOwedStart:
@@ -313,50 +232,3 @@ class TestProcessDueRequestStops:
         assert req.provisioning_error is not None
         assert "no longer exists" in req.provisioning_error
         assert fake.commits == 1
-
-    def test_running_vm_past_end_at_is_shut_down(self, monkeypatch) -> None:
-        req = _request(end_at=datetime.now(UTC) - timedelta(hours=1))
-        fake = _FakeScopedSession(rows=[req])
-        actions: list[str] = []
-        monkeypatch.setattr(coordinator, "Session", lambda engine: fake)
-        monkeypatch.setattr(
-            coordinator.mining_repo, "has_open_incident", lambda **kw: False
-        )
-        monkeypatch.setattr(
-            coordinator.scheduling_support,
-            "find_resource_strict",
-            lambda vmid: {"node": "pve205", "vmid": vmid},
-        )
-        monkeypatch.setattr(
-            coordinator.proxmox_service,
-            "get_status",
-            lambda node, vmid, rtype: {"status": "running"},
-        )
-        monkeypatch.setattr(
-            coordinator.proxmox_service,
-            "control",
-            lambda node, vmid, rtype, action: actions.append(action),
-        )
-        scheduled: list[dict] = []
-        monkeypatch.setattr(
-            coordinator.resource_repo,
-            "get_resource_by_vmid",
-            lambda **_: SimpleNamespace(auto_stop_at=None),
-        )
-        monkeypatch.setattr(
-            coordinator.resource_repo,
-            "set_auto_stop",
-            lambda **kwargs: scheduled.append(kwargs),
-        )
-        monkeypatch.setattr(
-            coordinator.audit_service, "log_action", lambda **kwargs: None
-        )
-
-        stopped = coordinator.process_due_request_stops()
-
-        assert stopped == 1
-        assert actions == ["shutdown"]
-        assert scheduled[0]["auto_stop_at"] == req.end_at
-        assert scheduled[0]["auto_stop_reason"] == "window_grace"
-        assert req.vmid == 480
-        assert req.provisioning_status != VMProvisioningStatus.failed

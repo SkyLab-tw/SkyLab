@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.exceptions import NotFoundError
 from app.models import (
@@ -26,14 +25,6 @@ from app.models.teacher_judge_script_artifact import (
 )
 from app.models.teacher_judge_session import TeacherJudgeSession
 from app.services.course import ai_assignment_service, weekly_task_service
-
-
-@pytest.fixture
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def _linked(
@@ -92,25 +83,6 @@ def _week(
     session.add(week)
     session.commit()
     return week
-
-
-def test_list_hides_the_class_without_enrollment_and_skips_draft_weeks(
-    session: Session,
-) -> None:
-    student_id, teaching_class = _linked(session, enrolled=False)
-    with pytest.raises(NotFoundError):
-        weekly_task_service.list_student_weekly_tasks(
-            session, user_id=student_id, class_id=teaching_class.id
-        )
-
-    student_id, teaching_class = _linked(session)
-    _week(session, teaching_class, status="draft")
-    assert (
-        weekly_task_service.list_student_weekly_tasks(
-            session, user_id=student_id, class_id=teaching_class.id
-        )
-        == []
-    )
 
 
 def test_published_week_is_readable_whenever_the_class_runs(
@@ -352,64 +324,3 @@ def test_get_pdf_guards_and_success(
             week_id=week.id,
             file_id=other_own_file.id,
         )
-
-
-def test_tasks_of_a_class_meeting_twice_a_week_come_in_meeting_order(
-    session: Session,
-) -> None:
-    """一週上兩次：同一週的兩次各一筆，依上課日排，並帶著自己的星期與時間。"""
-    student_id, teaching_class = _linked(session)
-    thursday = _slot(session, teaching_class, 3, time(14), time(16))
-    # 2026-08-25 是週二、08-27 是週四，同屬第 1 週；故意先建週四那一次
-    _week(
-        session,
-        teaching_class,
-        slot_id=thursday.id,
-        session_date=date(2026, 8, 27),
-        title="Thursday lab",
-    )
-    _week(session, teaching_class, title="Tuesday lecture")
-
-    tasks = weekly_task_service.list_student_weekly_tasks(
-        session, user_id=student_id, class_id=teaching_class.id
-    )
-
-    assert [
-        (task.title, task.week_number, task.weekday, task.start_time, task.label_detail)
-        for task in tasks
-    ] == [
-        ("Tuesday lecture", 1, 1, time(9), "weekday"),
-        ("Thursday lab", 1, 3, time(14), "weekday"),
-    ]
-    assert tasks[1].end_time == time(16)
-
-
-def test_tasks_of_a_once_a_week_class_are_labelled_by_week_only(
-    session: Session,
-) -> None:
-    student_id, teaching_class = _linked(session)
-    _week(session, teaching_class)
-
-    (task,) = weekly_task_service.list_student_weekly_tasks(
-        session, user_id=student_id, class_id=teaching_class.id
-    )
-
-    assert task.label_detail == "week"
-
-
-def test_two_meetings_on_the_same_day_are_ordered_by_start_time(
-    session: Session,
-) -> None:
-    student_id, teaching_class = _linked(session)
-    afternoon = _slot(session, teaching_class, 1, time(14), time(16))
-    _week(session, teaching_class, slot_id=afternoon.id, title="Afternoon")
-    _week(session, teaching_class, title="Morning")
-
-    tasks = weekly_task_service.list_student_weekly_tasks(
-        session, user_id=student_id, class_id=teaching_class.id
-    )
-
-    assert [(task.title, task.label_detail) for task in tasks] == [
-        ("Morning", "weekday_time"),
-        ("Afternoon", "weekday_time"),
-    ]

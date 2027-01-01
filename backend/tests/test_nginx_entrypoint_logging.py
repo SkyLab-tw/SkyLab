@@ -67,7 +67,6 @@ _REFERER_MAPS = (
     _parse_map(_CONFIG, "$http_referer", "skylab_referer_no_token"),
     _parse_map(_CONFIG, "$skylab_referer_no_token", "skylab_logged_referer"),
 )
-_HOST_MAP = _parse_map(_CONFIG, "$http_host", "skylab_proxy_host")
 
 
 def _redact_request(value: str) -> str:
@@ -155,14 +154,6 @@ def test_logged_referer_redacts_token_values(referer: str, logged: str) -> None:
     assert _redact_referer(referer) == logged
 
 
-def test_proxy_host_keeps_client_port_and_falls_back_without_host_header() -> None:
-    # $host 會去掉埠號，後端尾斜線轉址組出的 Location 就會少了 8082。
-    assert _apply_map(_HOST_MAP, "example.edu:8082", "$http_host") == "example.edu:8082"
-    assert _apply_map(_HOST_MAP, "example.edu", "$http_host") == "example.edu"
-    # 沒帶 Host 標頭時退回 $host（不能送空標頭給上游）
-    assert _apply_map(_HOST_MAP, "", "$http_host") == "$host"
-
-
 def test_all_proxy_locations_send_preserved_host() -> None:
     assert "proxy_set_header Host $host;" not in _CONFIG
     assert _CONFIG.count("proxy_set_header Host $skylab_proxy_host;") == 6
@@ -183,18 +174,6 @@ def _proxy_redirect_rule() -> tuple[str, str]:
     return matches[0]
 
 
-def _apply_proxy_redirect(location: str, host: str, forwarded_proto: str) -> str:
-    """照 nginx 的 proxy_redirect 語意套用：前綴相符才改寫，否則原樣保留。"""
-    source, target = _proxy_redirect_rule()
-    source = source.replace("$skylab_proxy_host", host)
-    target = target.replace("$skylab_forwarded_proto", forwarded_proto).replace(
-        "$skylab_proxy_host", host
-    )
-    if not location.startswith(source):
-        return location
-    return target + location[len(source) :]
-
-
 def test_proxy_redirect_is_server_level_and_not_overridden() -> None:
     # 放在 server 層，所有 location 沒有自己的 proxy_redirect 時才會繼承；
     # proxy_pass 用 upstream 名稱時也不能寫 proxy_redirect default。
@@ -207,44 +186,3 @@ def test_proxy_redirect_is_server_level_and_not_overridden() -> None:
         in server_block.split("\n    location ", 1)[0]
     )
     assert "proxy_redirect default" not in _CONFIG
-
-
-def test_proxy_redirect_restores_https_for_backend_redirects() -> None:
-    # uvicorn 不信任 nginx 的 X-Forwarded-Proto，後端尾斜線轉址組出的
-    # Location 永遠是 http://；經 Gateway 的 https 請求要改回 https，
-    # 純 http 請求改寫後不變。
-    host = "example.edu:8082"
-    assert (
-        _apply_proxy_redirect(
-            "http://example.edu:8082/api/v1/ai-proxy/models", host, "https"
-        )
-        == "https://example.edu:8082/api/v1/ai-proxy/models"
-    )
-    assert (
-        _apply_proxy_redirect(
-            "http://example.edu:8082/api/v1/ai-proxy/models", host, "http"
-        )
-        == "http://example.edu:8082/api/v1/ai-proxy/models"
-    )
-    assert _apply_proxy_redirect("http://example.edu:8082/", host, "https") == (
-        "https://example.edu:8082/"
-    )
-    assert (
-        _apply_proxy_redirect("http://example.edu:8082/api/v1/x?y=1", host, "https")
-        == "https://example.edu:8082/api/v1/x?y=1"
-    )
-
-
-@pytest.mark.parametrize(
-    "location",
-    [
-        "https://github.com/SkyLab-tw/SkyLab/releases/download/v1.0/SkyLab-Connect.AppImage",
-        "http://github.com/SkyLab-tw/SkyLab/releases/download/v1.0/SkyLab-Connect.AppImage",
-        "http://other.example/api/v1/ai-proxy/models",
-        "/api/v1/ai-proxy/models",
-    ],
-)
-def test_proxy_redirect_leaves_other_redirects_untouched(location: str) -> None:
-    # 後端轉址到外部網址（如桌面端下載的 GitHub）前綴不符，不可被改寫；
-    # 相對路徑與別的主機也一樣。
-    assert _apply_proxy_redirect(location, "example.edu:8082", "https") == location

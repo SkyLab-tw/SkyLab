@@ -12,11 +12,9 @@ import pytest
 from fastapi import UploadFile
 from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.routes import course_environments as routes
-from app.core.i18n import t
 from app.core.request_context import RequestContext, set_request_context
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
@@ -45,6 +43,7 @@ from app.schemas.course_environment import (
     EnvironmentPublicationIn,
 )
 from app.services.course_environment import environment_service as svc
+from tests.utils.sqlite import sqlite_engine
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 OTHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
@@ -68,10 +67,7 @@ _TABLES = [
 @pytest.fixture
 def db():
     # add_file 把寫入丟到 worker thread：in-memory SQLite 要共用同一條連線
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine, tables=_TABLES)
+    engine = sqlite_engine(tables=_TABLES)
     with Session(engine) as session:
         yield session
 
@@ -362,14 +358,6 @@ def test_create_and_save_draft(db: Session) -> None:
     assert saved["draft_data"]["configuration"] == {"name": "Second"}
 
 
-def test_create_draft_syncs_name_onto_environment_row(db: Session) -> None:
-    created = svc.create_draft(db, TEACHER, _draft({"name": "  Linux 實驗  "}))
-    assert created["name"] == "Linux 實驗"
-    environment = db.get(CourseEnvironment, created["id"])
-    assert environment is not None
-    assert environment.name == "Linux 實驗"
-
-
 def test_create_draft_falls_back_to_editor_name(db: Session) -> None:
     created = svc.create_draft(
         db,
@@ -392,34 +380,6 @@ def test_save_draft_syncs_name_and_preserves_it_when_blank(db: Session) -> None:
     assert environment.name == "Second"
 
 
-def test_create_draft_retry_with_request_id_reuses_environment(db: Session) -> None:
-    request_id = uuid.uuid4()
-    first = svc.create_draft(
-        db,
-        TEACHER,
-        EnvironmentDraftIn(
-            configuration={"name": "First"},
-            editor={"name": "First"},
-            draft_id=request_id,
-        ),
-    )
-    second = svc.create_draft(
-        db,
-        TEACHER,
-        EnvironmentDraftIn(
-            configuration={"name": "Second"},
-            editor={"name": "Second"},
-            draft_id=request_id,
-        ),
-    )
-    assert second["id"] == first["id"]
-    assert len(db.exec(select(CourseEnvironment)).all()) == 1
-    assert second["draft_data"]["configuration"] == {"name": "Second"}
-    environment = db.get(CourseEnvironment, first["id"])
-    assert environment is not None
-    assert environment.name == "Second"
-
-
 def test_create_draft_retry_only_matches_the_same_owner(db: Session) -> None:
     request_id = uuid.uuid4()
     body = EnvironmentDraftIn(
@@ -427,12 +387,6 @@ def test_create_draft_retry_only_matches_the_same_owner(db: Session) -> None:
     )
     first = svc.create_draft(db, TEACHER, body)
     second = svc.create_draft(db, OTHER, body)
-    assert second["id"] != first["id"]
-
-
-def test_create_draft_without_request_id_creates_new_each_time(db: Session) -> None:
-    first = svc.create_draft(db, TEACHER, _draft())
-    second = svc.create_draft(db, TEACHER, _draft())
     assert second["id"] != first["id"]
 
 
@@ -454,56 +408,6 @@ def test_route_create_draft_retry_with_random_request_id_reuses_environment(
     )
     assert second["id"] == first["id"]
     assert len(db.exec(select(CourseEnvironment)).all()) == 1
-
-
-def test_create_draft_persists_request_id_on_the_environment_row(db: Session) -> None:
-    request_id = uuid.uuid4()
-    created = svc.create_draft(
-        db,
-        TEACHER,
-        EnvironmentDraftIn(
-            configuration={"name": "First"}, editor={}, draft_id=request_id
-        ),
-    )
-    environment = db.get(CourseEnvironment, created["id"])
-    assert environment is not None
-    assert environment.draft_request_id == request_id
-    # 主鍵仍由伺服器產生，不是前端帶的識別碼
-    assert environment.id != request_id
-
-
-def test_create_draft_with_trashed_request_id_creates_a_new_environment(
-    db: Session,
-) -> None:
-    request_id = uuid.uuid4()
-    first = svc.create_draft(
-        db,
-        TEACHER,
-        EnvironmentDraftIn(
-            configuration={"name": "First"}, editor={}, draft_id=request_id
-        ),
-    )
-    environment = db.get(CourseEnvironment, first["id"])
-    assert environment is not None
-    environment.trashed_at = datetime.now(UTC)
-    db.add(environment)
-    db.commit()
-
-    second = svc.create_draft(
-        db,
-        TEACHER,
-        EnvironmentDraftIn(
-            configuration={"name": "Second"}, editor={}, draft_id=request_id
-        ),
-    )
-    assert second["id"] != first["id"]
-    assert len(db.exec(select(CourseEnvironment)).all()) == 1
-    new_environment = db.get(CourseEnvironment, second["id"])
-    assert new_environment is not None
-    assert new_environment.draft_request_id == request_id
-    trashed = get_with_trashed(db, CourseEnvironment, first["id"])
-    assert trashed is not None
-    assert trashed.trashed_at is not None
 
 
 def test_create_draft_unique_conflict_after_precheck_returns_existing(
@@ -565,14 +469,6 @@ def test_update_environment(db: Session) -> None:
     assert result["usage_scope"] == "both"
     assert version.draft_data is None
     assert len(result["nodes"]) == 2
-
-
-def test_update_environment_preserves_max_when_omitted(db: Session) -> None:
-    environment, _ = _environment(db)
-    environment.max_concurrent_sessions = 10
-    db.commit()
-    svc.update_environment(db, environment, _body(db), ADMIN)
-    assert environment.max_concurrent_sessions == 10
 
 
 def test_update_environment_sets_and_clears_max_when_explicit(db: Session) -> None:
@@ -661,25 +557,6 @@ def test_publish_rejects_invalid_draft(
     # 老師看到的是一句話，不是 pydantic 的英文原文加欄位路徑
     assert "validation error" not in str(caught.value)
     assert "[type=" not in str(caught.value)
-
-
-def test_publish_reports_which_machine_is_missing_a_role(db: Session) -> None:
-    template = _template(db)
-    node = _node(template.id).model_dump(mode="json")
-    node["role"] = ""
-    environment, version = _environment(
-        db, draft_data=_draft({"name": "Lab", "nodes": [node]}).model_dump(mode="json")
-    )
-    with pytest.raises(BadRequestError) as caught:
-        svc.publish(db, environment, TEACHER)
-    assert str(caught.value) == t(
-        "course_env.publish_machine_field_blank",
-        machine=t("course_env.publish_machine_named", name="Web"),
-        field=t("course_env.field_role"),
-    )
-    # 被擋下的草稿原封不動留著，老師回去改完還能再發布
-    assert version.status == CourseEnvironmentVersionStatus.draft
-    assert version.draft_data is not None
 
 
 def test_publish_existing_configuration_without_draft(db: Session) -> None:

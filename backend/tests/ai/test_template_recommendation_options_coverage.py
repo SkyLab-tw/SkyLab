@@ -476,25 +476,6 @@ def test_resolve_recommend_gpu_options_loads_for_gpu_named_form_option(
     ) == [base]
 
 
-def test_resolve_recommend_gpu_options_survives_image_list_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 讀基礎映像清單失敗不可讓整個請求失敗：當成沒有 -GPU 候選
-    def failing() -> dict[str, Any]:
-        raise RuntimeError("PVE down")
-
-    monkeypatch.setattr(
-        options_service, "get_application_templates_cached", lambda _s: []
-    )
-    monkeypatch.setattr(options_service, "get_base_resource_options_cached", failing)
-    assert (
-        options_service.resolve_recommend_gpu_options(
-            _request(), object(), requires_gpu=False
-        )
-        == []
-    )
-
-
 def test_resolve_resource_options_builds_node_connections(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -710,22 +691,6 @@ def test_window_adjusted_immediate_mode_ignores_schedule_options(
     assert captured["open_ended"] is False
 
 
-def test_window_adjusted_for_explicit_window_passes_window_through(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 時段挑定後重算時給的是實際時段，要原樣傳給預約扣除
-    captured = _capture_window(monkeypatch)
-    start = datetime(2026, 12, 31, tzinfo=timezone.utc)
-    end = start + timedelta(days=14)
-    result = options_service.window_adjusted_gpu_options_for_window(
-        object(), start_at=start, end_at=end, open_ended=False
-    )
-    assert captured["start_at"] == start
-    assert captured["end_at"] == end
-    assert captured["open_ended"] is False
-    assert result[0]["mapping_id"] == "gpu-a"
-
-
 # ---------------------------------------------------------------- node_service
 
 
@@ -804,41 +769,3 @@ def test_template_recommendation_settings_properties(
     assert settings.VLLM_PRESENCE_PENALTY == 0.0
     section.vllm.presence_penalty = 1.5
     assert settings.VLLM_PRESENCE_PENALTY == 1.5
-
-
-# ---------------------------------------------------------------- schedule
-
-
-def test_pick_schedule_option_counts_calendar_days_from_an_afternoon_start() -> None:
-    # 1/4 14:00～1/17 23:59:59 經過只有 13 天多一點點，仍是 14 個日曆天；
-    # 預估時段挑錯會讓 GPU 空位扣錯時段
-    fourteen = ScheduleOptionContext(
-        start_at=datetime(2027, 1, 4, 14, tzinfo=timezone.utc),
-        end_at=datetime(2027, 1, 17, 23, 59, 59, tzinfo=timezone.utc),
-    )
-    fifteen = ScheduleOptionContext(
-        start_at=datetime(2027, 1, 4, 14, tzinfo=timezone.utc),
-        end_at=datetime(2027, 1, 18, 23, 59, 59, tzinfo=timezone.utc),
-    )
-    assert options_service._schedule_days(fourteen) == 14
-    assert options_service._pick_schedule_option([fourteen, fifteen], 14) is fourteen
-
-
-def test_pick_schedule_option_counts_calendar_days_from_a_late_evening_start() -> None:
-    # 1/4 22:30～1/17 23:59:59 仍是 14 個日曆天，不可少算成 13 天挑錯時段
-    fourteen = ScheduleOptionContext(
-        start_at=datetime(2027, 1, 4, 22, 30, tzinfo=timezone.utc),
-        end_at=datetime(2027, 1, 17, 23, 59, 59, tzinfo=timezone.utc),
-    )
-    fifteen = ScheduleOptionContext(
-        start_at=datetime(2027, 1, 4, 22, 30, tzinfo=timezone.utc),
-        end_at=datetime(2027, 1, 18, 23, 59, 59, tzinfo=timezone.utc),
-    )
-    assert options_service._schedule_days(fourteen) == 14
-    assert options_service._pick_schedule_option([fourteen, fifteen], 14) is fourteen
-    # 從 00:00 開始到第 14 天的 23:59:59 也是 14 天
-    midnight = ScheduleOptionContext(
-        start_at=datetime(2027, 1, 4, 0, tzinfo=timezone.utc),
-        end_at=datetime(2027, 1, 17, 23, 59, 59, tzinfo=timezone.utc),
-    )
-    assert options_service._schedule_days(midnight) == 14

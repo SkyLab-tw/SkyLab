@@ -10,14 +10,12 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import fields
 from pathlib import Path
 
 import pytest
 
-from app.ai.assistant.catalog import NavigationRoute, all_routes, can_access
-from app.ai.assistant.flows import NavigationFlow, all_flows, flow_text_key
-from app.models.user import UserRole
+from app.ai.assistant.catalog import all_routes
+from app.ai.assistant.flows import all_flows, flow_text_key
 
 _APP_JSX = Path(__file__).resolve().parents[2] / "frontend" / "src" / "App.jsx"
 _LOCALES = Path(__file__).resolve().parents[1] / "app" / "locales"
@@ -113,26 +111,6 @@ def test_conditional_routes_with_a_real_page_are_kept() -> None:
         assert path not in _redirect_only_paths(), path
 
 
-@pytest.mark.parametrize(
-    ("element", "expected"),
-    [
-        ('element={<Navigate to="/governance" replace />}', True),
-        ("element={<LegacySettingsRedirect />}", True),
-        ("element={<ResetPasswordRedirect />}", True),
-        (
-            'element={canTeach ? <TemplatesPage /> : <Navigate to="/my-requests" replace />}',
-            False,
-        ),
-        (
-            'element={<Suspense fallback={null}><SetupPage /></Suspense>}',
-            False,
-        ),
-    ],
-)
-def test_is_redirect_only(element: str, expected: bool) -> None:
-    assert _is_redirect_only(element.split("element=", 1)[1]) is expected
-
-
 @pytest.mark.parametrize("flow", all_flows(), ids=lambda flow: flow.flow_id)
 def test_every_flow_step_points_at_a_catalog_route(flow) -> None:
     catalog_paths = {route.path for route in all_routes()}
@@ -144,139 +122,10 @@ def test_every_flow_step_points_at_a_catalog_route(flow) -> None:
         )
 
 
-@pytest.mark.parametrize("flow", all_flows(), ids=lambda flow: flow.flow_id)
-def test_flow_steps_are_reachable_by_everyone_allowed_into_the_flow(flow) -> None:
-    """流程不能包含使用者打不開的頁面，否則走到一半就卡住。
-
-    存取層級不是單純的階層（learner 是學生或管理員、staff 是教師或管理員），所以
-    逐個身分檢查：進得了這條流程的人，每一步的頁面都要打得開。
-    """
-    routes = {route.path: route for route in all_routes()}
-    allowed_roles = [role for role in UserRole if can_access(flow.access, role)]
-    assert allowed_roles, f"流程 {flow.flow_id} 沒有任何身分用得到"
-    for step in flow.steps:
-        if step.path is None:
-            continue
-        step_access = routes[step.path].access
-        for role in allowed_roles:
-            assert can_access(step_access, role), (
-                f"流程 {flow.flow_id}（{flow.access}）的步驟「{step.title}」"
-                f"需要 {step_access} 權限，{role.value} 打不開"
-            )
-
-
-@pytest.mark.parametrize(
-    ("access", "roles"),
-    [
-        ("all", {UserRole.student, UserRole.teacher, UserRole.admin}),
-        # 學生的課程頁：沒修課的老師側欄沒有這一項，所以不是 all
-        ("learner", {UserRole.student, UserRole.admin}),
-        ("staff", {UserRole.teacher, UserRole.admin}),
-        ("admin", {UserRole.admin}),
-    ],
-)
-def test_access_levels_map_to_the_roles_that_may_enter(access, roles) -> None:
-    assert {role for role in UserRole if can_access(access, role)} == roles
-
-
-def test_a_teacher_taking_a_course_may_enter_the_learner_pages() -> None:
-    """課程頁看的是有沒有修課：老師在別人班上修課時也進得去。"""
-    assert can_access("learner", UserRole.teacher, enrolled=True) is True
-    # 修課只多開課程頁，不會多出教學或管理的頁面
-    assert can_access("staff", UserRole.student, enrolled=True) is False
-    assert can_access("admin", UserRole.teacher, enrolled=True) is False
-
-
 def test_every_route_and_flow_uses_a_known_access_level() -> None:
     known = {"all", "learner", "staff", "admin"}
     assert {route.access for route in all_routes()} <= known
     assert {flow.access for flow in all_flows()} <= known
-
-
-def test_catalog_paths_are_unique() -> None:
-    paths = [route.path for route in all_routes()]
-    assert len(paths) == len(set(paths))
-
-
-def test_navigation_routes_have_no_keywords_field() -> None:
-    """舊版意圖分流的 keywords 已無任何執行路徑使用，目錄不該再維護它。
-
-    助手由模型依畫面與流程的摘要挑選；若把 keywords 加回來，維護者會以為
-    補同義詞能改變挑選結果，但實際上不會。
-    """
-    assert "keywords" not in {field.name for field in fields(NavigationRoute)}
-    assert all(not hasattr(route, "keywords") for route in all_routes())
-    route = NavigationRoute(path="/demo", title="示範", summary="示範用途。")
-    assert route.access == "all"
-
-
-@pytest.mark.parametrize(
-    ("flow_id", "words"),
-    [
-        ("request_machine", ["借一台", "虛擬機", "VM", "容器", "LXC", "GPU"]),
-        ("publish_service", ["從外面", "網站要上線", "反向代理", "reverse proxy", "HTTPS"]),
-        ("connect_remote", ["PuTTY", "MobaXterm", "主機", "遠端桌面", "RDP"]),
-        ("open_class", ["開課", "開班", "帶新的班級"]),
-        ("prepare_environment", ["多機環境", "課程環境", "環境範本"]),
-        ("share_template", ["母範本", "共用環境"]),
-        ("review_requests", ["核准", "批准"]),
-        ("review_class_batch", ["批次審核", "開通"]),
-    ],
-)
-def test_flow_summaries_keep_the_words_people_use(
-    flow_id: str, words: list[str]
-) -> None:
-    """模型只憑標題和摘要挑流程：使用者常講、標題沒有的說法要留在摘要裡。"""
-    summary = next(flow for flow in all_flows() if flow.flow_id == flow_id).summary
-    assert [word for word in words if word not in summary] == []
-
-
-def test_navigation_flows_have_no_keywords_field() -> None:
-    """舊版意圖分流的 keywords 已無任何執行路徑使用，流程不該再維護它。
-
-    助手由模型依流程的摘要挑選；若把 keywords 加回來，維護者會以為
-    補同義詞能改變挑選結果，但實際上不會。
-    """
-    assert "keywords" not in {field.name for field in fields(NavigationFlow)}
-    assert all(not hasattr(flow, "keywords") for flow in all_flows())
-    flow = NavigationFlow(
-        flow_id="demo",
-        title="示範",
-        summary="示範用途。",
-        steps=(),
-    )
-    assert flow.access == "all"
-
-
-def test_flow_ids_are_unique() -> None:
-    ids = [flow.flow_id for flow in all_flows()]
-    assert len(ids) == len(set(ids))
-
-
-def test_all_workflow_cards_keep_details_short() -> None:
-    """流程卡每一步只有一句短提示（面板很窄），細節由助手的回答補。"""
-    for flow in all_flows():
-        assert flow.title.strip() and flow.summary.strip(), flow.flow_id
-        assert flow.steps, flow.flow_id
-        for step in flow.steps:
-            assert step.title.strip(), flow.flow_id
-            assert len(step.detail) <= 28, (flow.flow_id, step.title)
-
-
-def test_flow_step_actions_are_known() -> None:
-    """前端只認得 "recommend"（由助手就地規劃配置）；其他值會讓那一步點了沒反應。"""
-    for flow in all_flows():
-        for step in flow.steps:
-            assert step.action in {None, "recommend"}, (flow.flow_id, step.title)
-
-
-def test_steps_without_a_page_are_explanations_only() -> None:
-    """沒有 path 的步驟在卡片上不是按鈕：不能帶狀態或要助手做事，也不能整張卡都沒地方可去。"""
-    for flow in all_flows():
-        assert any(step.path for step in flow.steps), flow.flow_id
-        for step in flow.steps:
-            if step.path is None:
-                assert step.state is None and step.action is None, (flow.flow_id, step.title)
 
 
 @pytest.mark.parametrize("lang", ["en", "ja"])

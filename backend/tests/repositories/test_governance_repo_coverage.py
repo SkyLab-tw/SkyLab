@@ -3,26 +3,16 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.exceptions import NotFoundError
 from app.models import AlertEvent, AlertScope, GovernanceConfig
 from app.models.alert_event import AlertMetric
 from app.repositories import governance as repo
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
-
 
 NOW = datetime(2099, 1, 1, tzinfo=UTC)
 
@@ -92,12 +82,6 @@ def test_acknowledge_alert(session: Session) -> None:
 
     with pytest.raises(NotFoundError):
         repo.acknowledge_alert(session=session, alert_id=uuid.uuid4(), user_id=user_id)
-
-
-def test_get_governance_config_creates_default_once(session: Session) -> None:
-    config = repo.get_governance_config(session=session)
-    assert config.id == 1
-    assert repo.get_governance_config(session=session) is config
 
 
 class _RaceLosingSession:

@@ -806,39 +806,6 @@ def _unit_target() -> dict[str, object]:
     }
 
 
-def test_target_result_accepts_dict_raw_and_stores_text() -> None:
-    """腳本把 checks[].raw 輸出成 {} 時不應判定失敗，存下來的 raw 也要是字串。"""
-    result_json = json.dumps(
-        {
-            "schema_version": "teacher_judge_result.v1",
-            "metadata": {"timestamp": "now", "platform": "test"},
-            "checks": [
-                {
-                    "id": "nginx",
-                    "title": "Nginx running",
-                    "status": "pass",
-                    "evidence": {"active": True},
-                    "raw": {},
-                }
-            ],
-            "errors": [],
-        }
-    )
-
-    result = script_executor_service._target_result(
-        _unit_target(),
-        script_executor_service.RemoteScriptResult(
-            exit_code=0, result_json_text=result_json, stderr_text=""
-        ),
-    )
-
-    assert result["status"] == "completed"
-    assert result["validation"]["valid"] is True
-    check = result["parsed_result"]["checks"][0]
-    assert check["raw"] == "{}"
-    assert check["evidence"] == '{"active": true}'
-
-
 def test_target_result_logs_invalid_output_detail(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

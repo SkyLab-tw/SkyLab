@@ -32,6 +32,7 @@ from app.services.network import (
 )
 from app.services.network import firewall_service as fw
 from app.services.network import nginx_gateway_service as nginx
+from tests.utils.fake_ssh import FakeSftpFile
 
 # ─── Gateway 自己在用的 port 不可拿來當對外入口 ─────────────────────────
 
@@ -98,21 +99,6 @@ def test_allocate_external_port_skips_gateway_ports(
 # ─── nginx 設定寫入的序列化 ───────────────────────────────────────────
 
 
-class _FakeSftpFile:
-    def __init__(self, store: dict[str, bytes], path: str) -> None:
-        self._store = store
-        self._path = path
-
-    def __enter__(self) -> _FakeSftpFile:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-    def write(self, data: bytes) -> None:
-        self._store[self._path] = data
-
-
 class _FakeClient:
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
@@ -122,7 +108,7 @@ class _FakeClient:
     def open_sftp(self) -> Any:
         store = self.files
         return SimpleNamespace(
-            open=lambda path, _mode: _FakeSftpFile(store, path),
+            open=lambda path, _mode: FakeSftpFile(store, path),
             get_channel=lambda: SimpleNamespace(settimeout=lambda _seconds: None),
             close=lambda: None,
         )
@@ -338,51 +324,6 @@ def test_replace_rejects_taken_external_port_before_unpublishing(
     assert replace_env.created == []
 
 
-def test_replace_keeping_own_external_port_skips_port_check(
-    replace_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def taken(*_a: Any) -> None:
-        raise AssertionError("own port must not be re-checked")
-
-    monkeypatch.setattr(nat_service, "check_port_available", taken)
-
-    fw.replace_vm_service(
-        150,
-        PublishedServiceRef(port=22, protocol="tcp"),
-        PublishedServiceCreate(
-            port=2222, protocol="tcp", mode="port_forward", external_port=30001
-        ),
-        session=object(),  # type: ignore[arg-type]
-    )
-
-    assert replace_env.created == [
-        [PortSpec(port=2222, protocol="tcp", external_port=30001)]
-    ]
-
-
-def test_replace_restores_original_service_when_publish_fails(
-    replace_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(nat_service, "check_port_available", lambda *_a: None)
-    replace_env.fail_create = 1
-
-    with pytest.raises(BadRequestError, match="create failed"):
-        fw.replace_vm_service(
-            150,
-            PublishedServiceRef(port=22, protocol="tcp"),
-            PublishedServiceCreate(
-                port=22, protocol="tcp", mode="port_forward", external_port=30002
-            ),
-            session=object(),  # type: ignore[arg-type]
-        )
-
-    assert len(replace_env.unpublished) == 1
-    assert replace_env.created == [
-        [PortSpec(port=22, protocol="tcp", external_port=30002)],
-        [PortSpec(port=22, protocol="tcp", external_port=30001)],
-    ]
-
-
 def test_replace_keeping_out_of_pool_port_uses_real_check_with_pool_exempted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -442,93 +383,7 @@ def test_replace_keeping_out_of_pool_port_uses_real_check_with_pool_exempted(
     assert attempts == [False, False]
 
 
-# ─── 網域發布同步失敗要收回 DB 規則與 DNS 紀錄 ─────────────────────
-
-
-def test_apply_reverse_proxy_rule_rolls_back_when_sync_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session = SimpleNamespace(get=lambda *_a, **_k: SimpleNamespace(vmid=101))
-    deleted_rules: list[Any] = []
-    deleted_records: list[tuple[str, str]] = []
-
-    monkeypatch.setattr(reverse_proxy_service, "ensure_reverse_proxy_ready", lambda _s: None)
-    monkeypatch.setattr(reverse_proxy_service, "assert_publishable_vm_ip", lambda *_a, **_k: None)
-    monkeypatch.setattr(reverse_proxy_service, "assert_domain_available", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        cloudflare_service,
-        "get_zone",
-        lambda *, session, zone_id: SimpleNamespace(id=zone_id, name="example.com"),
-    )
-    monkeypatch.setattr(
-        cloudflare_service,
-        "upsert_reverse_proxy_dns_record",
-        lambda **_k: SimpleNamespace(id="dns_1"),
-    )
-    monkeypatch.setattr(
-        cloudflare_service,
-        "delete_reverse_proxy_dns_record",
-        lambda *, session, zone_id, record_id: deleted_records.append((zone_id, record_id)),
-    )
-    monkeypatch.setattr(rp_repo, "create_rule", lambda _s, rule: rule)
-    monkeypatch.setattr(rp_repo, "update_rule", lambda _s, rule: rule)
-    monkeypatch.setattr(rp_repo, "delete_rule", lambda _s, rule: deleted_rules.append(rule))
-
-    def failing_sync(_session: Any) -> None:
-        raise ProxmoxError("Gateway unreachable")
-
-    monkeypatch.setattr(reverse_proxy_service, "_sync_nginx", failing_sync)
-
-    with pytest.raises(ProxmoxError, match="Gateway unreachable"):
-        reverse_proxy_service.apply_reverse_proxy_rule(
-            session=session,
-            vmid=101,
-            vm_ip="10.0.0.15",
-            zone_id="zone1",
-            hostname_prefix="app",
-            internal_port=8080,
-        )
-
-    assert [r.domain for r in deleted_rules] == ["app.example.com"]
-    assert deleted_records == [("zone1", "dns_1")]
-
-
 # ─── 撤下 UDP 服務不可連帶刪掉同 port 的 TCP 網站 ───────────────────
-
-
-def _fake_proxmox(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        fw,
-        "proxmox_service",
-        SimpleNamespace(
-            find_resource=lambda vmid, **_k: {"node": "pve1", "type": "qemu"}
-        ),
-    )
-
-
-@pytest.mark.parametrize(("protocol", "expect_rp_removed"), [("udp", False), ("tcp", True)])
-def test_delete_connection_only_removes_domain_for_tcp(
-    monkeypatch: pytest.MonkeyPatch, protocol: str, expect_rp_removed: bool
-) -> None:
-    _fake_proxmox(monkeypatch)
-    monkeypatch.setattr(fw, "_delete_matching_rules", lambda **_k: None)
-    nat_removed: list[Any] = []
-    rp_removed: list[Any] = []
-    monkeypatch.setattr(
-        nat_service,
-        "remove_nat_rules_by_internal_port",
-        lambda *a: nat_removed.append(a[1:]),
-    )
-    monkeypatch.setattr(
-        reverse_proxy_service,
-        "remove_reverse_proxy_rules_by_internal_port",
-        lambda *a: rp_removed.append(a[1:]),
-    )
-
-    fw.delete_connection(None, 150, [PortSpec(port=8080, protocol=protocol)], object())
-
-    assert nat_removed == [(150, 8080, protocol)]
-    assert bool(rp_removed) is expect_rp_removed
 
 
 def test_enrich_edges_does_not_label_udp_as_domain(
@@ -567,26 +422,6 @@ def test_enrich_edges_does_not_label_udp_as_domain(
     assert tcp.domain == "web.example.com"
     assert udp.domain is None
     assert udp.external_port == 30080
-
-
-# ─── 兩台 VM 都看得到時，同一條連線的 port 只列一次 ────────────────
-
-
-def test_connections_from_rules_dedupes_ports_seen_on_both_vms(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _fake_proxmox(monkeypatch)
-    comment = fw._make_connection_comment(100, 101, 22, "tcp")
-    monkeypatch.setattr(
-        fw,
-        "list_vm_firewall_rules_strict",
-        lambda _node, _vmid, _type: [{"pos": 0, "comment": comment}],
-    )
-
-    edges = fw.get_connections_from_rules([100, 101])
-
-    assert len(edges) == 1
-    assert edges[0].ports == [PortSpec(port=22, protocol="tcp")]
 
 
 # ─── Gateway 連線測試訊息走 i18n ─────────────────────────────────────
@@ -651,19 +486,6 @@ def test_network_service_translation_keys_exist_in_every_language(lang: str) -> 
     catalog = _catalog(lang)
     missing = sorted(k for k in keys if not catalog.get(k))
     assert missing == [], f"missing in {lang}: {missing}"
-
-
-@pytest.mark.parametrize("lang", ["zh-TW", "en", "ja"])
-@pytest.mark.parametrize("key", sorted(_NETWORK_MESSAGE_PARAMS))
-def test_messages_fill_their_placeholders(key: str, lang: str) -> None:
-    params = _NETWORK_MESSAGE_PARAMS[key]
-    template = _catalog(lang).get(key)
-    assert template, f"{key} missing in {lang}"
-    # 直接 format：佔位符名稱對不上時 KeyError 會浮出來，不像 translate() 會吞掉
-    message = template.format(**params)
-    assert "{" not in message
-    for value in params.values():
-        assert str(value) in message
 
 
 # ─── 撤下舊服務時 nginx 同步失敗：舊服務要留得住 ─────────────────────

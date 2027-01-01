@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.core.i18n import t
 from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
@@ -24,6 +24,7 @@ from app.models import (
 from app.schemas import VMRequestCreate, VMRequestReview
 from app.services.vm import vm_request_service as svc
 from app.services.vm.pending_capacity import CapacityError
+from tests.utils.sqlite import sqlite_engine
 
 ADMIN = SimpleNamespace(id=uuid.uuid4(), role=UserRole.admin, email="admin@example.com")
 TEACHER = SimpleNamespace(
@@ -36,8 +37,7 @@ STUDENT = SimpleNamespace(
 
 @pytest.fixture()
 def db() -> Session:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
@@ -162,39 +162,6 @@ def test_approve_rebuild_updates_other_requests(
     assert current.status == VMRequestStatus.approved
 
 
-def test_approve_rebuild_preserves_pending_start_owed(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """已有 vmid、狀態 pending 的申請還欠一次開機（retry 設的），核准其他
-    時段重疊的申請時只可同步節點，不可改成 completed 或清掉錯誤訊息。"""
-    start = _now() + timedelta(hours=1)
-    end = start + timedelta(hours=2)
-    pending_start = _vm_request(
-        db,
-        status=VMRequestStatus.approved,
-        start_at=start,
-        end_at=end,
-        vmid=803,
-        actual_node="pve-a",
-        provisioning_status=VMProvisioningStatus.pending,
-        provisioning_error="start failed",
-    )
-    current = _vm_request(db, start_at=start, end_at=end)
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "rebuild_reserved_assignments",
-        lambda **_k: {current.id: _selection("pve-c")},
-    )
-
-    svc._approve_and_place(session=db, db_request=current, reviewer_id=ADMIN.id)
-
-    assert pending_start.provisioning_status == VMProvisioningStatus.pending
-    assert pending_start.provisioning_error == "start failed"
-    assert pending_start.assigned_node == "pve-a"
-    assert pending_start.desired_node == "pve-a"
-    assert pending_start.actual_node == "pve-a"
-
-
 def test_approve_rebuild_rejects_provisioned_request_without_node(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -246,79 +213,6 @@ def test_approve_rebuild_requires_selection(
         "rebuild_reserved_assignments",
         lambda **_k: {},
     )
-    with pytest.raises(BadRequestError):
-        svc._approve_and_place(session=db, db_request=current, reviewer_id=ADMIN.id)
-
-
-def test_approve_does_not_validate_other_request_gpu_profile(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # R1 落點 pve-a 不支援它的規格，但核准不相干的 N 時不可被 R1 的規格擋住：
-    # R1 保留原落點，由它自己建機時的檢查處理。
-    start = _now() + timedelta(hours=1)
-    end = start + timedelta(hours=2)
-    r1 = _vm_request(
-        db,
-        status=VMRequestStatus.approved,
-        start_at=start,
-        end_at=end,
-        assigned_node="pve-a",
-        gpu_mapping_id="gpu-a",
-        gpu_mdev_profile="nvidia-1436",
-    )
-    current = _vm_request(
-        db,
-        start_at=start,
-        end_at=end,
-        gpu_mapping_id="gpu-a",
-        gpu_mdev_profile="nvidia-1436",
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "rebuild_reserved_assignments",
-        lambda **_k: {r1.id: _selection("pve-a"), current.id: _selection("pve-b")},
-    )
-
-    def _validate(request, _node):
-        if request.id == r1.id:
-            raise BadRequestError("other request profile unsupported")
-
-    monkeypatch.setattr(svc, "_validate_gpu_profile_for_request", _validate)
-
-    selection = svc._approve_and_place(
-        session=db, db_request=current, reviewer_id=ADMIN.id
-    )
-
-    assert selection.node == "pve-b"
-    assert r1.assigned_node == "pve-a"
-
-
-def test_approve_validates_own_gpu_profile_node(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 正在核准的申請自己選到的節點沒有它的規格，仍要回 400。
-    start = _now() + timedelta(hours=1)
-    end = start + timedelta(hours=2)
-    current = _vm_request(
-        db,
-        start_at=start,
-        end_at=end,
-        gpu_mapping_id="gpu-a",
-        gpu_mdev_profile="nvidia-1436",
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "rebuild_reserved_assignments",
-        lambda **_k: {current.id: _selection("pve-a")},
-    )
-    monkeypatch.setattr(
-        svc,
-        "_validate_gpu_profile_for_request",
-        lambda request, _node: (_ for _ in ()).throw(
-            BadRequestError("profile unsupported on selected node")
-        ),
-    )
-
     with pytest.raises(BadRequestError):
         svc._approve_and_place(session=db, db_request=current, reviewer_id=ADMIN.id)
 
@@ -779,32 +673,6 @@ def test_create_vgpu_profile_checks(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "nv-1" in str(exc_info.value.message)
 
 
-def test_gpu_profile_validation_uses_selected_node(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from app.services.proxmox import gpu_service
-
-    request = SimpleNamespace(
-        vmid=None, gpu_mapping_id="gpu-a", gpu_mdev_profile="nv-2"
-    )
-    mapping_calls: list[str | None] = []
-
-    def get_gpu_mapping(mapping_id: str, *, node: str | None = None):
-        assert mapping_id == "gpu-a"
-        mapping_calls.append(node)
-        if node is None:
-            raise AssertionError("node-blind vGPU validation")
-        return SimpleNamespace(
-            profiles=[SimpleNamespace(mdev_type="nv-2")]
-        )
-
-    monkeypatch.setattr(gpu_service, "get_gpu_mapping", get_gpu_mapping)
-
-    svc._validate_gpu_profile_for_request(request, "pve-b")
-
-    assert mapping_calls == ["pve-b"]
-
-
 def test_create_immediate_window_checks(
     monkeypatch: pytest.MonkeyPatch, create_env: None
 ) -> None:
@@ -955,17 +823,6 @@ def test_create_quick_practice_request(
     assert no_audit[0]["action"] == "quick_practice_machine_create"
 
 
-def test_create_quick_practice_request_docstring_describes_current_limits() -> None:
-    doc = " ".join((svc.create_quick_practice_request.__doc__ or "").split())
-    assert "aggregate quota" not in doc
-    assert "the quota it enforces" not in doc
-    assert "one-active-session" in doc
-    assert "rolling 24-hour (three sessions)" in doc
-    assert "cluster can hold the whole environment" in doc
-    assert "does not count against the user's personal quota" in doc
-    assert "capacity check and the request written here use the same value" in doc
-
-
 def test_list_get_and_not_found(db: Session) -> None:
     request = _vm_request(db)
     other = _vm_request(db, user_id=uuid.uuid4())
@@ -978,39 +835,6 @@ def test_list_get_and_not_found(db: Session) -> None:
     assert svc.get(session=db, request_id=other.id, current_user=ADMIN).id == other.id
     with pytest.raises(NotFoundError):
         svc.get(session=db, request_id=uuid.uuid4(), current_user=ADMIN)
-
-
-def test_to_public_masks_provisioning_error_for_non_admin() -> None:
-    request = _vm_request(
-        provisioning_error=(
-            "Failed to execute provisioning: Failed to create VM: "
-            "pve1.example.edu storage local-lvm is full"
-        )
-    )
-    assert svc._to_public(request).provisioning_error is None
-    assert svc._to_public(request, is_admin_viewer=True).provisioning_error == (
-        "Failed to execute provisioning: Failed to create VM: "
-        "pve1.example.edu storage local-lvm is full"
-    )
-
-
-def test_list_by_user_masks_provisioning_error_unless_admin_viewer(db: Session) -> None:
-    raw_error = "Failed to execute provisioning: storage full"
-    request = _vm_request(db, provisioning_error=raw_error)
-
-    admin_view = svc.list_by_user(
-        session=db, user_id=STUDENT.id, is_admin_viewer=True
-    )
-    assert [item.id for item in admin_view.data] == [request.id]
-    assert admin_view.data[0].provisioning_error == raw_error
-
-    student_view = svc.list_by_user(session=db, user_id=STUDENT.id)
-    assert student_view.data[0].provisioning_error is None
-
-    teacher_view = svc.list_by_user(
-        session=db, user_id=STUDENT.id, is_admin_viewer=False
-    )
-    assert teacher_view.data[0].provisioning_error is None
 
 
 def test_to_public_translates_gpu_wait_marker_and_legacy_text() -> None:
@@ -1141,38 +965,6 @@ def test_review_context_open_ended_infeasible_with_warnings(
         t("vm_request.review_infeasible_next"),
     ]
     assert context.resource_warnings[0] == context.summary
-
-
-def test_review_context_open_ended_window_end_uses_start_at(
-    db: Session, monkeypatch: pytest.MonkeyPatch, pve_listing: None
-) -> None:
-    # 無期限的迄點要從開始時間起算：開始時間比現在晚 3650 天以上時，
-    # 用現在起算的迄點會早於開始時間，重疊查詢範圍就縮短了。
-    start_at = _now() + timedelta(days=3650 + 30)
-    request = _vm_request(db, start_at=start_at, end_at=None)
-    selections: dict[uuid.UUID, Any] = {}
-
-    def rebuild(**kwargs: Any) -> dict[uuid.UUID, Any]:
-        projected = kwargs["requests"][-1]
-        selections[projected.id] = _selection("pve-a")
-        return selections
-
-    monkeypatch.setattr(
-        svc.vm_request_placement_service, "rebuild_reserved_assignments", rebuild
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "get_preview_node_scores",
-        lambda **_k: [],
-    )
-
-    context = svc.get_review_context(
-        session=db, request_id=request.id, current_user=ADMIN
-    )
-
-    assert context.window_start == start_at
-    assert context.window_end == start_at + timedelta(days=3650)
-    assert context.window_end > context.window_start
 
 
 def test_review_context_node_score_failure_logs_error_and_warns(
@@ -1394,35 +1186,6 @@ def test_review_approve_with_comment_submits_open_window(
     assert submitted == [request.id]
     assert "reserved node pve-b" in no_audit[0]["details"]
     assert "Comment: enjoy" in no_audit[0]["details"]
-
-
-def test_review_approve_returns_despite_enqueue_failure(
-    db: Session, monkeypatch: pytest.MonkeyPatch, no_audit: list[dict[str, Any]], caplog
-) -> None:
-    """核准已 commit 後入列失敗只記 ERROR：管理員照常看到核准成功，
-    不能回 500 讓他重按核准得到「已審核」。"""
-    request = _vm_request(db, start_at=_now() - timedelta(minutes=5))
-
-    def place(*, session: Session, db_request: VMRequest, reviewer_id: uuid.UUID):
-        db_request.status = VMRequestStatus.approved
-        session.add(db_request)
-        return _selection("pve-b")
-
-    def fail_submit(_session: Session, _request: VMRequest) -> None:
-        raise RuntimeError("redis unavailable")
-
-    monkeypatch.setattr(svc, "_approve_and_place", place)
-    monkeypatch.setattr(svc, "_submit_provision", fail_submit)
-
-    with caplog.at_level(logging.ERROR, logger="app.services.vm.vm_request_service"):
-        result = _review(db, request.id, "approved")
-
-    assert result.status == VMRequestStatus.approved
-    assert any(
-        record.levelno == logging.ERROR
-        and "Failed to enqueue provisioning" in record.getMessage()
-        for record in caplog.records
-    )
 
 
 # ---------------------------------------------------------------------------

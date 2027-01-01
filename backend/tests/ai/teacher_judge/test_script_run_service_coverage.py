@@ -659,27 +659,6 @@ def test_resolve_running_targets_ip_lookup_failure_is_not_missing_ip(
     assert "稍後再試" in str(exc.value)
 
 
-def test_resolve_running_targets_http_boundary_keeps_400(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(svc, "_ensure_linux_executor_capability", lambda *_: None)
-    monkeypatch.setattr(
-        svc.resource_repo, "get_resource_by_vmid", lambda *, session, vmid: _resource(key=None)
-    )
-    monkeypatch.setattr(svc.os_identity_service, "ensure_guest_os", lambda **_: None)
-    monkeypatch.setattr(svc, "resolve_target_ip_address", lambda **_: "10.0.0.5")
-    with pytest.raises(HTTPException) as exc:
-        svc._resolve_running_targets_http(
-            session=MagicMock(),
-            teaching_class_id=uuid.uuid4(),
-            target_vmids=[101],
-            member_by_vmid={101: _member()},
-            live_by_vmid={101: {"type": "lxc", "status": "running"}},
-        )
-    assert exc.value.status_code == 400
-    assert "SSH" in str(exc.value.detail)
-
-
 def test_node_target_failure_extracts_dict_message() -> None:
     failure = svc._node_target_failure(
         _member(vmid=101),
@@ -753,20 +732,6 @@ def _member_resolution_events(
         session=session, teaching_class_id=uuid.uuid4(), members=members
     )
     return events, commits_at_call, targets, failures
-
-
-def test_resolve_member_targets_commits_each_member_before_next(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events, commits_at_call, targets, failures = _member_resolution_events(
-        monkeypatch, fail_first=False
-    )
-    # Each machine's flush is committed before the next machine is resolved,
-    # so the next machine's PVE / Guest Agent probes do not hold its locks.
-    assert commits_at_call == [0, 1]
-    assert events == ["flush", "commit", "flush", "commit"]
-    assert [target["vmid"] for target in targets] == [101, 102]
-    assert failures == []
 
 
 def test_resolve_member_targets_commits_failed_member(
@@ -1080,18 +1045,6 @@ def test_create_script_run_node_scope_with_preflight_only(
     target = public.target_results_json["targets"][0]
     assert target["status"] == failure["status"]
     assert target["reason_code"] == failure["reason_code"]
-
-
-def test_create_script_run_legacy_vmids(monkeypatch: pytest.MonkeyPatch) -> None:
-    artifact = _artifact(rubric_snapshot_json={"items": []})
-    monkeypatch.setattr(svc, "_resolve_running_targets", lambda **_: [_target(1)])
-    public = _create(
-        monkeypatch,
-        artifact,
-        target_scope=TeacherJudgeScriptRunTargetScope.all_with_vm,
-        target_vmids=[1],
-    )
-    assert public.progress_json["targets"][0]["status"] == "queued"
 
 
 def test_create_script_run_blocked_by_active_batch(

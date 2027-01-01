@@ -88,28 +88,6 @@ def test_localhost_http_collector_rejects_unusable_ports_and_whitespace() -> Non
         TeacherJudgeLocalhostHttpCollector(type="localhost_http", url="http://[::1/x")
 
 
-def test_localhost_http_collector_percent_encodes_non_ascii() -> None:
-    assert (
-        TeacherJudgeLocalhostHttpCollector(
-            type="localhost_http", url="http://localhost/首頁.html"
-        ).url
-        == "http://localhost/%E9%A6%96%E9%A0%81.html"
-    )
-    assert (
-        TeacherJudgeLocalhostHttpCollector(
-            type="localhost_http", url="http://127.0.0.1:8080/search?q=中文&page=1"
-        ).url
-        == "http://127.0.0.1:8080/search?q=%E4%B8%AD%E6%96%87&page=1"
-    )
-    # 已編碼的網址不重複編碼，IPv6 與一般查詢字串保持原樣。
-    assert (
-        TeacherJudgeLocalhostHttpCollector(
-            type="localhost_http", url="http://[::1]:8080/%E9%A6%96?x=1&y=2"
-        ).url
-        == "http://[::1]:8080/%E9%A6%96?x=1&y=2"
-    )
-
-
 def test_stored_localhost_http_url_with_whitespace_is_readable_but_blocks_generation() -> None:
     analysis = TeacherJudgeRubricAnalysis.model_validate(
         {

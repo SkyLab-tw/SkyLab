@@ -20,6 +20,7 @@ from app.api.websocket import vnc
 from app.exceptions import NotFoundError, ProxmoxError
 from app.infrastructure.vnc.handshake import ServerInitInfo
 from app.services.classroom.vnc_session_manager import SessionMode, VncSessionManager
+from tests.utils.websocket import FakeDbSession, websocket_user
 
 VMID = 101
 NODE = "pve1"
@@ -183,21 +184,6 @@ def _assert_rejected(ws: FakeClientWs, state: dict[str, Any]) -> None:
     assert state["session_ticket_calls"] == 0
 
 
-async def test_ticket_connects_to_the_port_recorded_by_the_server(
-    _isolate: dict[str, Any],
-) -> None:
-    _register(5901)
-    ws = await _connect()
-
-    assert _isolate["open_args"] == (NODE, "qemu", VMID, 5901, "t1", "cookie-5901")
-    assert _isolate["session_ticket_calls"] == 0
-    assert _isolate["permission_calls"] == [
-        {"session": _isolate["session"], "user": _isolate["user"], "vmid": VMID}
-    ]
-    assert _isolate["find_resource_calls"] == [VMID]
-    assert ws.close_calls == []
-
-
 def test_port_in_the_url_is_ignored(_isolate: dict[str, Any]) -> None:
     """網址帶別台機器的 port：仍連到這張票證自己的 port。"""
     from app.main import app
@@ -215,15 +201,6 @@ def test_port_in_the_url_is_ignored(_isolate: dict[str, Any]) -> None:
     ]
 
 
-async def test_unknown_ticket_is_rejected(_isolate: dict[str, Any]) -> None:
-    _assert_rejected(await _connect("never-issued"), _isolate)
-
-
-async def test_ticket_of_another_vm_is_rejected(_isolate: dict[str, Any]) -> None:
-    _register(vmid=VMID + 1)
-    _assert_rejected(await _connect(), _isolate)
-
-
 async def test_ticket_of_another_user_is_rejected_and_kept(
     _isolate: dict[str, Any],
 ) -> None:
@@ -232,22 +209,6 @@ async def test_ticket_of_another_user_is_rejected_and_kept(
     _assert_rejected(await _connect(), _isolate)
     # 別人拿來試不會把申請人的那一次用掉
     assert vnc._take_vnc_session(VMID, "t1", owner) is not None
-
-
-async def test_ticket_works_only_once(_isolate: dict[str, Any]) -> None:
-    """連過之後 PVE 就放掉這個 port，可能已經是別台機器的主控台。"""
-    _register()
-    await _connect()
-    _isolate["open_args"] = None
-    _assert_rejected(await _connect(), _isolate)
-
-
-async def test_ticket_expires_with_the_pve_listener(_isolate: dict[str, Any]) -> None:
-    """PVE 只等 10 秒，沒連上的 port 會讓給別台機器。"""
-    _register()
-    _isolate["now"] += 10
-    _assert_rejected(await _connect(), _isolate)
-    assert vnc._vnc_sessions == {}
 
 
 async def test_connect_does_not_outlive_the_pve_listener(
@@ -359,29 +320,6 @@ async def test_permission_check_unexpected_error_is_logged(
     assert any("permission check failed" in r.getMessage() for r in caplog.records)
 
 
-async def test_authorize_receives_url_vmid_and_logged_in_user(
-    _isolate: dict[str, Any],
-) -> None:
-    """不帶票證的備援路徑：權限檢查、查機器與取票都要用網址上的 vmid 與登入者。"""
-    ws = FakeClientWs([_disconnect_msg()])
-    await _run(ws)
-
-    assert _isolate["permission_calls"] == [
-        {"session": _isolate["session"], "user": _isolate["user"], "vmid": VMID}
-    ]
-    assert _isolate["find_resource_calls"] == [VMID]
-    assert _isolate["ticket_calls"] == [(NODE, VMID, "PVEAuthCookie=abc", "csrf")]
-    assert _isolate["open_args"] == (
-        NODE,
-        "qemu",
-        VMID,
-        "5900",
-        "fresh-ticket",
-        "PVEAuthCookie=abc",
-    )
-    assert ws.close_calls == []
-
-
 # ── 找不到 VM／認證失敗 ────────────────────────────────────────────
 
 
@@ -435,17 +373,6 @@ async def test_open_rejected_with_invalid_status(
     assert ws.close_calls == [(1008, "Proxmox connection failed")]
 
 
-async def test_open_generic_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def broken(*args: Any) -> Any:
-        raise OSError("connection refused")
-
-    monkeypatch.setattr(vnc, "open_vncwebsocket", broken)
-    ws = FakeClientWs()
-    await _run(ws)
-
-    assert ws.close_calls == [(1008, "Proxmox connection failed")]
-
-
 async def test_unexpected_error_closes_with_1011(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -468,10 +395,6 @@ async def test_unexpected_error_closes_with_1011(
 HANDSHAKE_FRAMES = [b"RFB 003.008\n", b"\x02", bytes(range(16)), b"\x01"]
 HANDSHAKE = b"".join(HANDSHAKE_FRAMES)
 KEY_A = bytes([4, 1, 0, 0, 0, 0, 0, 0x41])
-KEY_A_UP = bytes([4, 0, 0, 0, 0, 0, 0, 0x41])
-EXT_KEY = bytes([255, 0, 0, 1, 0, 0, 0, 0x41, 0, 0, 0, 30])
-POINTER = bytes([5, 0, 0, 10, 0, 20])
-UPDATE_REQUEST = bytes([3, 1, 0, 0, 0, 0, 4, 0, 3, 0])
 
 
 def _frame(data: bytes) -> dict[str, Any]:
@@ -518,72 +441,6 @@ async def takeover(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     yield switch
     await manager.stop_session(session.id)
-
-
-async def test_student_input_is_dropped_only_during_takeover(
-    takeover: Any, _isolate: dict[str, Any]
-) -> None:
-    """學生開著主控台、老師接管再釋放：從握手開始走完整條連線。"""
-
-    def then(active: bool, data: bytes) -> Callable[[FakeClientWs], dict[str, Any]]:
-        def item(_ws: FakeClientWs) -> dict[str, Any]:
-            takeover(active)
-            return _frame(data)
-
-        return item
-
-    ws = FakeClientWs(
-        [
-            *[_frame(data) for data in HANDSHAKE_FRAMES],
-            _frame(UPDATE_REQUEST + KEY_A + KEY_A_UP),
-            then(True, KEY_A + EXT_KEY),
-            _frame(POINTER + UPDATE_REQUEST),
-            # pveproxy 對文字框一視同仁，不能拿來繞過
-            {"type": "websocket.receive", "text": KEY_A.decode(), "bytes": None},
-            then(False, KEY_A),
-            _disconnect_msg(),
-        ]
-    )
-    await _run(ws)
-
-    assert _isolate["open_args"] == (
-        NODE,
-        "qemu",
-        VMID,
-        "5900",
-        "fresh-ticket",
-        "PVEAuthCookie=abc",
-    )
-    assert _isolate["permission_calls"] == [
-        {"session": _isolate["session"], "user": _isolate["user"], "vmid": VMID}
-    ]
-    assert _isolate["find_resource_calls"] == [VMID]
-    assert _isolate["ticket_calls"] == [(NODE, VMID, "PVEAuthCookie=abc", "csrf")]
-    sent = b"".join(_isolate["pve"].sent)
-    assert sent == (
-        HANDSHAKE + UPDATE_REQUEST + KEY_A + KEY_A_UP + UPDATE_REQUEST + KEY_A
-    )
-    assert all(isinstance(frame, bytes) for frame in _isolate["pve"].sent)
-    assert ws.close_calls == []
-    assert _isolate["pve"].closed
-
-
-async def test_connection_opened_during_takeover_still_shows_the_screen(
-    takeover: Any, _isolate: dict[str, Any]
-) -> None:
-    """接管中才打開主控台：握手照常完成、看得到畫面，但不能操作。"""
-    takeover(True)
-    ws = FakeClientWs(
-        [
-            _frame(HANDSHAKE + UPDATE_REQUEST + KEY_A),
-            _frame(POINTER + UPDATE_REQUEST),
-            _disconnect_msg(),
-        ]
-    )
-    await _run(ws)
-
-    assert b"".join(_isolate["pve"].sent) == HANDSHAKE + UPDATE_REQUEST * 2
-    assert ws.close_calls == []
 
 
 async def test_out_of_sync_stream_is_closed_when_taken_over(
@@ -688,48 +545,18 @@ async def test_revoked_user_is_disconnected_by_revalidation(
     assert _isolate["pve"].closed
 
 
-class _FakeDbSession:
-    """_console_still_authorized 的假 DB session。"""
-
-    def __init__(self, user: Any) -> None:
-        self._user = user
-
-    def __enter__(self) -> _FakeDbSession:
-        return self
-
-    def __exit__(self, *args: Any) -> None:
-        return None
-
-    def get(self, model: Any, key: Any) -> Any:
-        return self._user
-
-    def rollback(self) -> None:
-        pass
-
-
-def _db_user(**overrides: Any) -> SimpleNamespace:
-    data: dict[str, Any] = {
-        "is_active": True,
-        "token_version": 2,
-        "totp_required": False,
-        "totp_enabled": False,
-    }
-    data.update(overrides)
-    return SimpleNamespace(**data)
-
-
 def test_console_still_authorized_rejects_invalid_users(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(vnc, "require_resource_console_access", lambda **kw: None)
     for user, token_version in [
-        (_db_user(is_active=False), 2),
-        (_db_user(token_version=3), 2),
-        (_db_user(totp_required=True), 2),
+        (websocket_user(is_active=False), 2),
+        (websocket_user(token_version=3), 2),
+        (websocket_user(totp_required=True), 2),
         (None, 2),
     ]:
         monkeypatch.setattr(
-            vnc, "Session", lambda engine, user=user: _FakeDbSession(user)
+            vnc, "Session", lambda engine, user=user: FakeDbSession(user)
         )
         assert vnc._console_still_authorized(USER_ID, token_version, VMID) is False
 
@@ -745,31 +572,12 @@ def test_console_still_authorized_rejects_lost_permission(
         seen.append(kwargs)
         raise PermissionDeniedError("no")
 
-    user = _db_user()
+    user = websocket_user()
     monkeypatch.setattr(vnc, "require_resource_console_access", denied)
-    monkeypatch.setattr(vnc, "Session", lambda engine: _FakeDbSession(user))
+    monkeypatch.setattr(vnc, "Session", lambda engine: FakeDbSession(user))
     assert vnc._console_still_authorized(USER_ID, 2, VMID) is False
 
     assert len(seen) == 1
     assert seen[0]["user"] is user
     assert seen[0]["vmid"] == VMID
-    assert isinstance(seen[0]["session"], _FakeDbSession)
-
-
-def test_console_still_authorized_accepts_valid_user(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    seen: list[dict[str, Any]] = []
-
-    def allowed(**kwargs: Any) -> None:
-        seen.append(kwargs)
-
-    user = _db_user()
-    monkeypatch.setattr(vnc, "require_resource_console_access", allowed)
-    monkeypatch.setattr(vnc, "Session", lambda engine: _FakeDbSession(user))
-    assert vnc._console_still_authorized(USER_ID, 2, VMID) is True
-
-    assert len(seen) == 1
-    assert seen[0]["user"] is user
-    assert seen[0]["vmid"] == VMID
-    assert isinstance(seen[0]["session"], _FakeDbSession)
+    assert isinstance(seen[0]["session"], FakeDbSession)

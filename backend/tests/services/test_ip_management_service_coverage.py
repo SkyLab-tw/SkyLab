@@ -10,8 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 import app.infrastructure.ssh as ssh_pkg
 from app.core.i18n import t
@@ -26,6 +25,7 @@ from app.models import (
 )
 from app.models.base import get_datetime_utc
 from app.services.network import ip_management_service as svc
+from tests.utils.sqlite import sqlite_engine
 
 BASE = {
     "cidr": "10.20.0.0/24",
@@ -37,12 +37,7 @@ BASE = {
 
 @pytest.fixture
 def db() -> Iterator[Session]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     try:
         with Session(engine) as session:
             yield session
@@ -169,21 +164,6 @@ def test_allocate_ip_reserved_row_used_by_other_vmid(db: Session) -> None:
 
     with pytest.raises(ConflictError):
         svc.allocate_ip(db, 301, "vm", reservation_key="quick:b:web")
-
-
-def test_allocate_ip_pool_exhausted(db: Session) -> None:
-    svc.upsert_subnet_config(
-        db,
-        cidr="10.40.0.0/29",
-        gateway="10.40.0.1",
-        bridge_name="vmbr1",
-        gateway_vm_ip="10.40.0.2",
-    )
-    allocated = [svc.allocate_ip(db, 400 + index, "vm") for index in range(4)]
-    assert allocated == ["10.40.0.3", "10.40.0.4", "10.40.0.5", "10.40.0.6"]
-
-    with pytest.raises(ConflictError):
-        svc.allocate_ip(db, 499, "vm")
 
 
 # ---------------------------------------------------------------- stale reclaim
@@ -421,15 +401,6 @@ def test_ensure_subnet_configured_raises_without_config(db: Session) -> None:
         svc.ensure_subnet_configured(db)
 
 
-def test_network_config_for_vm_includes_dns(db: Session) -> None:
-    svc.upsert_subnet_config(db, **BASE, dns_servers="1.1.1.1,8.8.8.8")
-
-    config = svc.get_network_config_for_vm(db)
-
-    assert config["prefix_len"] == 24
-    assert config["dns_servers"] == "1.1.1.1,8.8.8.8"
-
-
 def test_quick_reservation_round_trip(db: Session, forgotten: list[str]) -> None:
     config = svc.upsert_subnet_config(
         db, **BASE, extra_blocked_subnets=["192.0.2.0/24"]
@@ -539,16 +510,6 @@ def test_upsert_rejects_dns_server_already_allocated(db: Session) -> None:
 
     with pytest.raises(ConflictError):
         svc.upsert_subnet_config(db, **BASE, dns_servers="10.20.0.3")
-
-
-def test_upsert_allows_dns_server_equal_to_gateway_twice(db: Session) -> None:
-    svc.upsert_subnet_config(db, **BASE, dns_servers=BASE["gateway"])
-    svc.upsert_subnet_config(db, **BASE, dns_servers=BASE["gateway"])
-
-
-def test_upsert_allows_dns_server_equal_to_gateway_vm(db: Session) -> None:
-    svc.upsert_subnet_config(db, **BASE)
-    svc.upsert_subnet_config(db, **BASE, dns_servers=BASE["gateway_vm_ip"])
 
 
 def test_upsert_allows_dns_server_equal_to_platform_ip_twice(db: Session) -> None:

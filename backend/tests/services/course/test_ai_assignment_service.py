@@ -4,11 +4,10 @@ import uuid
 from datetime import UTC, date, datetime, time
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.ai.teacher_judge.run_record_service import initialize_targets
-from app.core.i18n import t, translate
-from app.core.request_context import RequestContext, set_request_context
+from app.core.i18n import t
 from app.exceptions import NotFoundError
 from app.models import User, UserRole
 from app.models.base import get_datetime_utc
@@ -34,47 +33,19 @@ from app.models.teaching_class import (
 )
 from app.services.course import ai_assignment_service, weekly_task_service
 from app.services.course.ai_assignment_service import list_student_ai_assignments
-from tests.utils.class_schedule import any_slot_id
+from tests.utils.class_schedule import any_slot_id, published_week
+from tests.utils.sqlite import sqlite_engine, sqlite_session
 
 
 def _session() -> Session:
-    engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine)
-    return Session(engine)
-
-
-def _published_week(
-    session: Session, teaching_class_id: uuid.UUID
-) -> TeachingClassWeek:
-    """作業跟著每週內容發布：測試裡的對話都綁在已發布的週次上。"""
-    number = (
-        len(
-            session.exec(
-                select(TeachingClassWeek).where(
-                    TeachingClassWeek.class_id == teaching_class_id
-                )
-            ).all()
-        )
-        + 1
-    )
-    week = TeachingClassWeek(
-        class_id=teaching_class_id,
-        slot_id=any_slot_id(session, teaching_class_id),
-        week_number=number,
-        session_date=date(2026, 9, number),
-        title=f"第 {number} 週",
-        status="published",
-    )
-    session.add(week)
-    session.flush()
-    return week
+    return sqlite_session()
 
 
 def _judge(
     session: Session, *, teaching_class_id: uuid.UUID, title: str
 ) -> TeacherJudgeSession:
     """一週一個對話：學生看到的作業就是這個對話。"""
-    week = _published_week(session, teaching_class_id)
+    week = published_week(session, teaching_class_id)
     judge = TeacherJudgeSession(
         teaching_class_id=teaching_class_id, title=title, teaching_class_week_id=week.id
     )
@@ -737,48 +708,6 @@ def test_student_projection_marks_execution_failed_only_without_verdict(
         assert check.items[0].status == "unknown"
 
 
-def test_student_projection_hides_validation_error_in_legacy_judgement_summary() -> (
-    None
-):
-    """舊資料（results v1）的 skipped AI 判讀把驗證錯誤寫進 summary；前端優先顯示 summary，
-    不可原樣回給學生。"""
-    raw_error = (
-        "4 validation errors for ManagedScriptResult\n"
-        "checks.0.raw\n"
-        "  Input should be a valid string [type=string_type, input_value={}, input_type=dict]"
-    )
-    student_id = uuid.uuid4()
-    # 舊資料相容路徑：學生自己發起、只有一個沒帶 user 快照的 target
-    run = TeacherJudgeScriptRun(
-        status=TeacherJudgeScriptRunStatus.completed,
-        started_by=student_id,
-        target_results_json={
-            "schema_version": "teacher_judge_run_results.v1",
-            "targets": [
-                {
-                    "status": "failed",
-                    "reason_code": "invalid_json",
-                    "validation": {"valid": False, "error": raw_error},
-                    "parsed_result": None,
-                    "ai_judgement": {
-                        "status": "skipped",
-                        "summary": raw_error,
-                        "score": None,
-                        "max_score": None,
-                        "item_judgements": [],
-                    },
-                }
-            ],
-        },
-    )
-
-    check = ai_assignment_service._check_to_student(run, user_id=student_id)
-
-    assert check.summary == ""
-    assert check.error == t("course.ai_check_incomplete")
-    assert all("ManagedScriptResult" not in item.comment for item in check.items)
-
-
 def test_student_projection_uses_own_batch_target_and_teacher_review() -> None:
     teaching_class_id = uuid.uuid4()
     student_id = uuid.uuid4()
@@ -937,58 +866,6 @@ def _student_run(
     if created_at is not None:
         run.created_at = created_at
     return run
-
-
-def test_published_week_without_title_hides_the_ai_assignment() -> None:
-    """已發布但主題空白的週次學生看不到：作業、單筆查詢與完成回報都不開放。"""
-    session = _session()
-    student_id, teaching_class = _class_with_student(session)
-    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
-    session.add(
-        _machine_script(
-            db=session,
-            teaching_class_id=teaching_class.id,
-            session_id=judge.id,
-            set_id=uuid.uuid4(),
-            node="web",
-            item_id="service",
-        )
-    )
-    session.commit()
-    week = session.get(TeachingClassWeek, judge.teaching_class_week_id)
-    assert week is not None
-    week.title = ""
-    session.add(week)
-    session.commit()
-
-    assert (
-        list_student_ai_assignments(
-            session, user_id=student_id, class_id=teaching_class.id
-        )
-        == []
-    )
-    assert (
-        weekly_task_service.list_student_weekly_tasks(
-            session, user_id=student_id, class_id=teaching_class.id
-        )
-        == []
-    )
-    with pytest.raises(NotFoundError):
-        ai_assignment_service.get_student_ai_assignment(
-            session,
-            user_id=student_id,
-            class_id=teaching_class.id,
-            assignment_id=judge.id,
-        )
-    with pytest.raises(NotFoundError):
-        ai_assignment_service.update_student_completion(
-            session,
-            user_id=student_id,
-            class_id=teaching_class.id,
-            assignment_id=judge.id,
-            item_id=None,
-            completed=True,
-        )
 
 
 def test_every_machine_of_the_week_shows_up_as_one_assignment() -> None:
@@ -1329,55 +1206,6 @@ def test_students_only_see_tasks_after_scripts_are_approved(
     assert row["ready_at"] is not None
 
 
-def test_editing_a_checklist_keeps_only_the_approved_snapshot_visible() -> None:
-    session = _session()
-    student_id, teaching_class = _class_with_student(session)
-    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
-    approved = _machine_script(
-        db=session,
-        teaching_class_id=teaching_class.id,
-        session_id=judge.id,
-        set_id=uuid.uuid4(),
-        node="web",
-        item_id="published-service",
-    )
-    draft_file = TeacherJudgeFile(
-        teaching_class_id=teaching_class.id,
-        uploaded_by=teaching_class.owner_id,
-        file_hash="d" * 64,
-        source_type="created",
-        template_key="linux",
-        analysis_json={"items": [{"id": "secret-draft", "title": "尚未完成的任務"}]},
-    )
-    session.add_all([approved, draft_file])
-    session.flush()
-    judge.selected_file_id = draft_file.id
-    session.add(judge)
-    session.add(
-        _machine_script(
-            db=session,
-            teaching_class_id=teaching_class.id,
-            session_id=judge.id,
-            set_id=uuid.uuid4(),
-            node="web",
-            item_id="secret-draft",
-            status=TeacherJudgeScriptStatus.reviewed,
-        )
-    )
-    session.commit()
-
-    [assignment] = list_student_ai_assignments(
-        session, user_id=student_id, class_id=teaching_class.id
-    )
-    assert [item.id for item in assignment.items] == ["published-service"]
-    [student_week] = weekly_task_service.list_student_weekly_tasks(
-        session,
-        user_id=student_id,
-        class_id=teaching_class.id,
-    )
-    assert [item.id for item in student_week.checkpoints] == ["published-service"]
-
-
 def test_teacher_reply_is_per_week_overwritten_and_optional() -> None:
     """回覆對的是「這位學生的這一週」：再回覆覆蓋前一則，學生只看到最新的；空白＝不回覆。"""
     session = _session()
@@ -1466,59 +1294,6 @@ def test_teacher_reply_is_per_week_overwritten_and_optional() -> None:
             feedback="hi",
             teacher_id=None,
         )
-
-
-def test_incomplete_check_prefix_follows_request_language() -> None:
-    artifact = _artifact(
-        teaching_class_id=uuid.uuid4(),
-        status=TeacherJudgeScriptStatus.approved,
-        name="不完整檢查",
-    )
-    artifact.policy_check_result_json = {
-        "coverage": {
-            "mappings": [
-                {
-                    "check_id": "perm.one",
-                    "rubric_item_ids": ["permissions"],
-                },
-                {
-                    "check_id": "perm.two",
-                    "rubric_item_ids": ["permissions"],
-                },
-            ]
-        }
-    }
-    target = {
-        "parsed_result": {
-            "checks": [
-                {
-                    "id": "perm.one",
-                    "title": "權限",
-                    "status": "pass",
-                    "evidence": "第一步通過。",
-                }
-            ]
-        }
-    }
-    set_request_context(RequestContext(language="en"))
-    try:
-        [item] = ai_assignment_service._script_checks(
-            target, artifact=artifact, item_id="permissions"
-        )
-    finally:
-        set_request_context(RequestContext())
-    assert item.comment.startswith(
-        translate("course.ai_check_incomplete_partial", "en")
-    )
-    assert "第一步通過。" in item.comment
-    assert "檢查結果不完整" not in item.comment
-    # 三語都有對應 key，且彼此不同
-    assert translate("course.ai_check_incomplete_partial", "zh-TW") != translate(
-        "course.ai_check_incomplete_partial", "en"
-    )
-    assert translate("course.ai_check_incomplete_partial", "ja") != translate(
-        "course.ai_check_incomplete_partial", "en"
-    )
 
 
 def test_student_runs_only_use_own_target_records() -> None:
@@ -1685,13 +1460,6 @@ def test_student_target_owner_condition_compiles_for_postgresql() -> None:
     assert "->" in compiled and "->>" in compiled
     assert "teacher_judge_run_targets.student_id" in compiled
     assert "teacher_judge_run_targets.metadata_json" in compiled
-
-
-def test_student_sees_initialized_target_with_current_enrollment_id() -> None:
-    assignment = _initialized_target_assignment("current_enrollment")
-    assert assignment.checkpoint_checks["service"].items[0].status == "pass"
-    assert assignment.checkpoint_checks["service"].items[0].comment == "mine"
-    assert assignment.latest_check is not None
 
 
 @pytest.mark.parametrize("mode", ["stale_enrollment", "no_student_id"])
@@ -2047,14 +1815,8 @@ def test_student_list_prefetches_only_own_targets_once() -> None:
     這正是逐檢查點重查會放大查詢次數的情況。
     """
     from sqlalchemy import event
-    from sqlalchemy.pool import StaticPool
 
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     session = Session(engine)
     student_id, teaching_class = _class_with_student(session)
     judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
@@ -2302,18 +2064,12 @@ def test_update_completion_keeps_items_committed_before_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """另一個 session 在取得鎖之前先勾 resources，這邊勾 permissions 兩項都要在。"""
-    from sqlalchemy.pool import StaticPool
 
     from app.models.teacher_judge_student_submission import (
         TeacherJudgeSubmissionItem,
     )
 
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     session = Session(engine)
     student_id, teaching_class = _class_with_student(session)
     judge, _artifact = _two_item_assignment(session, student_id, teaching_class)

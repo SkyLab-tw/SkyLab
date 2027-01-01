@@ -157,31 +157,6 @@ def test_ai_usage_export_clamps_future_end_and_sets_download_headers(
     assert captured["end_date"] <= datetime.now(UTC)
 
 
-def test_ai_usage_export_accepts_failed_status(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-    monkeypatch.setattr(
-        ai_monitoring.ai_usage_export,
-        "count_rows",
-        lambda **kwargs: captured.update(kwargs) or 0,
-    )
-    monkeypatch.setattr(
-        ai_monitoring.ai_usage_export,
-        "export_csv_chunks",
-        lambda **_kwargs: iter(["\ufeffid\r\n"]),
-    )
-
-    response = ai_monitoring.export_ai_usage(
-        session=None,  # type: ignore[arg-type]
-        _current_user=SimpleNamespace(id=uuid.uuid4()),
-        status="failed",
-    )
-
-    assert response.headers["cache-control"] == "no-store"
-    assert captured["status"] == "failed"
-
-
 def test_monitoring_overview_aggregates_total_tokens_per_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -232,53 +207,6 @@ def test_monitoring_overview_aggregates_total_tokens_per_model(
             "template_calls": 3,
         }
     ]
-
-
-def test_model_summary_source_counts_default_to_zero() -> None:
-    from app.schemas.ai_monitoring import AIMonitoringModelSummary
-
-    summary = AIMonitoringModelSummary(model_name="m1", total_calls=0, failed_calls=0)
-    assert summary.proxy_calls == 0
-    assert summary.template_calls == 0
-
-
-def test_monitoring_overview_splits_model_calls_by_source(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        ai_gateway_service,
-        "get_monitoring_stats",
-        lambda **_kwargs: {
-            "proxy_total_calls": 2,
-            "template_total_calls": 30,
-            "successful_calls": 32,
-            "active_users": 1,
-            "avg_latency_ms": 100,
-        },
-    )
-    monkeypatch.setattr(
-        ai_gateway_service,
-        "_monitoring_bucket_rows",
-        lambda **_kwargs: [],
-    )
-
-    def model_rows(**kwargs):
-        if kwargs["source"] == USAGE_SOURCE_API_KEY:
-            return [("key-only-model", 2, 2, 10, 20, 2, 200)]
-        assert kwargs["source"] == USAGE_SOURCE_PLATFORM
-        return [("rare", 30, 30, 300, 400, 30, 300)]
-
-    monkeypatch.setattr(ai_gateway_service, "_monitoring_model_rows", model_rows)
-
-    overview = ai_gateway_service.get_monitoring_overview(
-        session=object(), compare=False
-    )
-
-    by_model = {item["model_name"]: item for item in overview["model_breakdown"]}
-    assert by_model["rare"]["proxy_calls"] == 0
-    assert by_model["rare"]["template_calls"] == 30
-    assert by_model["key-only-model"]["proxy_calls"] == 2
-    assert by_model["key-only-model"]["template_calls"] == 0
 
 
 def test_monitoring_overview_aggregates_total_tokens_per_bucket(

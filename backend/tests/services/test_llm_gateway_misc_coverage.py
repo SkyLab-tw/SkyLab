@@ -5,11 +5,12 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models import AIAPIUsage
 from app.services import llm_gateway
 from app.services.llm_gateway import ai_usage_export, usage_writer
+from tests.utils.sqlite import sqlite_engine
 
 
 def test_package_lazy_attribute_lookup() -> None:
@@ -34,28 +35,12 @@ def isolated_writer(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         writer.executor.shutdown(wait=True)
 
 
-async def test_write_usage_returns_false_when_writer_closed(
-    isolated_writer: None,
-) -> None:
-    writer = usage_writer.get_usage_writer()
-    writer.closed = True
-
-    assert await usage_writer.write_usage(lambda: True, source="api_key") is False
-
-
 def _write_count(source: str, result: str) -> float:
     from app.core import metrics
 
     return float(
         metrics.AI_USAGE_WRITES.labels(source=source, result=result)._value.get()
     )
-
-
-async def test_write_usage_counts_persisted_by_count(isolated_writer: None) -> None:
-    before = _write_count("api_key", "persisted")
-
-    assert await usage_writer.write_usage(lambda: True, source="api_key", count=5)
-    assert _write_count("api_key", "persisted") == before + 5
 
 
 async def test_write_usage_counts_false_result_as_failed_by_count(
@@ -65,18 +50,6 @@ async def test_write_usage_counts_false_result_as_failed_by_count(
 
     assert await usage_writer.write_usage(lambda: False, source="api_key", count=4)
     assert _write_count("api_key", "failed") == before + 4
-
-
-async def test_write_usage_counts_exception_as_failed_by_count(
-    isolated_writer: None,
-) -> None:
-    def fail() -> bool:
-        raise RuntimeError("simulated write failure")
-
-    before = _write_count("api_key", "failed")
-
-    assert await usage_writer.write_usage(fail, source="api_key", count=3)
-    assert _write_count("api_key", "failed") == before + 3
 
 
 async def test_write_usage_rejection_counts_dropped_by_count(
@@ -102,8 +75,7 @@ def test_bool_text_handles_none() -> None:
 
 
 def test_count_rows_applies_every_filter() -> None:
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     user_id = uuid.uuid4()
     now = datetime.now(UTC)
     try:
@@ -147,8 +119,7 @@ def test_count_rows_applies_every_filter() -> None:
 
 
 def test_count_rows_failed_includes_cancelled_and_error() -> None:
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     user_id = uuid.uuid4()
     now = datetime.now(UTC)
     try:

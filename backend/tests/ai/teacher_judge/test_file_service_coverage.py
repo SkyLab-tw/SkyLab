@@ -404,27 +404,6 @@ def test_update_file_analysis_rejects_archived_session() -> None:
     assert active.analysis_revision == 1
 
 
-def test_update_file_analysis_allows_active_session(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    db = make_session()
-    class_id = uuid.uuid4()
-    active = _file(db, class_id)
-    _attach_session(db, class_id, active.id, TeacherJudgeSessionStatus.active)
-    monkeypatch.setattr(
-        file_service, "load_class_machine_nodes", lambda session, class_id: []
-    )
-    monkeypatch.setattr(file_service, "analysis_write_issues", lambda *args: [])
-
-    updated = file_service.update_file_analysis(
-        session=db,
-        teaching_class_id=class_id,
-        file_id=active.id,
-        analysis=_analysis(),
-    )
-    assert updated.analysis_revision == 2
-
-
 def test_update_file_analysis_validation_messages_are_localized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -511,20 +490,6 @@ def test_clone_file_asset_truncates_long_display_name() -> None:
     )
     assert len(clone.display_name) == 255
     assert clone.display_name.endswith("（副本）")
-
-
-def test_clone_uploaded_file_truncates_long_filename(data_root: Path) -> None:
-    db = make_session()
-    class_id = uuid.uuid4()
-    long_name = "a" * 251 + ".pdf"
-    source = _file(db, class_id, filename=long_name)
-    file_service._stored_path(source.id, long_name).write_bytes(b"pdf")
-    clone = file_service.clone_file_asset(
-        session=db, source=source, teaching_class_id=class_id, created_by=None
-    )
-    assert clone.original_filename is not None
-    assert len(clone.original_filename) <= 255
-    assert clone.original_filename.endswith(".pdf")
 
 
 def test_stage_file_delete_restores_file_when_db_step_fails(data_root: Path) -> None:

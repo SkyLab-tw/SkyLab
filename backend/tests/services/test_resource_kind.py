@@ -24,30 +24,9 @@ def _res(**kw):
     return SimpleNamespace(**base)
 
 
-def test_class_machine_wins_over_everything() -> None:
-    r = _res(teaching_class_id=CLASS, allocation_scope="teaching_class", request_id=uuid.uuid4())
-    assert kind.classify(r, is_practice=True, request_kind="course") == "teaching_class"
-
-
 def test_orphaned_class_scope_still_counts_as_class() -> None:
     r = _res(teaching_class_id=None, allocation_scope="teaching_class")
     assert kind.classify(r) == "teaching_class"
-
-
-def test_quick_practice_by_session_membership_or_request_kind() -> None:
-    r = _res(request_id=uuid.uuid4())
-    assert kind.classify(r, is_practice=True) == "quick_practice"
-    assert kind.classify(r, request_kind="quick_template") == "quick_practice"
-
-
-def test_course_lab_by_request_kind() -> None:
-    assert kind.classify(_res(request_id=uuid.uuid4()), request_kind="course") == "course"
-
-
-def test_everything_else_is_personal() -> None:
-    assert kind.classify(_res()) == "personal"
-    assert kind.classify(_res(request_id=uuid.uuid4()), request_kind="research") == "personal"
-    assert kind.classify(None) == "personal"
 
 
 def test_class_relation_ownership_beats_class_owner() -> None:

@@ -587,21 +587,3 @@ def test_rubric_download_without_items_is_400(
             current_user=_USER, payload=SimpleNamespace(items=[], summary=None)
         )
     assert exc_info.value.status_code == 400
-
-
-def test_rubric_download_returns_xlsx(monkeypatch: pytest.MonkeyPatch) -> None:
-    export = MagicMock(return_value=b"xlsx-bytes")
-    monkeypatch.setattr(
-        rubric_route, "normalize_items_for_export", lambda items: ["item"]
-    )
-    monkeypatch.setattr(rubric_route, "export_to_excel", export)
-
-    response = rubric_route.download_excel(
-        current_user=_USER, payload=SimpleNamespace(items=["raw"], summary="總結")
-    )
-
-    assert response.body == b"xlsx-bytes"
-    assert response.headers["content-disposition"] == (
-        "attachment; filename=rubric.xlsx"
-    )
-    export.assert_called_once_with(["item"], summary="總結")

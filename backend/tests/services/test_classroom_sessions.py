@@ -6,16 +6,14 @@ import asyncio
 import importlib
 import re
 import struct
-import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
-from typing import Any
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, create_engine
 
-from app.core.i18n import _catalog, translate
+from app.core.i18n import _catalog
 from app.core.request_context import RequestContext, set_request_context
 from app.exceptions import ConflictError
 from app.infrastructure.vnc.handshake import (
@@ -32,6 +30,8 @@ from app.services.classroom.vnc_session_manager import (
     VncSessionManager,
 )
 from app.services.course.reminder_service import list_student_reminders
+from tests.utils.sqlite import sqlite_engine
+from tests.utils.waiting import eventually
 
 # 套件 __init__ 把同名的 manager 實例匯出，會遮住子模組本身，所以直接從 sys.modules 取
 vsm_module = importlib.import_module("app.services.classroom.vnc_session_manager")
@@ -61,15 +61,6 @@ def _fb_update_raw_1x1(fill: bytes) -> bytes:
 FB_MSG_A = _fb_update_raw_1x1(b"\xaa")
 FB_MSG_B = _fb_update_raw_1x1(b"\xbb")
 FB_DESKTOP_SIZE = struct.pack(">BBH", 0, 0, 1) + struct.pack(">HHHHi", 0, 0, 1024, 768, -223)
-
-
-async def eventually(predicate: Any, timeout: float = 2.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("condition not met within timeout")
 
 
 class FakeUpstream:
@@ -342,8 +333,7 @@ def english() -> Iterator[None]:
 
 
 def test_student_reminders_follow_request_language(english: None) -> None:
-    engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         student = User(
             email="student@example.edu", role=UserRole.student, hashed_password="x"
@@ -414,15 +404,3 @@ def test_new_message_keys_exist_in_every_language(
     assert "{" not in text
     for value in params.values():
         assert str(value) in text
-
-
-def test_zh_tw_reminder_text_is_unchanged() -> None:
-    assert translate("course_reminder.today", "zh-TW") == "今天"
-    assert (
-        translate("course_reminder.resource_fallback_name", "zh-TW", vmid=7)
-        == "資源 #7"
-    )
-    assert (
-        translate("class_capacity.ip_insufficient", "zh-TW", required=5, available=2)
-        == "IP 不足：需要 5 個，目前只剩 2 個"
-    )

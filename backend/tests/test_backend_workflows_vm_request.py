@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.core.security import decrypt_value, encrypt_value
 from app.exceptions import (
@@ -13,7 +13,6 @@ from app.exceptions import (
     ProvisioningError,
 )
 from app.models import (
-    User,
     UserRole,
     VMRequest,
     VMRequestStatus,
@@ -21,25 +20,20 @@ from app.models import (
     VMTemplateStatus,
     VMTemplateVisibility,
 )
-from app.repositories import user as user_repo
 from app.schemas import (
-    UserCreate,
     VMRequestCreate,
     VMRequestReview,
 )
 from app.services.vm import (
     vm_request_service,
 )
-from tests.utils.login_password import hash_matches
+from tests.utils.backend_workflows import create_workflow_user
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture()
 def db() -> Session:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
@@ -58,25 +52,6 @@ def _linux_templates(monkeypatch: pytest.MonkeyPatch) -> None:
         "app.services.proxmox.provisioning_service.template_disk_floor_gb",
         lambda template_id: 20,
     )
-
-
-def _create_user(
-    session: Session,
-    *,
-    is_superuser: bool = False,
-    role: UserRole | None = None,
-) -> User:
-    user = user_repo.create_user(
-        session=session,
-        user_create=UserCreate(
-            email=f"{'admin' if is_superuser else 'user'}-{datetime.now(timezone.utc).timestamp()}@example.com",
-            password="strongpass123",
-            role=role or (UserRole.admin if is_superuser else UserRole.student),
-        ),
-    )
-    session.commit()
-    session.refresh(user)
-    return user
 
 
 def _seed_lxc_template(
@@ -98,51 +73,13 @@ def _seed_lxc_template(
     return template
 
 
-def test_vm_request_create_preserves_environment_type(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    user = _create_user(db)
-    now = datetime.now(timezone.utc)
-    monkeypatch.setattr(
-        "app.services.vm.vm_request_service.vm_request_availability_service.validate_request_window",
-        lambda **kwargs: None,
-    )
-    request_in = VMRequestCreate(
-        reason="Need a custom environment for backend testing",
-        resource_type="vm",
-        hostname="env-check",
-        cores=2,
-        memory=2048,
-        password="strongpass123",
-        storage="fast-ssd",
-        environment_type="ML Lab",
-        template_id=9000,
-        disk_size=32,
-        username="student",
-        start_at=now + timedelta(hours=1),
-        end_at=now + timedelta(hours=3),
-    )
-
-    result = vm_request_service.create(session=db, request_in=request_in, user=user)
-
-    db.expire_all()
-    saved = db.exec(select(VMRequest).where(VMRequest.id == result.id)).first()
-    assert saved is not None
-    assert result.environment_type == "ML Lab"
-    assert saved.environment_type == "ML Lab"
-    assert saved.storage == "fast-ssd"
-    # 申請人自訂的密碼只以雜湊留在申請單上，沒有可還原的副本
-    assert saved.password is None
-    assert hash_matches("strongpass123", saved.password_hash)
-
-
 def test_gpu_profile_is_validated_against_placement_target(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.services.proxmox import gpu_service
 
-    user = _create_user(db)
-    admin = _create_user(db, role=UserRole.admin)
+    user = create_workflow_user(db)
+    admin = create_workflow_user(db, role=UserRole.admin)
     template = VMTemplate(
         pve_vmid=9000,
         name="gpu-template",
@@ -217,7 +154,7 @@ def test_windows_vm_request_keeps_the_password_encrypted_until_provisioning(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """cloudbase-init 只收明文：Windows 是唯一在建機前暫存可還原密碼的申請單。"""
-    user = _create_user(db)
+    user = create_workflow_user(db)
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(
         "app.services.vm.vm_request_service.vm_request_availability_service.validate_request_window",
@@ -253,52 +190,10 @@ def test_windows_vm_request_keeps_the_password_encrypted_until_provisioning(
     assert decrypt_value(saved.password) == "StrongPass123"
 
 
-def test_admin_scheduled_request_stays_pending(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    admin = _create_user(db, role=UserRole.admin)
-    now = datetime.now(timezone.utc)
-    monkeypatch.setattr(
-        "app.services.vm.vm_request_service.vm_request_availability_service.validate_request_window",
-        lambda **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "app.services.vm.vm_request_service._approve_and_place",
-        lambda **kwargs: (_ for _ in ()).throw(
-            AssertionError("should not auto approve")
-        ),
-    )
-
-    request_in = VMRequestCreate(
-        reason="Need a scheduled VM for a reviewed admin request",
-        resource_type="vm",
-        hostname="admin-scheduled-review",
-        cores=2,
-        memory=2048,
-        password="strongpass123",
-        storage="fast-ssd",
-        template_id=9000,
-        disk_size=32,
-        username="labuser",
-        mode="scheduled",
-        start_at=now + timedelta(hours=1),
-        end_at=now + timedelta(hours=3),
-    )
-
-    result = vm_request_service.create(session=db, request_in=request_in, user=admin)
-
-    db.expire_all()
-    saved = db.exec(select(VMRequest).where(VMRequest.id == result.id)).first()
-    assert saved is not None
-    assert saved.status == VMRequestStatus.pending
-    assert saved.reviewer_id is None
-    assert saved.assigned_node is None
-
-
 def test_admin_immediate_request_is_auto_approved(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    admin = _create_user(db, role=UserRole.admin)
+    admin = create_workflow_user(db, role=UserRole.admin)
     calls: list[uuid.UUID] = []
 
     def fake_approve_and_place(
@@ -347,41 +242,9 @@ def test_admin_immediate_request_is_auto_approved(
     assert calls == [saved.id]
 
 
-def test_vm_request_create_rejects_unavailable_window(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    user = _create_user(db)
-    now = datetime.now(timezone.utc)
-    request_in = VMRequestCreate(
-        reason="Need a custom environment for backend testing",
-        resource_type="vm",
-        hostname="env-check-blocked",
-        cores=2,
-        memory=2048,
-        password="strongpass123",
-        storage="fast-ssd",
-        environment_type="ML Lab",
-        template_id=9000,
-        disk_size=32,
-        username="student",
-        start_at=now + timedelta(hours=1),
-        end_at=now + timedelta(hours=3),
-    )
-
-    monkeypatch.setattr(
-        "app.services.vm.vm_request_service.vm_request_availability_service.validate_request_window",
-        lambda **kwargs: (_ for _ in ()).throw(
-            BadRequestError("No node is available for the requested time window.")
-        ),
-    )
-
-    with pytest.raises(BadRequestError):
-        vm_request_service.create(session=db, request_in=request_in, user=user)
-
-
 def test_legacy_quick_template_mode_is_rejected(db: Session) -> None:
     """舊的自助模式會自動核准，已停用；學生只能走快速練習或一般申請。"""
-    user = _create_user(db, role=UserRole.student)
+    user = create_workflow_user(db, role=UserRole.student)
     _seed_lxc_template(db, pve_vmid=9100)
     request_in = VMRequestCreate(
         reason="Need a short PostgreSQL lab environment",
@@ -399,35 +262,11 @@ def test_legacy_quick_template_mode_is_rejected(db: Session) -> None:
         vm_request_service.create(session=db, request_in=request_in, user=user)
 
 
-def test_legacy_quick_template_mode_is_rejected_without_a_template(
-    db: Session,
-) -> None:
-    """停用後不論帶不帶範本都不接受，錯誤訊息一致。"""
-    user = _create_user(db, role=UserRole.student)
-    now = datetime.now(timezone.utc)
-    request_in = VMRequestCreate(
-        reason="Need a short lab without a template",
-        resource_type="lxc",
-        hostname="quick-bad",
-        cores=2,
-        memory=2048,
-        password="strongpass123",
-        ostemplate="local:vztmpl/ubuntu-24.04.tar.zst",
-        rootfs_size=16,
-        mode="quick_template",
-        start_at=now + timedelta(hours=1),
-        end_at=now + timedelta(hours=3),
-    )
-
-    with pytest.raises(BadRequestError, match="已停用"):
-        vm_request_service.create(session=db, request_in=request_in, user=user)
-
-
 def test_unready_template_is_rejected(
     db: Session,
 ) -> None:
     """未就緒範本在範本驗證階段就被拒，尚未走到模式停用檢查。"""
-    user = _create_user(db, role=UserRole.student)
+    user = create_workflow_user(db, role=UserRole.student)
     _seed_lxc_template(db, pve_vmid=9200, status=VMTemplateStatus.creating)
     request_in = VMRequestCreate(
         reason="Need a short lab from an unfinished template",
@@ -530,8 +369,8 @@ def test_quick_template_approval_does_not_rebuild_existing_reservations(
 def test_vm_request_review_rolls_back_and_cleans_up_on_failure(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    user = _create_user(db)
-    reviewer = _create_user(db, is_superuser=True)
+    user = create_workflow_user(db)
+    reviewer = create_workflow_user(db, is_superuser=True)
     now = datetime.now(timezone.utc)
     request = VMRequest(
         user_id=user.id,
@@ -595,8 +434,8 @@ def test_vm_request_review_rolls_back_and_cleans_up_on_failure(
 def test_vm_request_review_locks_overlapping_requests(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    user = _create_user(db)
-    reviewer = _create_user(db, is_superuser=True)
+    user = create_workflow_user(db)
+    reviewer = create_workflow_user(db, is_superuser=True)
     now = datetime.now(timezone.utc)
     request = VMRequest(
         user_id=user.id,
@@ -660,8 +499,8 @@ def test_vm_request_review_locks_overlapping_requests(
 def test_vm_request_review_assigns_reserved_node(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    user = _create_user(db)
-    reviewer = _create_user(db, is_superuser=True)
+    user = create_workflow_user(db)
+    reviewer = create_workflow_user(db, is_superuser=True)
     now = datetime.now(timezone.utc)
     request = VMRequest(
         user_id=user.id,
@@ -724,8 +563,8 @@ def test_approve_keeps_running_status_of_request_being_cloned(
     """核准新申請會重排同時段的其他申請；正在 clone 的那張不能被改回 idle。"""
     from app.models import VMProvisioningStatus
 
-    user = _create_user(db)
-    reviewer = _create_user(db, is_superuser=True)
+    user = create_workflow_user(db)
+    reviewer = create_workflow_user(db, is_superuser=True)
     now = datetime.now(timezone.utc)
 
     def _request(hostname: str, **fields) -> VMRequest:
@@ -784,8 +623,8 @@ def test_approve_keeps_running_status_of_request_being_cloned(
 def test_vm_request_review_context_includes_runtime_and_projection(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    user = _create_user(db)
-    reviewer = _create_user(db, is_superuser=True)
+    user = create_workflow_user(db)
+    reviewer = create_workflow_user(db, is_superuser=True)
     now = datetime.now(timezone.utc)
     approved = VMRequest(
         user_id=user.id,

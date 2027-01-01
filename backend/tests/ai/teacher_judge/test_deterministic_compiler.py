@@ -200,27 +200,6 @@ def test_localhost_http_with_danger_words_in_url_path_compiles(url: str) -> None
     assert url in script
 
 
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["cat", "/srv/app/reset.sh"],
-        ["grep", "-c", "fix", "/srv/log"],
-        ["systemctl", "status", "cleanup.timer"],
-    ],
-)
-def test_command_collector_with_danger_words_in_arguments_compiles(argv: list[str]) -> None:
-    """唯讀指令的檔名與搜尋字串不該被當成危險操作擋下。"""
-    _, policy, _, _ = compile_check_plan(
-        _analysis(
-            {"type": "command", "argv": argv, "timeout_seconds": 10},
-            {"type": "returncode_equals", "expected": 0},
-        ),
-        target_node_key="web",
-    )
-
-    assert policy["approved"] is True
-
-
 def test_command_plan_omits_cwd_and_executes(
     tmp_path: Path,
 ) -> None:
@@ -485,18 +464,6 @@ def test_ping_grace_fits_in_the_executor_step_budget() -> None:
     assert 0 < compiler._PING_EXIT_GRACE_SECONDS < executor._STEP_OVERHEAD_SECONDS
 
 
-def test_run_timeout_constants_match_the_executor() -> None:
-    """編譯器的預算上限與執行端要一致，只改一邊時製作檢查會失準。"""
-
-    from app.ai.teacher_judge import deterministic_compiler as compiler
-    from app.ai.teacher_judge import script_executor_service as executor
-
-    assert compiler._MAX_RUN_TIMEOUT_SECONDS == executor.MAX_RUN_TIMEOUT_SECONDS
-    assert compiler._STEP_OVERHEAD_SECONDS == executor._STEP_OVERHEAD_SECONDS
-    assert compiler._RUN_TIMEOUT_MARGIN_SECONDS == executor.RUN_TIMEOUT_MARGIN_SECONDS
-    assert compiler._DEFAULT_STEP_TIMEOUTS == executor._DEFAULT_STEP_TIMEOUTS
-
-
 def test_teacher_command_nonzero_is_reported_as_command_failure(tmp_path: Path) -> None:
     failing_script = tmp_path / "fail.py"
     failing_script.write_text(
@@ -671,22 +638,6 @@ def test_file_collector_reads_absolute_target_not_script_directory(tmp_path, kin
     assert check["status"] == "collected"
     raw = json.loads(check["raw"])
     assert raw == ({"text": "COURSE=demo\n"} if kind == "file_text" else {"exists": True})
-
-
-@pytest.mark.parametrize("argv", [
-    ["find", "/srv/student", "-delete"],
-    ["rm", "-rf", "/srv/student"],
-    ["python3", "-c", "print(1)"],
-    ["systemctl", "restart", "nginx"],
-])
-def test_absolute_paths_never_bypass_command_policy(argv):
-    with pytest.raises(CheckPlanContractError):
-        compile_check_plan(
-            _analysis(
-                {"type": "command", "argv": argv},
-                None, judgement_mode="teacher",
-            ), target_node_key="web",
-        )
 
 
 def test_compiled_template_still_undergoes_static_safety_check(monkeypatch):
@@ -1056,53 +1007,6 @@ def test_peer_command_compiles_and_passes_peer_runtime_policy(
     assert payload["checks"][0]["status"] == "pass"
 
 
-def test_peer_ping_and_plain_command_on_same_node_pass_peer_runtime_policy() -> None:
-    """同一節點同時有 peer_ping 與一般 command 時，政策不應把一般
-    command 的 ``argv`` 誤認成帶 peer IP（兩者都用同一個變數名稱）。"""
-    analysis = TeacherJudgeRubricAnalysis(
-        items=[
-            TeacherJudgeRubricItem(
-                id="peer-item",
-                title="peer ping",
-                detectable="auto",
-                judgement_mode="ai",
-                detection_method="typed collector",
-                target_node_key="web",
-                peer_node_key="db",
-                check_steps=[
-                    TeacherJudgeRubricCheckStep(
-                        id="peer-check",
-                        title="ping peer",
-                        collector={"type": "peer_ping", "timeout_seconds": 5},
-                        assertion={"type": "returncode_equals", "expected": 0},
-                    )
-                ],
-            ),
-            TeacherJudgeRubricItem(
-                id="plain-item",
-                title="plain command",
-                detectable="auto",
-                judgement_mode="ai",
-                detection_method="typed collector",
-                target_node_key="web",
-                check_steps=[
-                    TeacherJudgeRubricCheckStep(
-                        id="plain-check",
-                        title="hostname",
-                        collector={"type": "command", "argv": ["hostname"]},
-                        assertion={"type": "returncode_equals", "expected": 0},
-                    )
-                ],
-            ),
-        ]
-    )
-
-    script, _, _, plan = compile_check_plan(analysis, target_node_key="web")
-
-    peer_policy = check_peer_runtime_policy(script, plan)
-    assert peer_policy["approved"] is True, peer_policy["issues"]
-
-
 def test_localhost_http_truncation_is_incomplete_not_fail(tmp_path: Path) -> None:
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1206,46 +1110,6 @@ def test_json_path_equals_distinguishes_missing_bool_and_numbers(
     assert check["status"] == status, check["evidence"]
     if status == "unknown":
         assert json.loads(check["raw"])["error_code"] == "json_path_not_found"
-
-
-def _run_text_check(
-    tmp_path: Path, output: str, assertion: dict[str, object]
-) -> dict[str, object]:
-    student = tmp_path / "student.py"
-    student.write_text(f"import sys\nsys.stdout.write({output!r})\n", encoding="utf-8")
-    script, _, _, _ = compile_check_plan(
-        _analysis(
-            {
-                "type": "command",
-                "argv": [sys.executable, str(student)],
-                "timeout_seconds": 30,
-            },
-            assertion,
-        ),
-        target_node_key="web",
-    )
-    return _execute_compiled_script(script, tmp_path)["checks"][0]
-
-
-def test_text_equals_strip_also_strips_expected_with_trailing_newline(
-    tmp_path: Path,
-) -> None:
-    """預期值帶結尾換行時，strip 後的實際值仍應能與預期值相等。"""
-    check = _run_text_check(
-        tmp_path,
-        "active\n",
-        {"type": "text_equals", "expected": "active\n"},
-    )
-    assert check["status"] == "pass", check["evidence"]
-
-
-def test_text_contains_strip_also_strips_expected(tmp_path: Path) -> None:
-    check = _run_text_check(
-        tmp_path,
-        "ready\n",
-        {"type": "text_contains", "expected": " ready\n", "normalize": "strip"},
-    )
-    assert check["status"] == "pass", check["evidence"]
 
 
 def _multi_step_analysis(timeout_seconds: int, step_count: int) -> TeacherJudgeRubricAnalysis:

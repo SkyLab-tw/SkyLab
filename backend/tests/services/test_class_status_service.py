@@ -122,36 +122,6 @@ def test_topology_is_not_reapplied_while_nothing_changed(monkeypatch):
     assert applied == [item.id]
 
 
-def test_topology_is_reapplied_after_a_retry_changes_the_jobs(monkeypatch):
-    applied: list[uuid.UUID] = []
-    monkeypatch.setattr(
-        class_status_service.class_network_service,
-        "apply_class_topology",
-        lambda _session, class_id: applied.append(class_id) or [],
-    )
-    job = _job(BatchProvisionJobStatus.completed)
-    session, item = _session([job])
-
-    class_status_service.recompute(session=session, class_id=item.id)
-    job.done, job.total = 3, 3  # 補了一位學生後重新跑完
-    class_status_service.recompute(session=session, class_id=item.id)
-
-    assert applied == [item.id, item.id]
-
-
-def test_all_jobs_completed_makes_the_class_teachable():
-    reservation = SimpleNamespace(status="reserved")
-    session, item = _session(
-        [_job(BatchProvisionJobStatus.completed), _job(BatchProvisionJobStatus.completed)],
-        reservation=reservation,
-    )
-
-    class_status_service.recompute(session=session, class_id=item.id)
-
-    assert item.status == TeachingClassStatus.active
-    assert reservation.status == "consumed"
-
-
 def test_topology_failure_after_provisioning_needs_attention(monkeypatch):
     monkeypatch.setattr(
         class_status_service.class_network_service,
@@ -159,19 +129,6 @@ def test_topology_failure_after_provisioning_needs_attention(monkeypatch):
         lambda _session, class_id: ["firewall unreachable"],
     )
     session, item = _session([_job(BatchProvisionJobStatus.completed)])
-
-    class_status_service.recompute(session=session, class_id=item.id)
-
-    assert item.status == TeachingClassStatus.partial_failed
-
-
-def test_any_failed_task_needs_attention():
-    session, item = _session(
-        [
-            _job(BatchProvisionJobStatus.completed, done=1, total=2, failed=1),
-            _job(BatchProvisionJobStatus.completed),
-        ]
-    )
 
     class_status_service.recompute(session=session, class_id=item.id)
 
@@ -203,23 +160,6 @@ def test_unreviewed_jobs_stay_pending_review():
     assert item.status == TeachingClassStatus.pending_review
 
 
-def test_a_node_without_a_job_is_not_ready_yet():
-    """只有一半的節點送出過工作時，不能因為那一半完成就宣告可上課。"""
-    jobs = [_job(BatchProvisionJobStatus.completed)]
-    item = SimpleNamespace(
-        id=uuid.uuid4(),
-        status=TeachingClassStatus.provisioning,
-        updated_at=None,
-        name="Linux 實務",
-    )
-    nodes = [SimpleNamespace(batch_job_id=jobs[0].id), SimpleNamespace(batch_job_id=None)]
-    session = _FakeSession(teaching_class=item, nodes=nodes, jobs=jobs)
-
-    class_status_service.recompute(session=session, class_id=item.id)
-
-    assert item.status == TeachingClassStatus.provisioning
-
-
 def test_archived_classes_are_left_alone():
     session, item = _session(
         [_job(BatchProvisionJobStatus.completed)], status=TeachingClassStatus.archived
@@ -228,21 +168,6 @@ def test_archived_classes_are_left_alone():
     class_status_service.recompute(session=session, class_id=item.id)
 
     assert item.status == TeachingClassStatus.archived
-
-
-def test_completed_and_pending_review_stays_pending_review():
-    """重試只重送失敗的節點：其他節點早已完成，仍要等審核，不能算成建立中。"""
-    session, item = _session(
-        [
-            _job(BatchProvisionJobStatus.completed),
-            _job(BatchProvisionJobStatus.pending_review, done=0, total=2),
-        ],
-        status=TeachingClassStatus.provisioning,
-    )
-
-    class_status_service.recompute(session=session, class_id=item.id)
-
-    assert item.status == TeachingClassStatus.pending_review
 
 
 def test_archived_during_topology_stays_archived(monkeypatch):

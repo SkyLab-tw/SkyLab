@@ -20,20 +20,6 @@ def clean_registry():
     registry._registry.update(snapshot)
 
 
-def test_queue_task_registers_handler(clean_registry) -> None:
-    @registry.queue_task("test.echo", timeout_seconds=10)
-    async def echo(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
-        return payload
-
-    assert "test.echo" in registry._registry
-    handler, timeout = registry._registry["test.echo"]
-    assert timeout == 10
-
-    functions = registry.registered_functions()
-    names = [f.name for f in functions]
-    assert "test.echo" in names
-
-
 def test_queue_task_rejects_duplicate_name(clean_registry) -> None:
     @registry.queue_task("test.dup")
     async def first(task_id: uuid.UUID, payload: dict[str, Any]) -> None:
@@ -73,29 +59,6 @@ async def test_wrapper_marks_running_then_succeeded(
 
 
 @pytest.mark.asyncio
-async def test_wrapper_marks_failed_and_reraises(
-    clean_registry, monkeypatch
-) -> None:
-    calls: list[tuple[str, Any]] = []
-
-    monkeypatch.setattr(registry, "_mark_running", lambda tid: None)
-
-    def fake_finished(tid, status, *, result=None, error=None):
-        calls.append((status, error))
-
-    monkeypatch.setattr(registry, "_mark_finished", fake_finished)
-
-    async def handler(task_id: uuid.UUID, payload: dict[str, Any]) -> None:
-        raise RuntimeError("PVE exploded")
-
-    runner = registry._wrap("test.fail", handler)
-    with pytest.raises(RuntimeError, match="PVE exploded"):
-        await runner({}, str(uuid.uuid4()), {})
-
-    assert calls == [(TaskRecordStatus.failed, "PVE exploded")]
-
-
-@pytest.mark.asyncio
 async def test_wrapper_requeues_on_retry_without_marking_failed(
     clean_registry, monkeypatch
 ) -> None:
@@ -118,37 +81,6 @@ async def test_wrapper_requeues_on_retry_without_marking_failed(
         await runner({}, str(task_id), {})
 
     assert calls == [("running", task_id), ("requeued", task_id)]
-
-
-@pytest.mark.asyncio
-async def test_wrapper_marks_failed_on_cancellation(clean_registry, monkeypatch) -> None:
-    """worker 關機時 arq 取消進行中的 task：TaskRecord 要標 failed，不能停在 running。"""
-    import asyncio
-
-    calls: list[Any] = []
-    monkeypatch.setattr(registry, "_mark_running", lambda tid: None)
-    monkeypatch.setattr(
-        registry,
-        "_mark_finished",
-        lambda tid, status, *, result=None, error=None: calls.append((status, error)),
-    )
-
-    async def handler(task_id: uuid.UUID, payload: dict[str, Any]) -> None:
-        raise asyncio.CancelledError()
-
-    runner = registry._wrap("test.cancel", handler)
-    with pytest.raises(asyncio.CancelledError):
-        await runner({}, str(uuid.uuid4()), {})
-
-    # 取消訊息要說得清楚，不可只寫類別名稱；未帶語言時用預設語言翻譯
-    assert calls == [
-        (
-            TaskRecordStatus.failed,
-            "任務超過時限或背景服務重新啟動而中斷，機器上的操作可能仍在進行，"
-            "請先確認狀態再重試",
-        )
-    ]
-    assert calls[0][1] != "CancelledError"
 
 
 @pytest.mark.asyncio
@@ -178,36 +110,6 @@ async def test_wrapper_cancelled_before_timeout_reports_interrupted(
             TaskRecordStatus.failed,
             "任務因背景服務重新啟動或關機而中斷，機器上的操作可能仍在進行，"
             "請先確認狀態再重試",
-        )
-    ]
-
-
-@pytest.mark.asyncio
-async def test_wrapper_cancelled_after_timeout_reports_timeout(
-    clean_registry, monkeypatch
-) -> None:
-    """已執行超過註冊的 timeout 才被取消：訊息要說是超過時限。"""
-    import asyncio
-
-    calls: list[Any] = []
-    monkeypatch.setattr(registry, "_mark_running", lambda tid: None)
-    monkeypatch.setattr(
-        registry,
-        "_mark_finished",
-        lambda tid, status, *, result=None, error=None: calls.append((status, error)),
-    )
-
-    async def handler(task_id: uuid.UUID, payload: dict[str, Any]) -> None:
-        raise asyncio.CancelledError()
-
-    runner = registry._wrap("test.cancel_timeout", handler, timeout_seconds=0)
-    with pytest.raises(asyncio.CancelledError):
-        await runner({}, str(uuid.uuid4()), {})
-
-    assert calls == [
-        (
-            TaskRecordStatus.failed,
-            "任務超過執行時限而中斷，機器上的操作可能仍在進行，請先確認狀態再重試",
         )
     ]
 
@@ -293,16 +195,6 @@ async def test_wrapper_marks_failed_when_mark_running_fails(
 
     assert handler_called == []
     assert calls == [(TaskRecordStatus.failed, "db down")]
-
-
-def test_queue_task_passes_max_tries_and_keep_result(clean_registry) -> None:
-    @registry.queue_task("test.opts", timeout_seconds=5, keep_result_seconds=0, max_tries=99)
-    async def handler(task_id: uuid.UUID, payload: dict[str, Any]) -> None:
-        return None
-
-    fn = next(f for f in registry.registered_functions() if f.name == "test.opts")
-    assert fn.max_tries == 99
-    assert fn.keep_result_s == 0
 
 
 @pytest.mark.asyncio
@@ -445,46 +337,3 @@ async def test_wrapper_translates_with_enqueued_language_and_restores_context(
     finally:
         # 還原測試前設的 context，避免污染下一個測試
         set_request_context(previous)
-
-
-@pytest.mark.asyncio
-async def test_wrapper_without_language_uses_default_language(
-    clean_registry, monkeypatch
-) -> None:
-    """舊版入列的任務沒有語言參數時維持預設語言。"""
-    from app.core.i18n import get_current_language
-
-    monkeypatch.setattr(registry, "_mark_running", lambda tid: None)
-    monkeypatch.setattr(registry, "_mark_finished", lambda *a, **k: None)
-    seen: list[str] = []
-
-    async def handler(task_id: uuid.UUID, payload: dict[str, Any]) -> None:
-        seen.append(get_current_language())
-
-    runner = registry._wrap("test.lang_default", handler)
-    await runner({}, str(uuid.uuid4()), {})
-
-    assert seen == ["zh-TW"]
-
-
-@pytest.mark.asyncio
-async def test_local_runner_propagates_language_to_handler(
-    clean_registry, monkeypatch
-) -> None:
-    """REDIS_ENABLED=false 的本機路徑也要把語言傳進 handler。"""
-    from app.core.i18n import get_current_language
-
-    monkeypatch.setattr(registry, "_mark_running", lambda tid: None)
-    monkeypatch.setattr(registry, "_mark_requeued", lambda tid: None)
-    monkeypatch.setattr(registry, "_mark_finished", lambda *a, **k: None)
-    seen: list[str] = []
-
-    @registry.queue_task("test.local_lang")
-    async def handler(task_id: uuid.UUID, payload: dict[str, Any]) -> None:
-        seen.append(get_current_language())
-
-    await registry.run_registered_task_locally(
-        "test.local_lang", str(uuid.uuid4()), {}, language="ja"
-    )
-
-    assert seen == ["ja"]

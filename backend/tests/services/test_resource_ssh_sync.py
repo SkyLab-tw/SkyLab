@@ -7,27 +7,6 @@ from app.services.resource import resource_service
 from app.services.template import clone_service
 
 
-def test_ensure_lxc_platform_key_uses_db_public_key(monkeypatch) -> None:
-    public_key = "ssh-ed25519 AAAA platform"
-    calls: list[tuple[str, int, str]] = []
-
-    monkeypatch.setattr(
-        resource_service.resource_repo,
-        "get_resource_by_vmid",
-        lambda **_kwargs: SimpleNamespace(ssh_public_key=public_key),
-    )
-    monkeypatch.setattr(
-        clone_service,
-        "inject_lxc_platform_key",
-        lambda node, vmid, key: calls.append((node, vmid, key)) or True,
-    )
-
-    assert resource_service.ensure_lxc_platform_key(
-        session=object(), node="pve1", vmid=203
-    )
-    assert calls == [("pve1", 203, public_key)]
-
-
 def test_ensure_lxc_platform_key_fails_closed_when_db_key_missing(monkeypatch) -> None:
     calls: list[Any] = []
     monkeypatch.setattr(

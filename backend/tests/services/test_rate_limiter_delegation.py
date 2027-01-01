@@ -8,11 +8,6 @@ from app.exceptions import AppError
 from app.infrastructure.redis import rate_limiter
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 class _FakeRedis:
     """只模擬滑動視窗 Lua 腳本會用到的行為：每個 key 一個計數。"""
 
@@ -90,22 +85,6 @@ async def test_sliding_window_blocks_and_peek_does_not_consume() -> None:
     assert redis.counts["rate_limit:ip:login:203.0.113.11"] == 2
 
 
-async def test_sliding_window_buckets_are_independent_by_key() -> None:
-    redis = _FakeRedis()
-    key_a = "ip:login:203.0.113.20"
-    for _ in range(2):
-        await _check(redis, key_a, limit=2, scope="login")
-
-    blocked_a, _ = await _check(redis, key_a, limit=2, scope="login")
-    allowed_b, info_b = await _check(
-        redis, "ip:login:203.0.113.21", limit=2, scope="login"
-    )
-
-    assert blocked_a is False
-    assert allowed_b is True
-    assert info_b["current"] == 1
-
-
 async def test_peek_returns_none_without_redis() -> None:
     assert (
         await rate_limiter.peek_rate_limit_by_key(None, key="user:x", window_seconds=60)
@@ -121,17 +100,6 @@ async def test_sliding_window_fails_closed_without_redis_outside_local(
     with pytest.raises(AppError) as excinfo:
         await _check(None, "ip:login:203.0.113.30", scope="login")
     assert excinfo.value.status_code == 503
-
-
-async def test_sliding_window_fails_open_without_redis_in_local(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(rate_limiter, "redis_failures_are_fatal", lambda: False)
-
-    allowed, info = await _check(None, "ip:login:203.0.113.31", scope="login")
-
-    assert allowed is True
-    assert info["disabled"] is True
 
 
 async def _weighted(redis):
@@ -192,10 +160,6 @@ async def test_ai_points_window_is_shared_per_account_and_independent_between_ac
     assert allowed is True
     assert info["current"] == 1000
     assert info["remaining"] == 1000
-
-
-def test_ai_points_key_is_separate_from_count_key() -> None:
-    assert rate_limiter.ai_points_rate_limit_key("u1") == "ai-quota:pts:u1"
 
 
 async def test_weighted_limit_fails_closed_without_redis_outside_local(

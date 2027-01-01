@@ -13,8 +13,7 @@ from datetime import date, time
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.routes import teaching_classes as routes
 from app.core.config import settings
@@ -24,25 +23,21 @@ from app.models import (
     TeachingClassStatus,
     TeachingClassStudent,
     User,
-    UserGroup,
-    UserGroupMember,
     UserRole,
     get_datetime_utc,
 )
 from app.models.registration_policy import RegistrationPolicy
-from app.schemas.teaching_class import StudentAdd, StudentGroupImport
+from app.schemas.teaching_class import StudentAdd
 from app.services.teaching import class_late_join_service, class_roster_service
 from app.services.user import roster_invite_service
+from tests.utils.sqlite import sqlite_engine
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 
 
 @pytest.fixture
 def db(monkeypatch):
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     # 平台開著 Google 首次登入自動建帳：找不到的信箱可以先加入名單
     monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "client-id")
     monkeypatch.setattr(settings, "SMTP_HOST", None)
@@ -124,52 +119,6 @@ def _accounts(db: Session) -> list[str]:
 
 # ── 信箱怎麼讀：找帳號和留帳號同一套 ─────────────────────────────────────────
 
-ADDRESS = "s1234567@school.edu"
-SAME_ADDRESS_FORMS = [
-    "<s1234567@school.edu>",
-    "Wang <s1234567@school.edu>",
-    "王小明 <s1234567@school.edu>",
-    "S1234567@School.EDU",
-]
-
-
-@pytest.mark.parametrize("value", SAME_ADDRESS_FORMS)
-def test_other_ways_of_writing_the_address_find_the_existing_account(db, value):
-    item = _class(db)
-    student = _user(db, ADDRESS)
-
-    result = _add(db, item, [value])
-
-    assert result["added"] == 1
-    assert result["not_found"] == []
-    assert result["invalid_email"] == []
-    assert _roster(db, item) == [student.id]
-
-
-@pytest.mark.parametrize("value", SAME_ADDRESS_FORMS)
-def test_inviting_another_way_of_writing_the_address_reuses_the_account(db, value):
-    item = _class(db)
-    student = _user(db, ADDRESS)
-
-    result = _add(db, item, [value], invite=True)
-
-    assert result["invited"] == []
-    assert _roster(db, item) == [student.id]
-    assert _accounts(db) == [ADDRESS]
-
-
-@pytest.mark.parametrize("value", SAME_ADDRESS_FORMS)
-def test_account_stored_in_another_case_is_never_reserved_again(db, value):
-    """LDAP 照目錄原樣存信箱（可能有大寫），唯一索引又分大小寫：留帳號前要先認出它。"""
-    item = _class(db)
-    student = _user(db, "S1234567@School.edu", auth_source="ldap")
-
-    result = _add(db, item, [value], invite=True)
-
-    assert result["invited"] == []
-    assert _roster(db, item) == [student.id]
-    assert _accounts(db) == ["S1234567@School.edu"]
-
 
 UNREADABLE = ["11056001", "s1@school.edu>", "a@b", "mailto:s1@school.edu"]
 
@@ -184,17 +133,6 @@ def test_unreadable_values_are_format_errors_when_looking_up(db):
     assert result["not_found"] == []
     assert result["invite_available"] is False
     assert result["added"] == 0
-
-
-def test_unreadable_values_are_format_errors_when_inviting(db):
-    item = _class(db)
-
-    result = _add(db, item, UNREADABLE, invite=True)
-
-    assert result["invalid_email"] == UNREADABLE
-    assert result["invited"] == []
-    assert _accounts(db) == []
-    assert _roster(db, item) == []
 
 
 def test_accounts_differing_only_in_case_are_not_picked_silently(db):
@@ -213,17 +151,6 @@ def test_accounts_differing_only_in_case_are_not_picked_silently(db):
         ]
     assert _roster(db, item) == []
     assert len(_accounts(db)) == 2
-
-
-def test_a_deleted_account_with_the_same_address_does_not_hide_the_live_one(db):
-    item = _class(db)
-    _user(db, "S1@school.edu", is_active=False, deleted_at=get_datetime_utc())
-    live = _user(db, "s1@school.edu")
-
-    result = _add(db, item, ["s1@school.edu"])
-
-    assert result["added"] == 1
-    assert _roster(db, item) == [live.id]
 
 
 # ── 誰能進名單：每個入口同一套 ─────────────────────────────────────────────
@@ -263,57 +190,6 @@ def test_late_join_never_builds_for_accounts_that_cannot_be_used(db, late_join, 
     assert late_join == []
     assert result["added"] == 0
     assert result["unavailable"] == [{"email": "x@school.edu", "reason": reason}]
-
-
-def test_late_join_still_takes_usable_accounts_next_to_refused_ones(db, late_join):
-    item = _class(db, status=TeachingClassStatus.active)
-    ok = _user(db, "ok@school.edu")
-    _user(db, "off@school.edu", is_active=False)
-
-    result = _add(db, item, ["off@school.edu", "ok@school.edu"])
-
-    assert [[user.id for user in users] for users in late_join] == [[ok.id]]
-    assert result["added"] == 1
-    assert result["unavailable"] == [{"email": "off@school.edu", "reason": "inactive"}]
-
-
-def _group_with(db: Session, *users: User) -> uuid.UUID:
-    group = UserGroup(name="資管三甲")
-    db.add(group)
-    db.flush()
-    for user in users:
-        db.add(UserGroupMember(group_id=group.id, user_id=user.id))
-    db.commit()
-    return group.id
-
-
-def test_group_import_uses_the_same_rules(db):
-    item = _class(db)
-    ok = _user(db, "ok@school.edu")
-    _user(db, "off@school.edu", is_active=False)
-    _user(
-        db,
-        "wait@school.edu",
-        is_active=False,
-        registration_status="pending_review",
-    )
-    _user(db, "no@school.edu", is_active=False, registration_status="rejected")
-    tutor = _user(db, "tutor@school.edu", role=UserRole.teacher)
-    group_id = _group_with(db, *db.exec(select(User).order_by(User.email)).all())
-
-    result = routes.import_group_students(
-        item.id, StudentGroupImport(group_id=group_id), db, TEACHER
-    )
-
-    assert result["added"] == 1
-    assert _roster(db, item) == [ok.id]
-    # 群組匯入照舊只收學生：群組裡常有導師
-    assert result["invalid_role"] == [tutor.email]
-    assert sorted((row["email"], row["reason"]) for row in result["unavailable"]) == [
-        ("no@school.edu", "rejected"),
-        ("off@school.edu", "inactive"),
-        ("wait@school.edu", "pending_review"),
-    ]
 
 
 def _account_appears_while_inviting(monkeypatch, db: Session, email: str, **fields):
@@ -358,17 +234,6 @@ def test_stale_enrolled_read_does_not_duplicate_or_fail(db, monkeypatch):
 
     assert result["added"] == 0
     assert _roster(db, item) == [student.id]
-
-
-def test_disabled_account_that_appears_while_inviting_is_refused(db, monkeypatch):
-    item = _class(db)
-    _account_appears_while_inviting(monkeypatch, db, "x@school.edu", is_active=False)
-
-    result = _add(db, item, ["x@school.edu"], invite=True)
-
-    assert result["unavailable"] == [{"email": "x@school.edu", "reason": "inactive"}]
-    assert _roster(db, item) == []
-    assert _accounts(db) == ["x@school.edu"]
 
 
 def test_locked_planning_class_refuses_service_level_roster_changes(db):

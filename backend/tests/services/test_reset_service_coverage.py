@@ -9,17 +9,10 @@ from typing import Any
 import pytest
 
 from app.services.resource import reset_service as svc
+from tests.utils.fake_rows import Rows
 
 USER = SimpleNamespace(id=uuid.uuid4(), email="t@campus.edu")
 QEMU_INFO = {"node": "pve1", "type": "qemu"}
-
-
-class _Rows:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def all(self) -> list[Any]:
-        return self._rows
 
 
 class _FakeSession:
@@ -34,8 +27,8 @@ class _FakeSession:
                 dialect=SimpleNamespace(name=dialect)
             )
 
-    def exec(self, _stmt: Any) -> _Rows:
-        return _Rows(self.rows)
+    def exec(self, _stmt: Any) -> Rows:
+        return Rows(self.rows)
 
     def execute(self, stmt: Any, params: Any = None) -> None:
         self.executed.append((stmt, params))

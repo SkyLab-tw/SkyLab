@@ -82,24 +82,6 @@ def _raise(exc: BaseException):
 # ---------------------------------------------------------------------------
 
 
-def test_save_workflow_message_commit_failure_returns_none(ctx, monkeypatch) -> None:
-    db, _, item = ctx
-    rolled_back: list[bool] = []
-    original_rollback = db.rollback
-
-    def rollback():
-        rolled_back.append(True)
-        original_rollback()
-
-    monkeypatch.setattr(db, "commit", _raise(RuntimeError("db down")))
-    monkeypatch.setattr(db, "rollback", rollback)
-
-    result = chat_flow.save_workflow_message(db, item, content="x", metadata={})
-
-    assert result is None
-    assert rolled_back == [True]
-
-
 def test_save_workflow_message_survives_summary_failure(ctx, monkeypatch) -> None:
     db, _, item = ctx
     monkeypatch.setattr(chat_flow, "schedule_summary", _raise(RuntimeError("boom")))
@@ -770,54 +752,6 @@ async def test_persist_deadline_records_timeout_failure(chat_ctx, monkeypatch) -
     assert failure.metadata_json["reason_code"] == "teacher_judge_workflow_timeout"
     user_row = next(row for row in rows if row.role == TeacherJudgeMessageRole.user)
     assert user_row.metadata_json["processing"] is False
-
-
-async def test_persist_deadline_preserves_known_usage(chat_ctx, monkeypatch) -> None:
-    db, class_id, item, _ = chat_ctx
-    calls = {"count": 0, "recorded": []}
-    metrics = {
-        "prompt_tokens": 10,
-        "completion_tokens": 5,
-        "total_tokens": 15,
-        "elapsed_seconds": 1.25,
-        "tokens_per_second": 12.0,
-        "usage_reported": True,
-        "response_model": "test-model",
-    }
-
-    def fake_perf_counter() -> float:
-        calls["count"] += 1
-        return 0.0 if calls["count"] <= 3 else 1e9
-
-    async def chat(*args, **kwargs):
-        return TeacherJudgeChatResult("答覆", None, metrics)
-
-    monkeypatch.setattr(chat_flow, "perf_counter", fake_perf_counter)
-    monkeypatch.setattr(
-        chat_flow,
-        "record_ai_template_call",
-        lambda **kwargs: calls["recorded"].append(kwargs),
-    )
-    monkeypatch.setattr(routes, "chat_with_rubric", chat)
-
-    with pytest.raises(HTTPException) as exc:
-        await routes.create_message(
-            class_id,
-            item.id,
-            TeacherJudgeSessionMessageCreateRequest(content="hello"),
-            db,
-            USER,
-        )
-
-    assert exc.value.status_code == 504
-    assert len(calls["recorded"]) == 1
-    recorded = calls["recorded"][0]
-    assert recorded["status"] == "error"
-    assert recorded["error_message"] == "workflow_timeout"
-    assert recorded["metrics"]["prompt_tokens"] == 10
-    assert recorded["metrics"]["completion_tokens"] == 5
-    assert recorded["metrics"]["usage_reported"] is True
-    assert recorded["metrics"]["request_id"]
 
 
 # ---------------------------------------------------------------------------

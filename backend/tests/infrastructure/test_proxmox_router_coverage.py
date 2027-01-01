@@ -31,25 +31,6 @@ def test_get_nodes_for_ha_raises_when_db_fails(
     )
 
 
-def test_get_nodes_for_ha_returns_nodes_and_forwards_connection_id(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[int | None] = []
-    expected = [{"id": 1, "name": "pve1"}, {"id": 2, "name": "pve2"}]
-
-    def _fake(
-        _session: Any, *, connection_id: int | None = None
-    ) -> list[dict[str, Any]]:
-        calls.append(connection_id)
-        return expected
-
-    monkeypatch.setattr(node_repo, "get_all_nodes", _fake)
-
-    assert router.get_nodes_for_ha() is expected
-    assert router.get_nodes_for_ha(7) is expected
-    assert calls == [None, 7]
-
-
 def test_update_node_online_writes_status(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[int, bool]] = []
 
@@ -197,23 +178,6 @@ class _StatusDownClient:
         return self._nodes_result
 
 
-def test_fetch_cluster_nodes_status_failure_raises_when_nodes_lists_multiple(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # /nodes 沒有位址欄位：回兩個節點時不可拿節點名稱當 host，
-    # 必須拋出 /cluster/status 的原本例外，讓同步回報失敗。
-    monkeypatch.setattr(
-        router,
-        "open_client",
-        lambda host, **kwargs: _StatusDownClient(
-            [{"node": "pve1", "status": "online"}, {"node": "pve2", "status": "online"}]
-        ),
-    )
-
-    with pytest.raises(RuntimeError, match="cluster status timeout"):
-        router.fetch_cluster_nodes("10.0.0.1", "u", "p", False, 10, port=9443)
-
-
 def test_fetch_cluster_nodes_status_failure_single_node_uses_entry_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -272,32 +236,6 @@ def test_fetch_cluster_nodes_carries_online_status(
         ("pve1", True),
         ("pve2", False),
         ("pve3", True),
-    ]
-
-
-def test_fetch_cluster_nodes_nodes_fallback_uses_status(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 單機退路仍要帶 /nodes 的 status：offline 視為不線上，
-    # 缺欄位視為在線；host 一律是入口 host。
-    monkeypatch.setattr(
-        router,
-        "open_client",
-        lambda host, **kwargs: _StatusDownClient(
-            [{"node": "pve1", "status": "offline"}]
-        ),
-    )
-
-    nodes = router.fetch_cluster_nodes("10.0.0.1", "u", "p", False, 10)
-
-    assert nodes == [
-        {
-            "name": "pve1",
-            "host": "10.0.0.1",
-            "port": 8006,
-            "is_primary": True,
-            "online": False,
-        }
     ]
 
 

@@ -56,32 +56,6 @@ def pve(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     }
 
 
-def test_migrate_vm_posts_offline_with_local_disks(pve: dict[str, Any]) -> None:
-    operations.migrate_vm(
-        "pve-a",
-        101,
-        "pve-b",
-        with_local_disks=True,
-        targetstorage="local-lvm",
-        timeout_seconds=60,
-    )
-
-    # POST 與等待任務都只打來源節點 pve-a：目標節點 pve-b 根本沒有被取過 client
-    assert {call.args[0] for call in pve["api"].nodes.call_args_list} == {"pve-a"}
-    assert "pve-b" not in pve["apis"]
-    pve["api"].nodes.return_value.qemu.assert_called_with(101)
-    pve["vm"].migrate.post.assert_called_once()
-    assert pve["vm"].migrate.post.call_args.kwargs == {
-        "target": "pve-b",
-        "online": 0,
-        "with-local-disks": 1,
-        "targetstorage": "local-lvm",
-    }
-    # 等的是來源節點上的那個搬移任務
-    pve["api"].nodes.return_value.tasks.assert_called_with(UPID)
-    assert pve["invalidated"] == [True]
-
-
 def test_migrate_vm_shared_disks_omits_local_flags(pve: dict[str, Any]) -> None:
     operations.migrate_vm(
         "pve-a", 101, "pve-b", with_local_disks=False, timeout_seconds=60

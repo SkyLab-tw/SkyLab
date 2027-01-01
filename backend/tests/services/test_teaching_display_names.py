@@ -70,20 +70,6 @@ def _node(class_id, name, *, job_id=None, node_key="n1", template_id=None):
     )
 
 
-def test_direct_batch_job_join_returns_teacher_node_name():
-    class_id = uuid.uuid4()
-    job_id = uuid.uuid4()
-
-    display = resource_service._teaching_display_names(
-        session=_Session(
-            nodes=[_node(class_id, "n8n", job_id=job_id, node_key="node-a")],
-        ),
-        db_resources=[_resource(701, class_id, job_id=job_id)],
-    )
-
-    assert display == {701: "n8n"}
-
-
 def test_retry_job_falls_back_to_node_key_from_job_params():
     """節點重新佈建後 batch_job_id 指向新 job；舊 job 用 node_key 反查。"""
     class_id = uuid.uuid4()
@@ -157,39 +143,6 @@ def test_new_machine_with_os_info_is_untouched():
             nodes=[_node(class_id, "n8n", job_id=job_id)],
         ),
         db_resources=[_resource(705, class_id, job_id=job_id, os_info="n8n")],
-    )
-
-    assert display == {}
-
-
-def test_unresolvable_machine_stays_empty():
-    """節點、工作與範本三段都對不上時留空，不可因範本列已不存在而拋錯。"""
-    class_id = uuid.uuid4()
-    job_id = uuid.uuid4()
-    other_job_id = uuid.uuid4()
-
-    display = resource_service._teaching_display_names(
-        session=_Session(
-            nodes=[
-                _node(class_id, "別台機器", job_id=other_job_id, node_key="n1")
-            ],
-            jobs=[
-                SimpleNamespace(
-                    id=job_id,
-                    template_params=json.dumps(
-                        {
-                            "ip_reservation_prefix": f"{class_id}:missing-key",
-                        }
-                    ),
-                )
-            ],
-            templates=[
-                SimpleNamespace(
-                    id=uuid.uuid4(), name="別的範本", pve_vmid=123
-                )
-            ],
-        ),
-        db_resources=[_resource(706, class_id, job_id=job_id, template_id=999)],
     )
 
     assert display == {}

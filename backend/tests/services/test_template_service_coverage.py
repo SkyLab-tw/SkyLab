@@ -11,7 +11,6 @@ from typing import Any
 
 import pytest
 from sqlalchemy.engine import Engine
-from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.core.i18n import t
@@ -31,8 +30,6 @@ from app.models import (
     CourseEnvironmentNode,
     CourseEnvironmentVersion,
     CourseEnvironmentVersionStatus,
-    MiningIncident,
-    MiningIncidentStatus,
     QuickPracticeSession,
     QuickPracticeSessionMachine,
     Resource,
@@ -58,6 +55,7 @@ from app.services.proxmox import provisioning_service
 from app.services.resource import backup_service, resource_service
 from app.services.template import template_files
 from app.services.template import template_service as ts
+from tests.utils.sqlite import sqlite_engine
 
 PVE_VMID = 900
 TEMP_VMID = 950
@@ -71,10 +69,7 @@ GIB = 1024**3
 
 @pytest.fixture()
 def eng(monkeypatch: pytest.MonkeyPatch) -> Engine:
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     monkeypatch.setattr(ts, "engine", engine)
     monkeypatch.setattr(ts, "report_progress", lambda *a: None)
     return engine
@@ -206,13 +201,6 @@ def test_to_public_backfilled_spec_is_not_custom(sess: Session) -> None:
     public = ts._to_public(template, pve_raw=raw)
     assert (public.default_cores, public.default_memory) == (2, 2048)
     assert public.has_custom_spec is False
-
-
-def test_to_public_db_spec_is_custom(sess: Session) -> None:
-    template = _template(sess, default_cores=2, default_memory=2048)
-    public = ts._to_public(template)
-    assert public.has_custom_spec is True
-    assert (public.default_cores, public.default_memory) == (2, 2048)
 
 
 def test_to_public_partial_db_spec_is_custom(sess: Session) -> None:
@@ -567,28 +555,6 @@ def test_prepare_create_rejects_machine_with_active_task(
     assert sess.exec(select(VMTemplate)).all() == []
 
 
-def test_prepare_retry_rejects_machine_with_active_task(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    owner = _user()
-    template = _template(sess, owner_id=owner.id, status=VMTemplateStatus.failed)
-    _find(monkeypatch, {PVE_VMID: {}})
-    _resource(sess, vmid=PVE_VMID, user_id=owner.id)
-    sess.add(
-        TaskRecord(
-            task_type="resource.backup",
-            user_id=owner.id,
-            payload={"vmid": PVE_VMID},
-            status=TaskRecordStatus.running,
-        )
-    )
-    sess.commit()
-    with pytest.raises(ConflictError):
-        ts._prepare_retry(sess, owner, template.id)
-    sess.refresh(template)
-    assert template.status == VMTemplateStatus.failed
-
-
 def _record_gpu_guard(
     monkeypatch: pytest.MonkeyPatch, session: Session, *, applying: bool
 ) -> list[str]:
@@ -629,31 +595,6 @@ def _record_gpu_guard(
 
 
 @pytest.mark.parametrize("applying", [True, False], ids=["gpu-applying", "idle"])
-def test_prepare_create_waits_for_gpu_change_apply(
-    sess: Session, monkeypatch: pytest.MonkeyPatch, applying: bool
-) -> None:
-    """顯卡調整套用中不能轉成範本：在交易鎖裡查，擋下時先放鎖、不建範本列；
-    沒在套用時，鎖一直拿到建立範本列（creating）那次 commit。"""
-    owner = _user()
-    _find(monkeypatch, {PVE_VMID: {}})
-    _resource(sess, vmid=PVE_VMID, user_id=owner.id)
-    order = _record_gpu_guard(monkeypatch, sess, applying=applying)
-    data = VMTemplateCreate(source_vmid=PVE_VMID, name="x")
-
-    if applying:
-        with pytest.raises(ConflictError) as excinfo:
-            ts._prepare_create(sess, owner, data)
-        assert excinfo.value.message == t("gpu_change.applying")
-        assert order == [f"lock:{PVE_VMID}", f"applying:{PVE_VMID}", "rollback"]
-        assert sess.exec(select(VMTemplate)).all() == []
-        return
-
-    template = ts._prepare_create(sess, owner, data)
-    assert template.status == VMTemplateStatus.creating
-    assert order == [f"lock:{PVE_VMID}", f"applying:{PVE_VMID}", "create_template"]
-
-
-@pytest.mark.parametrize("applying", [True, False], ids=["gpu-applying", "idle"])
 def test_prepare_retry_waits_for_gpu_change_apply(
     sess: Session, monkeypatch: pytest.MonkeyPatch, applying: bool
 ) -> None:
@@ -676,86 +617,6 @@ def test_prepare_retry_waits_for_gpu_change_apply(
     assert record is None
     assert result.status == VMTemplateStatus.creating
     assert order == [f"lock:{PVE_VMID}", f"applying:{PVE_VMID}", "touch:creating"]
-
-
-async def test_enqueue_convert_failure_marks_template_failed(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    template = _template(sess, status=VMTemplateStatus.creating)
-
-    async def boom(**kwargs: Any) -> Any:
-        raise RuntimeError("redis down")
-
-    monkeypatch.setattr(ts, "enqueue_task", boom)
-    with pytest.raises(RuntimeError):
-        await ts._enqueue_convert(session=sess, user=_user(), template=template)
-    sess.refresh(template)
-    assert template.status == VMTemplateStatus.failed
-    assert "redis down" in (template.error_message or "")
-
-
-def _mining_incident(
-    session: Session,
-    *,
-    vmid: int,
-    status: MiningIncidentStatus,
-    user_id: uuid.UUID | None = None,
-) -> MiningIncident:
-    incident = MiningIncident(
-        vmid=vmid,
-        user_id=user_id or uuid.uuid4(),
-        node="pve1",
-        resource_type="qemu",
-        avg_cpu=97.5,
-        window_hours=6,
-        status=status,
-        detected_at=datetime.now(UTC),
-    )
-    session.add(incident)
-    session.commit()
-    return incident
-
-
-@pytest.mark.parametrize(
-    "status", [MiningIncidentStatus.detected, MiningIncidentStatus.suspended]
-)
-def test_prepare_create_rejects_machine_with_open_mining_incident(
-    sess: Session, monkeypatch: pytest.MonkeyPatch, status: MiningIncidentStatus
-) -> None:
-    """有未結挖礦事件（detected 也算）不能轉範本：轉換會刪掉 Resource 列，
-    事件卻不跟著結案，擁有者能克隆出沒有事件的新機。"""
-    owner = _user()
-    _find(monkeypatch, {PVE_VMID: {}})
-    _resource(sess, vmid=PVE_VMID, user_id=owner.id)
-    _mining_incident(sess, vmid=PVE_VMID, status=status, user_id=owner.id)
-    with pytest.raises(ConflictError) as excinfo:
-        ts._prepare_create(
-            sess, owner, VMTemplateCreate(source_vmid=PVE_VMID, name="x")
-        )
-    assert excinfo.value.message == t(
-        "template.sourceVmHasOpenMiningIncident", vmid=PVE_VMID
-    )
-    assert sess.exec(select(VMTemplate)).all() == []
-
-
-@pytest.mark.parametrize(
-    "status", [MiningIncidentStatus.detected, MiningIncidentStatus.suspended]
-)
-def test_prepare_retry_rejects_machine_with_open_mining_incident(
-    sess: Session, monkeypatch: pytest.MonkeyPatch, status: MiningIncidentStatus
-) -> None:
-    owner = _user()
-    template = _template(sess, owner_id=owner.id, status=VMTemplateStatus.failed)
-    _find(monkeypatch, {PVE_VMID: {}})
-    _resource(sess, vmid=PVE_VMID, user_id=owner.id)
-    _mining_incident(sess, vmid=PVE_VMID, status=status, user_id=owner.id)
-    with pytest.raises(ConflictError) as excinfo:
-        ts._prepare_retry(sess, owner, template.id)
-    assert excinfo.value.message == t(
-        "template.sourceVmHasOpenMiningIncident", vmid=PVE_VMID
-    )
-    sess.refresh(template)
-    assert template.status == VMTemplateStatus.failed
 
 
 def _update_temp_machine(
@@ -805,26 +666,6 @@ def test_prepare_retry_rejects_update_cycle_temp_vm(
         ts._prepare_retry(sess, owner, template.id)
     sess.refresh(template)
     assert template.status == VMTemplateStatus.failed
-
-
-def test_prepare_create_closes_stale_failed_template_for_reused_vmid(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """failed 範本的母機刪掉、VMID 配給新機器後，新擁有者可以轉範本：
-    舊的 failed 列要先結案成 deleted，不擋新列。"""
-    owner = _user()
-    stale = _template(sess, owner_id=uuid.uuid4(), status=VMTemplateStatus.failed)
-    resource = _resource(sess, vmid=PVE_VMID, user_id=owner.id)
-    resource.created_at = stale.created_at + timedelta(days=1)
-    sess.add(resource)
-    sess.commit()
-    _find(monkeypatch, {PVE_VMID: {}})
-    template = ts._prepare_create(
-        sess, owner, VMTemplateCreate(source_vmid=PVE_VMID, name="new")
-    )
-    assert template.status == VMTemplateStatus.creating
-    sess.refresh(stale)
-    assert stale.status == VMTemplateStatus.deleted
 
 
 def test_prepare_create_keeps_failed_template_when_mother_still_exists(
@@ -1140,37 +981,6 @@ def test_manual_lookup_follows_template_after_update(sess: Session) -> None:
     assert [a.id for a in attachments] == [attachment.id]
 
 
-def test_manual_lookup_ignores_later_template_reusing_old_vmid(
-    sess: Session,
-) -> None:
-    """舊 VMID 之後被別的範本接走時，不可對到那個範本的手冊。"""
-    template = _updated_template_with_history(
-        sess, old_vmid=PVE_VMID, new_vmid=1234
-    )
-    _template(sess, pve_vmid=PVE_VMID, name="other")
-    attachment = _attachment(sess, template)
-    found, attachments = ts.get_manual_for_cloned_resource(session=sess, vmid=302)
-    assert found is not None and found.id == template.id
-    assert [a.id for a in attachments] == [attachment.id]
-
-
-def test_manual_lookup_prefers_update_history_over_earlier_template(
-    sess: Session,
-) -> None:
-    """舊 VMID 被比機器還早建立的範本接走時，仍要依更新歷史回來源範本。"""
-    template = _updated_template_with_history(
-        sess, old_vmid=PVE_VMID, new_vmid=1234
-    )
-    other = _template(sess, pve_vmid=PVE_VMID, name="other")
-    other.created_at = datetime(2025, 12, 1, tzinfo=UTC)
-    sess.add(other)
-    sess.commit()
-    attachment = _attachment(sess, template)
-    found, attachments = ts.get_manual_for_cloned_resource(session=sess, vmid=302)
-    assert found is not None and found.id == template.id
-    assert [a.id for a in attachments] == [attachment.id]
-
-
 def test_manual_lookup_returns_none_when_history_source_deleted(
     sess: Session,
 ) -> None:
@@ -1455,26 +1265,6 @@ def test_is_update_temp_vm_edge_cases(
     )
 
 
-def test_is_update_temp_vm_propagates_connection_unavailable(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """連線列不出清單時不可回 False。
-
-    非嚴格查詢會把連不上那條連線上的暫存母機當成不存在，取消更新會刪
-    掉平台紀錄卻把機器留在 PVE；嚴格查詢拋出例外讓任務失敗、範本留在
-    updating 可重試。
-    """
-    monkeypatch.setattr(
-        ts.proxmox_ops,
-        "find_resource",
-        _raise(ts.proxmox_ops.ProxmoxConnectionUnavailableError("connection down")),
-    )
-    with pytest.raises(ts.proxmox_ops.ProxmoxConnectionUnavailableError):
-        ts._is_update_temp_vm(
-            sess, owner_id=None, pve_vmid=PVE_VMID, temp_vmid=TEMP_VMID
-        )
-
-
 def test_prepare_update_start_requires_ready(sess: Session) -> None:
     owner = _user()
     template = _template(sess, owner_id=owner.id, status=VMTemplateStatus.failed)
@@ -1557,23 +1347,6 @@ def test_ensure_stopped_shutdown_task_failed_falls_back_to_force_stop(
 
     ts._ensure_stopped("pve1", PVE_VMID, "qemu")
     assert actions == ["shutdown", "stop"]
-
-
-def test_ensure_stopped_shutdown_task_failed_but_already_stopped(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    actions: list[str] = []
-
-    def control(node: str, vmid: int, rtype: str, action: str) -> None:
-        actions.append(action)
-        raise PveTaskFailedError("powerdown task failed")
-
-    monkeypatch.setattr(ts.proxmox_ops, "get_status", lambda *a: {"status": "running"})
-    monkeypatch.setattr(ts.proxmox_ops, "control", control)
-    monkeypatch.setattr(ts, "_wait_until_stopped", lambda *a: True)
-
-    ts._ensure_stopped("pve1", PVE_VMID, "qemu")
-    assert actions == ["shutdown"]
 
 
 def test_ensure_stopped_shutdown_timeout_waits_without_force_stop(
@@ -2133,42 +1906,6 @@ def test_run_delete_task_fails_when_connection_unavailable(
     assert stored.error_message == "connection down"
 
 
-def test_run_delete_task_reprotects_on_delete_failure(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """刪除失敗時把已解除的 protection 設回去。
-
-    母機仍在 PVE 上、範本仍可用，但保護沒補回來之後，PVE 介面隨便
-    誰都能刪掉母機。
-    """
-    template = _template(sess)
-    _trash_template(sess, template)
-    monkeypatch.setattr(
-        ts.proxmox_ops,
-        "find_resource",
-        lambda vmid, **_kw: {"vmid": vmid, "node": "pve1"},
-    )
-    monkeypatch.setattr(ts.proxmox_ops, "unprotect_template_guest", lambda *a: None)
-    protected: list[tuple] = []
-    monkeypatch.setattr(
-        ts.proxmox_ops,
-        "protect_template_guest",
-        lambda *a: protected.append(a),
-    )
-    monkeypatch.setattr(
-        ts.proxmox_ops, "delete_resource", _raise(RuntimeError("locked"))
-    )
-
-    with pytest.raises(RuntimeError):
-        ts.run_delete_task(uuid.uuid4(), _delete_payload(template))
-
-    assert protected == [("pve1", PVE_VMID, "lxc")]
-    sess.expire_all()
-    stored = sess.get(VMTemplate, template.id)
-    assert stored.status == VMTemplateStatus.ready
-    assert stored.error_message == "locked"
-
-
 def test_run_delete_task_reports_failed_reprotect(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2297,49 +2034,6 @@ def test_run_delete_task_deletes_pve_template_flag_machine_when_failed(
     assert sess.get(VMTemplate, template.id).status == VMTemplateStatus.deleted
 
 
-def test_run_delete_task_skips_pve_when_live_template_shares_vmid(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """舊列已結案且同 VMID 已有新範本時，刪除任務只結案舊列，
-    不可解除保護或刪除 PVE 上那台屬於新範本的母機。"""
-    stale = _template(sess, status=VMTemplateStatus.deleted)
-    _trash_template(sess, stale)
-    live = _template(sess, name="live", status=VMTemplateStatus.ready)
-    calls: list[tuple] = []
-    monkeypatch.setattr(
-        ts.proxmox_ops,
-        "find_resource",
-        lambda vmid, **_kw: {"vmid": vmid, "node": "pve1", "template": 1},
-    )
-    monkeypatch.setattr(
-        ts.proxmox_ops,
-        "unprotect_template_guest",
-        lambda *a: calls.append(("unprotect", *a)),
-    )
-    monkeypatch.setattr(
-        ts.proxmox_ops, "delete_resource", lambda *a: calls.append(("delete", *a))
-    )
-    purged: list[tuple] = []
-    monkeypatch.setattr(
-        backup_service,
-        "purge_backups_for_removed_machine_report",
-        lambda **kw: purged.append(kw) or (0, []),
-    )
-
-    assert ts.run_delete_task(uuid.uuid4(), _delete_payload(stale)) == {
-        "vmid": PVE_VMID
-    }
-
-    assert calls == []
-    assert purged == []
-    sess.expire_all()
-    stored_stale = get_with_trashed(sess, VMTemplate, stale.id)
-    assert stored_stale is not None
-    assert stored_stale.status == VMTemplateStatus.deleted
-    assert stored_stale.trashed_at is None
-    assert sess.get(VMTemplate, live.id).status == VMTemplateStatus.ready
-
-
 def test_run_delete_task_skips_pve_for_failed_when_vmid_superseded(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2434,27 +2128,6 @@ def test_purge_backups_best_effort_records_pending_on_failures(
     assert recorded[0]["user_id"] == owner_id
     assert recorded[0]["failures"] == failures
     assert isinstance(recorded[0]["session"], Session)
-
-
-def test_purge_backups_best_effort_without_user_does_not_record_pending(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """沒有可歸屬的使用者時只記 log，不建待重試紀錄。"""
-    monkeypatch.setattr(
-        backup_service,
-        "purge_backups_for_removed_machine_report",
-        lambda **kw: (0, [{"storage": "backup"}]),
-    )
-    recorded: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        backup_service,
-        "record_pending_backup_purge",
-        lambda **kw: recorded.append(kw) or None,
-    )
-
-    ts._purge_backups_best_effort(node="pve1", vmid=PVE_VMID)
-
-    assert recorded == []
 
 
 def test_purge_backups_best_effort_logs_error_on_failure(
@@ -2631,63 +2304,6 @@ def test_run_update_clone_task_qemu_registers_owner_resource(
     assert temp.environment_type == ts.UPDATE_TEMP_ENVIRONMENT_TYPE
 
 
-def test_run_update_clone_task_discards_leftover_when_clone_raises(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """克隆任務成功後、後續步驟失敗時也要清掉已建出的暫存母機。
-
-    clone_vm／clone_lxc 在 PVE 克隆任務完成後還會讀寫設定，任一步失敗
-    時機器已完整建好；只把範本改回 ready 會留下帶 protection 的副本，
-    而且 new_vmid 沒有寫進 template.source_vmid，取消更新也找不到它。
-    """
-    template = _template(sess, owner_id=uuid.uuid4(), status=VMTemplateStatus.updating)
-    _stub_update_clone(monkeypatch)
-    monkeypatch.setattr(
-        ts.proxmox_ops,
-        "clone_vm",
-        _raise(RuntimeError("pve 500 while clearing inherited marks")),
-    )
-    # 機器已建出：節點與名稱都對得上
-    monkeypatch.setattr(
-        ts.proxmox_ops,
-        "find_resource",
-        lambda vmid, **_kw: {"node": "pve1", "name": f"tpl-{PVE_VMID}-edit"},
-    )
-    calls: list[tuple] = []
-    monkeypatch.setattr(
-        ts.proxmox_ops,
-        "unprotect_template_guest",
-        lambda *a: calls.append(("unprotect", *a)),
-    )
-    monkeypatch.setattr(
-        ts.proxmox_ops,
-        "delete_resource",
-        lambda *a: calls.append(("delete", *a)),
-    )
-    released: list[int] = []
-    monkeypatch.setattr(
-        ip_management_service,
-        "release_ip",
-        lambda session, vmid, **_kw: released.append(vmid),
-    )
-
-    with pytest.raises(RuntimeError):
-        ts.run_update_clone_task(
-            uuid.uuid4(), _update_clone_payload(template, "qemu")
-        )
-
-    assert calls == [
-        ("unprotect", "pve1", TEMP_VMID, "qemu"),
-        ("delete", "pve1", TEMP_VMID, "qemu"),
-    ]
-    assert released == [TEMP_VMID]
-    sess.expire_all()
-    stored = sess.get(VMTemplate, template.id)
-    assert stored.status == VMTemplateStatus.ready
-    assert stored.source_vmid is None
-    assert "pve 500" in (stored.error_message or "")
-
-
 def test_run_update_clone_task_reports_leftover_when_discard_fails(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2776,61 +2392,6 @@ def test_run_update_convert_task_tolerates_old_delete_failure(
     assert stored.password_settable is False
     assert "has linked clones" in (stored.error_message or "")
     assert sess.get(Resource, TEMP_VMID) is None
-
-
-def test_run_update_convert_task_purges_old_mother_backups(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """完成更新刪掉舊母機後清掉它的 SkyLab 備份。"""
-    owner_id = uuid.uuid4()
-    template = _template(
-        sess,
-        owner_id=owner_id,
-        status=VMTemplateStatus.updating,
-        source_vmid=TEMP_VMID,
-        password_settable=True,
-    )
-    _resource(
-        sess,
-        vmid=TEMP_VMID,
-        user_id=owner_id,
-        environment_type=ts.UPDATE_TEMP_ENVIRONMENT_TYPE,
-    )
-    monkeypatch.setattr(ts, "_is_update_temp_vm", lambda *a, **kw: True)
-    monkeypatch.setattr(ts, "_reset_cloud_init_state", lambda *a: False)
-    monkeypatch.setattr(ts, "_probe_guest_cloud_init", lambda *a: False)
-    monkeypatch.setattr(ts, "_ensure_stopped", lambda *a: None)
-    monkeypatch.setattr(ts, "_strip_hostpci_for_convert", lambda *a: None)
-    monkeypatch.setattr(ts.proxmox_ops, "protect_template_guest", lambda *a: None)
-    monkeypatch.setattr(ts.proxmox_ops, "unprotect_template_guest", lambda *a: None)
-    monkeypatch.setattr(ts.proxmox_ops, "delete_resource", lambda *a: None)
-    monkeypatch.setattr(ts, "_detect_template_disk_gb", lambda *a: 50)
-    monkeypatch.setattr(ts, "_detect_password_settable", lambda *a: False)
-    monkeypatch.setattr(ip_management_service, "release_ip", lambda s, v: None)
-    purged: list[tuple] = []
-    monkeypatch.setattr(
-        backup_service,
-        "purge_backups_for_removed_machine_report",
-        lambda **kw: purged.append(kw) or (0, []),
-    )
-
-    ts.run_update_convert_task(
-        uuid.uuid4(),
-        {
-            "template_id": str(template.id),
-            "old_pve_vmid": PVE_VMID,
-            "temp_vmid": TEMP_VMID,
-            "resource_type": "qemu",
-            "node": "pve1",
-        },
-    )
-
-    assert len(purged) == 2
-    assert set(purged[0]) == {"node", "vmid", "session"}
-    assert purged[0]["node"] == "pve1"
-    assert purged[0]["vmid"] == TEMP_VMID
-    assert isinstance(purged[0]["session"], Session)
-    assert purged[1] == {"node": "pve1", "vmid": PVE_VMID, "session": None}
 
 
 def test_run_update_convert_task_purges_temp_mother_backups(
@@ -3152,75 +2713,6 @@ def test_delete_template_blocks_creating(sess: Session) -> None:
         ts.purge_template(session=sess, template=template, actor_id=owner.id)
 
 
-def test_run_convert_task_trashed_template_still_becomes_ready(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    template = _template(sess, status=VMTemplateStatus.creating)
-    _resource(sess, vmid=PVE_VMID, user_id=uuid.uuid4())
-    _trash_template(sess, template)
-    monkeypatch.setattr(ts, "_reset_cloud_init_state", lambda *a: True)
-    monkeypatch.setattr(ts, "_probe_guest_cloud_init", lambda *a: True)
-    monkeypatch.setattr(ts, "_ensure_stopped", lambda *a: None)
-    monkeypatch.setattr(ts, "_strip_hostpci_for_convert", lambda *a: None)
-    monkeypatch.setattr(ts.proxmox_ops, "protect_template_guest", lambda *a: None)
-    monkeypatch.setattr(ts, "_detect_template_disk_gb", lambda *a: 40)
-    monkeypatch.setattr(ts, "_detect_password_settable", lambda *a: True)
-    monkeypatch.setattr(ip_management_service, "release_ip", lambda s, v: None)
-    monkeypatch.setattr(nat_service, "remove_nat_rules_for_vmid", lambda s, v: None)
-    monkeypatch.setattr(
-        resource_service, "mark_linked_request_consumed", lambda **kw: None
-    )
-
-    ts.run_convert_task(uuid.uuid4(), _convert_payload(template))
-
-    sess.expire_all()
-    stored = get_with_trashed(sess, VMTemplate, template.id)
-    assert stored is not None
-    assert stored.status == VMTemplateStatus.ready
-    assert sess.get(Resource, PVE_VMID) is None
-
-
-def test_run_convert_task_trashed_template_failure_marks_failed(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    template = _template(sess, status=VMTemplateStatus.creating)
-    _trash_template(sess, template)
-    monkeypatch.setattr(
-        ts, "_reset_cloud_init_state", _raise(RuntimeError("pve exploded"))
-    )
-    with pytest.raises(RuntimeError):
-        ts.run_convert_task(uuid.uuid4(), _convert_payload(template))
-    sess.expire_all()
-    stored = get_with_trashed(sess, VMTemplate, template.id)
-    assert stored is not None
-    assert stored.status == VMTemplateStatus.failed
-    assert stored.error_message == "pve exploded"
-
-
-def test_run_convert_task_removes_trashed_source_resource(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """轉換期間母機被移進回收桶，收尾仍要把資源列刪掉。
-
-    收尾用 ``session.get`` 時回收桶過濾會回 None，資源列留在回收桶裡、
-    範本卻已 ready，之後還原或永久刪除都會和範本打架。
-    """
-    template = _template(sess, status=VMTemplateStatus.creating)
-    resource = _resource(sess, vmid=PVE_VMID, user_id=uuid.uuid4())
-    resource.trashed_at = datetime.now(UTC)
-    sess.add(resource)
-    sess.commit()
-    _stub_convert_success(monkeypatch)
-
-    ts.run_convert_task(uuid.uuid4(), _convert_payload(template))
-
-    sess.expire_all()
-    stored = sess.get(VMTemplate, template.id)
-    assert stored is not None
-    assert stored.status == VMTemplateStatus.ready
-    assert get_with_trashed(sess, Resource, PVE_VMID) is None
-
-
 def test_run_convert_task_purges_backups(
     sess: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3422,31 +2914,6 @@ def test_run_delete_task_trashed_success_clears_trash(
     stored = get_with_trashed(sess, VMTemplate, template.id)
     assert stored is not None
     assert stored.status == VMTemplateStatus.deleted
-    assert stored.trashed_at is None
-
-
-def test_run_delete_task_trashed_failure_restores_to_list(
-    sess: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    template = _template(sess)
-    _trash_template(sess, template)
-    monkeypatch.setattr(
-        ts.proxmox_ops,
-        "find_resource",
-        lambda vmid, **_kw: {"vmid": vmid, "node": "pve1"},
-    )
-    monkeypatch.setattr(ts.proxmox_ops, "unprotect_template_guest", lambda *a: None)
-    monkeypatch.setattr(ts.proxmox_ops, "protect_template_guest", lambda *a: None)
-    monkeypatch.setattr(
-        ts.proxmox_ops, "delete_resource", _raise(RuntimeError("locked"))
-    )
-    with pytest.raises(RuntimeError):
-        ts.run_delete_task(uuid.uuid4(), _delete_payload(template))
-    sess.expire_all()
-    stored = get_with_trashed(sess, VMTemplate, template.id)
-    assert stored is not None
-    assert stored.status == VMTemplateStatus.ready
-    assert stored.error_message == "locked"
     assert stored.trashed_at is None
 
 

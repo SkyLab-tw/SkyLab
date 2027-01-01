@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.exceptions import AppError
 from app.models import GatewayConfig, SystemSetup
@@ -14,15 +13,6 @@ from app.repositories import gateway_config as gateway_repo
 from app.repositories import ldap_config as ldap_repo
 from app.repositories import platform_entry as platform_repo
 from app.repositories import system_setup as setup_repo
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
-
 
 # ── platform_entry ─────────────────────────────────────────────────────────
 

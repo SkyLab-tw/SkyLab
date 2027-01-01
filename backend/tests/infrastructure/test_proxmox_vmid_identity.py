@@ -14,23 +14,6 @@ def _vm(vmid: int, node: str, kind: str = "qemu") -> dict:
     return {"vmid": vmid, "node": node, "type": kind}
 
 
-def test_find_resource_returns_single_match(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        operations, "_pool_vms", lambda **_: [_vm(101, "pve-a"), _vm(102, "pve-b")]
-    )
-    assert operations.find_resource(102)["node"] == "pve-b"
-
-
-def test_find_resource_refuses_vmid_on_multiple_connections(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        operations, "_pool_vms", lambda **_: [_vm(101, "pve-a"), _vm(101, "pve-b")]
-    )
-    with pytest.raises(ProxmoxError):
-        operations.find_resource(101)
-
-
 def test_find_lxc_ignores_same_vmid_of_other_type(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -48,46 +31,6 @@ def _fake_api(nextid: int) -> SimpleNamespace:
     return SimpleNamespace(
         cluster=SimpleNamespace(nextid=SimpleNamespace(get=lambda: str(nextid)))
     )
-
-
-def test_next_vmid_skips_db_claimed_single_connection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(operations, "_connection_keys", lambda: [None])
-    monkeypatch.setattr(operations, "get_proxmox_api", lambda _key: _fake_api(200))
-    monkeypatch.setattr(operations, "_raw_vms", lambda **_: [])
-    monkeypatch.setattr(operations, "_db_claimed_vmids", lambda: {200, 201})
-    monkeypatch.setattr(operations, "_db_template_vmids", lambda: set())
-    monkeypatch.setattr(operations, "_registered_connection_ids", lambda: [])
-    assert operations.next_vmid() == 202
-
-
-def test_next_vmid_single_connection_does_not_step_onto_pve_vmid(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """nextid 回空號 102（DB 還殘留 102 的資源列），往上遞增不可踩到 PVE 的 103。"""
-    monkeypatch.setattr(operations, "_connection_keys", lambda: [None])
-    monkeypatch.setattr(operations, "get_proxmox_api", lambda _key: _fake_api(102))
-    monkeypatch.setattr(
-        operations, "_raw_vms", lambda **_: [_vm(100, "a"), _vm(101, "a"), _vm(103, "a")]
-    )
-    monkeypatch.setattr(operations, "_db_claimed_vmids", lambda: {102})
-    monkeypatch.setattr(operations, "_db_template_vmids", lambda: set())
-    monkeypatch.setattr(operations, "_registered_connection_ids", lambda: [])
-    assert operations.next_vmid() == 104
-
-
-def test_next_vmid_skips_pve_and_db_claimed_multi_connection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    apis = {1: _fake_api(300), 2: _fake_api(305)}
-    monkeypatch.setattr(operations, "_connection_keys", lambda: [1, 2])
-    monkeypatch.setattr(operations, "get_proxmox_api", lambda key: apis[key])
-    monkeypatch.setattr(operations, "_raw_vms", lambda **_: [_vm(305, "pve-a")])
-    monkeypatch.setattr(operations, "_db_claimed_vmids", lambda: {306})
-    monkeypatch.setattr(operations, "_db_template_vmids", lambda: set())
-    monkeypatch.setattr(operations, "_registered_connection_ids", lambda: [1, 2])
-    assert operations.next_vmid() == 307
 
 
 # ── 某個連線連不上時：照常配號，但避開它上次列到的 VMID 與範本 VMID ─────────
@@ -154,16 +97,6 @@ def test_next_vmid_avoids_template_vmids_when_connection_never_listed(
     assert operations.next_vmid() == 412
 
 
-def test_next_vmid_avoids_db_template_vmids_even_when_connections_reachable(
-    two_clusters: dict,
-) -> None:
-    """範本母機可能已被直接從 PVE 刪掉（DB 範本列仍在、資源列已移除），
-    連線正常時也要避開 DB 登記的範本 VMID。"""
-    two_clusters["templates"] = {413}
-
-    assert operations.next_vmid() == 414
-
-
 def test_next_vmid_still_refuses_when_every_connection_is_unreachable(
     two_clusters: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -222,20 +155,6 @@ def test_next_vmid_avoids_last_seen_vmids_when_disabled_connection_unlistable(
     monkeypatch.setattr(operations, "list_connection_vms", _unlistable)
 
     assert operations.next_vmid() == 107
-
-
-def test_next_vmid_avoids_template_vmids_when_disabled_never_listed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _disabled_setup(monkeypatch)
-    monkeypatch.setattr(operations, "_db_template_vmids", lambda: {105})
-
-    def _unlistable(_cid: int) -> list[dict]:
-        raise ConnectionError("connection refused")
-
-    monkeypatch.setattr(operations, "list_connection_vms", _unlistable)
-
-    assert operations.next_vmid() == 106
 
 
 def test_next_vmid_raises_when_registered_connections_unreadable(

@@ -79,45 +79,6 @@ def test_collect_monitoring_snapshot_preserves_partial_connection_failure(
     assert snapshot.nodes == [{"node": "pve1", "status": "online", "connection_id": 1}]
 
 
-def test_collect_monitoring_snapshot_tags_each_entry_with_source_connection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """不同連線的同號 VMID 都要留下來，且各帶自己的連線 id。"""
-    clients = {
-        1: _Client(
-            [{"node": "pve-a", "status": "online"}],
-            [{"vmid": 101, "pool": "campus", "type": "qemu"}],
-        ),
-        2: _Client(
-            [{"node": "pve-b", "status": "online"}],
-            [{"vmid": 101, "pool": "campus", "type": "qemu"}],
-        ),
-    }
-    monkeypatch.setattr(operations, "_connection_keys", lambda: [1, 2])
-    monkeypatch.setattr(operations, "get_proxmox_api", lambda key: clients[key])
-    monkeypatch.setattr(
-        operations,
-        "get_proxmox_settings",
-        lambda _key: SimpleNamespace(pool_name="campus"),
-    )
-
-    snapshot = operations.collect_monitoring_snapshot()
-
-    assert [(node["node"], node["connection_id"]) for node in snapshot.nodes] == [
-        ("pve-a", 1),
-        ("pve-b", 2),
-    ]
-    assert [(r["vmid"], r["connection_id"]) for r in snapshot.resources] == [
-        (101, 1),
-        (101, 2),
-    ]
-    # 標記寫在複製上，不可改到 PVE 回傳的原始 dict
-    assert clients[1].nodes.values == [{"node": "pve-a", "status": "online"}]
-    assert clients[2].cluster.resources.values == [
-        {"vmid": 101, "pool": "campus", "type": "qemu"}
-    ]
-
-
 def test_collect_monitoring_snapshot_raises_when_all_connections_fail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

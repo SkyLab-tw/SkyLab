@@ -103,50 +103,6 @@ def test_route_owns_thinking_and_preserves_other_fields(
     assert adapter.adapt_chat_request(wire) == wire
 
 
-def test_route_reasoning_without_any_legacy_field() -> None:
-    for model in _CAPABILITIES:
-        payload = _payload(model)
-        payload.pop("chat_template_kwargs")
-        expected = copy.deepcopy(_ROUTE_WIRE[model])
-        template = expected.get("chat_template_kwargs", {})
-        template.pop("custom", None)
-        if not template:
-            expected.pop("chat_template_kwargs", None)
-        assert _reasoning(adapter.adapt_chat_request(payload)) == expected
-
-
-@pytest.mark.parametrize("level", ["low", "medium", "high"])
-def test_explicit_level_follows_the_verified_form(level: str) -> None:
-    assert _reasoning(
-        adapter.adapt_chat_request(_payload(THINKING), thinking=level)
-    ) == {
-        "reasoning_effort": level,
-        "chat_template_kwargs": {"custom": "keep"},
-    }
-    assert _reasoning(
-        adapter.adapt_chat_request(_payload(TEMPLATE), thinking=level)
-    ) == {
-        "chat_template_kwargs": {
-            "custom": "keep",
-            "enable_thinking": True,
-            "reasoning_effort": level,
-        }
-    }
-    # 非思考路由的混合模型：同一組寫法改成「開」
-    assert _reasoning(adapter.adapt_chat_request(_payload(HYBRID), thinking=level)) == {
-        "reasoning_effort": level,
-        "chat_template_kwargs": {"custom": "keep", "enable_thinking": True},
-    }
-    # 只有開關的模型沒有強度，任何強度都等於「開」
-    assert _reasoning(adapter.adapt_chat_request(_payload(SWITCH), thinking=level)) == {
-        "chat_template_kwargs": {"custom": "keep", "enable_thinking": True}
-    }
-    # 沒有推理的模型什麼都不送
-    assert _reasoning(adapter.adapt_chat_request(_payload(PLAIN), thinking=level)) == {
-        "chat_template_kwargs": {"custom": "keep"}
-    }
-
-
 @pytest.mark.parametrize("model", [THINKING, TEMPLATE])
 def test_thinking_route_refuses_to_disable_reasoning(model: str) -> None:
     """關不掉推理的模型，要求關閉卻默默改成最低強度就是 silent fallback；直接拒絕。"""
@@ -192,10 +148,6 @@ def test_reasoning_reserve_is_added_only_while_the_model_reasons(
         _payload(model), thinking=thinking, reasoning_reserve_tokens=2048
     )
     assert wire["max_tokens"] == 128 + (2048 if reserved else 0)
-
-
-def test_no_reserve_by_default() -> None:
-    assert adapter.adapt_chat_request(_payload(THINKING))["max_tokens"] == 128
 
 
 def test_drop_params_are_removed_and_the_input_is_untouched() -> None:

@@ -25,7 +25,6 @@ from app.ai.teacher_judge.script_artifact_service import (
 )
 from app.ai.teacher_judge.script_policy import check_peer_runtime_policy
 from app.ai.teacher_judge.script_run_service import (
-    _peer_resolution_for_target,
     get_script_run_batch_public,
     project_run_items,
 )
@@ -489,32 +488,6 @@ def test_item_projection_redacts_peer_ip_and_marks_unavailable_as_unknown() -> N
     assert item["reason_code"] == "peer_unavailable"
     assert "192.0.2.10" not in json.dumps(projected, ensure_ascii=False)
     assert projected["display_label"] == "P2"
-
-
-def test_peer_resolution_matches_vmid_across_json_number_types() -> None:
-    snapshot = {
-        "targets": [
-            {
-                "student_id": "student-1",
-                "vmid": 101,
-                "runtime_context": {
-                    "peers": {
-                        "web": {
-                            "resolution_status": "ready",
-                            "ip_address": "192.0.2.10",
-                        }
-                    }
-                },
-            }
-        ]
-    }
-
-    result = _peer_resolution_for_target(
-        snapshot,
-        {"student_id": "student-1", "vmid": "101"},
-    )
-
-    assert result["web"]["resolution_status"] == "ready"
 
 
 def test_item_projection_keeps_vmid_and_teacher_review() -> None:

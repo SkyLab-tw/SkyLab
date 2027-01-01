@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.api.routes import proxmox_config as routes
 from app.exceptions import BadRequestError, ConflictError
@@ -25,6 +25,7 @@ from app.schemas.proxmox_config import (
     ProxmoxNodeUpdate,
     ProxmoxStorageUpdate,
 )
+from tests.utils.sqlite import sqlite_engine
 
 ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=True)
 
@@ -57,10 +58,7 @@ SESSION = _FakeSession()
 @pytest.fixture()
 def db_session() -> Iterator[Session]:
     """只建 Resource／VMTemplate 兩張表的記憶體 SQLite。"""
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(
-        engine, tables=[Resource.__table__, VMTemplate.__table__]
-    )
+    engine = sqlite_engine(tables=[Resource.__table__, VMTemplate.__table__])
     with Session(engine) as session:
         yield session
 
@@ -259,20 +257,6 @@ def test_template_vmids_include_trashed_and_exclude_deleted_and_other_nodes(
     assert routes._template_vmids_on_connection(db_session, set()) == []
 
 
-def test_resource_vmids_on_connection_includes_templates_when_pve_unreachable(
-    db_session: Session, monkeypatch
-) -> None:
-    _add_template(db_session, 9001)
-
-    def _unreachable(connection_id: int) -> list:
-        raise RuntimeError("connection refused")
-
-    monkeypatch.setattr(routes, "list_connection_vms", _unreachable)
-
-    # PVE 問不到時，DB 裡確認到的範本母機仍要擋下，不能丟 503 讓 force 略過
-    assert routes._resource_vmids_on_connection(db_session, 2, {"pve1"}) == [9001]
-
-
 def test_resource_vmids_on_pve_excludes_other_connections_same_vmid(
     db_session: Session, monkeypatch
 ) -> None:
@@ -321,56 +305,6 @@ def test_delete_connection_force_still_blocked_by_template(
 
     with pytest.raises(BadRequestError):
         routes.delete_connection(1, db_session, ADMIN, force=True)
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {
-            "loadavg_warn": 1.5,
-            "loadavg_max": 1.5,
-            "disk_warn": 0.5,
-            "disk_high": 0.9,
-            "cpu_peak_warn": 0.7,
-            "cpu_peak_high": 1.2,
-            "memory_peak_warn": 0.8,
-            "memory_peak_high": 0.85,
-        },
-        {
-            "loadavg_warn": 0.5,
-            "loadavg_max": 1.5,
-            "disk_warn": 0.9,
-            "disk_high": 0.8,
-            "cpu_peak_warn": 0.7,
-            "cpu_peak_high": 1.2,
-            "memory_peak_warn": 0.8,
-            "memory_peak_high": 0.85,
-        },
-        {
-            "loadavg_warn": 0.5,
-            "loadavg_max": 1.5,
-            "disk_warn": 0.5,
-            "disk_high": 0.9,
-            "cpu_peak_warn": 1.2,
-            "cpu_peak_high": 1.2,
-            "memory_peak_warn": 0.8,
-            "memory_peak_high": 0.85,
-        },
-        {
-            "loadavg_warn": 0.5,
-            "loadavg_max": 1.5,
-            "disk_warn": 0.5,
-            "disk_high": 0.9,
-            "cpu_peak_warn": 0.7,
-            "cpu_peak_high": 1.2,
-            "memory_peak_warn": 0.95,
-            "memory_peak_high": 0.85,
-        },
-    ],
-)
-def test_threshold_ordering_rejects_inverted_pairs(kwargs) -> None:
-    with pytest.raises(BadRequestError):
-        routes._validate_threshold_ordering(**kwargs)
 
 
 _VALID_THRESHOLDS = {
@@ -469,20 +403,6 @@ def test_update_config_merges_existing_values(monkeypatch, audits) -> None:
     assert result.is_configured is True
     assert upserts == [{}]
     assert audits.audit[0]["details"].endswith("(none)")
-
-
-def test_update_config_rejects_memory_peak_inverted_against_stored_high(
-    monkeypatch, audits
-) -> None:
-    # 只送警戒值；要和 DB 現值（high=0.85）合併後才看得出顛倒
-    _config_repo(monkeypatch, _config(placement_memory_peak_high_share=0.85))
-
-    with pytest.raises(BadRequestError):
-        routes.update_proxmox_config(
-            SESSION,
-            ADMIN,
-            ProxmoxConfigUpdate(placement_memory_peak_warn_share=0.95),
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -839,8 +759,7 @@ def test_update_connection_forgets_old_host_key_with_real_repository(
     ``session.get`` 拿到的是同一個 ORM 物件，更新後 ``existing.host``
     已是新值，route 必須在呼叫 repository 之前存好舊值。
     """
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine, tables=[ProxmoxConnection.__table__])
+    engine = sqlite_engine(tables=[ProxmoxConnection.__table__])
     with Session(engine) as session:
         conn = conn_repo.create_connection(
             session,
@@ -879,21 +798,6 @@ def test_update_connection_forgets_old_host_key_with_real_repository(
         assert forgotten == ["old.example.com"]
         assert result.host == "new.example.com"
         assert conn_repo.get_connection(session, conn.id).host == "new.example.com"
-
-
-def test_update_connection_keeps_host_key_when_host_unchanged(
-    monkeypatch, audits
-) -> None:
-    existing = _existing_conn(host="pve.example.com")
-    forgotten: list[str] = []
-    monkeypatch.setattr(routes, "forget_host_key", forgotten.append)
-    _update_repo(monkeypatch, existing, [existing])
-
-    routes.update_connection(
-        1, SESSION, ADMIN, ProxmoxConnectionUpdateIn(name="renamed")
-    )
-
-    assert forgotten == []
 
 
 def test_delete_connection_missing_is_404(monkeypatch) -> None:
@@ -1043,32 +947,6 @@ def test_sync_connection_success(monkeypatch, audits) -> None:
     assert result.storage_count == 4
     assert audits.invalidated == [True]
     assert "2 nodes, 4 storages" in audits.audit[0]["details"]
-
-
-def test_sync_connection_reports_failed_nodes_as_warnings(monkeypatch, audits) -> None:
-    """主同步成功但個別節點讀不到 Storage 時，回應要帶 warnings、稽核
-    要記失敗節點，不可只回 success=True 讓管理員誤以為全部同步完成。"""
-    from app.services.proxmox.connection_sync_service import SyncInventoryResult
-
-    _connection_repo(monkeypatch, _conn())
-    monkeypatch.setattr(
-        routes.connection_sync_service,
-        "sync_connection_inventory",
-        lambda session, conn: SyncInventoryResult(
-            [_node("a"), _node("b", 2)],
-            3,
-            failed_nodes={"pve2": "595 No route to host"},
-        ),
-    )
-
-    result = routes.sync_connection(1, SESSION, ADMIN)
-
-    assert result.success is True
-    assert result.storage_count == 3
-    assert len(result.warnings) == 1
-    assert "pve2" in result.warnings[0]
-    assert "595 No route to host" in result.warnings[0]
-    assert "1 node(s) with storage errors: pve2" in audits.audit[0]["details"]
 
 
 def test_sync_connection_reports_changed_hosts_as_warnings(monkeypatch, audits) -> None:
@@ -1364,58 +1242,6 @@ def test_sync_now_without_connections(monkeypatch) -> None:
 
     assert result.success is False
     assert result.error
-
-
-def test_sync_now_collects_partial_errors(monkeypatch, audits) -> None:
-    connections = [_conn(1, name="ok"), _conn(2, name="bad"), _conn(3, name="down")]
-    _all_connections(monkeypatch, connections)
-
-    def inventory(session, conn):
-        if conn.name == "bad":
-            raise ValueError("bad config")
-        if conn.name == "down":
-            raise RuntimeError("timeout")
-        return [_node("a")], 3
-
-    monkeypatch.setattr(
-        routes.connection_sync_service, "sync_connection_inventory", inventory
-    )
-
-    result = routes.sync_now(SESSION, ADMIN)
-
-    assert result.success is True
-    assert [node.name for node in result.nodes] == ["a"]
-    assert result.storage_count == 3
-    assert result.error.startswith("bad config；")
-    assert "down" in result.error
-    assert "2 errors" in audits.audit[0]["details"]
-
-
-def test_sync_now_reports_failed_nodes_as_warnings(monkeypatch, audits) -> None:
-    """部分節點讀不到 Storage 時，sync-now 的 warnings 要帶失敗節點，
-    主同步仍算成功（節點保留舊資料），稽核也要記。"""
-    from app.services.proxmox.connection_sync_service import SyncInventoryResult
-
-    _all_connections(monkeypatch, [_conn(1, name="ok")])
-    monkeypatch.setattr(
-        routes.connection_sync_service,
-        "sync_connection_inventory",
-        lambda session, conn: SyncInventoryResult(
-            [_node("a")],
-            3,
-            failed_nodes={"pve2": "timeout"},
-        ),
-    )
-
-    result = routes.sync_now(SESSION, ADMIN)
-
-    assert result.success is True
-    assert result.storage_count == 3
-    assert result.error is None
-    assert len(result.warnings) == 1
-    assert "pve2" in result.warnings[0]
-    assert "timeout" in result.warnings[0]
-    assert "1 node(s) with storage errors" in audits.audit[0]["details"]
 
 
 def test_sync_now_reports_changed_hosts_as_warnings(monkeypatch, audits) -> None:

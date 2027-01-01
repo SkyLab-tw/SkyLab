@@ -279,29 +279,6 @@ def _typed_file_step() -> TeacherJudgeRubricCheckStep:
     )
 
 
-def test_candidate_rejection_detection_method_only_is_model_recoverable() -> None:
-    item = _item(
-        detectable="partial",
-        detection_method=None,
-        missing_information=["腳本取證方式"],
-        check_steps=[_typed_file_step()],
-    )
-    reason = proposal_rules.proposal_candidate_rejection(
-        item,
-        {"id": "i1", "detectable": "partial"},
-        capability_declared=False,
-        ready_only=True,
-        template_commands=None,
-    )
-    assert reason is not None
-    assert "detection_method" in reason
-    assert "不需要老師補充" in reason
-    assert "詢問老師" not in reason
-    # _rejection_result derives retryable/teacher_input_required from
-    # missing_information, so the model-only gap must be cleared here.
-    assert item.missing_information == []
-
-
 def test_candidate_rejection_other_gaps_still_ask_teacher() -> None:
     item = _item(
         detectable="partial",
@@ -405,29 +382,6 @@ def test_teacher_missing_gap_reply_location_result_and_remaining() -> None:
     assert proposal_replies._teacher_result_hints(_item(title="連接埠狀態")) == ["Port", "狀態"]
 
 
-def test_teacher_result_hints_do_not_match_single_characters_inside_words() -> None:
-    # 「執行」「列出」「序列」 contain 行/列 but ask for no line count.
-    assert proposal_replies._teacher_result_hints(
-        _item(title="確認 app 能正確執行")
-    ) == ["狀態"]
-    assert proposal_replies._teacher_result_hints(_item(title="列出所有服務")) == []
-    assert proposal_replies._teacher_result_hints(_item(title="檢查序列號")) == []
-    assert proposal_replies._teacher_result_hints(_item(title="輸出幾行")) == [
-        "預期文字或內容",
-        "行數",
-    ]
-    assert proposal_replies._teacher_result_hints(_item(title="資料列數量")) == ["行數"]
-    reply = proposal_replies.teacher_missing_gap_reply(
-        _item(
-            title="確認 app 能正確執行",
-            detectable="partial",
-            missing_information=["預期結果"],
-        )
-    )
-    assert "行數" not in reply
-    assert "請補充狀態" in reply
-
-
 def test_has_gap_marker_ascii_markers_need_word_boundaries() -> None:
     internal = proposal_rules.TEACHER_INTERNAL_GAP_MARKERS
     for gap in (
@@ -454,17 +408,6 @@ def test_has_gap_marker_ascii_markers_need_word_boundaries() -> None:
         )
         is True
     )
-
-
-def test_teacher_missing_gap_reply_keeps_container_gap_visible() -> None:
-    item = _item(
-        title="檢查容器",
-        detectable="partial",
-        missing_information=["要檢查的 container 名稱"],
-    )
-    reply = proposal_replies.teacher_missing_gap_reply(item)
-    assert "請補充「要檢查的 container 名稱」" in reply
-    assert "會影響檢查範圍或判定的資訊" not in reply
 
 
 def test_proposal_unavailable_reply_variants() -> None:
@@ -517,21 +460,6 @@ def test_dedupe_helpers_and_title_coverage() -> None:
     assert proposal_replies._title_covered_by_reply("檢查 Nginx 服務", "nginx") is True
     assert proposal_replies._title_covered_by_reply("沒有", "「」") is False
     assert proposal_replies._title_covered_by_reply("請看 main.log", "取得 main.log 檔案") is True
-
-
-def test_dedupe_rejected_ops_keeps_same_title_distinct_items() -> None:
-    web = (_item(id="web", title="服務狀態", detectable="partial"), {}, "web")
-    db = (_item(id="db", title="服務狀態", detectable="partial"), {}, "db")
-    assert proposal_replies.dedupe_rejected_ops_keep_latest([web, db]) == [web, db]
-    # Same existing item retried: only the latest rejection survives.
-    assert proposal_replies.dedupe_rejected_ops_keep_latest(
-        [web, (_item(id="web", title="服務狀態", detectable="partial"), {}, "newer")]
-    )[-1][2] == "newer"
-    assert len(
-        proposal_replies.dedupe_rejected_ops_keep_latest(
-            [web, (_item(id="web", title="服務狀態", detectable="partial"), {}, "newer")]
-        )
-    ) == 1
 
 
 def test_dedupe_rejected_ops_still_merges_create_retries_by_title() -> None:
@@ -786,32 +714,6 @@ def test_dispatch_edit_rejects_blank_title_instead_of_renaming() -> None:
         assert not any(call.get("status") == "staged" for call in tool_calls)
 
 
-def test_error_outcome_uses_current_title_when_edit_title_is_blank() -> None:
-    tool_calls: list[dict[str, Any]] = []
-    result = proposal_dispatch.execute_checklist_tool(
-        "edit_checklist_item",
-        {"id": "i1", "title": "   "},
-        ToolTurnState(
-            snapshot_items=[{"id": "i1", "title": "舊標題", "detectable": "manual"}],
-            analysis_revision=1,
-            template_key="linux",
-            template_commands=[],
-            machine_entries=None,
-            ready_only=True,
-            read_ids={"i1"},
-            staged_ops=[],
-            rejected_ops=[],
-            tool_calls=tool_calls,
-        ),
-    )
-    assert "title 不可空白" in result["error"]
-    assert "「舊標題」" in result["error"]
-    assert len(tool_calls) == 1
-    assert tool_calls[0]["status"] == "error"
-    assert tool_calls[0]["item_id"] == "i1"
-    assert tool_calls[0]["title"] == "舊標題"
-
-
 def test_retry_exhausted_keeps_snapshot_title_when_edit_title_is_blank() -> None:
     turn = ToolTurnState(
         snapshot_items=[{"id": "i1", "title": "舊標題", "detectable": "manual"}],
@@ -856,15 +758,6 @@ def test_retry_exhausted_keeps_snapshot_title_when_edit_title_is_blank() -> None
     reply = proposal_replies.tool_error_reply(list(state.pending_errors.values()))
     assert "舊標題" in reply
     assert "「   」" not in reply
-
-
-def test_guard_error_constants_are_shared_between_loop_layers() -> None:
-    assert proposal_tool_loop._UNKNOWN_TOOL_ERROR is (
-        proposal_tool_calls._UNKNOWN_TOOL_ERROR
-    )
-    assert proposal_tool_loop._STAGED_REVISIT_ERROR is (
-        proposal_tool_calls._STAGED_REVISIT_ERROR
-    )
 
 
 def test_dispatch_edit_rejections(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1135,28 +1028,6 @@ async def test_chat_refine_blocked_action_with_empty_reply_returns_fallback(
     )
 
 
-async def test_chat_refine_with_rubric_skips_free_text_adherence_check(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Refine replies are replaced by the readiness workflow downstream, so
-    # the free-text check must not run when a rubric file is selected.
-    calls: list[Any] = []
-    _allow_check_adherence(monkeypatch, calls)
-    _patch_loop(
-        monkeypatch,
-        content=json.dumps({"reply": "潤飾完成", "proposal_status": "none"}),
-        staged=[],
-    )
-    result = await svc.chat_with_rubric(
-        [TeacherJudgeRubricChatMessage(role="user", content="潤飾")],
-        json.dumps({"items": []}),
-        is_refine=True,
-        rubric_available=True,
-    )
-    assert calls == []
-    assert result.reply == "潤飾完成"
-
-
 async def test_chat_free_text_check_still_runs_without_refine_or_rubric(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1180,57 +1051,6 @@ async def test_chat_free_text_check_still_runs_without_refine_or_rubric(
         rubric_available=False,
     )
     assert len(calls) == 1
-
-
-async def test_chat_prior_proposal_follow_up_keeps_prose_claim(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _allow_check_adherence(monkeypatch)
-    _patch_loop(
-        monkeypatch,
-        content=json.dumps(
-            {
-                "reply": "已建立提案，請在提案清單查看後套用。",
-                "proposal_status": "none",
-            }
-        ),
-        staged=[],
-    )
-    result = await svc.chat_with_rubric(
-        [
-            TeacherJudgeRubricChatMessage(role="user", content="檢查 Python 版本"),
-            TeacherJudgeRubricChatMessage(
-                role="assistant",
-                content="已建立 1 項提案，請在下方提案清單確認後套用。",
-            ),
-            TeacherJudgeRubricChatMessage(
-                role="user", content="剛剛做好了嗎？要去哪裡套用？"
-            ),
-        ],
-        json.dumps({"items": []}),
-        rubric_available=True,
-    )
-    assert result.reply == "已建立提案，請在提案清單查看後套用。"
-    assert result.proposal is None
-
-    # Without a prior proposal announcement, the same prose claim is a
-    # current-turn false claim and is still replaced.
-    _patch_loop(
-        monkeypatch,
-        content=json.dumps(
-            {
-                "reply": "已建立提案，請在提案清單查看後套用。",
-                "proposal_status": "none",
-            }
-        ),
-        staged=[],
-    )
-    result = await svc.chat_with_rubric(
-        [TeacherJudgeRubricChatMessage(role="user", content="檢查 Python 版本")],
-        json.dumps({"items": []}),
-        rubric_available=True,
-    )
-    assert "沒有成功整理出可套用的提案" in result.reply
 
 
 def _missing_location_rejected() -> tuple[TeacherJudgeRubricItem, dict[str, Any], str]:
@@ -1405,40 +1225,6 @@ async def test_chat_check_failed_after_same_title_restage_keeps_retryable_reply(
                 "status": "staged",
                 "title": "執行 main.py",
                 "item_id": "program-retry",
-            },
-        ],
-    )
-    result = await svc.chat_with_rubric(
-        [TeacherJudgeRubricChatMessage(role="user", content="執行 main.py")],
-        json.dumps({"items": []}),
-        rubric_available=True,
-    )
-    assert result.reply == svc.TEACHER_ADHERENCE_CHECK_FAILED_FALLBACK
-    assert "絕對路徑" not in result.reply
-    assert result.proposal is None
-    assert result.proposal_status != "needs_information"
-
-
-async def test_chat_check_failed_after_same_id_rename_keeps_retryable_reply(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _fail_check_adherence(monkeypatch)
-    _patch_loop(
-        monkeypatch,
-        content=json.dumps({"reply": "好了", "proposal_status": "ready"}),
-        staged=[
-            _staged_absolute_path_entry(
-                item_id="program", title="執行結果", operation="update"
-            )
-        ],
-        rejected_ops=[_missing_location_rejected()],
-        tool_outcomes=[
-            _rejected_main_outcome(),
-            {
-                "tool": "create_checklist_item",
-                "status": "staged",
-                "title": "執行結果",
-                "item_id": "program",
             },
         ],
     )

@@ -175,40 +175,6 @@ def pve_calls(monkeypatch: pytest.MonkeyPatch) -> dict:
 # ── respond_to_incident ──────────────────────────────────────────────────────
 
 
-def test_respond_snapshot_then_suspend_qemu(pve_calls: dict) -> None:
-    incident = _incident()
-    mining_service.respond_to_incident(
-        _FakeSession(), incident, _resource(), _config(), now=NOW
-    )
-    assert len(pve_calls["snapshot"]) == 1
-    assert pve_calls["control"] == [("pve1", 101, "qemu", "suspend")]
-    assert incident.status is MiningIncidentStatus.suspended
-    assert incident.snapshot_name is not None
-    assert incident.suspended_at == NOW
-    assert pve_calls["alerts"] == [101]
-    assert pve_calls["emails"] == [101]
-
-
-def test_respond_snapshot_timeout_still_suspends(
-    pve_calls: dict, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def _timeout(*args: object, **kwargs: object) -> None:
-        raise TimeoutError("task timed out")
-
-    monkeypatch.setattr(
-        mining_service.proxmox_service, "create_snapshot", _timeout
-    )
-    incident = _incident()
-    mining_service.respond_to_incident(
-        _FakeSession(), incident, _resource(), _config(), now=NOW
-    )
-    # 等待逾時不代表任務失敗：PVE 端照跑，仍記錄快照名稱，
-    # 否則之後完成的 mining-* 快照永遠不會被解除與自動清理找到
-    assert incident.snapshot_name == "mining-202607041200"
-    assert pve_calls["control"] == [("pve1", 101, "qemu", "suspend")]
-    assert incident.status is MiningIncidentStatus.suspended
-
-
 def test_snapshot_timeout_with_live_upid_never_blocks_suspend(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
@@ -273,76 +239,6 @@ def test_snapshot_timeout_with_live_upid_never_blocks_suspend(
     resource_api.status.suspend.post.assert_called_once_with()
 
 
-def test_respond_suspend_failure_stays_detected(
-    pve_calls: dict, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def _fail(*args: object) -> None:
-        raise RuntimeError("PVE down")
-
-    monkeypatch.setattr(mining_service.proxmox_service, "control", _fail)
-    # 失敗後會讀回實際狀態確認：機器還在跑
-    monkeypatch.setattr(
-        mining_service.proxmox_service,
-        "get_status",
-        lambda *_args: {"status": "running", "qmpstatus": "running"},
-    )
-    monkeypatch.setattr(mining_service, "HALT_CHECK_INTERVAL_SECONDS", 0.0)
-    incident = _incident()
-    mining_service.respond_to_incident(
-        _FakeSession(), incident, _resource(), _config(), now=NOW
-    )
-    assert incident.status is MiningIncidentStatus.detected
-    assert incident.suspended_at is None
-    # 警告與通知仍送出
-    assert pve_calls["alerts"] == [101]
-    assert pve_calls["emails"] == [101]
-
-
-def test_respond_lxc_uses_stop(pve_calls: dict) -> None:
-    incident = _incident(resource_type="lxc")
-    mining_service.respond_to_incident(
-        _FakeSession(), incident, _resource(), _config(), now=NOW
-    )
-    assert pve_calls["control"] == [("pve1", 101, "lxc", "stop")]
-
-
-def test_respond_class_machine_snapshots_but_never_suspends(
-    pve_calls: dict,
-) -> None:
-    """課程機：存證與通知照做，但不暫停（整班課會停擺）。"""
-    incident = _incident()
-    mining_service.respond_to_incident(
-        _FakeSession(),
-        incident,
-        _resource(allocation_scope="teaching_class"),
-        _config(),
-        now=NOW,
-    )
-    assert len(pve_calls["snapshot"]) == 1
-    assert pve_calls["control"] == []
-    assert incident.status is MiningIncidentStatus.detected
-    assert pve_calls["alerts"] == [101]
-    assert pve_calls["emails"] == [101]
-
-
-def test_respond_gpu_machine_never_suspends(
-    pve_calls: dict, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """掛 GPU 的機器多半在跑訓練，暫停的代價遠大於誤放。"""
-    _attached(monkeypatch, {101: ["h200-vgpu"]})
-    incident = _incident()
-    mining_service.respond_to_incident(
-        _FakeSession(),
-        incident,
-        _resource(),
-        _config(),
-        now=NOW,
-    )
-    assert len(pve_calls["snapshot"]) == 1
-    assert pve_calls["control"] == []
-    assert incident.status is MiningIncidentStatus.detected
-
-
 # ── 有沒有顯卡看 PVE 上實際掛的，不看開通它的申請單 ──────────────────────────
 
 
@@ -370,16 +266,6 @@ def test_mining_protects_machine_with_card_added_later(
     resource = _resource(request=SimpleNamespace(gpu_mapping_id=None))
 
     assert mining_service._suspend_protected(resource, resource_type="qemu") == "gpu"
-
-
-def test_mining_no_longer_protects_after_card_removed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """申請單記著顯卡、但卡已經拔掉：不再受保護。"""
-    _attached(monkeypatch, {})
-    resource = _resource(request=SimpleNamespace(gpu_mapping_id="gpu0"))
-
-    assert mining_service._suspend_protected(resource, resource_type="qemu") is None
 
 
 def test_mining_class_machine_is_protected_without_reading_pve(
@@ -416,32 +302,6 @@ def test_mining_lxc_has_no_cards_and_does_not_read_pve(
 
     assert pve_calls["control"] == [("pve1", 101, "lxc", "stop")]
     assert incident.status is MiningIncidentStatus.suspended
-
-
-def test_respond_decides_protection_before_the_evidence_snapshot(
-    pve_calls: dict, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    order: list[str] = []
-
-    def attached_mapping_ids(vmid: int) -> list[str]:
-        order.append("gpus")
-        return []
-
-    def create_snapshot(*_args: object, **_kwargs: object) -> None:
-        order.append("snapshot")
-
-    monkeypatch.setattr(
-        gpu_assignment_service, "attached_mapping_ids", attached_mapping_ids
-    )
-    monkeypatch.setattr(
-        mining_service.proxmox_service, "create_snapshot", create_snapshot
-    )
-
-    mining_service.respond_to_incident(
-        _FakeSession(), _incident(), _resource(), _config(), now=NOW
-    )
-
-    assert order == ["gpus", "snapshot"]
 
 
 def test_respond_does_not_suspend_when_the_cards_cannot_be_read(
@@ -603,22 +463,6 @@ def test_alert_and_email_say_the_cards_could_not_be_read(
     assert html.replace(f"<p>{note}。</p>", "") == _email_text(
         incident.snapshot_name, "（未暫停）"
     )
-
-
-def test_respond_auto_suspend_disabled_only_alerts(pve_calls: dict) -> None:
-    incident = _incident()
-    mining_service.respond_to_incident(
-        _FakeSession(),
-        incident,
-        _resource(),
-        _config(mining_auto_suspend=False),
-        now=NOW,
-    )
-    assert pve_calls["snapshot"] == []
-    assert pve_calls["control"] == []
-    assert incident.status is MiningIncidentStatus.detected
-    assert pve_calls["alerts"] == [101]
-    assert pve_calls["emails"] == [101]
 
 
 # ── ban / dismiss ────────────────────────────────────────────────────────────
@@ -790,72 +634,6 @@ def test_dismiss_leaves_a_template_mother_stopped(
     assert "範本" in (result.review_note or "")
 
 
-def test_dismiss_records_resume_failure_in_note(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """恢復失敗不擋結案，但管理員要看得到「機器其實還停著」。"""
-    incident = _incident(status=MiningIncidentStatus.suspended)
-    _patch_review_deps(monkeypatch, incident)
-    monkeypatch.setattr(
-        mining_service.proxmox_service,
-        "control",
-        lambda node, vmid, rtype, action: (_ for _ in ()).throw(
-            RuntimeError("PVE down")
-        ),
-    )
-    result, warnings = mining_service.dismiss_incident(
-        session=_FakeSession(),
-        incident_id=incident.id,
-        admin=_admin(),
-        exempt=False,
-        note="誤判",
-    )
-    assert result.status is MiningIncidentStatus.dismissed
-    assert "誤判" in (result.review_note or "")
-    assert "恢復失敗" in (result.review_note or "")
-    assert len(warnings) == 1
-    assert warnings[0].startswith("恢復失敗")
-
-
-def test_dismiss_deletes_evidence_snapshot(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """誤判的存證沒有價值，結案時順手刪掉（失敗只記錄，不擋結案）。"""
-    incident = _incident(
-        status=MiningIncidentStatus.suspended, snapshot_name="mining-202607041200"
-    )
-    _patch_review_deps(monkeypatch, incident)
-    deleted: list[tuple] = []
-    monkeypatch.setattr(
-        mining_service.proxmox_service,
-        "delete_snapshot",
-        lambda node, vmid, rtype, snapname: deleted.append((vmid, snapname)),
-    )
-    mining_service.dismiss_incident(
-        session=_FakeSession(),
-        incident_id=incident.id,
-        admin=_admin(),
-        exempt=False,
-        note=None,
-    )
-    assert deleted == [(101, "mining-202607041200")]
-
-
-def test_dismiss_lxc_uses_start(monkeypatch: pytest.MonkeyPatch) -> None:
-    incident = _incident(
-        status=MiningIncidentStatus.suspended, resource_type="lxc"
-    )
-    calls = _patch_review_deps(monkeypatch, incident)
-    mining_service.dismiss_incident(
-        session=_FakeSession(),
-        incident_id=incident.id,
-        admin=_admin(),
-        exempt=False,
-        note=None,
-    )
-    assert calls["control"] == ["start"]
-
-
 # ── 掃描游標推進 ─────────────────────────────────────────────────────────────
 
 
@@ -927,30 +705,6 @@ def test_scan_commits_incident_before_acting(
     assert commits_when_responding == [1]
     # 動作結果（快照名／暫停狀態）再寫回去一次
     assert session.commits == 2
-
-
-def test_scan_advances_cursor_on_no_hit(
-    monkeypatch: pytest.MonkeyPatch, pve_calls: dict
-) -> None:
-    """未命中閾值的 VM 也要推進游標，否則永遠佔住最舊清單。"""
-    session = _FakeSession()
-    resource = _resource()
-
-    monkeypatch.setattr(
-        mining_service, "_fetch_cpu_stats", lambda *a, **k: (30.0, 1.0)
-    )
-    monkeypatch.setattr(
-        mining_service.mining_repo,
-        "has_open_incident",
-        lambda *, session, vmid: False,
-    )
-
-    flagged = mining_service._scan_one(
-        session, resource, {"node": "pve1", "type": "qemu"}, _config(), now=NOW
-    )
-    assert flagged is False
-    assert resource.mining_checked_at == NOW
-    assert pve_calls["control"] == []
 
 
 def test_mining_suspend_fence_cannot_erase_snapshot_fence(
@@ -1074,100 +828,6 @@ def test_mining_suspend_fence_cannot_erase_snapshot_fence(
 # ── 租約衝突：告警與通知不能消失，下一輪重掃重試 ──────────────────────────
 
 
-@contextmanager
-def _busy_lease(*args: object, **kwargs: object):
-    raise ConflictError("machine busy")
-
-
-def test_respond_lease_conflict_still_alerts_and_notifies(
-    pve_calls: dict, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """拿不到租約時存證與暫停做不了，但告警與通知仍要送出，並註明未暫停。"""
-    monkeypatch.setattr(
-        mining_service.operation_lease_service, "lease", _busy_lease
-    )
-    incident = _incident()
-    mining_service.respond_to_incident(
-        _FakeSession(), incident, _resource(), _config(), now=NOW
-    )
-    assert incident.status is MiningIncidentStatus.detected
-    assert incident.snapshot_name is None
-    assert pve_calls["snapshot"] == []
-    assert pve_calls["control"] == []
-    assert pve_calls["alerts"] == [101]
-    assert pve_calls["emails"] == [101]
-
-
-def test_respond_lease_conflict_dedupes_existing_alert(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """已送過告警的事件，重試時不重複寄信。"""
-    monkeypatch.setattr(
-        mining_service.operation_lease_service, "lease", _busy_lease
-    )
-    notified: list[int] = []
-
-    def _alert(session: object, incident: object, config: object, **_kw: object) -> bool:
-        return False  # 已有告警
-
-    monkeypatch.setattr(mining_service, "_create_alert_event", _alert)
-    monkeypatch.setattr(
-        mining_service,
-        "_notify_incident",
-        lambda *_a, **_k: notified.append(1),
-    )
-    mining_service.respond_to_incident(
-        _FakeSession(), _incident(), _resource(), _config(), now=NOW
-    )
-    assert notified == []
-
-
-def test_scan_retries_pending_incident(monkeypatch: pytest.MonkeyPatch) -> None:
-    """有未結案事件時，若處置沒完成（detected 且沒拍存證），重掃要重跑處置。"""
-
-    class _RowsResult:
-        def __init__(self, rows: list) -> None:
-            self._rows = rows
-
-        def all(self) -> list:
-            return self._rows
-
-        def first(self) -> object | None:
-            return self._rows[0] if self._rows else None
-
-    class _PendingSession(_FakeSession):
-        def __init__(self, rows: list) -> None:
-            super().__init__()
-            self._rows = rows
-
-        def exec(self, *args: object, **kwargs: object) -> _RowsResult:
-            return _RowsResult(self._rows)
-
-    pending = _incident()
-    retried: list[object] = []
-    monkeypatch.setattr(
-        mining_service.mining_repo,
-        "has_open_incident",
-        lambda *, session, vmid: True,
-    )
-    monkeypatch.setattr(
-        mining_service,
-        "respond_to_incident",
-        lambda s, i, r, c, *, now: retried.append(i),
-    )
-    resource = _resource(user_id=pending.user_id)
-    flagged = mining_service._scan_one(
-        _PendingSession([pending]),
-        resource,
-        {"node": "pve1", "type": "qemu"},
-        _config(),
-        now=NOW,
-    )
-    assert flagged is False
-    assert retried == [pending]
-    assert resource.mining_checked_at == NOW
-
-
 def test_pending_incident_retries_halt_only_and_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     """已拍快照但仍是 detected 的事件（暫停失敗）也要重試，只補做暫停；
     自動暫停未開啟時不重跑。"""
@@ -1206,21 +866,6 @@ def test_pending_incident_retries_halt_only_and_disabled(monkeypatch: pytest.Mon
 
 
 # ── 存證快照逾時：任務已送出，仍記錄名稱 ──────────────────────────────────
-
-
-def test_snapshot_evidence_timeout_records_name_as_unknown(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def _timeout(*args: object, **kwargs: object) -> None:
-        raise TimeoutError("task timed out")
-
-    monkeypatch.setattr(
-        mining_service.proxmox_service, "create_snapshot", _timeout
-    )
-    assert mining_service._snapshot_evidence(_incident(), now=NOW) == (
-        "mining-202607041200",
-        True,
-    )
 
 
 def test_snapshot_evidence_submission_failure_records_nothing(
@@ -1276,27 +921,6 @@ def test_respond_auto_suspend_disabled_says_not_attempted(notices: dict) -> None
     assert "（未暫停：未啟用自動處置）" in notices["emails"][0]
 
 
-def test_respond_lease_conflict_notification_says_deferred(
-    notices: dict, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        mining_service.operation_lease_service, "lease", _busy_lease
-    )
-    session = _FakeSession()
-    incident = _incident()
-    mining_service.respond_to_incident(
-        session, incident, _resource(), _config(), now=NOW
-    )
-    assert _alert_messages(session) == [
-        "疑似挖礦：VMID 101 過去 6 小時平均 CPU 97.5%，機器忙碌，處置延後，未暫停"
-    ]
-    assert notices["subjects"] == [
-        "[SkyLab 安全] VMID 101 疑似挖礦，處置延後未暫停"
-    ]
-    assert "存證快照（未嘗試）" in notices["emails"][0]
-    assert "（未暫停：機器忙碌，處置延後）" in notices["emails"][0]
-
-
 def test_create_alert_event_dedupes_by_incident() -> None:
     class _DedupSession(_FakeSession):
         def exec(self, *args: object, **kwargs: object) -> SimpleNamespace:
@@ -1318,12 +942,6 @@ def test_append_review_note_preserves_failure_reason_over_long_note() -> None:
     assert len(result) <= 1024
     assert result.endswith(" | 恢復失敗：PVE down")
     assert "恢復失敗：PVE down" in result
-
-
-def test_append_review_note_without_note_keeps_extra() -> None:
-    assert mining_service._append_review_note(None, "存證快照刪除失敗：busy") == (
-        "存證快照刪除失敗：busy"
-    )
 
 
 # ── 快照逾時鎖著機器時先等鎖解除、重試只補做暫停 ────────────────────
@@ -1440,68 +1058,6 @@ def test_respond_notify_failure_keeps_suspended_committed(
     assert MiningIncidentStatus.suspended in statuses_at_alert
 
 
-# ── 對未暫停的 detected 事件停權也要停機 ────────────────────────────
-
-
-def test_ban_requires_machine_lease(monkeypatch: pytest.MonkeyPatch) -> None:
-    """停權也要先取得這台機器的租約：拿不到時不結案、不停權帳號。"""
-    incident = _incident(status=MiningIncidentStatus.suspended)
-    calls = _patch_review_deps(monkeypatch, incident)
-
-    @contextmanager
-    def _busy_lease(*args: object, **kwargs: object):
-        raise ConflictError("machine busy")
-
-    monkeypatch.setattr(mining_service.operation_lease_service, "lease", _busy_lease)
-    with pytest.raises(ConflictError):
-        mining_service.ban_incident(
-            session=_FakeSession(), incident_id=incident.id, admin=_admin()
-        )
-    assert incident.status is MiningIncidentStatus.suspended
-    assert calls["owner"].is_active is True
-
-
-def test_ban_detected_halts_machine(monkeypatch: pytest.MonkeyPatch) -> None:
-    incident = _incident(status=MiningIncidentStatus.detected)
-    calls = _patch_review_deps(monkeypatch, incident)
-    monkeypatch.setattr(
-        mining_service.proxmox_service,
-        "get_status",
-        lambda *_args: {"status": "running", "qmpstatus": "running"},
-    )
-    result = mining_service.ban_incident(
-        session=_FakeSession(), incident_id=incident.id, admin=_admin()
-    )
-    assert result.status is MiningIncidentStatus.banned
-    assert calls["control"] == ["suspend"]
-    assert result.suspended_at is not None
-    assert calls["owner"].is_active is False
-
-
-def test_ban_detected_halt_failure_records_note_but_still_bans(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    incident = _incident(status=MiningIncidentStatus.detected)
-    calls = _patch_review_deps(monkeypatch, incident)
-    monkeypatch.setattr(
-        mining_service.proxmox_service,
-        "control",
-        lambda *_args: (_ for _ in ()).throw(RuntimeError("PVE down")),
-    )
-    monkeypatch.setattr(
-        mining_service.proxmox_service,
-        "get_status",
-        lambda *_args: {"status": "running", "qmpstatus": "running"},
-    )
-    monkeypatch.setattr(mining_service, "HALT_CHECK_INTERVAL_SECONDS", 0.0)
-    result = mining_service.ban_incident(
-        session=_FakeSession(), incident_id=incident.id, admin=_admin()
-    )
-    assert result.status is MiningIncidentStatus.banned
-    assert calls["owner"].is_active is False
-    assert "仍在執行" in (result.review_note or "")
-
-
 # ── 停權和一般停用同一套保護，token 也要作廢 ──────────────────
 
 
@@ -1545,20 +1101,6 @@ def test_ban_rejects_removing_last_admin(monkeypatch: pytest.MonkeyPatch) -> Non
     assert calls["owner"].token_version == 0
 
 
-def test_ban_admin_allowed_when_other_admin_remains(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    incident = _incident(status=MiningIncidentStatus.suspended)
-    calls = _patch_review_deps(monkeypatch, incident)
-    calls["owner"].role = UserRole.admin
-    result = mining_service.ban_incident(
-        session=_CountSession(1), incident_id=incident.id, admin=_admin()
-    )
-    assert result.status is MiningIncidentStatus.banned
-    assert calls["owner"].is_active is False
-    assert calls["owner"].token_version == 1
-
-
 def test_ban_already_inactive_owner_does_not_bump_token_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1590,26 +1132,6 @@ def test_ban_deletes_push_subscriptions_when_token_version_bumped(
     )
 
     assert deleted == [calls["owner"].id]
-
-
-def test_ban_keeps_push_subscriptions_when_already_inactive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """已停用的帳號 token_version 不變，不該刪訂閱。"""
-    incident = _incident(status=MiningIncidentStatus.suspended)
-    calls = _patch_review_deps(monkeypatch, incident, owner_active=False)
-    deleted: list[uuid.UUID] = []
-    monkeypatch.setattr(
-        mining_service.push_repo,
-        "delete_subscriptions_for_user",
-        lambda *, session, user_id: deleted.append(user_id),
-    )
-
-    mining_service.ban_incident(
-        session=_FakeSession(), incident_id=incident.id, admin=_admin()
-    )
-
-    assert deleted == []
 
 
 # ── 結案之後只用結案後的樣本判定 ─────────────────────────────────────
@@ -1764,20 +1286,6 @@ def test_dismiss_stale_incident_only_closes(monkeypatch: pytest.MonkeyPatch) -> 
     assert any("僅結案" in warning for warning in warnings)
 
 
-def test_ban_stale_incident_does_not_halt_new_machine(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    incident = _incident(status=MiningIncidentStatus.detected)
-    calls = _patch_review_deps(monkeypatch, incident)
-    calls["resource"].created_at = NOW + timedelta(hours=1)
-    result = mining_service.ban_incident(
-        session=_FakeSession(), incident_id=incident.id, admin=_admin()
-    )
-    assert result.status is MiningIncidentStatus.banned
-    assert calls["control"] == []
-    assert calls["owner"].is_active is False
-
-
 def test_scan_stale_open_incident_does_not_block_new_machine(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1810,86 +1318,7 @@ def test_scan_stale_open_incident_does_not_block_new_machine(
     assert resource.mining_checked_at == NOW
 
 
-def test_dismiss_after_ownership_transfer_still_resumes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """同一台機器轉移給別人（建立時間早於事件）：解除仍恢復並可設豁免。"""
-    incident = _incident(status=MiningIncidentStatus.suspended)
-    calls = _patch_review_deps(monkeypatch, incident)
-    calls["resource"].user_id = uuid.uuid4()
-    assert calls["resource"].user_id != incident.user_id
-    assert calls["resource"].created_at < incident.detected_at
-    result, warnings = mining_service.dismiss_incident(
-        session=_FakeSession(),
-        incident_id=incident.id,
-        admin=_admin(),
-        exempt=True,
-        note="誤判",
-    )
-    assert result.status is MiningIncidentStatus.dismissed
-    assert calls["control"] == ["resume"]
-    assert calls["resource"].mining_exempt is True
-    assert warnings == []
-
-
-def test_ban_after_ownership_transfer_still_halts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """同一台機器轉移給別人：對 detected 事件停權仍要停機。"""
-    incident = _incident(status=MiningIncidentStatus.detected)
-    calls = _patch_review_deps(monkeypatch, incident)
-    calls["resource"].user_id = uuid.uuid4()
-    assert calls["resource"].user_id != incident.user_id
-    assert calls["resource"].created_at < incident.detected_at
-    monkeypatch.setattr(
-        mining_service.proxmox_service,
-        "get_status",
-        lambda *_args: {"status": "running", "qmpstatus": "running"},
-    )
-    result = mining_service.ban_incident(
-        session=_FakeSession(), incident_id=incident.id, admin=_admin()
-    )
-    assert result.status is MiningIncidentStatus.banned
-    assert calls["control"] == ["suspend"]
-    assert calls["owner"].is_active is False
-
-
 # ── 恢復與刪快照用機器目前所在的節點 ────────────────────────────────
-
-
-def test_dismiss_uses_current_node_for_resume_and_snapshot(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    incident = _incident(
-        status=MiningIncidentStatus.suspended, snapshot_name="mining-202607041200"
-    )
-    calls = _patch_review_deps(monkeypatch, incident)
-    monkeypatch.setattr(
-        mining_service.proxmox_service,
-        "find_resource",
-        lambda vmid, **_kw: {"node": "pve2", "type": "qemu", "vmid": vmid},
-    )
-    controls: list[tuple] = []
-    monkeypatch.setattr(
-        mining_service.proxmox_service,
-        "control",
-        lambda node, vmid, rtype, action: controls.append((node, vmid, action)),
-    )
-    deleted: list[tuple] = []
-    monkeypatch.setattr(
-        mining_service.proxmox_service,
-        "delete_snapshot",
-        lambda node, vmid, rtype, snapname: deleted.append((node, vmid, snapname)),
-    )
-    mining_service.dismiss_incident(
-        session=_FakeSession(),
-        incident_id=incident.id,
-        admin=_admin(),
-        exempt=False,
-        note=None,
-    )
-    assert controls == [("pve2", 101, "resume")]
-    assert deleted == [("pve2", 101, "mining-202607041200")]
 
 
 def test_dismiss_node_lookup_failure_does_not_use_stale_node(

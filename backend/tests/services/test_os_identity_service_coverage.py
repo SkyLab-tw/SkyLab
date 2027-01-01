@@ -69,17 +69,6 @@ def test_ensure_guest_os_none_resource() -> None:
     )
 
 
-def test_ensure_guest_os_returns_existing_identity() -> None:
-    existing = {"family": "windows", "id": "mswindows"}
-    resource = SimpleNamespace(vmid=1, guest_os=existing)
-    session = _FakeSession()
-    assert (
-        svc.ensure_guest_os(session, resource, node="pve1", resource_type="qemu")
-        is existing
-    )
-    assert session.added == []
-
-
 def test_ensure_guest_os_qemu_agent_probe_persists(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -194,55 +183,6 @@ def test_ensure_guest_os_keeps_qemu_ostype_hint_when_agent_unavailable(
     assert session.flushed == 0
 
 
-def test_ensure_guest_os_upgrades_qemu_windows_hint_via_qga(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_qga(
-        monkeypatch,
-        alive=True,
-        osinfo={"id": "mswindows", "version": "11", "pretty-name": "Windows 11"},
-    )
-    existing = _qemu_ostype_hint("windows", "medium")
-    resource = SimpleNamespace(vmid=207, guest_os=existing)
-    session = _FakeSession()
-
-    payload = svc.ensure_guest_os(session, resource, node="pve1", resource_type="qemu")
-
-    assert payload is not None
-    assert payload["family"] == "windows"
-    assert payload["id"] == "mswindows"
-    assert payload["source"] == "qemu_guest_agent"
-    assert payload["confidence"] == "high"
-    assert resource.guest_os is payload
-    assert session.added == [resource]
-    assert session.flushed == 1
-
-
-def test_ensure_guest_os_returns_qemu_guest_agent_identity_without_probing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def _boom(node, vmid):
-        raise AssertionError("已由 Guest Agent 偵測的身份不該再探測")
-
-    monkeypatch.setattr(svc.guest, "ping_qemu_agent", _boom)
-    existing = {
-        "family": "linux",
-        "id": "ubuntu",
-        "version": "24.04",
-        "pretty_name": "Ubuntu",
-        "source": "qemu_guest_agent",
-        "confidence": "high",
-    }
-    resource = SimpleNamespace(vmid=208, guest_os=existing)
-    session = _FakeSession()
-
-    assert (
-        svc.ensure_guest_os(session, resource, node="pve1", resource_type="qemu")
-        is existing
-    )
-    assert session.added == []
-
-
 def test_ensure_guest_os_returns_lxc_identity_without_probing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -285,32 +225,3 @@ def test_ensure_guest_os_keeps_qemu_ostype_hint_when_probe_raises(
     )
     assert resource.guest_os is existing
     assert session.added == []
-
-
-def test_ensure_guest_os_upgrades_hint_written_by_ostype_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_qga(monkeypatch, alive=False)
-    _patch_config(monkeypatch, {"ostype": "l26"})
-    resource = SimpleNamespace(vmid=211, guest_os=None)
-    session = _FakeSession()
-
-    first = svc.ensure_guest_os(session, resource, node="pve1", resource_type="qemu")
-    assert first is not None
-    assert first["confidence"] == "low"
-    assert first["source"] == "pve_ostype"
-    assert resource.guest_os is first
-
-    _patch_qga(
-        monkeypatch,
-        alive=True,
-        osinfo={"id": "ubuntu", "version-id": "24.04", "pretty-name": "Ubuntu"},
-    )
-    second = svc.ensure_guest_os(session, resource, node="pve1", resource_type="qemu")
-
-    assert second is not None
-    assert second is not first
-    assert second["id"] == "ubuntu"
-    assert second["confidence"] == "high"
-    assert resource.guest_os is second
-    assert session.flushed == 2

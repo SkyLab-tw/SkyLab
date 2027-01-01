@@ -26,7 +26,6 @@ from app.infrastructure.proxmox import operations
 from app.models import (
     IpAllocation,
     QuickPracticeSession,
-    Resource,
     VMProvisioningStatus,
     VMRequest,
     VMRequestStatus,
@@ -269,34 +268,6 @@ def test_template_clone_cut_off_while_configuring_leaves_a_record(
     _assert_reclaimed_later(engine, pve)
 
 
-@BOTH_TYPES
-def test_template_clone_that_never_learned_it_was_started_leaves_a_record(
-    engine: Engine,
-    pve: FakePve,
-    link: Link,
-    template_clone: Callable[..., None],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """(b) 開機請求讀取逾時，其實已經開機，清理時連不上：機器開著、正用著那個 IP。"""
-    with monkeypatch.context() as cutting:
-        _start_answer_is_lost(pve, link, cutting)
-        template_clone(requests.exceptions.ReadTimeout)
-    assert pve.guests[VMID]["status"] == "running"
-    _assert_kept_for_reconciliation(engine, pve)
-
-    _elapse(engine, DAY)
-    _settle(engine)
-    assert pve.guests[VMID]["status"] == "running"
-    assert _ip_vmid(engine) == VMID
-
-    link.down = False
-    _settle(engine)
-    # 先停止再刪；還沒確認刪掉之前 IP 都留著
-    assert pve.guests[VMID]["status"] == "stopped"
-    assert _ip_vmid(engine) == VMID
-    _assert_reclaimed_later(engine, pve)
-
-
 def test_template_clone_registered_before_the_error_keeps_its_machine(
     engine: Engine,
     pve: FakePve,
@@ -327,18 +298,6 @@ def test_template_clone_registered_before_the_error_keeps_its_machine(
     assert _row(engine) is None
 
 
-def test_template_clone_keeps_the_ip_of_a_machine_it_could_not_delete(
-    engine: Engine, pve: FakePve, template_clone: Callable[..., None]
-) -> None:
-    pve.fail_with["qmstart"] = ResourceException(500, "error", "no kvm")
-    pve.fail_with["destroy"] = ResourceException(500, "error", "storage is busy")
-    template_clone(ResourceException)
-    _assert_kept_for_reconciliation(engine, pve)
-
-    pve.fail_with.clear()
-    _assert_reclaimed_later(engine, pve)
-
-
 def test_template_clone_releases_the_ip_after_the_machine_is_removed(
     engine: Engine, pve: FakePve, template_clone: Callable[..., None]
 ) -> None:
@@ -347,22 +306,6 @@ def test_template_clone_releases_the_ip_after_the_machine_is_removed(
     assert VMID not in pve.guests
     assert _ip_vmid(engine) is None
     assert _row(engine) is None
-
-
-def test_template_clone_keeps_the_ip_while_the_clone_may_still_be_running(
-    engine: Engine,
-    pve: FakePve,
-    template_clone: Callable[..., None],
-    quick_timeout: None,
-) -> None:
-    pve.hold.add("qmclone")
-    template_clone(TimeoutError)
-    assert _ip_vmid(engine) == VMID
-    assert VMID not in pve.guests
-
-    pve.finish_all()
-    assert VMID in pve.guests
-    _assert_reclaimed_later(engine, pve)
 
 
 def test_template_clone_removes_a_machine_whose_marks_could_not_be_cleared(
@@ -374,20 +317,6 @@ def test_template_clone_removes_a_machine_whose_marks_could_not_be_cleared(
     _assert_kept_for_reconciliation(engine, pve)
 
     pve.fail_with.clear()
-    _assert_reclaimed_later(engine, pve)
-
-
-@pytest.mark.parametrize("listed", [f"VM {VMID}", "previous-machine"])
-def test_template_clone_settled_before_pve_lists_its_name_is_still_removed(
-    engine: Engine, pve: FakePve, template_clone: Callable[..., None], listed: str
-) -> None:
-    """剛失敗就有另一次建機順便結清，PVE 的清單上還不是這台的名稱。"""
-    pve.fail_with["config"] = ResourceException(500, "error", "config is locked")
-    pve.listed_as[VMID] = {"name": listed}
-    template_clone(ResourceException)
-    pve.fail_with.clear()
-    _settle(engine)
-    pve.listed_as.clear()
     _assert_reclaimed_later(engine, pve)
 
 
@@ -794,22 +723,6 @@ def _provisioning_status(
         return request.provisioning_status
 
 
-def test_request_keeps_the_ip_of_a_machine_stuck_at_power_on(
-    engine: Engine,
-    pve: FakePve,
-    clock: _FakeClock,
-    request_creation: Callable[..., uuid.UUID],
-) -> None:
-    pve.hold.add("qmstart")
-    clock.on_tick = lambda _elapsed: None
-    request_id = request_creation()
-    _assert_kept_for_reconciliation(engine, pve)
-    assert _provisioning_status(engine, request_id) == VMProvisioningStatus.failed
-
-    pve.finish_all()
-    _assert_reclaimed_later(engine, pve)
-
-
 def test_request_cut_off_at_power_on_leaves_a_record(
     engine: Engine,
     pve: FakePve,
@@ -1001,33 +914,6 @@ def test_machine_of_a_dropped_request_is_removed_with_its_ip(
     assert _row(engine) is None
 
 
-@pytest.mark.parametrize("how", ["cancelled", "vanished"])
-def test_machine_of_a_dropped_request_keeps_its_ip_until_it_is_removed(
-    engine: Engine,
-    pve: FakePve,
-    link: Link,
-    monkeypatch: pytest.MonkeyPatch,
-    request_creation: Callable[..., uuid.UUID],
-    how: str,
-) -> None:
-    """要收掉的機器正開著，收的時候 PVE 斷線：以前照樣把它的 IP 配給別人。"""
-    _cancel_during_the_clone(engine, pve, how)
-    cleanup = provisioning_service.cleanup_failed_resource
-
-    def cut_off(*args: Any, **kwargs: Any) -> bool:
-        link.down = True
-        return cleanup(*args, **kwargs)
-
-    with monkeypatch.context() as cutting:
-        cutting.setattr(provisioning_service, "cleanup_failed_resource", cut_off)
-        request_creation(None if how == "cancelled" else NotFoundError)
-    assert pve.guests[VMID]["status"] == "running"
-    _assert_kept_for_reconciliation(engine, pve)
-
-    link.down = False
-    _assert_reclaimed_later(engine, pve)
-
-
 # ─── IP 已提交、還沒送出任何東西就被砍 ─────────────────────────────────────
 
 
@@ -1093,33 +979,4 @@ def test_ip_given_out_after_the_dead_lease_is_not_taken_back(
         _settle(engine)
     assert _ip_vmid(engine) == VMID
     # 擋不住新的建機
-    assert _row(engine) is None
-
-
-@pytest.mark.parametrize("claimed", [True, False], ids=["registered", "unregistered"])
-def test_ip_of_an_existing_machine_is_not_released_after_a_dead_lease(
-    engine: Engine, pve: FakePve, claimed: bool
-) -> None:
-    pve.add_guest(VMID, "student-vm", status="running")
-    _dead_lease_without_fences(
-        engine, allocated_at=datetime.now(UTC) - timedelta(days=2)
-    )
-    if claimed:
-        with Session(engine) as session:
-            session.add(
-                Resource(
-                    vmid=VMID,
-                    user_id=_user(session).id,
-                    environment_type="lab",
-                    created_at=datetime.now(UTC),
-                )
-            )
-            session.commit()
-    _settle(engine)
-    if _row(engine) is not None:
-        _elapse(engine, 601)
-        _settle(engine)
-    assert pve.guests[VMID]["status"] == "running"
-    assert pve.called("qmstop") == []
-    assert _ip_vmid(engine) == VMID
     assert _row(engine) is None

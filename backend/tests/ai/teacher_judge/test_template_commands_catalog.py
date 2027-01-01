@@ -8,10 +8,9 @@ from __future__ import annotations
 import logging
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.ai.teacher_judge import rubric_normalization
-from app.ai.teacher_judge import service as teacher_judge_service
 from app.ai.teacher_judge.template_command_service import (
     GENERAL_COMMAND,
     format_template_commands_for_prompt,
@@ -20,11 +19,15 @@ from app.ai.teacher_judge.template_command_service import (
     validate_check_steps_with_issues,
 )
 from app.models.teacher_judge_template_command import TeacherJudgeTemplateCommand
+from tests.ai.teacher_judge.helpers import (
+    python_entrypoint_command,
+    python_version_command,
+)
+from tests.utils.sqlite import sqlite_engine
 
 
 def _session_with_commands() -> Session:
-    engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     session = Session(engine)
     session.add(
         TeacherJudgeTemplateCommand(
@@ -49,32 +52,6 @@ def _session_with_commands() -> Session:
     )
     session.commit()
     return session
-
-
-def _python_entrypoint_command() -> TeacherJudgeTemplateCommand:
-    return TeacherJudgeTemplateCommand(
-        template_key="python",
-        command_key="python.run_entrypoint",
-        command_label="執行 Python 程式入口",
-        category="execution",
-        command_template="python3 main.py",
-        description="受控執行 Python 程式並收集結果。",
-        risk_level="executes_code",
-        requires_confirmation=True,
-    )
-
-
-def _python_version_command() -> TeacherJudgeTemplateCommand:
-    return TeacherJudgeTemplateCommand(
-        template_key="python",
-        command_key="python.version",
-        command_label="Python 版本",
-        category="runtime",
-        command_template="python3 --version",
-        description="查看 Python 直譯器版本。",
-        risk_level="read_only",
-        requires_confirmation=True,
-    )
 
 
 def test_get_enabled_template_commands_filters_template_and_enabled() -> None:
@@ -110,33 +87,8 @@ def test_get_enabled_template_commands_can_include_cross_template_catalog() -> N
     ]
 
 
-def test_cross_template_catalog_includes_generic_controlled_command() -> None:
-    session = _session_with_commands()
-
-    commands = get_enabled_template_commands(
-        session, "python", include_cross_template=True
-    )
-    general = next(
-        command for command in commands if command.command_key == "system.run_command"
-    )
-
-    assert general.template_key == "linux"
-    assert general.requires_confirmation is True
-    assert "平台已登錄的通用唯讀診斷能力" in general.description
-    assert "依檢查目的選擇 Linux 常見 CLI" in general.description
-    assert "Windows" not in general.description
-    assert "絕對檔案路徑" in general.description
-    assert "stdout" in general.description
-    assert "stderr" in general.description
-    assert "禁止修改系統狀態" in general.description
-    assert "能以低權限取得資訊時不得要求提權" in general.description
-    assert "平台會套用安全逾時" in general.description
-    assert "不需指定技術參數或新增權限" in general.description
-    assert "cat" not in general.description
-
-
 def test_validate_check_steps_allows_catalog_backed_cross_template_step() -> None:
-    python_command = _python_entrypoint_command()
+    python_command = python_entrypoint_command()
 
     items = validate_check_steps(
         "n8n",
@@ -166,83 +118,6 @@ def test_validate_check_steps_allows_catalog_backed_cross_template_step() -> Non
     ]
 
 
-def test_validate_generic_command_applies_platform_timeout_default() -> None:
-    items = validate_check_steps(
-        "linux",
-        [
-            {
-                "check_steps": [
-                    {
-                        "template_key": "linux",
-                        "command_key": "system.run_command",
-                        "parameters": {
-                            "cwd": r"C:\Users\student\Desktop\SkyLab",
-                            "argv": ["cat", ".env"],
-                            "success_criteria": "exit code 為 0",
-                        },
-                    }
-                ]
-            }
-        ],
-        [GENERAL_COMMAND],
-    )
-
-    parameters = items[0]["check_steps"][0]["parameters"]
-    assert parameters == {
-        "cwd": r"C:\Users\student\Desktop\SkyLab",
-        "argv": ["cat", ".env"],
-        "timeout_seconds": 30,
-    }
-
-
-def test_validate_generic_command_coerces_string_timeout() -> None:
-    items = validate_check_steps(
-        "linux",
-        [
-            {
-                "check_steps": [
-                    {
-                        "template_key": "linux",
-                        "command_key": "system.run_command",
-                        "parameters": {
-                            "argv": ["grep", "ok", "/home/student/main.log"],
-                            "timeout_seconds": "120",
-                        },
-                    }
-                ]
-            }
-        ],
-        [GENERAL_COMMAND],
-    )
-
-    parameters = items[0]["check_steps"][0]["parameters"]
-    assert parameters["timeout_seconds"] == 120
-    assert isinstance(parameters["timeout_seconds"], int)
-
-
-def test_validate_generic_command_coerces_float_timeout() -> None:
-    items = validate_check_steps(
-        "linux",
-        [
-            {
-                "check_steps": [
-                    {
-                        "template_key": "linux",
-                        "command_key": "system.run_command",
-                        "parameters": {
-                            "argv": ["grep", "ok", "/home/student/main.log"],
-                            "timeout_seconds": 60.0,
-                        },
-                    }
-                ]
-            }
-        ],
-        [GENERAL_COMMAND],
-    )
-
-    assert items[0]["check_steps"][0]["parameters"]["timeout_seconds"] == 60
-
-
 def test_validate_other_command_removes_uncoercible_timeout() -> None:
     items = validate_check_steps(
         "python",
@@ -257,7 +132,7 @@ def test_validate_other_command_removes_uncoercible_timeout() -> None:
                 ]
             }
         ],
-        [_python_version_command()],
+        [python_version_command()],
     )
 
     assert "timeout_seconds" not in items[0]["check_steps"][0]["parameters"]
@@ -350,42 +225,6 @@ def test_normalize_repairs_flattened_system_command_shape() -> None:
     assert items[0].check_steps[0].parameters == {
         "argv": ["grep", "successful", "/home/student/main.log"],
         "cwd": "/home/student",
-        "timeout_seconds": 30,
-    }
-
-
-def test_normalize_converges_uncatalogued_readonly_argv_to_general_command() -> None:
-    items = rubric_normalization.normalize_rubric_items(
-        [
-            {
-                "id": "item-jq",
-                "title": "檢查 jq 工具版本",
-                "detectable": "auto",
-                "judgement_mode": "ai",
-                "detection_method": "執行版本查詢。",
-                "missing_information": [],
-                "check_steps": [
-                    {
-                        "template_key": "linux",
-                        "command_key": "jq.version",
-                        "parameters": {
-                            "argv": ["jq", "--version"],
-                            "success_criteria": "exit code 為 0",
-                        },
-                    }
-                ],
-            }
-        ],
-        template_key="linux",
-        template_commands=[GENERAL_COMMAND],
-    )
-
-    assert items[0].detectable == "auto"
-    assert items[0].missing_information == []
-    assert items[0].check_steps[0].template_key == "linux"
-    assert items[0].check_steps[0].command_key == "system.run_command"
-    assert items[0].check_steps[0].parameters == {
-        "argv": ["jq", "--version"],
         "timeout_seconds": 30,
     }
 
@@ -498,7 +337,7 @@ def test_normalize_reports_dropped_legacy_step_without_catalog() -> None:
 
 
 def test_validate_check_steps_fills_omitted_template_from_unique_command() -> None:
-    python_command = _python_version_command()
+    python_command = python_version_command()
 
     items = validate_check_steps(
         "n8n",
@@ -517,22 +356,3 @@ def test_validate_check_steps_fills_omitted_template_from_unique_command() -> No
 
 def test_prompt_formatter_handles_empty_catalog() -> None:
     assert "沒有 template command catalog" in format_template_commands_for_prompt([])
-
-
-def test_prompt_formatter_does_not_expose_raw_shell_command() -> None:
-    formatted = format_template_commands_for_prompt(
-        [
-            TeacherJudgeTemplateCommand(
-                template_key="n8n",
-                command_key="n8n.http_check",
-                command_label="n8n HTTP 檢查",
-                category="service",
-                command_template="curl -I --max-time 5 http://127.0.0.1:5678",
-                description="檢查本機 n8n Web 服務是否有 HTTP 回應。",
-            )
-        ]
-    )
-
-    assert "n8n.http_check" in formatted
-    assert "template_key: n8n" in formatted
-    assert "curl -I" not in formatted

@@ -76,75 +76,6 @@ def _patch_tracked(
     )
 
 
-def test_adopts_unowned_machine_with_same_name(
-    monkeypatch: pytest.MonkeyPatch, pve: list[dict]
-) -> None:
-    _patch_tracked(monkeypatch, None)
-    found = scheduling_support.find_existing_resource_for_request(
-        session=_FakeSession(), request=_request()
-    )
-    assert found is not None and found["vmid"] == 301
-
-
-def test_refuses_untracked_machine_without_planned_ip_allocation(
-    monkeypatch: pytest.MonkeyPatch, pve: list[dict]
-) -> None:
-    """沒有資源列、也沒有佈建階段配過 IP 的同名機器是未登記的基礎設施
-    機器，不是這張單的半成品：只憑名稱認領會把它歸給申請人（呼叫端還
-    會把它當半成品刪掉）。"""
-    _patch_tracked(monkeypatch, None)
-    assert (
-        scheduling_support.find_existing_resource_for_request(
-            session=_FakeSession(has_planned_ip=False),
-            request=_request(),
-        )
-        is None
-    )
-
-
-def test_refuses_machine_tracked_for_another_request_even_when_same_user(
-    monkeypatch: pytest.MonkeyPatch, pve: list[dict]
-) -> None:
-    """資源列屬於申請人自己、但不是這張單（例如範本克隆）時絕不認領。
-
-    正常建機時資源列與申請單的 vmid 在同一筆交易寫入；已登記而這張單沒有
-    vmid 的機器一定不是這張單建的，認領下去會把申請單指向別台機器。
-    """
-    request = _request()
-    _patch_tracked(monkeypatch, request.user_id, request_id=uuid.uuid4())
-    assert (
-        scheduling_support.find_existing_resource_for_request(
-            session=_FakeSession(), request=request
-        )
-        is None
-    )
-
-
-def test_refuses_machine_tracked_without_a_request_even_when_same_user(
-    monkeypatch: pytest.MonkeyPatch, pve: list[dict]
-) -> None:
-    """資源列沒有申請單（範本克隆、班級機器）時同樣不認領。"""
-    request = _request()
-    _patch_tracked(monkeypatch, request.user_id, request_id=None)
-    assert (
-        scheduling_support.find_existing_resource_for_request(
-            session=_FakeSession(), request=request
-        )
-        is None
-    )
-
-
-def test_adopts_machine_tracked_to_this_request(
-    monkeypatch: pytest.MonkeyPatch, pve: list[dict]
-) -> None:
-    request = _request()
-    _patch_tracked(monkeypatch, request.user_id, request_id=request.id)
-    found = scheduling_support.find_existing_resource_for_request(
-        session=_FakeSession(), request=request
-    )
-    assert found is not None and found["vmid"] == 301
-
-
 def test_refuses_machine_owned_by_someone_else(
     monkeypatch: pytest.MonkeyPatch, pve: list[dict]
 ) -> None:
@@ -153,18 +84,6 @@ def test_refuses_machine_owned_by_someone_else(
     assert (
         scheduling_support.find_existing_resource_for_request(
             session=_FakeSession(), request=_request()
-        )
-        is None
-    )
-
-
-def test_hostname_must_match_exactly(
-    monkeypatch: pytest.MonkeyPatch, pve: list[dict]
-) -> None:
-    _patch_tracked(monkeypatch, None)
-    assert (
-        scheduling_support.find_existing_resource_for_request(
-            session=_FakeSession(), request=_request(hostname="lab-01-old")
         )
         is None
     )

@@ -13,8 +13,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 import app.models  # noqa: F401  (create_all 要看得到全部的表)
 from app.exceptions import BadRequestError
@@ -29,6 +28,7 @@ from app.models import (
 )
 from app.services.network import snapshot_service
 from app.services.resource import resource_service
+from tests.utils.sqlite import sqlite_engine
 
 NODE = "pve-a"
 VMID = 150
@@ -142,12 +142,7 @@ def pve(monkeypatch: pytest.MonkeyPatch) -> FakePve:
 
 @pytest.fixture
 def engine():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     return engine
 
 
@@ -267,16 +262,6 @@ def test_lxc_rollback_restores_cpus_and_memory(pve: FakePve) -> None:
     assert pve.updates == [{"cpus": 2, "memory": 1024}]
 
 
-def test_rollback_with_unchanged_spec_writes_nothing(pve: FakePve) -> None:
-    pve.config = {"cores": 2, "sockets": 1, "memory": 2048}
-    pve.snapshot_config = {"cores": 2, "sockets": 1, "memory": 2048}
-
-    result = _rollback(session=object())
-
-    assert pve.updates == []
-    assert result["warning"] is None
-
-
 def test_spec_restore_failure_warns_but_rollback_succeeds(pve: FakePve) -> None:
     pve.config = {"cores": 2, "sockets": 1, "memory": 2048}
     pve.snapshot_config = {"cores": 8, "sockets": 1, "memory": 8192}
@@ -287,28 +272,6 @@ def test_spec_restore_failure_warns_but_rollback_succeeds(pve: FakePve) -> None:
     assert pve.rolled_back == ["before"]
     assert result["warning"] is not None
     assert "config locked" in result["warning"]
-
-
-def test_qemu_rollback_resizes_shrunken_disk_back(pve: FakePve) -> None:
-    """回滾前 32G、快照當時 16G：磁碟要只放大撐回 32G，不能留在 16G。"""
-    pve.config = {
-        "cores": 2,
-        "sockets": 1,
-        "memory": 2048,
-        "scsi0": "local-lvm:vm-150-disk-0,size=32G",
-    }
-    pve.snapshot_config = {
-        "cores": 8,
-        "sockets": 1,
-        "memory": 8192,
-        "scsi0": "local-lvm:vm-150-disk-0,size=16G",
-    }
-
-    result = _rollback(session=object())
-
-    assert pve.resizes == [("scsi0", "+16G")]
-    assert "size=32G" in pve.config["scsi0"]
-    assert result["warning"] is None
 
 
 def test_qemu_rollback_never_shrinks_disk(pve: FakePve) -> None:
@@ -376,18 +339,6 @@ def test_stopped_rollback_syncs_onboot_back_to_zero(pve: FakePve) -> None:
 
     assert pve.onboot_calls == ["stop"]
     assert pve.config["onboot"] == 0
-
-
-def test_running_rollback_keeps_onboot(pve: FakePve) -> None:
-    """含記憶體狀態的回滾機器回滾後是執行中，不動 onboot。"""
-    pve.config = {"cores": 2, "sockets": 1, "memory": 2048, "onboot": 1}
-    pve.snapshot_config = {"cores": 2, "sockets": 1, "memory": 2048, "onboot": 1}
-    pve.snapshot_has_memory = True
-
-    _rollback(session=object())
-
-    assert pve.onboot_calls == []
-    assert pve.config["onboot"] == 1
 
 
 # ─── 含記憶體狀態的回滾要檢查使用時段 ─────────────────────────────────

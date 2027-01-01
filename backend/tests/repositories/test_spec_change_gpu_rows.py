@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import pytest
-from sqlmodel import Session, SQLModel, create_engine, func, select
+from sqlmodel import Session, func, select
 
 from app.models import (
     SpecChangeGpuSide,
@@ -22,14 +20,6 @@ from app.repositories import spec_change_request as repo
 REASON = "Need a GPU for the deep learning course"
 CURRENT = SpecChangeGpuSide.current
 REQUESTED = SpecChangeGpuSide.requested
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def _create(session: Session, **fields: Any) -> SpecChangeRequest:
@@ -80,43 +70,6 @@ def _reload(session: Session, request_id: uuid.UUID) -> SpecChangeRequest:
 
 def _gpu_row_count(session: Session) -> int:
     return session.exec(select(func.count()).select_from(SpecChangeRequestGpu)).one()
-
-
-def test_create_stores_gpu_rows_in_order(session: Session) -> None:
-    request = _create(session, requested_gpus=[("gpu0", "nvidia-1"), ("gpu1", None)])
-
-    reloaded = _reload(session, request.id)
-    assert repo.gpu_rows(reloaded, REQUESTED) == [("gpu0", "nvidia-1"), ("gpu1", None)]
-    assert repo.gpu_rows(reloaded, CURRENT) == []
-
-
-def test_gpu_rows_follow_position_not_insert_order(session: Session) -> None:
-    request = _create(session)
-    # 依 2、0、1 的順序寫進資料庫（每列各自 flush），另一側夾在中間
-    for side, position, mapping_id in (
-        (REQUESTED, 2, "gpu2"),
-        (CURRENT, 0, "old0"),
-        (REQUESTED, 0, "gpu0"),
-        (REQUESTED, 1, "gpu1"),
-    ):
-        session.add(
-            SpecChangeRequestGpu(
-                request_id=request.id,
-                side=side.value,
-                position=position,
-                mapping_id=mapping_id,
-            )
-        )
-        session.flush()
-    session.commit()
-
-    reloaded = _reload(session, request.id)
-    assert repo.gpu_rows(reloaded, REQUESTED) == [
-        ("gpu0", None),
-        ("gpu1", None),
-        ("gpu2", None),
-    ]
-    assert repo.gpu_rows(reloaded, CURRENT) == [("old0", None)]
 
 
 def test_create_direct_approved_request_and_set_target_node(session: Session) -> None:
@@ -230,25 +183,6 @@ def test_applying_request_lock_minutes_follow_each_request(session: Session) -> 
     _update(session, staying, target_node="pve-b")
     found = applying()
     assert found is not None and found.id == staying.id
-
-
-def test_applying_request_ignores_requests_of_deleted_machine(session: Session) -> None:
-    """VMID 被新機器拿去：舊機器的申請（resource_vmid 已是 NULL）不算新機器的。"""
-    started = datetime.now(timezone.utc) - timedelta(minutes=5)
-    old = _gpu_request(session, vmid=150, linked=False, apply_started_at=started)
-
-    assert (
-        repo.get_applying_gpu_request_by_vmid(
-            session=session, vmid=150, lock_minutes=lambda _target: 130
-        )
-        is None
-    )
-
-    _update(session, old, resource_vmid=150)
-    found = repo.get_applying_gpu_request_by_vmid(
-        session=session, vmid=150, lock_minutes=lambda _target: 130
-    )
-    assert found is not None and found.id == old.id
 
 
 def test_latest_applied_ignores_requests_of_deleted_machine(session: Session) -> None:

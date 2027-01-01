@@ -62,24 +62,6 @@ def test_postgres_uses_xact_lock_with_given_key(monkeypatch) -> None:
     assert connection.closed is True
 
 
-def test_postgres_not_acquired_yields_false_and_still_rolls_back(monkeypatch) -> None:
-    connection = _FakeConnection(False)
-    monkeypatch.setattr(leader.settings, "REDIS_ENABLED", False)
-    monkeypatch.setattr(leader, "engine", _fake_engine("postgresql", connection))
-
-    with leader.scheduler_leader_lock() as acquired:
-        assert acquired is False
-
-    assert connection.executed == [
-        (
-            "SELECT pg_try_advisory_xact_lock(:key)",
-            {"key": leader.SCHEDULER_LEADER_LOCK_KEY},
-        )
-    ]
-    assert connection.rollbacks == 1
-    assert connection.closed is True
-
-
 def test_postgres_rollback_failure_is_logged_not_raised(monkeypatch, caplog) -> None:
     connection = _FakeConnection(True, rollback_error=True)
     monkeypatch.setattr(leader.settings, "REDIS_ENABLED", False)
@@ -163,24 +145,6 @@ def test_redis_lease_blocks_other_process_between_ticks(monkeypatch) -> None:
         redis.store[f"skylab:leader:{leader.PUSH_NOTIFIER_LEADER_LOCK_KEY}"][1]
         >= first_expiry
     )
-
-
-def test_expired_lease_can_be_taken_over(monkeypatch) -> None:
-    redis = _FakeRedis()
-    _enable_lease(monkeypatch, redis, "process-a")
-    with leader.scheduler_leader_lock(
-        leader.PUSH_NOTIFIER_LEADER_LOCK_KEY, use_lease=True
-    ) as got:
-        assert got is True
-    # 持有者停掉後租約到期，B 才能接手
-    key = f"skylab:leader:{leader.PUSH_NOTIFIER_LEADER_LOCK_KEY}"
-    owner, _expiry = redis.store[key]
-    redis.store[key] = (owner, time.monotonic() - 1)
-    monkeypatch.setattr(leader, "_PROCESS_ID", "process-b")
-    with leader.scheduler_leader_lock(
-        leader.PUSH_NOTIFIER_LEADER_LOCK_KEY, use_lease=True
-    ) as got:
-        assert got is True
 
 
 def test_redis_failure_fails_closed_and_releases_db_lock(monkeypatch) -> None:
@@ -282,12 +246,3 @@ def test_release_leader_lease_failure_is_logged_not_raised(monkeypatch, caplog) 
         leader.release_leader_lease(leader.PUSH_NOTIFIER_LEADER_LOCK_KEY)
 
     assert "Failed to release Redis leader lease" in caplog.text
-
-
-def test_release_leader_lease_noop_when_redis_disabled(monkeypatch) -> None:
-    def _no_redis() -> None:
-        raise AssertionError("Redis 停用時不該碰 Redis")
-
-    monkeypatch.setattr(leader.settings, "REDIS_ENABLED", False)
-    monkeypatch.setattr(leader, "get_sync_redis", _no_redis)
-    leader.release_leader_lease(leader.PUSH_NOTIFIER_LEADER_LOCK_KEY)

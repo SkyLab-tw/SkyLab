@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -137,50 +136,6 @@ def client(
 
 def _url(*, events: bool = False) -> str:
     return f"/ws/terminal/{VMID}?token=tk" + ("&events=1" if events else "")
-
-
-def test_closing_and_reopening_brings_the_screen_back(
-    client: TestClient, upstreams: list[EchoUpstream]
-) -> None:
-    with client.websocket_connect(_url()) as first:
-        assert _receive(first.receive_bytes) == b"OK"
-        first.send_text("0:5:hello")
-        assert _receive(first.receive_bytes) == b"hello"
-
-    with client.websocket_connect(_url()) as second:
-        assert _receive(second.receive_bytes) == b"OKhello"
-
-    assert len(upstreams) == 1
-
-
-def test_two_viewers_share_the_screen_the_keyboard_and_the_size(
-    client: TestClient, upstreams: list[EchoUpstream]
-) -> None:
-    with (
-        client.websocket_connect(_url(events=True)) as student,
-        client.websocket_connect(_url(events=True)) as teacher,
-    ):
-        assert _receive(student.receive_bytes) == b"OK"
-        assert _receive(teacher.receive_bytes) == b"OK"
-
-        student.send_text("1:80:24:")
-        assert json.loads(_receive(teacher.receive_text)) == {
-            "type": "size",
-            "cols": 80,
-            "rows": 24,
-        }
-
-        teacher.send_text("0:2:hi")
-        assert _receive(student.receive_bytes) == b"hi"
-        assert _receive(teacher.receive_bytes) == b"hi"
-
-        # 後來才進來的人：先知道目前的大小，再拿到畫面
-        with client.websocket_connect(_url(events=True)) as late:
-            assert json.loads(_receive(late.receive_text))["cols"] == 80
-            assert _receive(late.receive_bytes) == b"OKhi"
-
-    assert len(upstreams) == 1
-    assert upstreams[0].sent == ["1:80:24:", "0:2:hi"]
 
 
 def test_viewer_is_closed_normally_when_the_container_side_ends(

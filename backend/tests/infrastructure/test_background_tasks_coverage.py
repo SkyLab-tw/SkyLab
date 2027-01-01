@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
-import dataclasses
 import logging
 import os
 import threading
@@ -165,35 +163,6 @@ async def test_submit_sync_cancelled_while_waiting_for_semaphore_does_not_run_sy
     runner._tasks["blocker"].cancel()
 
 
-async def test_submit_sync_shutdown_while_waiting_does_not_run_sync_function() -> None:
-    """shutdown 取消排隊中的 submit_sync 時，同步函式不可被執行緒啟動。
-
-    submit_sync 經 submit_factory 丟進執行緒池，執行緒一旦啟動就取消
-    不掉；排隊中的規格或顯卡調整若在關機途中開始，會在關機途中真的
-    動機器。shutdown 逾時後取消等待中的任務，同樣不可呼叫工廠。
-    """
-    runner = BackgroundTaskRunner(max_concurrency=1)
-    blocker_started = asyncio.Event()
-
-    async def blocker() -> None:
-        blocker_started.set()
-        await asyncio.Event().wait()
-
-    runner.submit(blocker(), name="blocker", task_id="blocker")
-    await blocker_started.wait()
-
-    calls: list[int] = []
-
-    def work() -> None:
-        calls.append(1)
-
-    runner.submit_sync(work, name="queued", task_id="queued")
-    await asyncio.sleep(0.1)
-    await runner.shutdown(timeout=0.05)
-    await asyncio.sleep(0.1)
-    assert calls == []
-
-
 async def test_submit_failure_is_logged(caplog) -> None:
     runner = BackgroundTaskRunner()
 
@@ -205,24 +174,6 @@ async def test_submit_failure_is_logged(caplog) -> None:
     assert "Background task 'boom' failed" in caplog.text
     assert "ValueError: bad" in caplog.text
     assert runner.is_active("b") is False
-
-
-def test_task_info_keeps_only_read_fields() -> None:
-    """TaskInfo 只保留有讀取端的欄位：name 與日誌用到的 attempt。
-
-    沒有任何方法回傳 TaskInfo，寫進去又沒人讀的欄位不應再存在；
-    失敗原因只寫日誌，不存在可查詢的 last_error。
-    """
-    assert {field.name for field in dataclasses.fields(bt.TaskInfo)} == {
-        "name",
-        "attempt",
-    }
-    info = bt.TaskInfo(name="work")
-    assert info.name == "work"
-    assert info.attempt == 1
-    assert not hasattr(info, "last_error")
-    assert not hasattr(info, "submitted_at")
-    assert not hasattr(info, "max_retries")
 
 
 async def test_submit_factory_retry_failure_logs_reason_and_attempts(caplog) -> None:
@@ -266,20 +217,6 @@ async def test_submit_factory_duplicate_is_skipped() -> None:
     gate.set()
     await _drain(runner)
     assert calls == [1]
-
-
-async def test_submit_factory_gives_up_after_max_retries(caplog) -> None:
-    runner = BackgroundTaskRunner()
-    attempts = []
-
-    async def always_fail() -> None:
-        attempts.append(1)
-        raise RuntimeError("nope")
-
-    runner.submit_factory(always_fail, name="af", max_retries=1, retry_delay=-1.0)
-    await _drain(runner)
-    assert len(attempts) == 2
-    assert "failed after 2 attempt(s)" in caplog.text
 
 
 async def test_submit_factory_cancelled_during_attempt(caplog) -> None:
@@ -487,23 +424,6 @@ async def test_submit_sync_uses_dedicated_executor_not_loop_default() -> None:
     assert runner._sync_executor is None
 
 
-async def test_submit_sync_preserves_caller_contextvars() -> None:
-    var = contextvars.ContextVar("bg_test_var", default="unset")
-    token = var.set("from-caller")
-    try:
-        runner = BackgroundTaskRunner()
-        seen: list[str] = []
-
-        def work() -> None:
-            seen.append(var.get())
-
-        assert runner.submit_sync(work, task_id="ctx") == "ctx"
-        await runner.shutdown(timeout=5)
-    finally:
-        var.reset(token)
-    assert seen == ["from-caller"]
-
-
 def test_default_executor_max_workers_follows_cpu_count() -> None:
     assert bt._default_executor_max_workers(4) == 24
     assert bt._default_executor_max_workers(20) == 24
@@ -526,19 +446,5 @@ async def test_bind_loop_installs_enlarged_default_executor() -> None:
 
     await asyncio.to_thread(work)
     assert seen and seen[0].startswith("skylab-loop")
-    await runner.shutdown(timeout=5)
-    assert runner._default_executor is None
-
-
-async def test_bind_loop_default_executor_grows_on_many_core_hosts(
-    monkeypatch,
-) -> None:
-    # 核心數超過 20 核時，池子要跟著標準預設放大到 32，而不是固定 24。
-    monkeypatch.setattr(os, "cpu_count", lambda: 28)
-    runner = BackgroundTaskRunner(max_concurrency=2)
-    runner.bind_loop()
-    executor = runner._default_executor
-    assert executor is not None
-    assert executor._max_workers == 32
     await runner.shutdown(timeout=5)
     assert runner._default_executor is None

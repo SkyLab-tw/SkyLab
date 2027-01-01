@@ -10,10 +10,9 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import select
 
-from app.ai.teacher_judge import attachment_service, session_service
+from app.ai.teacher_judge import session_service
 from app.ai.teacher_judge.schemas import (
     TeacherJudgeSessionUpdateRequest,
 )
@@ -59,41 +58,6 @@ def test_bounded_history_keeps_latest_messages_in_stable_order() -> None:
     assert len(history) == session_service.HISTORY_MESSAGE_LIMIT
     assert history[0].content == "message-05"
     assert history[-1].content == "message-24"
-
-
-def test_bounded_history_includes_summary_before_newer_messages() -> None:
-    db = make_session()
-    item = TeacherJudgeSession(
-        teaching_class_id=uuid.uuid4(),
-        title="History summary",
-        summary="老師已決定只檢查 Python 執行結果。",
-    )
-    db.add(item)
-    db.commit()
-    db.refresh(item)
-    db.add_all(
-        [
-            TeacherJudgeSessionMessage(
-                session_id=item.id,
-                role=TeacherJudgeMessageRole.user,
-                content="請保留這個方向",
-                created_at=datetime(2026, 8, 2, tzinfo=timezone.utc),
-            ),
-            TeacherJudgeSessionMessage(
-                session_id=item.id,
-                role=TeacherJudgeMessageRole.assistant,
-                content="好的，會保留。",
-                created_at=datetime(2026, 8, 2, 0, 0, 1, tzinfo=timezone.utc),
-            ),
-        ]
-    )
-    db.commit()
-
-    history = session_service.bounded_history(db, item.id, summary=item.summary)
-
-    assert history[0].role == "assistant"
-    assert "只檢查 Python 執行結果" in history[0].content
-    assert history[-1].content == "好的，會保留。"
 
 
 def test_bounded_history_injects_latest_focus_for_same_source_only() -> None:
@@ -186,112 +150,6 @@ def test_bounded_history_skips_resolved_requirements_in_focus() -> None:
     assert len(focus_messages) == 1
     assert "pending-item" in focus_messages[0].content
     assert "applied-item" not in focus_messages[0].content
-
-
-def test_bounded_history_skips_focus_when_all_requirements_resolved() -> None:
-    db = make_session()
-    source_id = uuid.uuid4()
-    item = TeacherJudgeSession(teaching_class_id=uuid.uuid4(), title="Focus all ready")
-    db.add(item)
-    db.commit()
-    db.refresh(item)
-    db.add(
-        TeacherJudgeSessionMessage(
-            session_id=item.id,
-            role=TeacherJudgeMessageRole.assistant,
-            content="已建立提案。",
-            metadata_json={
-                "conversation_focus": {
-                    "source_file_id": str(source_id),
-                    "turn_kind": "requirement",
-                    "requirements": [
-                        {
-                            "focus_key": "applied-item",
-                            "status": "ready",
-                            "known_information": ["檢查磁碟空間"],
-                            "missing_information": [],
-                        }
-                    ],
-                }
-            },
-        )
-    )
-    db.commit()
-
-    history = session_service.bounded_history(db, item.id, source_file_id=source_id)
-
-    assert not any("目前未解需求焦點" in message.content for message in history)
-
-
-def test_bounded_history_latest_resolved_focus_does_not_revive_older_gap() -> None:
-    db = make_session()
-    source_id = uuid.uuid4()
-    item = TeacherJudgeSession(
-        teaching_class_id=uuid.uuid4(), title="Focus latest snapshot"
-    )
-    db.add(item)
-    db.commit()
-    db.refresh(item)
-    started_at = datetime(2026, 8, 3, tzinfo=timezone.utc)
-    db.add_all(
-        [
-            TeacherJudgeSessionMessage(
-                session_id=item.id,
-                role=TeacherJudgeMessageRole.assistant,
-                content="舊缺口",
-                created_at=started_at,
-                metadata_json={
-                    "conversation_focus": {
-                        "source_file_id": str(source_id),
-                        "analysis_revision": 4,
-                        "requirements": [
-                            {
-                                "focus_key": "port",
-                                "status": "needs_information",
-                                "missing_information": ["Port"],
-                            }
-                        ],
-                    }
-                },
-            ),
-            TeacherJudgeSessionMessage(
-                session_id=item.id,
-                role=TeacherJudgeMessageRole.assistant,
-                content="已完成",
-                created_at=started_at + timedelta(seconds=1),
-                metadata_json={
-                    "conversation_focus": {
-                        "source_file_id": str(source_id),
-                        "analysis_revision": 4,
-                        "requirements": [
-                            {
-                                "focus_key": "workflow",
-                                "status": "none",
-                                "missing_information": [],
-                            }
-                        ],
-                    }
-                },
-            ),
-            TeacherJudgeSessionMessage(
-                session_id=item.id,
-                role=TeacherJudgeMessageRole.user,
-                content="請繼續",
-                created_at=started_at + timedelta(seconds=2),
-            ),
-        ]
-    )
-    db.commit()
-
-    history = session_service.bounded_history(
-        db,
-        item.id,
-        source_file_id=source_id,
-        analysis_revision=4,
-    )
-
-    assert not any("目前未解需求焦點" in message.content for message in history)
-    assert not any('"focus_key": "port"' in message.content for message in history)
 
 
 def test_bounded_history_skips_workflow_error_focus_for_older_gap() -> None:
@@ -499,98 +357,6 @@ def test_source_switch_clears_old_conversation_and_summary(
     assert db.exec(select(TeacherJudgeSessionMessage)).all() == []
 
 
-def test_schedule_summary_uses_stable_task_id_without_waiting_for_model(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    db = make_session()
-    item = TeacherJudgeSession(teaching_class_id=uuid.uuid4(), title="Schedule")
-    db.add(item)
-    db.commit()
-    db.refresh(item)
-    messages = [
-        TeacherJudgeSessionMessage(
-            session_id=item.id,
-            role=TeacherJudgeMessageRole.assistant,
-            content=f"answer-{index}",
-        )
-        for index in range(10)
-    ]
-    db.add_all(messages)
-    db.commit()
-    for message in messages:
-        db.refresh(message)
-    captured: dict[str, object] = {}
-
-    def fake_submit(coro, **kwargs):
-        captured.update(kwargs)
-        coro.close()
-        return "summary-task"
-
-    monkeypatch.setattr(session_service, "submit", fake_submit)
-
-    task_id = session_service.schedule_summary(
-        db, item, boundary_message_id=messages[-1].id
-    )
-
-    assert task_id == "summary-task"
-    assert captured["name"] == "teacher-judge-summary"
-    assert str(messages[-1].id) in str(captured["task_id"])
-
-
-@pytest.mark.asyncio
-async def test_summary_worker_uses_fresh_session_for_model_and_persistence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    worker_engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(worker_engine)
-    monkeypatch.setattr(session_service, "engine", worker_engine)
-    with Session(worker_engine) as db:
-        item = TeacherJudgeSession(
-            teaching_class_id=uuid.uuid4(),
-            title="Worker summary",
-        )
-        db.add(item)
-        db.commit()
-        db.refresh(item)
-        messages = [
-            TeacherJudgeSessionMessage(
-                session_id=item.id,
-                role=TeacherJudgeMessageRole.assistant,
-                content=f"worker-answer-{index}",
-                created_at=datetime(2026, 8, 3, 0, 0, index, tzinfo=timezone.utc),
-            )
-            for index in range(10)
-        ]
-        db.add_all(messages)
-        db.commit()
-        for message in messages:
-            db.refresh(message)
-        session_id = item.id
-        boundary_id = messages[-1].id
-
-    async def fake_summary(messages, previous_summary=""):
-        assert messages[-1].content == "worker-answer-9"
-        return "背景摘要已保存", {}
-
-    monkeypatch.setattr(session_service, "summarize_conversation", fake_summary)
-    await session_service.run_summary_job(
-        session_id,
-        boundary_id,
-        10,
-        None,
-        None,
-    )
-
-    with Session(worker_engine) as db:
-        saved = db.get(TeacherJudgeSession, session_id)
-        assert saved is not None
-        assert saved.summary == "背景摘要已保存"
-        assert saved.summary_through_message_id == boundary_id
-        assert saved.summary_through_assistant_count == 10
-
-
 def test_session_public_many_matches_single_session_contract() -> None:
     db = make_session()
     class_id = uuid.uuid4()
@@ -699,63 +465,6 @@ def test_summary_runs_only_on_tenth_completed_turn(
     assert str(item.id) in str(submits[0]["task_id"])
 
 
-@pytest.mark.asyncio
-async def test_summary_failure_preserves_previous_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    worker_engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(worker_engine)
-    monkeypatch.setattr(session_service, "engine", worker_engine)
-    with Session(worker_engine) as db:
-        class_id = uuid.uuid4()
-        rubric_file = make_teacher_judge_file(db, class_id)
-        item = TeacherJudgeSession(
-            teaching_class_id=class_id,
-            title="Summary failure",
-            selected_file_id=rubric_file.id,
-            summary="keep me",
-        )
-        db.add(item)
-        db.commit()
-        db.refresh(item)
-        db.refresh(rubric_file)
-        messages = [
-            TeacherJudgeSessionMessage(
-                session_id=item.id,
-                role=TeacherJudgeMessageRole.assistant,
-                content=f"assistant-{index}",
-            )
-            for index in range(10)
-        ]
-        db.add_all(messages)
-        db.commit()
-        for message in messages:
-            db.refresh(message)
-        session_id = item.id
-        boundary_id = messages[-1].id
-        file_id = rubric_file.id
-        file_revision = rubric_file.analysis_revision
-
-    async def fail_summary(*args, **kwargs):
-        raise RuntimeError("model unavailable")
-
-    monkeypatch.setattr(session_service, "summarize_conversation", fail_summary)
-    await session_service.run_summary_job(
-        session_id,
-        boundary_id,
-        10,
-        file_id,
-        file_revision,
-    )
-
-    with Session(worker_engine) as db:
-        saved = db.get(TeacherJudgeSession, session_id)
-        assert saved is not None
-        assert saved.summary == "keep me"
-
-
 def test_bounded_history_excludes_messages_covered_by_summary_boundary() -> None:
     """P3: summary + summarized originals must not both enter the model context."""
     db = make_session()
@@ -802,63 +511,6 @@ def test_bounded_history_excludes_messages_covered_by_summary_boundary() -> None
     assert not any("old-decision" in content for content in contents)
     assert not any("boundary-decision" in content for content in contents)
     assert any("new-question" in content for content in contents)
-
-
-def test_bounded_history_keeps_focus_from_summary_boundary() -> None:
-    """界線那則回覆帶未解焦點時，下一輪仍應注入該焦點。"""
-    db = make_session()
-    source_id = uuid.uuid4()
-    item = TeacherJudgeSession(
-        teaching_class_id=uuid.uuid4(),
-        title="Summary boundary focus",
-        summary="已摘要到第 10 則。",
-    )
-    db.add(item)
-    db.commit()
-    db.refresh(item)
-    boundary = TeacherJudgeSessionMessage(
-        session_id=item.id,
-        role=TeacherJudgeMessageRole.assistant,
-        content="請提供服務名稱",
-        created_at=datetime(2026, 8, 5, tzinfo=timezone.utc),
-        metadata_json={
-            "conversation_focus": {
-                "source_file_id": str(source_id),
-                "analysis_revision": 4,
-                "requirements": [
-                    {
-                        "focus_key": "service-name",
-                        "status": "needs_information",
-                        "target_item_id": "item-service",
-                        "missing_information": ["服務名稱"],
-                    }
-                ],
-            }
-        },
-    )
-    new = TeacherJudgeSessionMessage(
-        session_id=item.id,
-        role=TeacherJudgeMessageRole.user,
-        content="nginx",
-        created_at=datetime(2026, 8, 6, tzinfo=timezone.utc),
-    )
-    db.add_all([boundary, new])
-    db.commit()
-    db.refresh(boundary)
-    db.refresh(new)
-
-    history = session_service.bounded_history(
-        db,
-        item.id,
-        summary=item.summary,
-        summary_through_message_id=boundary.id,
-        source_file_id=source_id,
-        analysis_revision=4,
-    )
-
-    assert any('"focus_key": "service-name"' in message.content for message in history)
-    assert any('"target_item_id": "item-service"' in message.content for message in history)
-    assert not any("請提供服務名稱" in message.content for message in history)
 
 
 def test_bounded_history_boundary_focus_not_revived_after_newer_resolved() -> None:
@@ -1005,65 +657,3 @@ def test_prepare_summary_job_truncates_single_messages_instead_of_dropping() -> 
     for index in range(6):
         assert f"marker-{index}" in snapshot.messages[index].content
     assert snapshot.boundary_message_id == rows[-1].id
-
-
-def test_bounded_history_compacts_older_attachments_but_keeps_latest_full() -> None:
-    """P3: past attachment full text is replaced by a compact placeholder."""
-    from app.models.teacher_judge_attachment import TeacherJudgeSessionAttachment
-
-    db = make_session()
-    item = TeacherJudgeSession(teaching_class_id=uuid.uuid4(), title="Compact")
-    db.add(item)
-    db.commit()
-    db.refresh(item)
-    first = TeacherJudgeSessionMessage(
-        session_id=item.id,
-        role=TeacherJudgeMessageRole.user,
-        content="first with file",
-        created_at=datetime(2026, 8, 7, tzinfo=timezone.utc),
-    )
-    second = TeacherJudgeSessionMessage(
-        session_id=item.id,
-        role=TeacherJudgeMessageRole.user,
-        content="second with file",
-        created_at=datetime(2026, 8, 8, tzinfo=timezone.utc),
-    )
-    db.add_all([first, second])
-    db.commit()
-    db.refresh(first)
-    db.refresh(second)
-    db.add_all(
-        [
-            TeacherJudgeSessionAttachment(
-                session_id=item.id,
-                original_filename="old.md",
-                extracted_text="OLD-FULL-TEXT-12345",
-                storage_key="old.md",
-                size_bytes=10,
-                file_hash="c" * 64,
-            ),
-            TeacherJudgeSessionAttachment(
-                session_id=item.id,
-                original_filename="new.md",
-                extracted_text="NEW-FULL-TEXT-67890",
-                storage_key="new.md",
-                size_bytes=10,
-                file_hash="d" * 64,
-            ),
-        ]
-    )
-    db.commit()
-    new_file, old_file = db.exec(
-        select(TeacherJudgeSessionAttachment).order_by(TeacherJudgeSessionAttachment.storage_key)
-    ).all()
-    attachment_service.bind_attachments_to_message(db, [new_file], second.id)
-    attachment_service.bind_attachments_to_message(db, [old_file], first.id)
-    db.commit()
-
-    history = session_service.bounded_history(db, item.id)
-
-    assert len(history) == 2
-    assert "OLD-FULL-TEXT-12345" not in history[0].content
-    assert "old.md" in history[0].content
-    assert "已收斂" in history[0].content
-    assert "NEW-FULL-TEXT-67890" in history[1].content

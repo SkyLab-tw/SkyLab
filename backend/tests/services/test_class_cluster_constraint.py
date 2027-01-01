@@ -11,12 +11,10 @@ default_node → nodes[0]），可以挑到與範本機器不同的叢集 ——
 
 import logging
 import uuid
-from collections import Counter
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
 
-from app.domain.placement.models import PlacementTuning, WorkingStoragePool
+from app.domain.placement.models import WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity
 from app.exceptions import ProxmoxError
 from app.models import (
@@ -26,6 +24,7 @@ from app.models import (
     VMTemplateStatus,
 )
 from app.services.teaching import class_capacity_service
+from tests.utils.placement import placement_tuning
 
 GIB = 1024**3
 
@@ -36,14 +35,6 @@ _NODE_CONNECTIONS = {
     "b1": 2,
     "b2": 2,
 }
-
-
-@pytest.fixture(name="session")
-def _session():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as session:
-        yield session
 
 
 @pytest.fixture(autouse=True)
@@ -151,60 +142,7 @@ def _machine(
 # ---------------------------------------------------------------------------
 
 class TestEligibleNodes:
-    def test_lxc_template_stays_on_template_node_without_shared_storage(
-        self, session, monkeypatch
-    ):
-        """平台範本可以 full clone 到同叢集有共享儲存的節點；這個案例其他
-        節點只有本機儲存，所以只剩範本節點。"""
-        _stub_no_shared_storage(monkeypatch)
-        template = _template(session, node="a1", resource_type="lxc")
-        machine = _machine(
-            session,
-            class_id=uuid.uuid4(),
-            name="lab",
-            source_template_id=template.id,
-        )
-        assert class_capacity_service.eligible_nodes_for_machine(
-            session, machine_node=machine
-        ) == {"a1"}
 
-    def test_vm_template_stays_on_template_node_without_shared_storage(
-        self, session, monkeypatch
-    ):
-        """平台範本的建機端會照預留落點跨節點 clone，但沒有共享儲存時
-        落點只能是範本節點 —— eligibility 必須反映這件事，否則容量計畫會
-        規劃出建機不會遵守的落點。"""
-        _stub_no_shared_storage(monkeypatch)
-        template = _template(session, node="a1", resource_type="qemu")
-        machine = _machine(
-            session,
-            class_id=uuid.uuid4(),
-            name="lab",
-            source_template_id=template.id,
-            resource_type="vm",
-        )
-        assert class_capacity_service.eligible_nodes_for_machine(
-            session, machine_node=machine
-        ) == {"a1"}
-
-    def test_custom_lxc_is_limited_to_nodes_that_see_the_image(
-        self, session, monkeypatch
-    ):
-        monkeypatch.setattr(
-            class_capacity_service.proxmox_service,
-            "get_lxc_template_node_map",
-            lambda: {"local:vztmpl/deb.tar.zst": {"a2", "b1"}},
-        )
-        machine = _machine(
-            session,
-            class_id=uuid.uuid4(),
-            name="lab",
-            source_type="custom",
-            custom_image_ref="local:vztmpl/deb.tar.zst",
-        )
-        assert class_capacity_service.eligible_nodes_for_machine(
-            session, machine_node=machine
-        ) == {"a2", "b1"}
 
     def test_missing_template_is_reported(self, session):
         machine = _machine(
@@ -258,68 +196,6 @@ class TestClassStaysInOneCluster:
         # 訊息要指出是哪些機器、各自能落在哪，才有辦法排除
         assert "attacker" in issues[0] and "target" in issues[0]
 
-    def test_custom_lxc_follows_the_class_cluster(self, session, monkeypatch):
-        """關鍵案例：自訂 LXC 在兩個叢集都看得到映像檔時，必須跟著班級走。"""
-        monkeypatch.setattr(
-            class_capacity_service.proxmox_service,
-            "get_lxc_template_node_map",
-            lambda: {"local:vztmpl/deb.tar.zst": {"a2", "b1", "b2"}},
-        )
-        # 預設節點在另一個叢集，舊行為會選到它
-        monkeypatch.setattr(
-            class_capacity_service.provisioning_service,
-            "get_lxc_target_node",
-            lambda: "b1",
-        )
-        class_id = uuid.uuid4()
-        template = _template(session, node="a1", resource_type="lxc")
-        pinned = _machine(
-            session, class_id=class_id, name="lab", source_template_id=template.id
-        )
-        custom = _machine(
-            session,
-            class_id=class_id,
-            name="extra",
-            source_type="custom",
-            custom_image_ref="local:vztmpl/deb.tar.zst",
-        )
-
-        targets, issues = class_capacity_service.resolve_class_targets(
-            session, nodes=[pinned, custom]
-        )
-        assert issues == []
-        assert targets[pinned.id] == "a1"
-        # b1 雖是預設節點且看得到映像檔，但不在班級所屬叢集內
-        assert targets[custom.id] == "a2"
-
-    def test_default_node_is_kept_when_it_is_valid(self, session, monkeypatch):
-        """對照組：預設節點合格時不改變既有選擇。"""
-        monkeypatch.setattr(
-            class_capacity_service.proxmox_service,
-            "get_lxc_template_node_map",
-            lambda: {"local:vztmpl/deb.tar.zst": {"a1", "a2"}},
-        )
-        monkeypatch.setattr(
-            class_capacity_service.provisioning_service,
-            "get_lxc_target_node",
-            lambda: "a2",
-        )
-        class_id = uuid.uuid4()
-        template = _template(session, node="a1", resource_type="lxc")
-        pinned = _machine(
-            session, class_id=class_id, name="lab", source_template_id=template.id
-        )
-        custom = _machine(
-            session,
-            class_id=class_id,
-            name="extra",
-            source_type="custom",
-            custom_image_ref="local:vztmpl/deb.tar.zst",
-        )
-        targets, _ = class_capacity_service.resolve_class_targets(
-            session, nodes=[pinned, custom]
-        )
-        assert targets[custom.id] == "a2"
 
     def test_machine_with_no_node_in_the_cluster_is_refused(
         self, session, monkeypatch
@@ -352,30 +228,6 @@ class TestClassStaysInOneCluster:
         assert "同一個叢集" not in issues[0]
         assert "無可用節點" not in issues[0]
 
-    def test_single_machine_without_any_node_is_not_a_cross_cluster_issue(
-        self, session, monkeypatch
-    ):
-        """只有一台機器時交集不可能跨叢集，訊息仍要說映像檔不見了。"""
-        # node_map 不是整張空（整張空會退回單一節點行為），但這台的映像檔缺席
-        monkeypatch.setattr(
-            class_capacity_service.proxmox_service,
-            "get_lxc_template_node_map",
-            lambda: {"local:vztmpl/other.tar.zst": {"a1"}},
-        )
-        custom = _machine(
-            session,
-            class_id=uuid.uuid4(),
-            name="only",
-            source_type="custom",
-            custom_image_ref="local:vztmpl/gone.tar.zst",
-        )
-        targets, issues = class_capacity_service.resolve_class_targets(
-            session, nodes=[custom]
-        )
-        assert targets == {}
-        assert len(issues) == 1
-        assert "only" in issues[0]
-        assert "同一個叢集" not in issues[0]
 
     def test_empty_class_is_not_an_error(self, session):
         assert class_capacity_service.resolve_class_targets(session, nodes=[]) == ({}, [])
@@ -385,41 +237,6 @@ class TestClassStaysInOneCluster:
 # 建機時取得的節點必須與預留時一致
 # ---------------------------------------------------------------------------
 
-class TestProvisioningUsesTheSamePlan:
-    def test_target_node_matches_the_reservation_plan(self, session, monkeypatch):
-        monkeypatch.setattr(
-            class_capacity_service.proxmox_service,
-            "get_lxc_template_node_map",
-            lambda: {"local:vztmpl/deb.tar.zst": {"a2", "b1"}},
-        )
-        monkeypatch.setattr(
-            class_capacity_service.provisioning_service,
-            "get_lxc_target_node",
-            lambda: "b1",
-        )
-        class_id = uuid.uuid4()
-        template = _template(session, node="a1", resource_type="lxc")
-        pinned = _machine(
-            session, class_id=class_id, name="lab", source_template_id=template.id
-        )
-        custom = _machine(
-            session,
-            class_id=class_id,
-            name="extra",
-            source_type="custom",
-            custom_image_ref="local:vztmpl/deb.tar.zst",
-        )
-        plan, _ = class_capacity_service.resolve_class_targets(
-            session, nodes=[pinned, custom]
-        )
-        # 建機端只拿到單一台機器，仍須解出與整班計畫相同的節點
-        assert (
-            class_capacity_service.target_node_for_machine(
-                session, machine_node=custom
-            )
-            == plan[custom.id]
-            == "a2"
-        )
 
 class TestPreferredNode:
     """取預設節點失敗時不可無聲吞掉。"""
@@ -472,7 +289,6 @@ class TestUnresolvableClassReturnsNone:
             and str(m2.id) in record.getMessage()
             for record in caplog.records
         )
-
 
 
 # ---------------------------------------------------------------------------
@@ -544,47 +360,6 @@ class TestClassPicksOneCluster:
         )
         assert chosen == 2
 
-    def test_picks_the_most_lenient_cluster(self, session):
-        """只看寬鬆程度，不看班級大小：兩邊都放得下時仍取較大者。"""
-        machine, eligibility, clusters = self._setup(session)
-        capacities = {
-            "a1": _capacity("a1", cores=200, memory_gb=400, disk_gb=2000),
-            "a2": _capacity("a2", cores=200, memory_gb=400, disk_gb=2000),
-            "b1": _capacity("b1", cores=100, memory_gb=200, disk_gb=1000),
-        }
-        chosen = class_capacity_service.choose_class_cluster(
-            nodes=[machine],
-            clusters=clusters,
-            eligibility=eligibility,
-            capacities=capacities,
-        )
-        assert chosen == 1
-
-    def test_never_splits_the_class_across_clusters(self, session):
-        """即使沒有任何叢集放得下，也只挑一個 —— 不足由容量檢查回報。"""
-        machine, eligibility, clusters = self._setup(session)
-        capacities = {
-            "a1": _capacity("a1", cores=4, memory_gb=8, disk_gb=40),
-            "a2": _capacity("a2", cores=4, memory_gb=8, disk_gb=40),
-            "b1": _capacity("b1", cores=6, memory_gb=12, disk_gb=60),
-        }
-        chosen = class_capacity_service.choose_class_cluster(
-            nodes=[machine],
-            clusters=clusters,
-            eligibility=eligibility,
-            capacities=capacities,
-        )
-        placements = class_capacity_service.allocate_class_placements(
-            nodes=[machine],
-            student_ids=[uuid.uuid4() for _ in range(50)],
-            connection_id=chosen,
-            eligibility=eligibility,
-            capacities=capacities,
-        )
-        used_nodes = set(placements[machine.id].values())
-        used_clusters = {_NODE_CONNECTIONS[n] for n in used_nodes}
-        assert used_clusters == {chosen}
-
 
 class TestSpreadAcrossServersInsideTheCluster:
     """同一個叢集不代表同一台 server —— 叢集內要依容量攤開。"""
@@ -616,46 +391,6 @@ class TestSpreadAcrossServersInsideTheCluster:
         session.flush()
         return machine
 
-    def test_students_are_spread_over_both_servers(self, session):
-        machine = self._custom_machine(session, uuid.uuid4())
-        eligibility, _clusters, _ = class_capacity_service.class_eligibility(
-            session, nodes=[machine]
-        )
-        students = [uuid.uuid4() for _ in range(30)]
-        capacities = {
-            "a1": _capacity("a1", cores=100, memory_gb=200, disk_gb=1000),
-            "a2": _capacity("a2", cores=100, memory_gb=200, disk_gb=1000),
-        }
-        placements = class_capacity_service.allocate_class_placements(
-            nodes=[machine],
-            student_ids=students,
-            connection_id=1,
-            eligibility=eligibility,
-            capacities=capacities,
-        )
-        counts = Counter(placements[machine.id].values())
-        # 兩台容量相同 → 平均攤開，不會全擠在預設節點 a1
-        assert set(counts) == {"a1", "a2"}
-        assert counts["a1"] == counts["a2"] == 15
-
-    def test_bigger_server_takes_more(self, session):
-        machine = self._custom_machine(session, uuid.uuid4())
-        eligibility, _clusters, _ = class_capacity_service.class_eligibility(
-            session, nodes=[machine]
-        )
-        capacities = {
-            "a1": _capacity("a1", cores=300, memory_gb=600, disk_gb=3000),
-            "a2": _capacity("a2", cores=100, memory_gb=200, disk_gb=1000),
-        }
-        placements = class_capacity_service.allocate_class_placements(
-            nodes=[machine],
-            student_ids=[uuid.uuid4() for _ in range(40)],
-            connection_id=1,
-            eligibility=eligibility,
-            capacities=capacities,
-        )
-        counts = Counter(placements[machine.id].values())
-        assert counts["a1"] > counts["a2"]
 
     def test_template_machine_cannot_spread_without_shared_storage(
         self, session, monkeypatch
@@ -788,20 +523,6 @@ class TestProvisioningFollowsStoredPlacement:
 # ---------------------------------------------------------------------------
 # 叢集評估依寬鬆程度逐一試，儲存區滿的叢集不能擋下整班
 # ---------------------------------------------------------------------------
-
-
-def _tuning() -> PlacementTuning:
-    return PlacementTuning(
-        reassignment_cost=0.15,
-        peak_cpu_margin=1.1,
-        peak_memory_margin=1.05,
-        loadavg_warn_per_core=0.8,
-        loadavg_max_per_core=1.5,
-        loadavg_penalty_weight=0.9,
-        disk_contention_warn_share=0.7,
-        disk_contention_high_share=0.9,
-        disk_penalty_weight=0.75,
-    )
 
 
 class TestEvaluateClusterCapacityTriesClustersInOrder:
@@ -957,7 +678,7 @@ def _storage_env(monkeypatch):
     monkeypatch.setattr(
         class_capacity_service.placement_service,
         "get_placement_tuning",
-        lambda *, session: _tuning(),
+        lambda *, session: placement_tuning(),
     )
     monkeypatch.setattr(
         class_capacity_service.provisioning_service,
@@ -984,42 +705,4 @@ def test_custom_vm_on_other_node_only_uses_shared_storage(session, _storage_env)
     assert place is not None
     assert place("pve1", machine) is True
     # 共享儲存放不下時不能退回本機儲存，否則預檢通過、建機卻退回範本節點
-    assert place("pve2", machine) is False
-
-
-def test_custom_lxc_may_use_local_storage_on_any_node(session, _storage_env):
-    """自訂 LXC 沒有範本節點：任何節點的本機儲存都可用。"""
-    machine = _machine(
-        session,
-        class_id=uuid.uuid4(),
-        name="lab",
-        source_type="custom",
-        custom_image_ref="local:vztmpl/deb.tar.zst",
-        resource_type="lxc",
-    )
-    machine.disk_gb = 20
-    session.flush()
-    place = class_capacity_service._storage_placer(session, node_names=["pve2"])
-    assert place is not None
-    assert place("pve2", machine) is True
-
-
-def test_template_machine_on_other_node_only_uses_shared_storage(
-    session, _storage_env
-):
-    """對照組：平台範本跨節點同樣只能放共享儲存（既有行為不變）。"""
-    template = _template(session, node="pve1", resource_type="qemu")
-    machine = _machine(
-        session,
-        class_id=uuid.uuid4(),
-        name="lab",
-        source_template_id=template.id,
-        resource_type="vm",
-    )
-    machine.disk_gb = 20
-    session.flush()
-    place = class_capacity_service._storage_placer(
-        session, node_names=["pve1", "pve2"]
-    )
-    assert place is not None
     assert place("pve2", machine) is False

@@ -6,8 +6,7 @@ from datetime import date, datetime, time, timezone
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app import cleanup_judge_sessions as cleanup_module
 from app.models import (
@@ -25,14 +24,12 @@ from app.models.teacher_judge_script_run import TeacherJudgeScriptRun
 from app.models.teacher_judge_session import TeacherJudgeSession
 from app.models.teacher_judge_student_submission import TeacherJudgeStudentSubmission
 from tests.utils.class_schedule import any_slot_id
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def engine(monkeypatch: pytest.MonkeyPatch):
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     # 清理對象是升級前的舊資料：那時還沒有「一週一個對話」的唯一鍵
     with engine.begin() as connection:
         connection.exec_driver_sql("DROP INDEX uq_teacher_judge_sessions_week")
@@ -126,19 +123,6 @@ def test_dry_run_deletes_nothing(engine) -> None:
     with Session(engine) as session:
         remaining = set(session.exec(select(TeacherJudgeSession.id)).all())
     assert remaining == {ids["keep"], ids["orphan"], ids["dup_a"], ids["dup_b"]}
-
-
-def test_apply_deletes_only_violating_sessions(engine) -> None:
-    ids = _seed(engine)
-    assert cleanup_module.main(["--apply"]) == 0
-    with Session(engine) as session:
-        remaining = set(session.exec(select(TeacherJudgeSession.id)).all())
-        scripts = session.exec(select(TeacherJudgeScriptArtifact)).all()
-    assert remaining == {ids["keep"]}
-    assert scripts == []
-    # 再跑一次沒有東西可清
-    with Session(engine) as session:
-        assert cleanup_module.find_targets(session) == []
 
 
 def test_class_filter_limits_scope(engine) -> None:

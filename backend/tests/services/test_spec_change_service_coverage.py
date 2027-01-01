@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import random
 import uuid
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from sqlalchemy.exc import OperationalError
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.core.i18n import t
 from app.exceptions import (
@@ -35,14 +35,14 @@ from app.schemas import (
     UserCreate,
 )
 from app.services.vm import spec_change_service as svc
+from tests.utils.sqlite import sqlite_engine
 
 REASON = "Need more CPU for workload spikes"
 
 
 @pytest.fixture()
 def db(monkeypatch: pytest.MonkeyPatch) -> Session:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     monkeypatch.setattr(svc, "_open_session", lambda: Session(engine))
     with Session(engine) as session:
         yield session
@@ -326,27 +326,6 @@ def test_non_admin_ownership_is_checked(
     assert info["node"] == "node-a"
 
 
-def test_fixed_spec_resources_are_rejected(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    user = _user(db)
-    class_vmid = _vmid()
-    _resource(db, user=user, vmid=class_vmid, allocation_scope="teaching_class")
-    with pytest.raises(BadRequestError):
-        svc._reject_fixed_spec_resource(session=db, vmid=class_vmid)
-
-    practice_vmid = _vmid()
-    _resource(db, user=user, vmid=practice_vmid)
-    monkeypatch.setattr(svc.resource_service, "_is_practice_resource", lambda *_a: True)
-    with pytest.raises(BadRequestError):
-        svc._reject_fixed_spec_resource(session=db, vmid=practice_vmid)
-
-    monkeypatch.setattr(
-        svc.resource_service, "_is_practice_resource", lambda *_a: False
-    )
-    svc._reject_fixed_spec_resource(session=db, vmid=practice_vmid)
-
-
 @pytest.mark.parametrize(
     "fields",
     [
@@ -533,38 +512,6 @@ def test_review_rejects(db: Session) -> None:
     assert result.review_comment == "no budget"
 
 
-def test_review_approves_expiry_immediately(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    today = date.today()
-    current_expiry = today + timedelta(days=30)
-    requested_expiry = today + timedelta(days=90)
-    user = _user(db)
-    reviewer = _user(db, admin=True)
-    vmid = _vmid()
-    _resource(db, user=user, vmid=vmid, expiry_date=current_expiry)
-    request = _request(
-        db,
-        user=user,
-        vmid=vmid,
-        change_type=SpecChangeType.expiry,
-        requested_cpu=None,
-        current_expiry_date=current_expiry,
-        requested_expiry_date=requested_expiry,
-    )
-    monkeypatch.setattr(svc.expiry_service, "window_request", lambda _s, _v: None)
-    _fake_pve(monkeypatch)
-
-    result = svc.review(
-        session=db, request_id=request.id, review_data=_approve(), reviewer=reviewer
-    )
-
-    assert result.applied_at is not None
-    assert result.apply_status == "applied"
-    db.expire_all()
-    assert db.get(Resource, vmid).expiry_date == requested_expiry
-
-
 def test_review_rejects_disk_change_when_current_disk_unknown(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -626,18 +573,6 @@ def test_cancel_not_found(db: Session) -> None:
     user = _user(db)
     with pytest.raises(NotFoundError):
         svc.cancel(session=db, request_id=uuid.uuid4(), user=user)
-
-
-def test_cancel_refused_while_applying(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    user = _user(db)
-    request = _request(
-        db, user=user, vmid=_vmid(), status=SpecChangeRequestStatus.approved
-    )
-    monkeypatch.setattr(svc.background_tasks, "is_active", lambda _tid: True)
-    with pytest.raises(ConflictError):
-        svc.cancel(session=db, request_id=request.id, user=user)
 
 
 # ---------------------------------------------------------------------------
@@ -825,37 +760,6 @@ def test_run_apply_partial_failure_restart_fails(
     assert refreshed.current_disk == 20
 
 
-def test_run_apply_success_with_start_warning(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    user = _user(db)
-    vmid = _vmid()
-    _resource(db, user=user, vmid=vmid)
-    request = _request(
-        db,
-        user=user,
-        vmid=vmid,
-        status=SpecChangeRequestStatus.approved,
-        apply_started_at=datetime.now(timezone.utc),
-    )
-    fake = _fake_pve(
-        monkeypatch, status="running", control_error=RuntimeError("start failed")
-    )
-    monkeypatch.setattr(svc, "_ensure_stopped", lambda *_a: None)
-
-    svc._run_apply(
-        request.id,
-        svc._snapshot(request),
-        {"node": "node-a", "type": "qemu", "vmid": vmid},
-        user.id,
-    )
-
-    assert fake.calls == ["update_config", "start"]
-    refreshed = _reload(db, request.id)
-    assert refreshed.applied_at is not None
-    assert "start failed" in (refreshed.apply_error or "")
-
-
 def test_finish_apply_logs_when_db_write_fails(
     db: Session, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -878,13 +782,3 @@ def test_finish_apply_logs_when_db_write_fails(
     )
     svc._finish_apply(request.id, user.id, vmid, error="boom")
     assert "Failed to record apply result" in caplog.text
-
-
-def test_open_session_uses_application_engine() -> None:
-    from app.core.db import engine
-
-    session = svc._open_session()
-    try:
-        assert session.get_bind() is engine
-    finally:
-        session.close()

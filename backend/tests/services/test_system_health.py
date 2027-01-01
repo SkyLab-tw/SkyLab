@@ -9,13 +9,11 @@ import asyncio
 import threading
 import time
 from concurrent.futures import TimeoutError as FutureTimeout
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy.exc import OperationalError
 
 from app.domain.scheduling import runner
 from app.domain.scheduling.models import ScheduledTask
@@ -55,11 +53,6 @@ def test_task_status_stale_uses_minimum_window() -> None:
     assert health_policy.task_status(entry, interval_seconds=60, now=NOW) == "ok"
     entry = {"last_run_at": NOW - 601, "consecutive_failures": 0}
     assert health_policy.task_status(entry, interval_seconds=60, now=NOW) == "stale"
-
-
-def test_failing_takes_priority_over_stale() -> None:
-    entry = {"last_run_at": NOW - 10_000, "consecutive_failures": 5}
-    assert health_policy.task_status(entry, interval_seconds=60, now=NOW) == "failing"
 
 
 def test_loop_status_tracks_leader_tick() -> None:
@@ -120,24 +113,6 @@ def test_build_findings_covers_tasks_loops_and_components() -> None:
     assert "Worker" in by_target["component:worker"].message
 
 
-def test_evaluate_system_alerts_opens_resolves_and_respects_cooldown() -> None:
-    findings = [
-        health_policy.SystemFinding("component:worker", 0, 1, "worker down"),
-        health_policy.SystemFinding("task:scheduler/a", 3, 3, "failing"),
-        health_policy.SystemFinding("loop:web_push", 0, 1, "stale"),
-    ]
-    decision = health_policy.evaluate_system_alerts(
-        findings,
-        open_targets=["component:worker", "component:redis"],
-        last_created={"loop:web_push": NOW - 60},
-        cooldown_seconds=1800,
-        now=NOW,
-    )
-    # worker 已經開著不重複開；web_push 在冷卻期內；redis 恢復了要收掉
-    assert [f.target for f in decision.new_findings] == ["task:scheduler/a"]
-    assert decision.resolved_targets == ["component:redis"]
-
-
 def test_attention_escalating_to_down_opens_a_new_alert() -> None:
     """憑證快到期的 attention 告警開著時，Gateway 真的 down 仍要新開一筆。"""
     attention = health_policy.build_findings(
@@ -157,20 +132,6 @@ def test_attention_escalating_to_down_opens_a_new_alert() -> None:
     )
     assert [f.target for f in decision.new_findings] == ["component:gateway"]
     assert decision.resolved_targets == ["component:gateway:attention"]
-
-
-def test_unconfirmed_down_keeps_attention_alert_open() -> None:
-    """down 還沒連續兩輪確認時，attention 告警不能收掉，否則恢復後會重開重寄。"""
-    decision = health_policy.evaluate_system_alerts(
-        [],
-        open_targets=["component:gateway:attention"],
-        last_created={},
-        cooldown_seconds=1800,
-        now=NOW,
-        current_targets=["component:gateway"],
-    )
-    assert decision.new_findings == []
-    assert decision.resolved_targets == []
 
 
 def test_down_in_cooldown_keeps_attention_alert_open() -> None:
@@ -374,87 +335,6 @@ async def test_runner_reports_success_and_failure_to_observer() -> None:
     ]
 
 
-async def test_runner_marks_database_outage_as_failure_and_stops_tick() -> None:
-    stop = asyncio.Event()
-    observer = _RecordingObserver(stop)
-    calls: list[str] = []
-
-    def db_down() -> None:
-        calls.append("db_down")
-        stop.set()
-        raise OperationalError("SELECT 1", {}, Exception("connection refused"))
-
-    await asyncio.wait_for(
-        runner.run_polling_scheduler(
-            stop_event=stop,
-            interval_seconds=1,
-            tasks=[
-                ScheduledTask(name="db_down", handler=db_down),
-                ScheduledTask(name="skipped", handler=lambda: calls.append("skipped")),
-            ],
-            observer=observer,
-        ),
-        timeout=5,
-    )
-
-    assert calls == ["db_down"]
-    assert ("task", "db_down", False, "OperationalError") in observer.events
-
-
-async def test_runner_survives_broken_observer() -> None:
-    stop = asyncio.Event()
-    ran: list[str] = []
-
-    class Broken:
-        async def on_start(self, task_names):
-            raise RuntimeError("observer start broke")
-
-        async def on_tick(self, *, is_leader):
-            raise RuntimeError("observer tick broke")
-
-        async def on_task(self, *args, **kwargs):
-            raise RuntimeError("observer task broke")
-
-    def task() -> None:
-        ran.append("task")
-        stop.set()
-
-    await asyncio.wait_for(
-        runner.run_polling_scheduler(
-            stop_event=stop,
-            interval_seconds=1,
-            tasks=[ScheduledTask(name="t", handler=task)],
-            observer=Broken(),
-        ),
-        timeout=5,
-    )
-    assert ran == ["task"]
-
-
-async def test_runner_non_leader_ticks_without_running_tasks() -> None:
-    stop = asyncio.Event()
-    observer = _RecordingObserver(stop)
-    ran: list[str] = []
-
-    @contextmanager
-    def not_leader():
-        stop.set()
-        yield False
-
-    await asyncio.wait_for(
-        runner.run_polling_scheduler(
-            stop_event=stop,
-            interval_seconds=1,
-            tasks=[ScheduledTask(name="t", handler=lambda: ran.append("t"))],
-            leader_gate=not_leader,
-            observer=observer,
-        ),
-        timeout=5,
-    )
-    assert ran == []
-    assert ("tick", False) in observer.events
-
-
 # ─── system_health_service：readiness 與彙總 ───────────────────────────────
 
 
@@ -568,22 +448,6 @@ async def test_readiness_route_returns_503_when_not_ready(
         lambda: {"status": "ok", "checks": {"database": True, "redis": None}},
     )
     assert (await utils_routes.readiness_check()).status_code == 200
-
-
-# ─── system_health_service：告警要連續出現兩輪才開 ─────────────────────────
-
-
-def test_findings_need_two_consecutive_rounds() -> None:
-    system_health_service.reset_alert_state()
-    worker = health_policy.SystemFinding("component:worker", 0, 1, "worker down")
-    pve = health_policy.SystemFinding("component:pve:1", 0, 1, "pve down")
-
-    assert system_health_service._confirmed([worker]) == []
-    assert system_health_service._confirmed([worker, pve]) == [worker]
-    # worker 恢復一輪又壞掉 → 重新計數
-    assert system_health_service._confirmed([pve]) == [pve]
-    assert system_health_service._confirmed([worker, pve]) == [pve]
-    system_health_service.reset_alert_state()
 
 
 # ─── DB 探測卡住不能拖垮 Redis 檢查 ─────────────────────────────

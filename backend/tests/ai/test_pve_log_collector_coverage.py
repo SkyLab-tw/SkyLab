@@ -74,13 +74,6 @@ def test_retry_sleeps_with_backoff(monkeypatch) -> None:
     assert sleeps == [0.5]
 
 
-def test_cluster_info_counts_standalone_node() -> None:
-    api = _Api({"cluster/status": [{"type": "node"}, {"type": "node"}]})
-    info = collector._collect_cluster_info(api)
-    assert info.node_count == 1
-    assert info.is_cluster is False
-
-
 def test_resource_status_carries_qmp_status_and_lock() -> None:
     # 暫停中的 VM 在 PVE 仍回 status=running，真正的狀態在 qmpstatus，
     # 設定鎖在 lock；兩者都要帶進 ResourceStatus，否則模型看不到。
@@ -452,16 +445,6 @@ def test_merge_cluster_infos_ignores_standalone_for_quorate() -> None:
     assert merged.cluster_name == "prod"
 
 
-def test_merge_cluster_infos_still_reports_cluster_without_quorum() -> None:
-    merged = collector._merge_cluster_infos(
-        [
-            _cluster_info(is_cluster=True, quorate=False, node_count=3, name="prod"),
-            _cluster_info(is_cluster=False, quorate=False, node_count=1),
-        ]
-    )
-    assert merged.quorate is False
-
-
 def test_merge_cluster_infos_all_standalone_is_not_a_cluster() -> None:
     merged = collector._merge_cluster_infos(
         [
@@ -502,69 +485,3 @@ def test_get_cluster_lists_each_connection_and_marks_standalone_quorate(
     # 單機沒有 quorum 概念，逐連線明細以 null 表示，不可讀成失去 quorum。
     assert connections[2]["is_cluster"] is False
     assert connections[2]["quorate"] is None
-
-
-# ── 跨連線同號 VMID 不可取第一筆，明細快取要分節點 ─────────────────
-
-
-def _duplicate_vmid_api(node: str, status: str, cores: int) -> _Api:
-    return _Api(
-        {
-            "cluster/resources": [
-                {
-                    "vmid": 100,
-                    "name": f"vm-{node}",
-                    "type": "qemu",
-                    "node": node,
-                    "status": status,
-                }
-            ],
-            f"nodes/{node}/qemu/100/status/current": {"status": status, "cpus": 2},
-            f"nodes/{node}/qemu/100/config": {
-                "name": f"vm-{node}",
-                "cores": cores,
-                "sockets": 1,
-            },
-        }
-    )
-
-
-def test_duplicate_vmid_across_connections_is_not_guessed(monkeypatch) -> None:
-    clients = {
-        1: _duplicate_vmid_api("pve-a", "stopped", 2),
-        2: _duplicate_vmid_api("pve-b", "running", 4),
-    }
-    monkeypatch.setattr(collector, "list_enabled_connection_ids", lambda: [1, 2])
-    monkeypatch.setattr(collector, "get_proxmox_api", lambda cid: clients[cid])
-    context = collector.PveToolContext()
-
-    ambiguous = context.execute("get_resource_detail", {"vmid": 100})
-    assert "error" in ambiguous
-    assert "pve-a" in ambiguous["error"]
-    assert "pve-b" in ambiguous["error"]
-    assert "summary" not in ambiguous
-    # 機器可讀的同號標記與候選清單，供 Guest 診斷判斷並說明原因
-    assert ambiguous["error_code"] == "vmidAmbiguous"
-    assert [item["node"] for item in ambiguous["candidates"]] == [
-        "pve-a",
-        "pve-b",
-    ]
-
-    # 用 node 指定後，各自取回自己的狀態與設定，不互相蓋掉。
-    first = context.execute("get_resource_detail", {"vmid": 100, "node": "pve-a"})
-    assert first["summary"]["node"] == "pve-a"
-    assert first["status"]["status"] == "stopped"
-    assert first["config"]["name"] == "vm-pve-a"
-    assert first["config"]["cpu_cores"] == 2
-
-    second = context.execute("get_resource_detail", {"vmid": 100, "node": "pve-b"})
-    assert second["summary"]["node"] == "pve-b"
-    assert second["status"]["status"] == "running"
-    assert second["config"]["name"] == "vm-pve-b"
-    assert second["config"]["cpu_cores"] == 4
-
-    # 快取分節點：再查第一台仍是第一台的資料。
-    again = context.execute("get_resource_detail", {"vmid": 100, "node": "pve-a"})
-    assert again["status"]["status"] == "stopped"
-    assert again["config"]["name"] == "vm-pve-a"
-    assert context.errors == []

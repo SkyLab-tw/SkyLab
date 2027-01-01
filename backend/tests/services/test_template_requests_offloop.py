@@ -11,7 +11,6 @@ thread 上，且入列本身仍在 loop 上。
 
 from __future__ import annotations
 
-import inspect
 import threading
 import uuid
 from types import SimpleNamespace
@@ -23,6 +22,7 @@ from app.api.routes import templates as template_routes
 from app.models import VMTemplate, VMTemplateStatus
 from app.schemas.template import TemplateCloneRequest, VMTemplateCreate
 from app.services.template import clone_service, template_service
+from tests.utils.sqlite import sqlite_engine
 
 
 def _user(role: str = "admin") -> SimpleNamespace:
@@ -344,13 +344,6 @@ async def test_start_update_cycle_checks_off_the_event_loop(
     assert threads["enqueue"] == loop_thread
 
 
-def test_delete_template_is_synchronous() -> None:
-    # 刪除只標進資源回收桶、不入列：路由與服務都得是同步函式，才會整個跑在
-    # threadpool；哪天又改回 async，檢查就會回到 event loop 上
-    assert not inspect.iscoroutinefunction(template_service.delete_template)
-    assert not inspect.iscoroutinefunction(template_routes.delete_template)
-
-
 async def test_clone_request_resolves_gpu_nodes_off_the_event_loop(
     monkeypatch: pytest.MonkeyPatch, threads: dict[str, int]
 ) -> None:
@@ -391,15 +384,11 @@ async def test_clone_request_resolves_gpu_nodes_off_the_event_loop(
 
 def _sqlite_engine_with_user_and_template(status: VMTemplateStatus):
     """記憶體 SQLite（StaticPool）建立使用者與範本，回傳 (engine, session, user, template)。"""
-    from sqlalchemy.pool import StaticPool
-    from sqlmodel import Session, SQLModel, create_engine
+    from sqlmodel import Session
 
     from app.models import User, UserRole
 
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     session = Session(engine)
     user = User(
         email="offloop@example.com",

@@ -8,8 +8,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 from pwdlib.hashers.bcrypt import BcryptHasher
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.core.config import settings
 from app.core.security import get_password_hash, verify_password
@@ -19,6 +18,7 @@ from app.repositories.user import create_user, get_user_by_email
 from app.schemas import UserCreate
 from app.services.user import auth_service
 from app.utils import decode_password_reset_token, generate_password_reset_token
+from tests.utils.sqlite import sqlite_engine
 from tests.utils.user import user_authentication_headers
 from tests.utils.utils import random_email, random_lower_string, random_password
 
@@ -271,12 +271,7 @@ def _mock_google_tokeninfo(monkeypatch, data: dict[str, str]) -> None:
 def memory_session(monkeypatch: pytest.MonkeyPatch):
     # 記憶體 SQLite：不需應用程式資料庫也能走完整的 Google 首次登入流程。
     # StaticPool 讓 threadpool 裡的 DB 工作共用同一條連線。
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "google-client")
     monkeypatch.setattr(settings, "SMTP_HOST", "smtp.example.test")
     monkeypatch.setattr(settings, "EMAILS_FROM_EMAIL", "noreply@example.test")

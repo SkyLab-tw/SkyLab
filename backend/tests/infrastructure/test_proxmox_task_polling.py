@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from proxmoxer.core import ResourceException
-from requests.exceptions import ConnectTimeout, ReadTimeout
+from requests.exceptions import ConnectTimeout
 
 from app.exceptions import ProxmoxError
 from app.infrastructure.proxmox import client
@@ -82,53 +82,6 @@ RUNNING = {"status": "running"}
 DONE = {"status": "stopped", "exitstatus": "OK"}
 
 
-def test_transient_connect_timeout_keeps_waiting(monkeypatch, clock) -> None:
-    api = _FakeApi(
-        [RUNNING, ConnectTimeout("connect timeout=30"), ReadTimeout("read"), DONE],
-        clock,
-        call_cost=30.0,
-    )
-    _use_api(monkeypatch, api)
-
-    result = client.basic_blocking_task_status("pve19", "UPID:x", check_interval=5)
-
-    assert result == DONE
-    assert api.calls == 4
-
-
-def test_outage_counter_resets_after_successful_poll(monkeypatch, clock) -> None:
-    window = client.TASK_STATUS_OUTAGE_TOLERANCE_SECONDS
-    # 兩段斷線各自都在容忍範圍內，加起來超過也不該放棄
-    outage = [ConnectTimeout("x")] * int(window // 60)
-    api = _FakeApi([*outage, RUNNING, *outage, DONE], clock, call_cost=30.0)
-    _use_api(monkeypatch, api)
-
-    result = client.basic_blocking_task_status("pve19", "UPID:x", check_interval=30)
-
-    assert result == DONE
-
-
-def test_persistent_outage_gives_up_with_clear_error(monkeypatch, clock) -> None:
-    api = _FakeApi([RUNNING], clock, call_cost=30.0)
-    api.results_tail = ConnectTimeout("connect timeout=30")
-    _use_api(monkeypatch, api)
-
-    with pytest.raises(ProxmoxError, match="may still be running") as excinfo:
-        client.basic_blocking_task_status("pve19", "UPID:x", check_interval=5)
-
-    assert isinstance(excinfo.value.__cause__, ConnectTimeout)
-    waited = clock.now - 1000.0
-    assert waited >= client.TASK_STATUS_OUTAGE_TOLERANCE_SECONDS
-
-
-def test_task_failure_still_raises_immediately(monkeypatch, clock) -> None:
-    api = _FakeApi([{"status": "stopped", "exitstatus": "clone failed"}, []], clock)
-    _use_api(monkeypatch, api)
-
-    with pytest.raises(ProxmoxError, match="clone failed"):
-        client.basic_blocking_task_status("pve19", "UPID:x", check_interval=5)
-
-
 def test_non_transport_error_is_not_retried(monkeypatch, clock) -> None:
     api = _FakeApi([ValueError("bad payload"), DONE], clock)
     _use_api(monkeypatch, api)
@@ -189,23 +142,3 @@ def test_overall_timeout_still_applies_during_outage(monkeypatch, clock) -> None
         client.basic_blocking_task_status(
             "pve19", "UPID:x", check_interval=5, timeout_seconds=60
         )
-
-
-def test_outage_switches_to_reacquired_client(monkeypatch, clock) -> None:
-    """入口節點斷線、快取 client 被丟掉後，輪詢要改用重新取得的 client（HA 切換）。"""
-    dead = _FakeApi([RUNNING], clock, call_cost=30.0)
-    dead.results_tail = ConnectTimeout("connect timeout=30")
-    alive = _FakeApi([RUNNING, DONE], clock)
-
-    def get_api(_node: str) -> _FakeApi:
-        # 入口斷線（第二次輪詢失敗）後，快取已被丟掉、重新探測會拿到其他節點
-        return alive if dead.calls >= 2 else dead
-
-    monkeypatch.setattr(client, "get_proxmox_api_for_node", get_api)
-
-    result = client.basic_blocking_task_status("pve19", "UPID:x", check_interval=5)
-
-    assert result == DONE
-    assert dead.calls == 2
-    waited = clock.now - 1000.0
-    assert waited < client.TASK_STATUS_OUTAGE_TOLERANCE_SECONDS

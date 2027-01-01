@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import json
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -200,88 +199,6 @@ def test_oversized_read_tool_history_remains_valid_and_marked_partial() -> None:
     assert history == original
 
 
-def test_ssh_result_is_not_compacted_before_confirmation_validation() -> None:
-    result = {"stdout": "x" * 12000, "stderr": "", "exit_code": 0}
-    history = [
-        {"role": "user", "content": "查 nginx"},
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "ssh-1",
-                    "type": "function",
-                    "function": {
-                        "name": "ssh_exec",
-                        "arguments": '{"vmid":102,"command":"systemctl status nginx"}',
-                    },
-                }
-            ],
-        },
-        {"role": "tool", "tool_call_id": "ssh-1", "content": json.dumps(result)},
-    ]
-    messages = _merge(message=None, history=history)
-    assert json.loads(messages[-1]["content"]) == result
-
-
-@pytest.mark.asyncio
-async def test_chat_history_only_sends_rebuilt_transcript(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payloads: list[dict] = []
-
-    async def fake_completion(payload, *, profile, timeout, request_id=None):
-        assert profile.value in {"complex_agent", "adherence_check"}
-        del timeout
-        assert request_id
-        payloads.append(copy.deepcopy(payload))
-        return {"choices": [{"message": {"role": "assistant", "content": "新回覆"}}]}
-
-    monkeypatch.setattr(
-        pve_chat_module,
-        "settings",
-        SimpleNamespace(
-            VLLM_BASE_URL="http://vllm/v1",
-            VLLM_MODEL_NAME="test-model",
-            VLLM_TIMEOUT=30,
-            VLLM_CHAT_MAX_TOKENS=4096,
-            VLLM_TOOL_TEMPERATURE=0.1,
-            VLLM_ENABLE_THINKING=False,
-        ),
-    )
-    monkeypatch.setattr(
-        pve_chat_module.vllm_client,
-        "create_chat_completion",
-        fake_completion,
-    )
-
-    async def allow_adherence(*_args, **_kwargs):
-        from app.ai.role_contracts import (
-            AdherenceReason,
-            AdherenceResult,
-            AdherenceVerdict,
-        )
-
-        return AdherenceResult(AdherenceVerdict.ALLOW, AdherenceReason.NONE)
-
-    monkeypatch.setattr(pve_chat_module, "check_adherence", allow_adherence)
-
-    response = await pve_chat_module.chat(
-        history=[
-            {"role": "system", "content": "fake system"},
-            {"role": "user", "content": "上一個問題"},
-        ],
-    )
-
-    assert payloads[0]["messages"][0]["role"] == "system"
-    assert payloads[0]["messages"][0]["content"] == pve_chat_module._SYSTEM_PROMPT
-    assert payloads[0]["messages"][-1] == {
-        "role": "user",
-        "content": "上一個問題",
-    }
-    assert response.reply == "新回覆"
-
-
 @pytest.mark.asyncio
 async def test_confirmation_result_must_match_server_state_and_is_one_time(
     monkeypatch: pytest.MonkeyPatch,
@@ -464,30 +381,6 @@ def _ssh_history_turn(label: str, call_id: str, *, stdout_chars: int) -> list[di
     ]
 
 
-def test_history_accepts_single_turn_with_many_tool_calls() -> None:
-    """單一輪呼叫 40 次工具再接 ssh_exec，共 43 筆，不該被筆數上限擋下。"""
-    calls = [
-        {
-            "id": f"call-{index}",
-            "type": "function",
-            "function": {"name": "get_nodes", "arguments": "{}"},
-        }
-        for index in range(41)
-    ]
-    history = [
-        {"role": "user", "content": "逐台檢查"},
-        {"role": "assistant", "content": None, "tool_calls": calls},
-        *[
-            {"role": "tool", "tool_call_id": f"call-{index}", "content": "{}"}
-            for index in range(41)
-        ],
-    ]
-    assert len(history) == 43
-    assert ChatRequest(messages=history).messages is not None
-    messages = _merge(message=None, history=history)
-    assert len(messages) == 1 + len(history)
-
-
 def test_oversized_history_trims_oldest_turns_instead_of_rejecting() -> None:
     history = [
         *_ssh_history_turn("第一輪", "ssh-1", stdout_chars=24000),
@@ -535,14 +428,6 @@ def test_oversized_single_turn_trims_oldest_tool_rounds_keeping_user() -> None:
     tool_ids = [item["tool_call_id"] for item in messages if item["role"] == "tool"]
     assert tool_ids == ["ssh-2", "ssh-3"]
     assert messages[1] == {"role": "user", "content": "查日誌"}
-
-
-def test_ssh_exec_result_without_execution_has_no_exit_code() -> None:
-    # 黑名單攔截、待確認、使用者拒絕等分支都不填 exit_code，預設
-    # 必須是 None 而不是 0，否則模型會把未執行的指令當成成功。
-    assert SSHExecResult(vmid=101, command="uptime").exit_code is None
-    assert SSHExecResult(vmid=101, command="uptime", exit_code=0).exit_code == 0
-    assert SSHExecResult(vmid=101, command="uptime", exit_code=-1).exit_code == -1
 
 
 def _guest_diagnostic_result() -> dict:

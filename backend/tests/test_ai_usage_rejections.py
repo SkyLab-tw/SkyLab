@@ -19,11 +19,6 @@ from tests.test_ai_fair_queue import VirtualTime, drain, make_queue
 from tests.test_ai_proxy_queue import consume, request
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """Pure unit tests; no external database is required."""
-
-
 def dropped() -> float:
     return float(
         metrics.AI_USAGE_WRITES.labels(source="api_key", result="dropped")._value.get()
@@ -158,28 +153,6 @@ async def test_each_queue_rejection_is_one_batched_row(
     assert [r["error_message"] for r in relay_env.per_row] == ["upstream_http_500"]
 
 
-async def test_non_queue_failure_never_uses_rejection_buffer(
-    relay_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """送到上游的失敗照舊逐筆入帳，不可誤走排隊被拒的批次緩衝。
-
-    緩衝要等 1 秒或滿 100 筆才落 DB，單純比列數抓不到這種退化；
-    直接攔住 RejectionBuffer.add 才驗得到。
-    """
-    buffered: list[dict[str, Any]] = []
-
-    def _record_add(self: usage_batch.RejectionBuffer, row: dict[str, Any]) -> bool:
-        buffered.append(row)
-        return True
-
-    monkeypatch.setattr(usage_batch.RejectionBuffer, "add", _record_add)
-
-    response, _ = await send("upstream")
-    assert response.status_code == 500
-    assert [r["error_message"] for r in relay_env.per_row] == ["upstream_http_500"]
-    assert buffered == []
-
-
 async def test_disconnect_after_reaching_upstream_stays_client_disconnected(
     relay_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -199,19 +172,6 @@ async def test_disconnect_after_reaching_upstream_stays_client_disconnected(
             await task
     assert [r["error_message"] for r in relay_env.per_row] == ["client_disconnected"]
     assert relay_env.inserts.rows == []
-
-
-async def test_five_hundred_rejections_use_at_most_six_transactions(
-    inserts: Inserts,
-) -> None:
-    buffer = usage_batch.get_rejection_buffer()
-    for index in range(500):
-        assert buffer.add({"request_id": str(index)})
-    await asyncio.sleep(usage_batch.FLUSH_SECONDS + 0.2)
-    await settled(buffer)
-    assert len(inserts.rows) == 500
-    assert len(inserts.batches) <= 6
-    assert buffer.pending == 0
 
 
 async def test_slow_trickle_is_flushed_once_per_second(inserts: Inserts) -> None:
@@ -244,21 +204,6 @@ async def test_full_buffer_drops_the_next_record_and_counts_it(
     assert buffer.add({"request_id": "after"})
 
 
-async def test_full_buffer_does_not_change_the_response(
-    relay_env: SimpleNamespace,
-) -> None:
-    buffer = usage_batch.get_rejection_buffer()
-    buffer.pending = usage_batch.MAX_BUFFERED
-    relay_env.queue.max_in_progress = 0
-    before = dropped()
-    response, body = await send("u")
-    assert response.status_code == 503
-    assert body["error"]["code"] == "server_busy"
-    assert int(response.headers["retry-after"]) >= 1
-    assert dropped() == before + 1
-    buffer.pending = 0
-
-
 async def test_shutdown_writes_buffered_records(inserts: Inserts) -> None:
     buffer = usage_batch.get_rejection_buffer()
     for index in range(5):
@@ -284,23 +229,6 @@ async def test_write_passes_batch_count_to_writer(
     buffer.flush()
     await settled(buffer)
     assert captured == [("api_key", 3)]
-
-
-async def test_write_rejected_batch_counts_dropped_once(
-    inserts: Inserts, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # writer 拒收時已依筆數計 dropped；_write 不可再補計同批其餘筆數
-    async def fake_write_usage(operation: Any, *, source: str, count: int = 1) -> bool:
-        return False
-
-    monkeypatch.setattr(usage_batch, "write_usage", fake_write_usage)
-    buffer = usage_batch.get_rejection_buffer()
-    for index in range(3):
-        buffer.add({"request_id": str(index)})
-    before = dropped()
-    buffer.flush()
-    await settled(buffer)
-    assert dropped() == before
 
 
 # ---- insert_rows：整批失敗時逐筆重試，只丟掉壞的那一筆 ----

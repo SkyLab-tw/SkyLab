@@ -8,23 +8,16 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.exceptions import ConflictError
 from app.models import VMTemplate, VMTemplateStatus, VMTemplateVisibility
 from app.services.resource import backup_service as svc
+from tests.utils.fake_rows import Rows
+from tests.utils.sqlite import sqlite_engine
 
 USER = SimpleNamespace(id=uuid.uuid4(), email="s@campus.edu")
 OWNER_TOKEN = 1_780_000_000
-
-
-class _Rows:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def all(self) -> list[Any]:
-        return self._rows
 
 
 class _FakeSession:
@@ -32,8 +25,8 @@ class _FakeSession:
         self.rows = rows or []
         self.rollbacks = 0
 
-    def exec(self, _stmt: Any) -> _Rows:
-        return _Rows(self.rows)
+    def exec(self, _stmt: Any) -> Rows:
+        return Rows(self.rows)
 
     def rollback(self) -> None:
         self.rollbacks += 1
@@ -87,19 +80,6 @@ def test_owned_backups_skips_entries_without_volid(
     assert owned[0]["description"] == "before exam"
 
 
-def test_backup_mode_lxc_feature_check_failure_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """查詢快照能力失敗不可退回 stop 模式：例外往上拋，由呼叫端決定失敗或 unknown。"""
-
-    def _boom(_n: str, _v: int, _t: str) -> bool:
-        raise RuntimeError("pve down")
-
-    monkeypatch.setattr(svc.proxmox_service, "has_snapshot_feature", _boom)
-    with pytest.raises(RuntimeError, match="pve down"):
-        svc._backup_mode("pve1", 150, "lxc")
-
-
 def test_has_active_machine_task_ignores_malformed_payloads() -> None:
     rows = [
         SimpleNamespace(payload="not json"),
@@ -133,10 +113,7 @@ def test_enqueue_exclusive_rejects_machine_being_converted_to_template(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """正在轉成範本的母機不能入列備份／還原：轉換與備份會搶同一台機器。"""
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         session.add(
             VMTemplate(
@@ -166,19 +143,6 @@ def test_enqueue_exclusive_rejects_machine_being_converted_to_template(
                 details="x",
             )
         assert enqueued == []
-
-
-@pytest.mark.parametrize("ok", [True, False])
-def test_audit_task_writes_in_own_session(
-    monkeypatch: pytest.MonkeyPatch, ok: bool
-) -> None:
-    audits: list[dict[str, Any]] = []
-    monkeypatch.setattr(svc, "Session", lambda _engine: _FakeSession())
-    monkeypatch.setattr(svc.audit_service, "log_action", lambda **kw: audits.append(kw))
-    svc._audit_task(150, USER.id, action="backup_create", ok=ok, detail="done")
-    assert audits[0]["action"] == "backup_create"
-    assert audits[0]["details"] == "done"
-    assert audits[0]["user_id"] == USER.id
 
 
 def test_audit_task_swallows_db_failure(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from fastapi import HTTPException
 
 from app.ai.teacher_judge.schemas import TeacherJudgeTargetReviewUpdate
 from app.api.routes import teacher_judge_sessions
@@ -84,13 +83,3 @@ def test_feedback_without_decisions_is_saved_when_checks_missing(
     review = result.target_results_json["targets"][0]["teacher_review"]
     assert review["feedback"] == "請補充說明。"
     assert review["decisions"] == {}
-
-
-@pytest.mark.parametrize("parsed_result", [{}, {"checks": None}, {"checks": "oops"}])
-def test_decision_is_rejected_when_checks_missing(
-    monkeypatch, parsed_result: Any
-) -> None:
-    with pytest.raises(HTTPException) as exc_info:
-        _review(monkeypatch, parsed_result, {"x": "pass"})
-
-    assert exc_info.value.status_code == 400

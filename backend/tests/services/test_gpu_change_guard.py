@@ -21,8 +21,7 @@ from urllib.parse import quote
 
 import pytest
 from sqlalchemy import Engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 import app.models  # noqa: F401  (create_all 要看得到全部的表)
 from app.core.config import settings
@@ -58,6 +57,7 @@ from app.services.resource import (
 from app.services.scheduling import recurrence_scheduler
 from app.services.user import audit_service
 from app.services.vm import gpu_change_guard
+from tests.utils.sqlite import sqlite_engine
 
 pytestmark = pytest.mark.real_gpu_change_guard
 
@@ -75,12 +75,7 @@ APPLYING = t("gpu_change.applying")
 
 @pytest.fixture
 def engine() -> Engine:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     return engine
 
 

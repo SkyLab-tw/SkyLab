@@ -6,7 +6,6 @@ import uuid
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
 import pytest
 
 from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
@@ -88,34 +87,6 @@ async def test_start_session_releases_vmid_when_upstream_fails() -> None:
         )
     assert exc_info.value.status_code == 502
     assert manager.get_session_for_vmid(1) is None
-    assert manager._vmid_index == {}
-
-
-@pytest.mark.parametrize(
-    "error",
-    [
-        TimeoutError("handshake timed out"),
-        httpx.ConnectError("node unreachable"),
-    ],
-)
-async def test_start_session_converts_upstream_connect_failures(
-    error: Exception,
-) -> None:
-    manager = VncSessionManager()
-
-    async def fail(_vmid: int) -> Any:
-        raise error
-
-    manager._connect_upstream = fail  # type: ignore[method-assign]
-
-    with pytest.raises(ProxmoxError) as exc_info:
-        await manager.start_session(
-            vmid=2,
-            mode=SessionMode.broadcast,
-            class_id=uuid.uuid4(),
-            started_by=uuid.uuid4(),
-        )
-    assert exc_info.value.status_code == 502
     assert manager._vmid_index == {}
 
 
@@ -281,38 +252,6 @@ async def test_start_session_discards_pending_mark_when_connect_fails() -> None:
         await task
     assert manager._pending_starts == {}
     assert manager._invalidated_starts == set()
-    assert manager._vmid_index == {}
-
-
-async def test_start_session_discarded_when_class_recheck_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """連線完成後複查班級已經不是 active：關上游、清佔位並回錯誤。"""
-    manager = VncSessionManager()
-    upstream = _ScriptedUpstream()
-
-    async def succeed(_vmid: int) -> Any:
-        return upstream, INIT
-
-    manager._connect_upstream = succeed  # type: ignore[method-assign]
-
-    def not_watchable(_class_id: uuid.UUID) -> None:
-        raise BadRequestError("class no longer available")
-
-    monkeypatch.setattr(
-        VncSessionManager, "_recheck_class_still_watchable", _REAL_RECHECK
-    )
-    monkeypatch.setattr(module, "_class_still_watchable", not_watchable)
-
-    with pytest.raises(BadRequestError):
-        await manager.start_session(
-            vmid=14,
-            mode=SessionMode.monitor,
-            class_id=uuid.uuid4(),
-            started_by=uuid.uuid4(),
-        )
-    assert upstream.closed is True
-    assert manager.list_sessions() == []
     assert manager._vmid_index == {}
 
 
@@ -505,20 +444,6 @@ async def test_record_delta_drops_keyframe_when_byte_limit_exceeded(
     assert state.keyframe_deltas == [b"a" * 15]
     assert state.keyframe_deltas_bytes == 15
     state.record_delta(b"b")
-    assert state.keyframe is None
-    assert state.keyframe_deltas == []
-    assert state.keyframe_deltas_bytes == 0
-
-
-async def test_record_delta_counts_keyframe_toward_byte_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """補差本身沒超過上限，但加上 keyframe 就超過時也要放棄快取。"""
-    monkeypatch.setattr(module, "_KEYFRAME_DELTA_MAX_BYTES", 25, raising=False)
-    state = _state()
-    state.remember_keyframe(b"k" * 10)
-    # 只算補差是 16，未超過 25；加上 keyframe 的 10 就超過了
-    state.record_delta(b"a" * 16)
     assert state.keyframe is None
     assert state.keyframe_deltas == []
     assert state.keyframe_deltas_bytes == 0

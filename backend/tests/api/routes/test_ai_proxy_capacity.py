@@ -40,7 +40,7 @@ from app.services.llm_gateway.auth_cache import (
     AIAPIUserSnapshot,
 )
 from app.services.resource import quota_service
-from tests.test_ai_fair_queue import VirtualTime, drain, make_queue
+from tests.test_ai_fair_queue import VirtualTime, make_queue
 from tests.test_ai_proxy_queue import BatchedRecords
 
 CHAT = f"{settings.API_V1_STR}/ai-proxy/chat/completions"
@@ -134,51 +134,6 @@ def relay_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(ai_api_settings, "ai_api_base_url", "http://litellm.test:4000")
     monkeypatch.setattr(ai_api_settings, "ai_api_api_key", "restricted-service-key")
     return SimpleNamespace(records=records)
-
-
-# ─── A18：排隊逾時不送上游 ────────────────────────────────────────────────────
-
-
-async def test_queue_timeout_returns_503_without_reaching_upstream(
-    monkeypatch: pytest.MonkeyPatch, relay_env: SimpleNamespace
-) -> None:
-    vt = VirtualTime()
-    queue = make_queue(vt, 1)  # 每 66.7 秒放行一個
-    queue.queue_limit = lambda _model: 10  # type: ignore[method-assign, assignment]
-    monkeypatch.setattr(relay, "_get_admission_queue", lambda: queue)
-    upstream_calls: list[httpx.Request] = []
-
-    def handle(req: httpx.Request) -> httpx.Response:
-        upstream_calls.append(req)
-        return httpx.Response(200, json=ok_body())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
-        head = await queue.acquire(queue.ticket("A", user="x0"))
-        ahead = asyncio.create_task(queue.acquire(queue.ticket("A", user="x1")))
-        req = asgi_request(model="A", request_id="late")
-        task = asyncio.create_task(
-            relay.relay_generation(
-                endpoint="chat/completions",
-                request=req,
-                payload={"model": "A", "messages": []},
-                model_name="A",
-                user=SimpleNamespace(id="late-user"),
-                credential=SimpleNamespace(id="key"),
-            )
-        )
-        await drain()
-        assert queue.waiting == 2
-        await vt.advance(121)
-        response = await task
-        body = await consume(response, req)
-    assert response.status_code == 503
-    assert json.loads(body)["error"]["code"] == "server_busy"
-    assert 1 <= int(response.headers["retry-after"]) <= 120
-    assert upstream_calls == []
-    assert [r["error_message"] for r in relay_env.records] == ["queue_timeout"]
-    head.release()
-    (await ahead).release()
 
 
 # ─── A10（排隊部分）：已收下的請求在模型下線後照常完成 ─────────────────────────

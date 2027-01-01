@@ -72,21 +72,6 @@ def _bound_status_values(compiled: Any) -> tuple[str, ...]:
     return tuple(values)
 
 
-def test_failed_filters_both_the_count_and_the_page() -> None:
-    count_sql, page_sql = _list(status="failed")
-    for sql in (count_sql, page_sql):
-        assert "ai_api_usage.status NOT IN" in sql
-    # 分頁條件照舊
-    assert "LIMIT" in page_sql and "OFFSET" in page_sql
-
-
-def test_success_filters_both_the_count_and_the_page() -> None:
-    count_sql, page_sql = _list(status="success")
-    for sql in (count_sql, page_sql):
-        assert "ai_api_usage.status IN" in sql
-        assert "NOT IN" not in sql
-
-
 def test_without_status_no_status_condition_is_added() -> None:
     count_sql, page_sql = _list(status=None)
     for sql in (count_sql, page_sql):

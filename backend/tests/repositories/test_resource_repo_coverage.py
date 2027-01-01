@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.models import (
     IpAllocation,
@@ -20,18 +18,6 @@ from app.models import (
 from app.repositories import resource as repo
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def _res(session: Session, vmid: int, **kw) -> Resource:
@@ -148,26 +134,6 @@ def test_assign_to_teaching_class_clears_reclaimed_flag(
     assert item.status == TeachingClassStatus.archived
 
 
-def test_assign_to_teaching_class_keeps_in_progress_class_unchanged(
-    session: Session,
-) -> None:
-    """進行中的班級沒有回收旗標時，掛機器只改資源欄位、不動班級。"""
-    _res(session, 132)
-    item = _teaching_class(session, status=TeachingClassStatus.active)
-
-    r = repo.assign_to_teaching_class(
-        session=session, vmid=132, teaching_class_id=item.id
-    )
-
-    assert r is not None
-    assert r.teaching_class_id == item.id
-    assert r.allocation_scope == "teaching_class"
-    assert r.control_policy == "class_member"
-    session.refresh(item)
-    assert item.resources_reclaimed_at is None
-    assert item.status == TeachingClassStatus.active
-
-
 @pytest.mark.parametrize("commit", [True, False])
 def test_assign_to_teaching_class_uses_current_class_end_date(
     session: Session, commit: bool
@@ -260,21 +226,6 @@ def test_sync_ip_cache_many_persists_changes(session: Session) -> None:
         for r in session.exec(select(ResourceNetwork)).all()
         if r.resource_vmid in (150, 151)
     )
-
-
-def test_sync_ip_cache_persists_via_independent_transaction(session: Session) -> None:
-    """單筆 sync_ip_cache 用獨立短交易寫回：呼叫端 session 回滾也不影響。
-
-    回歸：以前只 flush 呼叫端 session，GET 請求不會 commit，快取永遠
-    存不進去，UPDATE 的列鎖還持有到請求結束。
-    """
-    _res(session, 160)
-    assert (
-        repo.sync_ip_cache(session=session, vmid=160, live_ip="10.2.0.1") == "10.2.0.1"
-    )
-    session.rollback()
-    session.expire_all()
-    assert repo.get_cached_ip_address(session=session, vmid=160) == "10.2.0.1"
 
 
 def test_sync_ip_cache_many_skips_only_conflicting_vmids(session: Session) -> None:

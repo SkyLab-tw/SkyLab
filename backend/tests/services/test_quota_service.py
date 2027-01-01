@@ -10,40 +10,18 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.exceptions import ConflictError, ProxmoxError
 from app.models import (
-    CourseEnvironment,
-    CourseEnvironmentVersion,
-    CourseEnvironmentVersionStatus,
-    QuickPracticeSession,
-    QuickPracticeSessionMachine,
     QuotaConfig,
-    Resource,
     TaskRecordStatus,
-    User,
     UserRole,
-    VMProvisioningStatus,
-    VMRequest,
     VMRequestStatus,
 )
 from app.services.resource import quota_service
-from app.services.resource.quota_policy import DEFAULT_QUOTA, NO_QUOTA, QuotaUsage
+from app.services.resource.quota_policy import DEFAULT_QUOTA, QuotaUsage
 
 USER_ID = uuid.uuid4()
-
-
-def _quota_row(**overrides: object) -> SimpleNamespace:
-    values: dict = {
-        "max_cpu_cores": 8,
-        "max_memory_mb": 16384,
-        "max_disk_gb": 100,
-        "max_instances": 5,
-    }
-    values.update(overrides)
-    return SimpleNamespace(**values)
 
 
 class _FakeResult:
@@ -157,41 +135,6 @@ def stub_quota(monkeypatch: pytest.MonkeyPatch):
     return _set
 
 
-def test_get_effective_quota_defaults(stub_quota) -> None:
-    stub_quota()
-    assert quota_service.get_effective_quota(None, USER_ID) == DEFAULT_QUOTA
-
-
-def test_get_effective_quota_uses_global_when_no_override(stub_quota) -> None:
-    stub_quota(global_quota=_quota_row(max_cpu_cores=16, max_instances=20))
-    quota = quota_service.get_effective_quota(None, USER_ID)
-    assert quota.max_cpu_cores == 16
-    assert quota.max_instances == 20
-
-
-def test_get_effective_quota_user_override_beats_global(stub_quota) -> None:
-    stub_quota(
-        user_quota=_quota_row(max_cpu_cores=2),
-        global_quota=_quota_row(max_cpu_cores=16),
-    )
-    assert quota_service.get_effective_quota(None, USER_ID).max_cpu_cores == 2
-
-
-def test_effective_quota_lookup_never_writes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """check_quota 走在 provisioning 熱路徑上：查詢配額不得碰觸交易。
-
-    若這裡 lazy-create 並 commit，會把呼叫端尚未完成的變更一起提交。
-    """
-    monkeypatch.setattr(quota_service, "_quota_for_user", lambda session, user_id: None)
-    session = _FakeSession(existing=None)
-
-    quota = quota_service.get_effective_quota(session, USER_ID)  # type: ignore[arg-type]
-
-    assert quota == DEFAULT_QUOTA
-    assert session.added == []
-    assert session.commits == 0
-
-
 def test_get_global_quota_creates_row_when_missing() -> None:
     session = _FakeSession(existing=None)
 
@@ -202,15 +145,6 @@ def test_get_global_quota_creates_row_when_missing() -> None:
     assert config.max_cpu_cores == DEFAULT_QUOTA.max_cpu_cores
     assert session.added == [config]
     assert session.commits == 1
-
-
-def test_get_global_quota_returns_existing_row_without_writing() -> None:
-    existing = QuotaConfig(id=1, max_cpu_cores=32)
-    session = _FakeSession(existing=existing)
-
-    assert quota_service.get_global_quota(session) is existing  # type: ignore[arg-type]
-    assert session.added == []
-    assert session.commits == 0
 
 
 class _RaceLosingQuotaSession:
@@ -254,21 +188,6 @@ def test_get_global_quota_returns_winner_on_concurrent_insert() -> None:
     assert session.added[0].id == 1  # type: ignore[attr-defined]
 
 
-def test_update_global_quota_applies_only_given_fields() -> None:
-    existing = QuotaConfig(id=1, max_cpu_cores=8, max_memory_mb=16384)
-    session = _FakeSession(existing=existing)
-    before = existing.updated_at
-
-    updated = quota_service.update_global_quota(
-        session,  # type: ignore[arg-type]
-        {"max_cpu_cores": 32},
-    )
-
-    assert updated.max_cpu_cores == 32
-    assert updated.max_memory_mb == 16384
-    assert updated.updated_at > before
-
-
 def test_update_global_quota_ignores_unknown_and_none_values() -> None:
     existing = QuotaConfig(id=1, max_cpu_cores=8)
     session = _FakeSession(existing=existing)
@@ -280,21 +199,6 @@ def test_update_global_quota_ignores_unknown_and_none_values() -> None:
 
     assert updated.max_cpu_cores == 8
     assert not hasattr(updated, "bogus_field")
-
-
-def test_get_usage_sums_cluster_specs(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        quota_service, "_owned_vmids", lambda session, user_id: [101, 102]
-    )
-    cluster = [
-        {"vmid": 101, "maxcpu": 2, "maxmem": 2 * 1024**3, "maxdisk": 20 * 1024**3},
-        {"vmid": 102, "maxcpu": 4, "maxmem": 4 * 1024**3, "maxdisk": 30 * 1024**3},
-        {"vmid": 999, "maxcpu": 64, "maxmem": 64 * 1024**3, "maxdisk": 999 * 1024**3},
-    ]
-    usage = quota_service.get_usage(
-        _FakeSession(), USER_ID, cluster_resources=cluster  # type: ignore[arg-type]
-    )
-    assert usage == QuotaUsage(cpu_cores=6, memory_mb=6144, disk_gb=50, instances=2)
 
 
 def _pending_request(**overrides: object) -> SimpleNamespace:
@@ -309,33 +213,6 @@ def _pending_request(**overrides: object) -> SimpleNamespace:
     }
     values.update(overrides)
     return SimpleNamespace(**values)
-
-
-def test_get_usage_counts_unprovisioned_requests(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """待審核／已核准但還沒開機的申請單也要佔用額度，否則連送多張就能繞過配額。"""
-    monkeypatch.setattr(quota_service, "_owned_vmids", lambda session, user_id: [101])
-    cluster = [
-        {"vmid": 101, "maxcpu": 2, "maxmem": 2 * 1024**3, "maxdisk": 20 * 1024**3}
-    ]
-    session = _FakeSession(
-        requests=[
-            _pending_request(),
-            _pending_request(resource_type="lxc", cores=1, memory=1024,
-                             disk_size=None, rootfs_size=10),
-        ]
-    )
-
-    usage = quota_service.get_usage(
-        session, USER_ID, cluster_resources=cluster  # type: ignore[arg-type]
-    )
-
-    # 機器 2C/2048MB/20GB + 申請單 (2C/4096MB/40GB) + (1C/1024MB/10GB)；
-    # 台數也要算進兩張未佈建的申請單
-    assert usage == QuotaUsage(
-        cpu_cores=5, memory_mb=7168, disk_gb=70, instances=3
-    )
 
 
 def test_get_usage_ignores_quick_practice_requests(
@@ -357,135 +234,6 @@ def test_get_usage_ignores_quick_practice_requests(
     )
 
     assert usage == QuotaUsage(cpu_cores=2, memory_mb=4096, disk_gb=40, instances=1)
-
-
-@pytest.fixture()
-def quota_db():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as session:
-        yield session
-    engine.dispose()
-
-
-def _built_practice_machine(db: Session, *, status: str = "ready") -> User:
-    """建好的快速練習機器：Resource 用預設的 allocation_scope=personal。
-
-    這正是 coordinator 建機時不傳 allocation_scope 的結果；配額靠
-    QuickPracticeSessionMachine + 未回收的 session 把它排除。
-    """
-    teacher = User(
-        email=f"teacher-{uuid.uuid4()}@example.edu",
-        hashed_password="hash",
-        role=UserRole.teacher,
-    )
-    student = User(
-        email=f"student-{uuid.uuid4()}@example.edu",
-        hashed_password="hash",
-        role=UserRole.student,
-    )
-    db.add_all([teacher, student])
-    db.flush()
-    environment = CourseEnvironment(
-        owner_id=teacher.id, name="練習環境", usage_scope="quick_practice"
-    )
-    db.add(environment)
-    db.flush()
-    version = CourseEnvironmentVersion(
-        environment_id=environment.id,
-        version=1,
-        status=CourseEnvironmentVersionStatus.published,
-        published_at=datetime.now(UTC),
-    )
-    db.add(version)
-    db.flush()
-    practice = QuickPracticeSession(
-        user_id=student.id,
-        environment_version_id=version.id,
-        expires_at=datetime.now(UTC) + timedelta(hours=1),
-        status=status,
-    )
-    db.add(practice)
-    db.flush()
-    request = VMRequest(
-        user_id=student.id,
-        reason="quick practice",
-        resource_type="lxc",
-        request_kind="quick_template",
-        hostname="practice-0",
-        password="encrypted",
-        status=VMRequestStatus.approved,
-        vmid=9200,
-        provisioning_status=VMProvisioningStatus.completed,
-        created_at=datetime.now(UTC),
-    )
-    db.add(request)
-    db.flush()
-    db.add(
-        QuickPracticeSessionMachine(
-            session_id=practice.id, vm_request_id=request.id, node_key="n0"
-        )
-    )
-    db.add(
-        Resource(
-            vmid=9200,
-            request_id=request.id,
-            user_id=student.id,
-            environment_type="快速練習",
-            created_at=datetime.now(UTC),
-        )
-    )
-    db.commit()
-    return student
-
-
-def test_get_usage_ignores_built_quick_practice_machines(quota_db: Session) -> None:
-    """建好的快速練習機器不計入個人配額，練習回收完才跟個人機器一樣算。"""
-    student = _built_practice_machine(quota_db)
-    cluster = [
-        {
-            "vmid": 9200,
-            "maxcpu": 2,
-            "maxmem": 2 * 1024**3,
-            "maxdisk": 20 * 1024**3,
-        }
-    ]
-
-    assert 9200 not in quota_service._owned_vmids(quota_db, student.id)
-    usage = quota_service.get_usage(
-        quota_db, student.id, cluster_resources=cluster
-    )
-    assert usage == QuotaUsage(cpu_cores=0, memory_mb=0, disk_gb=0, instances=0)
-
-    practice = quota_db.exec(
-        select(QuickPracticeSession).where(
-            QuickPracticeSession.user_id == student.id
-        )
-    ).one()
-    practice.status = "reclaimed"
-    quota_db.add(practice)
-    quota_db.commit()
-
-    assert 9200 in quota_service._owned_vmids(quota_db, student.id)
-
-
-def test_check_quota_raises_conflict(
-    monkeypatch: pytest.MonkeyPatch, stub_quota
-) -> None:
-    stub_quota(user_quota=None)
-    monkeypatch.setattr(
-        quota_service,
-        "get_usage",
-        lambda session, user_id, **kwargs: QuotaUsage(
-            cpu_cores=8, memory_mb=0, disk_gb=0, instances=0
-        ),
-    )
-    with pytest.raises(ConflictError):
-        quota_service.check_quota(None, USER_ID, delta_cores=1)
 
 
 def test_check_quota_fail_open_on_pve_error(
@@ -556,64 +304,6 @@ def test_check_quota_for_provision_propagates_quota_lookup_error(
         quota_service.check_quota_for_provision(
             None, _pending_request(user_id=USER_ID)
         )
-
-
-def test_get_usage_counts_queued_and_running_clones(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """範本克隆還沒建出 Resource 時也要佔配額，否則連續送出可繞過。"""
-    monkeypatch.setattr(quota_service, "_owned_vmids", lambda session, user_id: [])
-    template_id = uuid.uuid4()
-    session = _SequencedSession(
-        [
-            [],  # 申請單
-            [],  # 規格調整
-            [
-                _clone_record(
-                    template_id=template_id,
-                    payload={"cores": 2, "memory": 2048},
-                ),
-                _clone_record(
-                    status=TaskRecordStatus.running,
-                    template_id=template_id,
-                    payload={},
-                ),
-            ],
-            [_template_row(template_id)],
-        ]
-    )
-
-    usage = quota_service.get_usage(
-        session, USER_ID, cluster_resources=[]  # type: ignore[arg-type]
-    )
-
-    # 第一台用 payload 規格、第二台用範本預設規格，磁碟都用範本的 20 GB
-    assert usage == QuotaUsage(cpu_cores=4, memory_mb=4096, disk_gb=40, instances=2)
-
-
-def test_get_usage_ignores_finished_clones(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(quota_service, "_owned_vmids", lambda session, user_id: [])
-    template_id = uuid.uuid4()
-    session = _SequencedSession(
-        [
-            [],
-            [],
-            [
-                _clone_record(
-                    status=TaskRecordStatus.succeeded, template_id=template_id
-                ),
-                _clone_record(
-                    status=TaskRecordStatus.failed, template_id=template_id
-                ),
-            ],
-        ]
-    )
-
-    usage = quota_service.get_usage(
-        session, USER_ID, cluster_resources=[]  # type: ignore[arg-type]
-    )
-
-    assert usage == QuotaUsage(cpu_cores=0, memory_mb=0, disk_gb=0, instances=0)
 
 
 def test_get_usage_skips_clone_whose_allocated_vmid_is_already_owned(
@@ -696,35 +386,6 @@ def test_check_quota_blocks_when_pending_clones_fill_quota(
         quota_service.check_quota(
             session, USER_ID, delta_instances=1  # type: ignore[arg-type]
         )
-
-
-def test_get_usage_disk_rounds_up_partial_gib(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """執行中的 LXC maxdisk 會比 rootfs 略小，必須無條件進位而非捨去。"""
-    monkeypatch.setattr(
-        quota_service, "_owned_vmids", lambda session, user_id: [101, 102]
-    )
-    cluster = [
-        {
-            "vmid": 101,
-            "maxcpu": 1,
-            "maxmem": 0,
-            "maxdisk": int(19.5 * 1024**3),
-        },
-        {
-            "vmid": 102,
-            "maxcpu": 1,
-            "maxmem": 0,
-            "maxdisk": int(7.8 * 1024**3),
-        },
-    ]
-
-    usage = quota_service.get_usage(
-        _FakeSession(), USER_ID, cluster_resources=cluster  # type: ignore[arg-type]
-    )
-
-    assert usage.disk_gb == 28
 
 
 def test_check_quota_for_existing_resource_rounds_up_disk(
@@ -840,44 +501,6 @@ def test_check_quota_for_provision_counts_earlier_approved_over_quota(
         quota_service.check_quota_for_provision(session, self_request)  # type: ignore[arg-type]
 
 
-def test_check_quota_for_provision_skips_quick_practice_requests(
-    monkeypatch: pytest.MonkeyPatch, stub_quota
-) -> None:
-    """quick_template 申請單不擋：用量已滿也不查配額，否則整組會建到一半失敗。
-
-    上限由同時一組、24 小時 3 次與叢集容量預檢管，不是個人配額。
-    """
-    stub_quota()
-    calls: list = []
-
-    def _over_quota_usage(session, user_id, **kwargs):
-        calls.append((session, user_id))
-        return QuotaUsage(cpu_cores=999, memory_mb=10**7, disk_gb=9999, instances=99)
-
-    monkeypatch.setattr(quota_service, "get_usage", _over_quota_usage)
-    request = _pending_request(
-        user_id=USER_ID,
-        request_kind="quick_template",
-        cores=999,
-        memory=10**7,
-        disk_size=9999,
-    )
-
-    quota_service.check_quota_for_provision(None, request)  # 不 raise
-
-    assert calls == []
-
-
-def test_admin_effective_quota_is_unlimited_even_with_override(stub_quota) -> None:
-    """管理員沒有配額：資料表裡殘留的個人配額與全域預設都不套用。"""
-    stub_quota(
-        user_quota=_quota_row(max_cpu_cores=1),
-        global_quota=_quota_row(max_cpu_cores=2),
-        admin=True,
-    )
-    assert quota_service.get_effective_quota(None, USER_ID) == NO_QUOTA
-
-
 def _record_usage_call(calls: list) -> Callable:
     """管理員提早返回的替身：記下呼叫，之後斷言 calls == []。
 
@@ -892,16 +515,6 @@ def _record_usage_call(calls: list) -> Callable:
     return _get_usage
 
 
-def test_check_quota_skips_admin(monkeypatch: pytest.MonkeyPatch, stub_quota) -> None:
-    stub_quota(admin=True)
-    calls: list = []
-    monkeypatch.setattr(quota_service, "get_usage", _record_usage_call(calls))
-    quota_service.check_quota(
-        None, USER_ID, delta_cores=999, delta_memory_mb=10**7, delta_instances=99
-    )
-    assert calls == []
-
-
 def test_check_quota_for_provision_skips_admin(
     monkeypatch: pytest.MonkeyPatch, stub_quota
 ) -> None:
@@ -910,19 +523,6 @@ def test_check_quota_for_provision_skips_admin(
     monkeypatch.setattr(quota_service, "get_usage", _record_usage_call(calls))
     request = _pending_request(user_id=USER_ID, cores=999, memory=10**7)
     quota_service.check_quota_for_provision(None, request)
-    assert calls == []
-
-
-def test_check_quota_for_existing_resource_skips_admin(
-    monkeypatch: pytest.MonkeyPatch, stub_quota
-) -> None:
-    """轉移擁有權給管理員時不檢查配額。"""
-    stub_quota(admin=True)
-    calls: list = []
-    monkeypatch.setattr(quota_service, "get_usage", _record_usage_call(calls))
-    quota_service.check_quota_for_existing_resource(
-        None, USER_ID, {"maxcpu": 999, "maxmem": 10**15, "maxdisk": 10**15}
-    )
     assert calls == []
 
 

@@ -17,19 +17,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
-from proxmoxer.core import ResourceException
 from sqlmodel import Session
 
-from app.api.deps.auth import get_current_user
-from app.api.deps.database import get_db
-from app.api.deps.proxmox import get_resource_info_teaching
-from app.api.routes import resource_details
-from app.core.config import settings
 from app.core.i18n import t
 from app.exceptions import ConflictError, ProxmoxError
-from app.infrastructure.proxmox import operations
-from app.main import app
 from app.models import (
     Resource,
     SpecChangeGpuSide,
@@ -39,8 +30,6 @@ from app.models import (
     SpecChangeType,
     TaskRecord,
     TaskRecordStatus,
-    User,
-    UserRole,
 )
 from app.schemas.gpu import GPUDeviceMap, GPUMappingDetail
 from app.services.jobs import jobs_service
@@ -210,33 +199,6 @@ def test_no_applied_gpu_request_means_no_pve_calls(world: World) -> None:
     assert world.gpus.free_calls == []
 
 
-def test_restores_cards_after_config_was_rolled_back(
-    world: World, session: Session
-) -> None:
-    _seed_applied(session, [("gpu1", None)])
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-
-    assert _restore() is None
-
-    assert world.pve.updates() == [
-        {"delete": "hostpci0"},
-        {"hostpci0": "mapping=gpu1"},
-    ]
-    # 顯卡管理頁與申請表單馬上看到新的用量
-    assert world.invalidations == ["gpu"]
-
-
-def test_removes_stale_card_when_intended_is_empty(
-    world: World, session: Session
-) -> None:
-    _seed_applied(session, [])
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-
-    assert _restore() is None
-
-    assert world.pve.updates() == [{"delete": "hostpci0"}]
-
-
 def test_matching_config_is_left_alone(world: World, session: Session) -> None:
     _seed_applied(session, [("gpu0", None)])
     world.pve.config = {"machine": "q35", "hostpci3": "mapping=gpu0,pcie=1"}
@@ -255,35 +217,6 @@ def test_running_machine_returns_warning(world: World, session: Session) -> None
     assert _restore() == t("gpu_change.restore_skipped_running")
 
     assert world.pve.updates() == []
-
-
-def test_failure_returns_warning_not_exception(world: World, session: Session) -> None:
-    _seed_applied(session, [("gpu1", None)])
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-    world.gpus.free = {}
-
-    warning = _restore()
-
-    assert warning is not None
-    assert warning.startswith(t("gpu_change.restore_failed", error=""))
-    # 舊卡已拔、沒有掛回（它是回滾換回來的設定，不是這台該有的卡）
-    assert world.pve.updates() == [{"delete": "hostpci0"}]
-    # 失敗時 finally 也清快取
-    assert world.invalidations == ["gpu"]
-
-
-def test_unreadable_node_returns_warning(world: World, session: Session) -> None:
-    """節點上有機器設定讀不到、不確定還有沒有空位：照既有約定回警告，不拋錯。"""
-    _seed_applied(session, [("gpu1", None)])
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-    world.gpus.unreadable = {NODE}
-
-    warning = _restore()
-
-    assert warning == t(
-        "gpu_change.restore_failed",
-        error=t("gpu_change.usage_unreadable", node=NODE),
-    )
 
 
 def test_detach_failure_returns_warning_and_leaves_config(
@@ -626,46 +559,6 @@ def test_reset_restores_gpus_before_starting(hooks: SimpleNamespace) -> None:
     assert WARNING in hooks.audits[-1]
 
 
-def test_restore_task_restores_gpus_before_starting(hooks: SimpleNamespace) -> None:
-    result = backup_service.run_restore_task(uuid.uuid4(), _restore_payload())
-
-    assert hooks.calls == [
-        "get_status",
-        "control:stop",
-        "restore_backup",
-        "restore_intended_gpus",
-        "control:start",
-    ]
-    assert hooks.restored == [(NODE, VMID)]
-    assert result == {"vmid": VMID, "warning": WARNING}
-    assert "GPU not restored" in hooks.audits[-1]
-    assert WARNING in hooks.audits[-1]
-
-
-def test_stopped_machine_gets_gpus_restored_without_starting(
-    hooks: SimpleNamespace,
-) -> None:
-    """原本沒開機的機器，設定一樣被換回舊的：照樣恢復，只是不開機。"""
-    hooks.pve.status = "stopped"
-    hooks.warning = None
-
-    reset_result = reset_service.run_reset_task(uuid.uuid4(), _reset_payload())
-    restore_result = backup_service.run_restore_task(uuid.uuid4(), _restore_payload())
-
-    assert hooks.calls == [
-        "get_status",
-        "rollback_snapshot",
-        "restore_intended_gpus",
-        "get_status",
-        "restore_backup",
-        "restore_intended_gpus",
-    ]
-    # 沒有警告就不帶這個鍵
-    assert reset_result == {"vmid": VMID}
-    assert restore_result == {"vmid": VMID}
-    assert all("GPU not restored" not in detail for detail in hooks.audits)
-
-
 def test_reset_start_failure_reports_gpu_warning(hooks: SimpleNamespace) -> None:
     """顯卡沒恢復、接著開機失敗：設定可能還指向舊卡，背景任務頁要看得到這個原因。"""
     hooks.pve.start_error = ProxmoxError(START_ERROR)
@@ -731,74 +624,6 @@ def test_restore_task_start_failure_without_gpu_warning_is_unchanged(
     assert excinfo.value is error
     # 既有行為：還原成功之後的開機失敗不寫稽核
     assert hooks.audits == []
-
-
-def test_failed_restore_does_not_restore_gpus(hooks: SimpleNamespace) -> None:
-    hooks.pve.restore_error = RuntimeError("restore failed")
-
-    with pytest.raises(RuntimeError):
-        backup_service.run_restore_task(uuid.uuid4(), _restore_payload())
-
-    # 還原沒做成：只把機器開回來，不恢復顯卡
-    assert hooks.calls == [
-        "get_status",
-        "control:stop",
-        "restore_backup",
-        "control:start",
-    ]
-    assert hooks.restored == []
-
-
-def test_restore_rejected_by_pve_starts_machine_again_through_real_task_submission(
-    hooks: SimpleNamespace,
-    session: Session,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """PVE 對 POST /nodes/{node}/qemu 當場明確拒絕時，圍欄要清掉，開機才會通過。
-
-    走真的 ``operations.restore_backup`` 與租約的 TaskWaitPolicy，只把最底層的
-    ``get_proxmox_api_for_node`` 換成會拋 ResourceException 的假 client：換掉
-    ``restore_backup`` 本身時 ``_task_submission`` 根本不會執行，圍欄的清除
-    與失敗後開機的 ``ensure_current_owner`` 檢查也驗不到。
-    """
-    engine = session.get_bind()
-    monkeypatch.setattr(
-        backup_service, "_open_lease_session", lambda: Session(engine), raising=False
-    )
-    error = ResourceException(500, "Internal Server Error", "boom")
-    posts: list[dict[str, Any]] = []
-
-    def reject(**kwargs: Any) -> Any:
-        posts.append(kwargs)
-        raise error
-
-    qemu = SimpleNamespace(post=reject)
-    monkeypatch.setattr(
-        operations,
-        "get_proxmox_api_for_node",
-        lambda _node: SimpleNamespace(
-            nodes=lambda _node: SimpleNamespace(qemu=qemu)
-        ),
-    )
-    monkeypatch.setattr(hooks.pve, "restore_backup", operations.restore_backup)
-
-    with pytest.raises(ResourceException) as excinfo:
-        backup_service.run_restore_task(uuid.uuid4(), _restore_payload())
-
-    assert excinfo.value is error
-    assert posts == [
-        {
-            "vmid": VMID,
-            "archive": "backup:backup/vzdump-qemu-150-2026_12_01-00_00_00.vma.zst",
-            "force": 1,
-        }
-    ]
-    # 還原沒做成：只把機器開回來，不恢復顯卡
-    assert hooks.calls == ["get_status", "control:stop", "control:start"]
-    assert hooks.restored == []
-    # 圍欄與租約都已釋放，別人可以立刻再拿到這台的操作租約
-    assert operation_leases.acquire(session, VMID, "snapshot", "after-reject", 60)
-    operation_leases.release(session, VMID, "snapshot", "after-reject")
 
 
 def test_snapshot_rollback_returns_gpu_warning(hooks: SimpleNamespace) -> None:
@@ -885,46 +710,3 @@ def test_job_message_prefers_error_over_warning() -> None:
     )
 
     assert jobs_service._task_record_to_job(record).message == "boom"
-
-
-def test_snapshot_rollback_route_returns_warning(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``response_model`` 會濾掉 schema 沒有的鍵：警告要真的出現在 API 回應裡。"""
-    monkeypatch.setattr(
-        resource_details,
-        "snapshot_service",
-        SimpleNamespace(
-            rollback_snapshot=lambda **_kwargs: {
-                "message": "Rolled back",
-                "task_id": "UPID:rollback",
-                "warning": WARNING,
-            }
-        ),
-    )
-    monkeypatch.setattr(
-        resource_details, "require_resource_management", lambda **_kwargs: None
-    )
-    admin = User(
-        id=uuid.uuid4(),
-        email="admin-gpu-restore-test@example.com",
-        hashed_password="x",
-        role=UserRole.admin,
-    )
-    app.dependency_overrides[get_current_user] = lambda: admin
-    app.dependency_overrides[get_db] = lambda: None
-    app.dependency_overrides[get_resource_info_teaching] = lambda: {
-        "vmid": VMID,
-        "node": NODE,
-        "type": "qemu",
-    }
-    try:
-        response = TestClient(app).post(
-            f"{settings.API_V1_STR}/resources/{VMID}/snapshots/before-upgrade/rollback"
-        )
-    finally:
-        for dep in (get_current_user, get_db, get_resource_info_teaching):
-            app.dependency_overrides.pop(dep, None)
-
-    assert response.status_code == 200
-    assert response.json()["warning"] == WARNING

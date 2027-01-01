@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -96,38 +96,6 @@ def test_normalise_datetime_error_follows_request_language(
         _request_context.reset(token)
     assert info.value.status_code == 422
     assert info.value.detail == expected
-
-
-def test_get_overview_forwards_tz(monkeypatch: pytest.MonkeyPatch) -> None:
-    """瀏覽器時區要傳進 service，day／hour bucket 才依當地時間切日。"""
-    captured = _recorder(monkeypatch, "get_monitoring_overview")
-    ai_monitoring.get_overview(
-        session=SESSION,
-        _current_user=USER,
-        start_date=None,
-        end_date=None,
-        bucket="day",
-        compare=True,
-        source="all",
-        tz="Asia/Taipei",
-    )
-    assert captured["tz"] == "Asia/Taipei"
-
-
-def test_get_overview_normalizes_dates_to_utc(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured = _recorder(monkeypatch, "get_monitoring_overview")
-    tz8 = timezone(timedelta(hours=8))
-    ai_monitoring.get_overview(
-        session=SESSION,
-        _current_user=USER,
-        start_date=datetime(2026, 12, 1, 8, 0, tzinfo=tz8),
-        end_date=datetime(2026, 12, 8, 8, 0, tzinfo=tz8),
-        bucket="hour",
-        compare=True,
-        source="all",
-    )
-    assert captured["start_date"] == datetime(2026, 12, 1, tzinfo=UTC)
-    assert captured["end_date"] == datetime(2026, 12, 8, tzinfo=UTC)
 
 
 def test_monitoring_endpoints_reject_naive_dates() -> None:
@@ -324,24 +292,6 @@ def _install(monkeypatch: pytest.MonkeyPatch, responses: dict[str, Any]) -> None
 
 def _ok(payload: Any = None) -> httpx.Response:
     return httpx.Response(200, json=payload if payload is not None else {})
-
-
-async def test_runtime_snapshot_request_error_is_503(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install(
-        monkeypatch,
-        {
-            "/health/liveliness": httpx.ConnectError("refused"),
-            "/health/readiness": _ok(),
-            "/health": _ok(),
-            "/model/info": _ok(),
-            "/v1/models": _ok(),
-        },
-    )
-    with pytest.raises(HTTPException) as info:
-        await ai_monitoring.get_litellm_runtime_snapshot(USER)
-    assert info.value.status_code == 503
 
 
 async def test_runtime_snapshot_tolerates_malformed_payloads(

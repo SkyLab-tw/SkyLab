@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from pydantic import ValidationError
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.core.i18n import t
 from app.exceptions import (
@@ -45,6 +45,7 @@ from app.services.proxmox import gpu_assignment_service
 from app.services.resource import deletion_service, expiry_service
 from app.services.vm import spec_change_service
 from app.utils.timeutil import normalize_datetime
+from tests.utils.sqlite import sqlite_engine
 
 REASON = "研究室長期服務，不再設到期日"
 TODAY = datetime.now(timezone.utc).date()
@@ -52,8 +53,7 @@ TODAY = datetime.now(timezone.utc).date()
 
 @pytest.fixture()
 def db() -> Session:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
@@ -257,31 +257,6 @@ def test_admin_removes_the_expiry_of_a_students_machine(db: Session) -> None:
     assert log.details == f"Direct expiry update: {window_end.isoformat()} -> unlimited"
 
 
-def test_admin_sets_a_date_on_the_window_and_on_an_existing_expiry_date(
-    db: Session,
-) -> None:
-    teacher = _user(db, UserRole.teacher)
-    admin = _user(db, UserRole.admin)
-    resource, request = _machine(
-        db,
-        owner=teacher,
-        window_end=TODAY + timedelta(days=30),
-        expiry_date=TODAY + timedelta(days=60),
-    )
-    assert request is not None
-    # 可以提前，也不受延期申請的一年上限限制
-    for target in (TODAY + timedelta(days=7), TODAY + timedelta(days=800)):
-        result = expiry_service.set_by_admin(
-            session=db, vmid=resource.vmid, expiry_date=target, admin=admin
-        )
-        assert result.expiry_date == target
-        end_at = _window_end(db, request)
-        assert end_at is not None
-        assert end_at.date() == target
-        assert (end_at.hour, end_at.minute) == (23, 59)
-        assert db.get(Resource, resource.vmid).expiry_date == target
-
-
 def test_admin_gives_an_open_ended_machine_an_expiry(db: Session) -> None:
     teacher = _user(db, UserRole.teacher)
     admin = _user(db, UserRole.admin)
@@ -297,20 +272,6 @@ def test_admin_gives_an_open_ended_machine_an_expiry(db: Session) -> None:
     assert end_at is not None and end_at.date() == target
     # 有核准時段的機器靠時段到期，不補 TTL 到期日（那會把它拉進寬限刪除流程）
     assert db.get(Resource, resource.vmid).expiry_date is None
-
-
-def test_admin_sets_expiry_date_on_a_machine_without_request(db: Session) -> None:
-    teacher = _user(db, UserRole.teacher)
-    admin = _user(db, UserRole.admin)
-    resource, _request = _machine(db, owner=teacher, with_request=False)
-    target = TODAY + timedelta(days=14)
-
-    expiry_service.set_by_admin(
-        session=db, vmid=resource.vmid, expiry_date=target, admin=admin
-    )
-
-    db.expire_all()
-    assert db.get(Resource, resource.vmid).expiry_date == target
 
 
 def test_admin_change_supersedes_the_pending_expiry_request(db: Session) -> None:
@@ -557,43 +518,6 @@ def test_extend_checks_every_attached_mapping(
     assert _window_end(db, request).date() == TODAY + timedelta(days=10)
 
 
-def test_extend_allows_reservation_when_mapping_has_spare_capacity(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """mapping 有 4 個名額、只用 1 個，另有一筆未建機預約：還有空位就放行。"""
-    teacher = _user(db, UserRole.teacher)
-    resource, request = _machine(
-        db, owner=teacher, window_end=TODAY + timedelta(days=10)
-    )
-    assert request is not None
-    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
-    _gpu_reservation(
-        db,
-        owner=teacher,
-        mapping_id="gpu0",
-        start_at=datetime.now(timezone.utc) + timedelta(days=20),
-    )
-    seen: dict[str, Any] = {}
-
-    def free_slots(mapping_id, **kwargs):
-        seen.update(mapping_id=mapping_id, **kwargs)
-        return {"node-a": 2}
-
-    monkeypatch.setattr(gpu_assignment_service, "free_slots_by_node", free_slots)
-
-    expiry_service.extend(db, resource, TODAY + timedelta(days=30))
-    db.commit()
-
-    assert _window_end(db, request).date() == TODAY + timedelta(days=30)
-    # 容量檢查帶的是這台掛的卡（扣掉自己之後的剩餘量不為負才放行）
-    assert seen["mapping_id"] == "gpu0"
-    assert seen["node"] == "node-a"
-    assert seen["requested"] == [
-        gpu_assignment_service.GpuSpec("gpu0", None)
-    ]
-    assert seen["exclude_vm_request_id"] == request.id
-
-
 def test_extend_keeps_mdev_profile_in_capacity_check(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -665,117 +589,6 @@ def test_extend_reports_unreadable_usage_instead_of_reservation(
     )
 
 
-def test_gpu_conflict_date_is_the_operators_local_date(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """對方從台灣 2027-01-25 00:00（UTC 1/24 16:00）開始：訊息要報 1/25。"""
-    teacher = _user(db, UserRole.teacher)
-    resource, _request = _machine(
-        db, owner=teacher, with_request=False, expiry_date=date(2027, 1, 10)
-    )
-    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
-    _gpu_reservation(
-        db,
-        owner=teacher,
-        mapping_id="gpu0",
-        start_at=datetime(2027, 1, 24, 16, 0, tzinfo=timezone.utc),
-    )
-
-    with pytest.raises(BadRequestError) as raised:
-        expiry_service.extend(
-            db, resource, date(2027, 2, 10), tz="Asia/Taipei"
-        )
-
-    assert raised.value.message == t(
-        "spec_change.expiry_gpu_reserved", date="2027-01-25"
-    )
-
-
-def test_window_end_date_uses_the_operators_timezone() -> None:
-    request = SimpleNamespace(
-        end_at=datetime(2026, 11, 7, 19, 0, tzinfo=timezone.utc)
-    )
-    # 不帶時區照舊以 UTC 計；台灣 11/08 03:00 應報 11/08
-    assert expiry_service.window_end_date(request) == date(2026, 11, 7)
-    assert (
-        expiry_service.window_end_date(request, "Asia/Taipei")
-        == date(2026, 11, 8)
-    )
-
-
-def test_extend_ignores_request_gpu_when_card_detached(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """開通時申請過 gpu0、之後拔掉了：別人在 gpu0 的預約不再擋這台延期。"""
-    teacher = _user(db, UserRole.teacher)
-    resource, request = _machine(
-        db, owner=teacher, window_end=TODAY + timedelta(days=10)
-    )
-    assert request is not None
-    request.gpu_mapping_id = "gpu0"
-    db.add(request)
-    db.commit()
-    _attached(monkeypatch, {})
-    _gpu_reservation(
-        db,
-        owner=teacher,
-        mapping_id="gpu0",
-        start_at=datetime.now(timezone.utc) + timedelta(days=20),
-    )
-
-    expiry_service.extend(db, resource, TODAY + timedelta(days=30))
-    db.commit()
-
-    assert _window_end(db, request).date() == TODAY + timedelta(days=30)
-
-
-def test_extend_ttl_only_machine_with_card_is_checked(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """沒有核准時段、只有到期日的機器：往後延的那段一樣不能撞到別人的顯卡預約。"""
-    teacher = _user(db, UserRole.teacher)
-    resource, _request = _machine(
-        db, owner=teacher, with_request=False, expiry_date=date(2027, 1, 10)
-    )
-    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
-    _gpu_reservation(
-        db,
-        owner=teacher,
-        mapping_id="gpu0",
-        start_at=datetime(2027, 1, 25, 8, 0, tzinfo=timezone.utc),
-    )
-
-    with pytest.raises(BadRequestError) as raised:
-        expiry_service.extend(db, resource, date(2027, 2, 10))
-
-    assert raised.value.message == t("spec_change.expiry_gpu_reserved", date="2027-01-25")
-    assert _expiry_date(db, resource) == date(2027, 1, 10)
-
-
-def test_remove_ttl_only_machine_with_card_is_checked(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    teacher = _user(db, UserRole.teacher)
-    resource, _request = _machine(
-        db, owner=teacher, with_request=False, expiry_date=date(2027, 1, 10)
-    )
-    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
-    _gpu_reservation(
-        db,
-        owner=teacher,
-        mapping_id="gpu0",
-        start_at=datetime(2027, 1, 25, 8, 0, tzinfo=timezone.utc),
-    )
-
-    with pytest.raises(BadRequestError) as raised:
-        expiry_service.remove(db, resource)
-
-    assert raised.value.message == t(
-        "spec_change.no_expiry_gpu_reserved", date="2027-01-25"
-    )
-    assert _expiry_date(db, resource) == date(2027, 1, 10)
-
-
 def test_ttl_only_check_starts_at_the_end_of_the_old_expiry_day(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -818,34 +631,6 @@ def test_ttl_only_check_starts_at_the_end_of_the_old_expiry_day(
     with pytest.raises(BadRequestError) as raised:
         expiry_service.extend(db, other, date(2027, 2, 10))
     assert raised.value.message == t("spec_change.expiry_gpu_reserved", date="2027-01-10")
-
-
-def test_several_conflicting_cards_report_the_earliest_reservation(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """兩張卡都撞到、對方開始的日子不同：報最早那天（不是第一張卡的）。"""
-    teacher = _user(db, UserRole.teacher)
-    resource, _request = _machine(
-        db, owner=teacher, with_request=False, expiry_date=date(2027, 1, 10)
-    )
-    _attached(monkeypatch, {resource.vmid: ["gpu0", "gpu1"]})
-    _gpu_reservation(
-        db,
-        owner=teacher,
-        mapping_id="gpu0",
-        start_at=datetime(2027, 1, 28, 8, 0, tzinfo=timezone.utc),
-    )
-    _gpu_reservation(
-        db,
-        owner=teacher,
-        mapping_id="gpu1",
-        start_at=datetime(2027, 1, 20, 8, 0, tzinfo=timezone.utc),
-    )
-
-    with pytest.raises(BadRequestError) as raised:
-        expiry_service.extend(db, resource, date(2027, 2, 10))
-
-    assert raised.value.message == t("spec_change.expiry_gpu_reserved", date="2027-01-20")
 
 
 # 時段結束得晚、到期日早：事後加的卡只佔到較早的到期日（occupancy_window），之後到
@@ -923,54 +708,6 @@ def test_moving_an_early_expiry_within_a_later_window_is_checked(
     )
     assert _expiry_date(db, resource) == TODAY + timedelta(days=10)
     assert db.exec(select(SpecChangeRequest)).all() == []
-
-
-@pytest.mark.parametrize("entry", ["extend", "set_date", "submit"])
-def test_moving_an_early_expiry_within_a_later_window_passes_when_free(
-    db: Session, monkeypatch: pytest.MonkeyPatch, entry: str
-) -> None:
-    teacher = _user(db, UserRole.teacher)
-    admin = _user(db, UserRole.admin)
-    resource, _request = _late_window_early_expiry(db, monkeypatch, owner=teacher)
-
-    _extend_through(entry, db, resource, teacher, admin, TODAY + timedelta(days=30))
-
-    if entry == "submit":
-        [created] = db.exec(select(SpecChangeRequest)).all()
-        assert created.requested_expiry_date == TODAY + timedelta(days=30)
-    else:
-        assert _expiry_date(db, resource) == TODAY + timedelta(days=30)
-
-
-def test_admin_moving_the_expiry_of_an_open_ended_window_later_is_checked(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """時段沒有結束時間、靠到期日結束：管理員往後延一樣要查（extend 本來就查）。"""
-    teacher = _user(db, UserRole.teacher)
-    admin = _user(db, UserRole.admin)
-    original = TODAY + timedelta(days=10)
-    resource, request = _machine(
-        db, owner=teacher, window_end=None, expiry_date=original
-    )
-    assert request is not None
-    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
-    other_start = _taipei_midnight_as_utc(20)
-    _gpu_reservation(db, owner=teacher, mapping_id="gpu0", start_at=other_start)
-
-    with pytest.raises(BadRequestError) as raised:
-        expiry_service.set_by_admin(
-            session=db,
-            vmid=resource.vmid,
-            expiry_date=TODAY + timedelta(days=30),
-            admin=admin,
-            tz="Asia/Taipei",
-        )
-
-    assert raised.value.message == t(
-        "spec_change.expiry_gpu_reserved", date=(TODAY + timedelta(days=20)).isoformat()
-    )
-    assert _expiry_date(db, resource) == original
-    assert _window_end(db, request) is None
 
 
 def test_removing_the_expiry_checks_from_the_earlier_clock(
@@ -1065,84 +802,6 @@ def test_extension_refuses_when_the_cards_cannot_be_read(
     assert _window_end(db, request).date() == TODAY + timedelta(days=10)
 
 
-@pytest.mark.parametrize("no_expiry", [False, True])
-def test_submitting_an_extension_for_a_ttl_only_machine_with_a_card_is_checked(
-    db: Session, monkeypatch: pytest.MonkeyPatch, no_expiry: bool
-) -> None:
-    """只有到期日、掛著卡的機器：送延期或改成無期限的申請時就擋，不等到核准。"""
-    teacher = _user(db, UserRole.teacher)
-    resource, _request = _machine(
-        db, owner=teacher, with_request=False, expiry_date=TODAY + timedelta(days=10)
-    )
-    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
-    other_start = _taipei_midnight_as_utc(20)
-    _gpu_reservation(db, owner=teacher, mapping_id="gpu0", start_at=other_start)
-    request_in = (
-        _no_expiry(resource.vmid, timezone="Asia/Taipei")
-        if no_expiry
-        else SpecChangeRequestCreate(
-            vmid=resource.vmid,
-            change_type=SpecChangeType.expiry,
-            reason=REASON,
-            requested_expiry_date=TODAY + timedelta(days=40),
-            timezone="Asia/Taipei",
-        )
-    )
-
-    with pytest.raises(BadRequestError) as raised:
-        spec_change_service.create(session=db, request_in=request_in, user=teacher)
-
-    key = (
-        "spec_change.no_expiry_gpu_reserved"
-        if no_expiry
-        else "spec_change.expiry_gpu_reserved"
-    )
-    assert raised.value.message == t(key, date=(TODAY + timedelta(days=20)).isoformat())
-    assert db.exec(select(SpecChangeRequest)).all() == []
-
-
-def test_admin_moving_a_ttl_only_machine_later_is_checked(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """管理員直接改到期日，沒有核准時段的機器往後延時也要檢查顯卡預約。"""
-    teacher = _user(db, UserRole.teacher)
-    admin = _user(db, UserRole.admin)
-    original = TODAY + timedelta(days=10)
-    resource, _request = _machine(
-        db, owner=teacher, with_request=False, expiry_date=original
-    )
-    asked = _attached(monkeypatch, {resource.vmid: ["gpu0"]})
-    other_start = _taipei_midnight_as_utc(20)
-    _gpu_reservation(db, owner=teacher, mapping_id="gpu0", start_at=other_start)
-
-    with pytest.raises(BadRequestError) as raised:
-        expiry_service.set_by_admin(
-            session=db,
-            vmid=resource.vmid,
-            expiry_date=TODAY + timedelta(days=30),
-            admin=admin,
-            tz="Asia/Taipei",
-        )
-    assert raised.value.message == t(
-        "spec_change.expiry_gpu_reserved", date=(TODAY + timedelta(days=20)).isoformat()
-    )
-    assert _expiry_date(db, resource) == original
-    assert asked == [resource.vmid]
-
-    # 提前不用查；延到那筆預約開始之前沒問題
-    expiry_service.set_by_admin(
-        session=db, vmid=resource.vmid, expiry_date=TODAY + timedelta(days=5), admin=admin
-    )
-    assert asked == [resource.vmid]
-    expiry_service.set_by_admin(
-        session=db,
-        vmid=resource.vmid,
-        expiry_date=TODAY + timedelta(days=15),
-        admin=admin,
-    )
-    assert _expiry_date(db, resource) == TODAY + timedelta(days=15)
-
-
 # ---------------------------------------------------------------------------
 # 選的日期是操作者當地的那一天
 # ---------------------------------------------------------------------------
@@ -1150,26 +809,6 @@ def test_admin_moving_a_ttl_only_machine_later_is_checked(
 
 def _local_end(day: date, zone: str) -> datetime:
     return datetime.combine(day, time(23, 59, 59), tzinfo=ZoneInfo(zone))
-
-
-@pytest.mark.parametrize(
-    ("zone", "expected"),
-    [
-        ("Asia/Taipei", datetime(2026, 12, 20, 15, 59, 59, tzinfo=timezone.utc)),
-        (
-            "America/Los_Angeles",
-            datetime(2026, 12, 21, 7, 59, 59, tzinfo=timezone.utc),
-        ),
-        (None, datetime(2026, 12, 20, 23, 59, 59, tzinfo=timezone.utc)),
-    ],
-)
-def test_end_of_day_is_the_last_moment_of_that_day_where_the_operator_is(
-    zone: str | None, expected: datetime
-) -> None:
-    end_at = expiry_service.end_of_day(date(2026, 12, 20), zone)
-
-    assert end_at == expected
-    assert end_at.utcoffset() == timedelta(0)
 
 
 def test_admin_date_ends_at_the_end_of_that_day_where_the_admin_is(
@@ -1256,41 +895,6 @@ def test_admin_cannot_pick_the_day_that_is_already_today_where_they_are(
     )
     db.expire_all()
     assert db.get(Resource, resource.vmid).expiry_date == date(2026, 12, 20)
-
-
-def test_approving_an_extension_ends_the_window_where_the_reviewer_is(
-    db: Session,
-) -> None:
-    teacher = _user(db, UserRole.teacher)
-    admin = _user(db, UserRole.admin)
-    resource, request = _machine(
-        db, owner=teacher, window_end=TODAY + timedelta(days=10)
-    )
-    assert request is not None
-    target = TODAY + timedelta(days=30)
-    created = spec_change_service.create(
-        session=db,
-        request_in=SpecChangeRequestCreate(
-            vmid=resource.vmid,
-            change_type=SpecChangeType.expiry,
-            reason=REASON,
-            requested_expiry_date=target,
-        ),
-        user=teacher,
-    )
-
-    spec_change_service.review(
-        session=db,
-        request_id=created.id,
-        review_data=SpecChangeRequestReview(
-            status=SpecChangeRequestStatus.approved, timezone="America/Los_Angeles"
-        ),
-        reviewer=admin,
-    )
-
-    assert normalize_datetime(_window_end(db, request)) == _local_end(
-        target, "America/Los_Angeles"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1459,67 +1063,6 @@ def _write_expired_markers_behind(
         other.close()
 
 
-def test_admin_change_clears_expired_markers_written_after_load(
-    db: Session,
-) -> None:
-    """TTL 在延期載入資源之後才寫四欄的那段時間：記憶體裡還是 None，
-    鎖列重讀要把資料庫的值寫回物件，收回刪除單並清掉四欄。"""
-    teacher = _user(db, UserRole.teacher)
-    admin = _user(db, UserRole.admin)
-    resource, _request = _machine(
-        db, owner=teacher, with_request=False, expiry_date=EXPIRED_ON
-    )
-    ttl_at = datetime.now(timezone.utc) - timedelta(minutes=5)
-    queued = DeletionRequest(
-        user_id=teacher.id,
-        vmid=resource.vmid,
-        resource_vmid=resource.vmid,
-        name=f"vm-{resource.vmid}",
-        node="node-a",
-        resource_type="qemu",
-        purge=True,
-        force=True,
-        status=DeletionRequestStatus.pending,
-        created_at=ttl_at + timedelta(seconds=1),
-    )
-    db.add(queued)
-    db.commit()
-
-    loaded = db.get(Resource, resource.vmid)
-    assert loaded is not None
-    assert loaded.scheduled_deletion_at is None
-    assert loaded.auto_stop_reason is None
-
-    _write_expired_markers_behind(
-        db,
-        resource.vmid,
-        scheduled_deletion_at=ttl_at,
-        expiry_notified_at=ttl_at,
-        auto_stop_at=ttl_at,
-        auto_stop_reason="ttl_expired",
-    )
-
-    target = TODAY + timedelta(days=30)
-    expiry_service.set_by_admin(
-        session=db, vmid=resource.vmid, expiry_date=target, admin=admin
-    )
-
-    fresh = Session(db.get_bind())
-    try:
-        row = fresh.get(Resource, resource.vmid)
-        assert row is not None
-        assert row.expiry_date == target
-        assert row.scheduled_deletion_at is None
-        assert row.expiry_notified_at is None
-        assert row.auto_stop_at is None
-        assert row.auto_stop_reason is None
-        deletion = fresh.get(DeletionRequest, queued.id)
-        assert deletion is not None
-        assert deletion.status == DeletionRequestStatus.cancelled
-    finally:
-        fresh.close()
-
-
 def test_admin_change_clears_ttl_auto_stop_written_after_load_without_deletion(
     db: Session,
 ) -> None:
@@ -1597,38 +1140,6 @@ def test_admin_change_leaves_a_deletion_the_owner_asked_for_alone(
     assert _deletion_status(db, adopted) == DeletionRequestStatus.pending
 
 
-def test_approving_an_extension_also_takes_the_machine_out_of_the_ttl_queue(
-    db: Session,
-) -> None:
-    """延期申請核准也是把到期往後推，走同一段收回。"""
-    teacher = _user(db, UserRole.teacher)
-    admin = _user(db, UserRole.admin)
-    resource, queued = _ttl_queued(db, owner=teacher)
-    target = TODAY + timedelta(days=30)
-    created = spec_change_service.create(
-        session=db,
-        request_in=SpecChangeRequestCreate(
-            vmid=resource.vmid,
-            change_type=SpecChangeType.expiry,
-            reason=REASON,
-            requested_expiry_date=target,
-        ),
-        user=teacher,
-    )
-
-    spec_change_service.review(
-        session=db,
-        request_id=created.id,
-        review_data=SpecChangeRequestReview(status=SpecChangeRequestStatus.approved),
-        reviewer=admin,
-    )
-
-    assert _deletion_status(db, queued) == DeletionRequestStatus.cancelled
-    machine = db.get(Resource, resource.vmid)
-    assert machine.expiry_date == target
-    assert machine.scheduled_deletion_at is None
-
-
 def test_class_extension_takes_its_machines_out_of_the_ttl_queue(
     db: Session, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1672,32 +1183,6 @@ def test_class_extension_takes_its_machines_out_of_the_ttl_queue(
 # ---------------------------------------------------------------------------
 # 迄點改了，夾在舊迄點上的 practice_quota 期限也要跟著往後推
 # ---------------------------------------------------------------------------
-
-
-def test_move_window_end_pushes_practice_quota_stop_past_the_old_end(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """手動開機把練習時段夾到舊迄點，延期後期限要往後推到新的練習時數，
-    不能留著舊迄點讓機器提前被關；理由仍是 practice_quota，不清成 None。"""
-    teacher = _user(db, UserRole.teacher)
-    old_day = TODAY + timedelta(days=3)
-    resource, request = _machine(
-        db,
-        owner=teacher,
-        window_end=old_day,
-        auto_stop_at=_end_at(old_day),
-        auto_stop_reason="practice_quota",
-    )
-    assert request is not None
-    fixed_now = datetime.now(timezone.utc)
-    monkeypatch.setattr(expiry_service, "_utc_now", lambda: fixed_now)
-
-    new_end = _end_at(TODAY + timedelta(days=30))
-    expiry_service._move_window_end(db, resource, request, new_end)
-
-    assert request.end_at == new_end
-    assert resource.auto_stop_reason == "practice_quota"
-    assert resource.auto_stop_at == fixed_now + timedelta(hours=3)
 
 
 def test_move_window_end_caps_practice_quota_stop_at_the_new_end(

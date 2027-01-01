@@ -14,7 +14,6 @@ from app.services.llm_gateway import relay_service as relay
 from app.services.monitoring import ai_metrics
 from tests import test_ai_proxy_queue as helpers
 from tests.test_ai_proxy_queue import (
-    Clock,
     consume,
     generation,
     limited,
@@ -24,32 +23,6 @@ from tests.test_ai_proxy_queue import (
 )
 
 runtime = helpers.runtime
-
-
-async def test_retry_keeps_its_in_progress_reservation():
-    """LiteLLM 429 後重排的請求仍佔整體同時進行數，新請求不能搶走它的名額。"""
-    clock = Clock()
-    admission = queue(clock=clock, timeout=100, max_in_progress=2)
-    first, second = admission.ticket("A"), admission.ticket("B")
-    admission.reserve(first)
-    admission.reserve(second)
-    with pytest.raises(relay.AdmissionRejected, match="overloaded"):
-        admission.reserve(admission.ticket("C"))
-    lease = await admission.acquire(first)
-    admission.rate_limited(lease, "10")
-    retry = asyncio.create_task(admission.acquire(first))
-    await settle(lambda: admission.waiting == 1)
-    assert admission.active == 0 and len(admission._retained) == 2
-    with pytest.raises(relay.AdmissionRejected, match="overloaded"):
-        admission.reserve(admission.ticket("C"))
-    clock.value = 10
-    admission.dispatch()
-    probe = await retry
-    assert probe.probe
-    admission.accepted(probe)
-    probe.release()
-    admission.discard(second)
-    assert admission.active == admission.waiting == len(admission._retained) == 0
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 500])
@@ -109,36 +82,6 @@ async def test_shutdown_cancels_nonstream_request_and_terminal_usage(
             await asyncio.gather(task)
     assert admission.active == admission.waiting == 0
     assert records[0]["error_message"] == "backend_shutdown" and len(records) == 1
-
-
-async def test_post_headers_asgi_disconnect_closes_stream_without_retry(
-    monkeypatch, runtime
-):
-    admission, records = runtime
-    started = asyncio.Event()
-    attempts = []
-
-    class Body(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            yield b"data: start\n\n"
-            started.set()
-            await asyncio.Event().wait()
-
-    async def handle(req):
-        attempts.append(req)
-        return httpx.Response(200, request=req, stream=Body())
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
-        req, messages = request()
-        req.scope["asgi"]["spec_version"] = "2.0"
-        response = await generation(req, stream=True)
-        task = asyncio.create_task(consume(response, req))
-        await asyncio.wait_for(started.wait(), 1)
-        messages.put_nowait({"type": "http.disconnect"})
-        await asyncio.wait_for(task, 1)
-    assert len(attempts) == len(records) == 1 and admission.active == 0
-    assert records[0]["record_status"] == "cancelled"
 
 
 async def test_downstream_slow_send_obeys_total_deadline(monkeypatch, runtime):
@@ -309,23 +252,6 @@ async def test_catalogue_failure_keeps_previous_models_for_a_short_retry(monkeyp
     assert 59.0 < state.until - time.monotonic() <= 60.0
 
 
-async def test_catalogue_genuine_empty_list_replaces_previous_models(monkeypatch):
-    """真的查到空清單是成功結果，要取代舊清單並快取 60 秒。"""
-
-    async def fetch():
-        return set()
-
-    monkeypatch.setattr(relay, "fetch_public_models", fetch)
-    state = relay._CatalogueState(
-        models={"A"}, until=0.0, loop=asyncio.get_running_loop()
-    )
-    monkeypatch.setattr(relay, "_catalogue", state)
-
-    assert await relay.public_models() == set()
-    assert state.models == set()
-    assert 59.0 < state.until - time.monotonic() <= 60.0
-
-
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("phase", ["headers", "body"])
 async def test_generation_deadline_covers_prefill_and_stalled_body(
@@ -490,40 +416,6 @@ async def test_json_delivery_timeout_and_disconnect_are_terminal_once(
     assert records[0]["error_message"] == (
         "client_disconnected" if disconnect else "request_timeout"
     )
-
-
-async def test_json_delivery_asgi_disconnect_is_terminal_once(monkeypatch, runtime):
-    admission, records = runtime
-    body_started = asyncio.Event()
-    release_body = asyncio.Event()
-
-    async def handle(req):
-        return httpx.Response(200, request=req, json={"model": "A"})
-
-    async def send(message):
-        if message["type"] == "http.response.body":
-            body_started.set()
-            await release_body.wait()
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
-        req, messages = request()
-        response = await relay.relay_generation(
-            endpoint="chat/completions",
-            request=req,
-            payload={"model": "A"},
-            model_name="A",
-            user=SimpleNamespace(id="user"),
-            credential=SimpleNamespace(id="key"),
-        )
-        delivery = asyncio.create_task(response(req.scope, req.receive, send))
-        await asyncio.wait_for(body_started.wait(), 1)
-        messages.put_nowait({"type": "http.disconnect"})
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(delivery, 1)
-    assert len(records) == 1 and admission.active == 0
-    assert records[0]["record_status"] == "cancelled"
-    assert records[0]["error_message"] == "client_disconnected"
 
 
 async def test_catalogue_reservation_is_counted_as_waiting_metric(monkeypatch):

@@ -6,12 +6,13 @@ from contextlib import contextmanager
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.core.config import settings
 from app.exceptions import BadRequestError
 from app.models import User, UserRole
 from app.services.user import user_service
+from tests.utils.sqlite import sqlite_engine
 from tests.utils.user import create_random_user
 
 
@@ -98,8 +99,7 @@ def _admin(active: bool = True) -> User:
 @contextmanager
 def _session_with_users(*users: User) -> Iterator[Session]:
     """隔離的 SQLite：查詢條件真的對資料表執行，不寫死回傳值。"""
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine, tables=[User.__table__])
+    engine = sqlite_engine(tables=[User.__table__])
     with Session(engine) as session:
         session.add_all(users)
         session.commit()

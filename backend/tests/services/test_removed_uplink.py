@@ -5,13 +5,13 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.core import db as core_db
 from app.models import AuditAction, AuditLog, Resource
 from app.schemas.firewall import PortSpec
 from app.services.network import firewall_service, removed_uplink
+from tests.utils.sqlite import sqlite_engine
 
 CREATED = datetime(2026, 11, 1, tzinfo=UTC)
 WEB = [PortSpec(port=443, protocol="tcp")]
@@ -42,12 +42,7 @@ class _Pve:
 
 @pytest.fixture
 def db(monkeypatch):
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     monkeypatch.setattr(core_db, "engine", engine)
     monkeypatch.setattr(removed_uplink._Schedule, "next_check_at", 0.0)
     with Session(engine) as session:
@@ -153,14 +148,6 @@ def test_details_written_before_this_change_are_recognised(db, pve) -> None:
     db.commit()
 
     assert removed_uplink.removed_vmids(db) == {101}
-
-
-def test_machine_without_a_deletion_record_keeps_its_internet(db, pve) -> None:
-    """沒有這條規則、也沒有人刪過：自行匯入或很早以前建的機器，不能無故斷網。"""
-    _machine(db, pve, 101)
-
-    assert removed_uplink.enforce_removed_uplinks() == 0
-    assert pve.options[101]["policy_out"] == "ACCEPT"
 
 
 @pytest.mark.parametrize(

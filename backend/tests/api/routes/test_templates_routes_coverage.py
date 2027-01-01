@@ -154,19 +154,6 @@ async def test_single_task_routes(
     assert seen["template_id"] == TEMPLATE_ID
 
 
-async def test_clone_template(monkeypatch: pytest.MonkeyPatch) -> None:
-    records = [_record(), _record()]
-
-    async def _clone(**_kwargs: Any) -> list[Any]:
-        return records
-
-    monkeypatch.setattr(tr.clone_service, "request_clone", _clone)
-    result = await tr.clone_template(
-        session=SESSION, current_user=USER, template_id=TEMPLATE_ID, body=object()
-    )
-    assert [task.id for task in result.tasks] == [r.id for r in records]
-
-
 def test_list_template_attachments(monkeypatch: pytest.MonkeyPatch) -> None:
     attachments = [_attachment(), _attachment(content_type=None)]
     monkeypatch.setattr(

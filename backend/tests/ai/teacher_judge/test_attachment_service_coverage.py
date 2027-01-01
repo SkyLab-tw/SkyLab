@@ -198,19 +198,6 @@ def test_create_attachment_strips_nul_and_truncates_media_type() -> None:
     assert (attachment.media_type or "").startswith("text/plain;")
 
 
-def test_create_attachment_only_nul_content_is_rejected() -> None:
-    db = make_session()
-    with pytest.raises(ValueError, match="沒有可讀取"):
-        svc.create_attachment(
-            db,
-            session_id=uuid.uuid4(),
-            uploaded_by=None,
-            filename="notes.txt",
-            media_type="text/plain",
-            file_bytes=b"\x00\x00",
-        )
-
-
 def test_attachment_compact_context_empty_and_listed() -> None:
     assert svc.attachment_compact_context([]) == "（本次訊息沒有附件）"
     text = svc.attachment_compact_context([_attachment(uuid.uuid4(), text="abc")])

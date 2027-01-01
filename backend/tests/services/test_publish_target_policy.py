@@ -8,6 +8,7 @@ import pytest
 from app.exceptions import BadRequestError
 from app.services.network import ip_management_service, publish_target_policy
 from app.services.network.publish_target_policy import assert_publishable_vm_ip
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
@@ -132,15 +133,11 @@ def test_allocated_vm_still_checked_against_its_own_allocation(
 
 def _pve_session(monkeypatch: pytest.MonkeyPatch, publish_config: SimpleNamespace) -> Any:
     """真的用 SQLite 寫入 PVE 連線與節點，讓查詢路徑走 SQLModel 而非假 session。"""
-    from sqlalchemy.pool import StaticPool
-    from sqlmodel import Session, SQLModel, create_engine
+    from sqlmodel import Session
 
     from app.models import ProxmoxConnection, ProxmoxNode
 
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     session = Session(engine)
     session.add(
         ProxmoxConnection(
@@ -299,15 +296,11 @@ def test_pve_connection_lookup_failure_propagates(
 
 
 def test_get_allocation_by_ip_reads_the_allocation_row() -> None:
-    from sqlalchemy.pool import StaticPool
-    from sqlmodel import Session, SQLModel, create_engine
+    from sqlmodel import Session
 
     from app.models import IpAllocation
 
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     try:
         with Session(engine) as session:
             session.add(IpAllocation(ip_address="10.10.1.102", purpose="vm", vmid=102))

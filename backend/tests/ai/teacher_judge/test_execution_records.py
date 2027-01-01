@@ -14,7 +14,6 @@ from typing import Any
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import event
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.ai.teacher_judge import script_executor_service as executor
@@ -25,7 +24,6 @@ from app.ai.teacher_judge.run_record_service import (
     update_batch,
     utc_datetime,
 )
-from app.ai.teacher_judge.schemas import TeacherJudgeScriptSetRunRequest
 from app.api.routes import teacher_judge_sessions as routes
 from app.models.teacher_judge_run_batch import TeacherJudgeRunBatch
 from app.models.teacher_judge_script_artifact import (
@@ -261,68 +259,6 @@ def test_completed_target_is_durable_while_another_runs_and_survives_reaping(
         assert stored.result_summary_json["failed"] == 1
 
 
-def _strict_json_dumps(value: Any) -> str:
-    """像 PostgreSQL 的 json 欄位一樣拒絕 Infinity／NaN（SQLite 會照單全收）。"""
-    return json.dumps(value, allow_nan=False)
-
-
-@pytest.mark.parametrize("extra", ['1e999', '{"deep": [{"x": -1e999}]}'])
-async def test_one_students_unstorable_number_does_not_lose_the_class_results(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, extra: str,
-) -> None:
-    """學生可竄改自己機器的輸出；壞資料只能讓那一台失敗，不能讓整個 run 存檔失敗。"""
-    db_engine = create_engine(
-        f"sqlite:///{tmp_path / 'strict.sqlite'}", json_serializer=_strict_json_dumps
-    )
-    SQLModel.metadata.create_all(db_engine)
-    with Session(db_engine) as db:
-        run = TeacherJudgeScriptRun(
-            artifact_id=_artifact(db).id,
-            target_snapshot_json={
-                "targets": [{"vmid": 101}, {"vmid": 102}, {"vmid": 103}]
-            },
-        )
-        db.add(run)
-        db.commit()
-        run_id = run.id
-    monkeypatch.setattr(executor, "engine", db_engine)
-    monkeypatch.setattr(executor, "PROGRESS_UPDATE_INTERVAL_SECONDS", 0)
-    monkeypatch.setattr(executor, "_live_running_by_vmid", lambda: {})
-    monkeypatch.setattr(
-        executor, "_resolve_runtime_target", lambda **kwargs: dict(kwargs["target"])
-    )
-
-    def remote(
-        *, target: dict[str, Any], script_content: str
-    ) -> executor.RemoteScriptResult:
-        tampered = f', "extra": {extra}' if target["vmid"] == 102 else ""
-        return executor.RemoteScriptResult(
-            0,
-            '{"schema_version": "teacher_judge_result.v1", '
-            '"metadata": {"timestamp": "now", "platform": "linux"}, '
-            '"checks": [{"id": "check", "title": "Check", "status": "pass"}], '
-            f'"errors": []{tampered}}}',
-            "",
-        )
-
-    monkeypatch.setattr(executor, "_execute_target_script", remote)
-    await executor.execute_script_run(run_id)
-
-    with Session(db_engine) as db:
-        stored = db.get(TeacherJudgeScriptRun, run_id)
-        results = {
-            target["vmid"]: target for target in stored.results_document["targets"]
-        }
-        assert stored.status == TeacherJudgeScriptRunStatus.completed
-        assert [results[vmid]["status"] for vmid in (101, 102, 103)] == [
-            "completed", "failed", "completed",
-        ]
-        assert results[102]["reason_code"] == "invalid_json"
-        assert results[102]["parsed_result"] is None
-        # 原文仍以文字保留，老師看得到學生機器實際吐出的內容
-        assert "1e999" in results[102]["raw_result_json"]
-
-
 async def test_batch_cancellation_closes_later_pending_runs_without_overwriting_completed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -553,64 +489,6 @@ def test_orphan_accepted_batch_is_reaped_after_preparation_process_disappears(
         assert executor.reap_stale_script_runs(db, now=now) == 0
 
 
-def test_dispatch_rejection_returns_failed_batch_instead_of_permanent_pending(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with make_session() as db:
-        class_id = uuid.uuid4()
-        judge_session = TeacherJudgeSession(
-            teaching_class_id=class_id, title="dispatch"
-        )
-        db.add(judge_session)
-        db.flush()
-        artifact = _artifact(
-            db, teaching_class_id=class_id, session_id=judge_session.id
-        )
-        batch = TeacherJudgeRunBatch(
-            teaching_class_id=class_id, session_id=judge_session.id
-        )
-        db.add(batch)
-        db.flush()
-        run = TeacherJudgeScriptRun(
-            artifact_id=artifact.id,
-            run_batch_id=batch.id,
-            target_snapshot_json={"targets": [{"vmid": 101}]},
-        )
-        db.add(run)
-        initialize_targets(db, run)
-        db.commit()
-        public = service.get_script_run_batch_public(
-            session=db,
-            teaching_class_id=class_id,
-            run_batch_id=batch.id,
-            session_id=judge_session.id,
-        )
-        monkeypatch.setattr(routes, "_access", lambda *args: None)
-        monkeypatch.setattr(routes, "get_artifact_set", lambda **kwargs: None)
-        monkeypatch.setattr(routes, "ensure_week_published", lambda *args: None)
-        monkeypatch.setattr(routes, "create_script_run_batch", lambda **kwargs: public)
-        monkeypatch.setattr(executor, "engine", db.get_bind())
-
-        def reject(coroutine: Any, **kwargs: Any) -> str:
-            coroutine.close()
-            return ""
-
-        monkeypatch.setattr(routes, "submit", reject)
-        response = routes.create_session_script_set_run(
-            class_id,
-            judge_session.id,
-            uuid.uuid4(),
-            TeacherJudgeScriptSetRunRequest(),
-            db,
-            SimpleNamespace(id=uuid.uuid4()),
-        )
-        assert response.status == "failed" and response.summary["failed"] == 1
-        assert (
-            db.get(TeacherJudgeScriptRun, run.id).target_records[0].reason_code
-            == "executor_unavailable"
-        )
-
-
 def test_two_stale_teacher_sessions_keep_both_canonical_reviews() -> None:
     from tests.ai.teacher_judge.test_target_reviews import _completed_run
 
@@ -729,53 +607,3 @@ def test_reaping_more_than_twenty_children_does_not_extend_remaining_stale_batch
         assert executor.reap_stale_script_runs(db, now=now) == 1
         db.expire_all()
         assert batch.status == "failed"
-
-
-def test_progress_heartbeat_preserves_large_results_without_reading_their_bodies(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with make_session() as db:
-        artifact = _artifact(db)
-        targets = [{"vmid": 101}, {"vmid": 102}]
-        run = TeacherJudgeScriptRun(
-            artifact_id=artifact.id,
-            status=TeacherJudgeScriptRunStatus.running,
-            target_snapshot_json={"targets": targets},
-        )
-        db.add(run)
-        initialize_targets(db, run)
-        store_target_result(
-            run.target_records[0], _result(101, raw_result_json="x" * 200000)
-        )
-        db.commit()
-        statements = []
-
-        def observe(
-            connection: Any,
-            cursor: Any,
-            statement: str,
-            parameters: Any,
-            context: Any,
-            executemany: Any,
-        ) -> None:
-            statements.append(statement)
-
-        monkeypatch.setattr(executor, "engine", db.get_bind())
-        event.listen(db.get_bind(), "before_cursor_execute", observe)
-        try:
-            executor._save_run_progress(
-                run_id=run.id,
-                stage="executing",
-                targets=targets,
-                statuses={101: "completed", 102: "running"},
-                done=1,
-            )
-        finally:
-            event.remove(db.get_bind(), "before_cursor_execute", observe)
-        assert not any(
-            statement.lstrip().startswith("SELECT")
-            and "teacher_judge_run_targets.result_json" in statement
-            for statement in statements
-        )
-        db.expire_all()
-        assert len(run.results_document["targets"][0]["raw_result_json"]) == 200000

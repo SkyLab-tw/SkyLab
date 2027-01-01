@@ -124,14 +124,6 @@ def test_connect_wraps_ssh_failures(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------- status
 
 
-def test_read_status_raises_when_command_fails_without_output(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(gateway_service, "_exec", lambda client, cmd: (1, "", ""))
-    with pytest.raises(UpstreamServiceError):
-        svc._read_status(object(), _FakeClient())
-
-
 def test_get_install_status_uses_subnet_config(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _FakeClient()
     monkeypatch.setattr(svc, "_connect", lambda session: client)

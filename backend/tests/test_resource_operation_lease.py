@@ -14,7 +14,6 @@ from types import SimpleNamespace
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import Engine
-from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
 import app.models  # noqa: F401  (register every table for create_all)
@@ -36,6 +35,7 @@ from app.services.resource import operation_lease_service as leases
 from app.services.security import mining_guard
 from app.services.template import clone_service
 from app.services.vm import gpu_change_guard
+from tests.utils.sqlite import sqlite_engine
 
 # conftest 預設把 mining_guard.hold_status 換成永遠沒有扣留；要測真的
 # 扣留判斷的測試在模組載入時先把原函式存起來，再換回去。
@@ -46,12 +46,7 @@ pytestmark = pytest.mark.real_operation_lease
 
 @pytest.fixture()
 def engine() -> Engine:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     return engine
 
 

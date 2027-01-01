@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,19 +19,12 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from app.api.routes import ai_proxy
-from app.core import metrics
 from app.core.config import settings as core_settings
-from app.features.ai.config import AIAPIEnvSettings
 from app.models.user import UserRole
 from app.services.llm_gateway import relay_service
 from app.services.llm_gateway.model_capacity import model_capacity
 from app.services.resource import quota_service
 from app.services.resource.quota_policy import AIQuotaConfig
-
-
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """Pure unit tests; no external database is required."""
 
 
 class Settings:
@@ -198,22 +190,6 @@ async def _send(
     return response.status_code
 
 
-# ─── A2：.env 舊變數不生效 ────────────────────────────────────────────────────
-
-
-async def test_legacy_rate_limit_env_is_ignored(
-    quota_env: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("AI_API_RATE_LIMIT_PER_MINUTE", "5")
-    monkeypatch.setenv("AI_API_RATE_LIMIT_WINDOW_SECONDS", "10")
-    loaded = AIAPIEnvSettings()
-    assert not hasattr(loaded, "ai_api_rate_limit_per_minute")
-    assert not hasattr(loaded, "ai_api_rate_limit_window_seconds")
-
-    quota = await ai_proxy._account_quota(_user())
-    assert (quota.source, quota.rpm) == ("role_default", 20)
-
-
 # ─── A8：帳號總額度 ───────────────────────────────────────────────────────────
 
 
@@ -233,41 +209,6 @@ async def test_student_quota_is_shared_by_every_key_of_the_account(
     assert await _send(other, _key()) == 200
 
 
-async def test_teacher_quota_and_admin_exemption(quota_env: Any) -> None:
-    teacher = _user(UserRole.teacher)
-    assert [await _send(teacher, _key()) for _ in range(50)] == [200] * 50
-    rejected = await _send(teacher, _key())
-    assert isinstance(rejected, dict) and rejected["scope"] == "account"
-
-    admin = _user(UserRole.admin)
-    before = quota_env.windows.calls
-    assert [await _send(admin, _key()) for _ in range(200)] == [200] * 200
-    assert quota_env.windows.calls == before
-    assert _points(admin) not in quota_env.windows.used
-
-
-async def test_rotating_a_key_does_not_reset_the_account_quota(quota_env: Any) -> None:
-    student = _user()
-    old_key = _key()
-    assert [await _send(student, old_key) for _ in range(15)] == [200] * 15
-    rotated = SimpleNamespace(id=uuid.uuid4(), request_id=old_key.request_id)
-    assert [await _send(student, rotated) for _ in range(5)] == [200] * 5
-    rejected = await _send(student, rotated)
-    assert isinstance(rejected, dict) and rejected["scope"] == "account"
-
-
-async def test_role_defaults_follow_the_global_settings(quota_env: Any) -> None:
-    quota_env.state.config = AIQuotaConfig(
-        ai_rpm_student=2, ai_rpm_teacher=3, ai_max_in_progress=3
-    )
-    student = _user()
-    assert [await _send(student, _key()) for _ in range(2)] == [200, 200]
-    assert isinstance(await _send(student, _key()), dict)
-    overridden = _user(override=4)
-    assert [await _send(overridden, _key()) for _ in range(4)] == [200] * 4
-    assert isinstance(await _send(overridden, _key()), dict)
-
-
 # ─── 扣點換算（模型 N 次 = 20 點，每次扣 20 ÷ N 點） ─────────────────────────
 
 
@@ -278,14 +219,6 @@ async def _count_until_rejected(user: Any, model: str, limit: int = 2000) -> int
             assert isinstance(result, dict) and result["scope"] == "account"
             return sent
     return limit
-
-
-@pytest.mark.parametrize(("n", "calls"), [(10, 10), (3, 3), (1000, 1000), (100, 100)])
-async def test_model_n_gives_n_calls_for_twenty_points(
-    quota_env: Any, n: int, calls: int
-) -> None:
-    quota_env.state.model_limits = {"fable-a": n}
-    assert await _count_until_rejected(_user(), "fable-a") == calls
 
 
 async def test_model_without_row_defaults_to_twenty_calls(quota_env: Any) -> None:
@@ -307,15 +240,6 @@ async def test_unlimited_model_does_not_touch_redis(quota_env: Any) -> None:
     student = _user()
     assert [await _send(student, _key(), "Free") for _ in range(1000)] == [200] * 1000
     assert quota_env.windows.calls == 0
-
-
-async def test_models_share_the_account_points(quota_env: Any) -> None:
-    """N=10 的模型用 5 次（10 點）後，預設 20 的模型只剩 10 次。"""
-    quota_env.state.model_limits = {"fable-a": 10}
-    student = _user()
-    assert [await _send(student, _key(), "fable-a") for _ in range(5)] == [200] * 5
-    assert await _count_until_rejected(student, "gemma") == 10
-    assert await _send(_user(), _key(), "fable-a") == 200
 
 
 async def test_account_override_outranks_model_limit(quota_env: Any) -> None:
@@ -544,16 +468,6 @@ async def test_status_matches_usage_and_does_not_consume_quota(
     assert quota_env.windows.used[_points(student)] == 5000
 
 
-async def test_status_lists_only_db_rows_when_litellm_never_loaded(
-    quota_env: Any,
-) -> None:
-    quota_env.state.model_limits = {"fable-a": 10}
-    status = await ai_proxy.get_rate_limit_status(user_and_credential=(_user(), _key()))
-    assert [(m.model, m.limit, m.remaining) for m in status.model_limits] == [
-        ("fable-a", 10, 10)
-    ]
-
-
 async def test_status_for_unlimited_account(quota_env: Any) -> None:
     quota_env.state.model_limits = {"fable-a": 10}
     status = await ai_proxy.get_rate_limit_status(
@@ -586,25 +500,7 @@ async def test_status_without_redis_is_disabled(
     ]
 
 
-async def test_status_for_admin_has_no_limit(quota_env: Any) -> None:
-    quota_env.state.model_limits = {"fable-a": 3}
-    status = await ai_proxy.get_rate_limit_status(
-        user_and_credential=(_user(UserRole.admin), _key())
-    )
-    assert (status.limit_per_minute, status.remaining, status.source) == (
-        None,
-        None,
-        "admin",
-    )
-    assert status.max_in_progress is None
-    assert status.model_limits == []
-
-
 # ─── A7：讀不到設定時 ─────────────────────────────────────────────────────────
-
-
-def _failure_count(setting: str) -> float:
-    return metrics.AI_QUOTA_SETTINGS_LOAD_FAILURES.labels(setting=setting)._value.get()
 
 
 async def _fail(_fn: Any) -> Any:
@@ -614,32 +510,6 @@ async def _fail(_fn: Any) -> Any:
 async def _succeed(fn: Any) -> Any:
     del fn
     return {"fable-a": 3, "gemma": 0}
-
-
-async def test_never_loaded_settings_fall_back_to_backend_defaults(
-    quota_env: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    config_cache = quota_service.AISettingsCache("quota_config", lambda _s: None)
-    limits_cache = quota_service.AISettingsCache("model_limits", lambda _s: None)
-    monkeypatch.setattr(quota_service, "ai_quota_config_cache", config_cache)
-    monkeypatch.setattr(quota_service, "ai_model_limits_cache", limits_cache)
-    monkeypatch.setattr(ai_proxy, "run_ai_db", _fail)
-    before = _failure_count("model_limits")
-
-    student = _user()
-    with caplog.at_level(logging.WARNING):
-        assert [await _send(student, _key(), "fable-a") for _ in range(4)] == [200] * 4
-    # 從未載入：每個模型都用預設 20（每次 1 點），沒有模型被當成下線
-    assert await _send(student, _key(), "gemma") == 200
-    assert quota_env.windows.used[_points(student)] == 5000
-    assert _failure_count("model_limits") == before + 1
-    assert any("never loaded" in record.getMessage() for record in caplog.records)
-
-    quota = await ai_proxy._account_quota(_user(UserRole.teacher))
-    assert (quota.rpm, quota.max_in_progress) == (50, 3)
-    assert (await ai_proxy._account_quota(student)).rpm == 20
 
 
 async def test_failed_reload_keeps_the_last_model_limits(

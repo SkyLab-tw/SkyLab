@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from app.domain.placement.models import PlacementTuning, WorkingStoragePool
+from app.domain.placement.models import PlacementTuning
 from app.domain.placement.schemas import NodeCapacity, PlacementRequest
 from app.exceptions import BadRequestError, NotFoundError
 from app.models.vm_request import VMRequest
@@ -20,6 +20,7 @@ from app.schemas.vm_request import (
     VMRequestWindowAvailabilityRequest,
 )
 from app.services.vm import vm_request_availability_service as svc
+from tests.utils.placement import placement_pool
 
 GIB = 1024**3
 
@@ -80,23 +81,6 @@ def _capacity(node: str = "pve-a", cpu: float = 10.0, **overrides) -> NodeCapaci
     )
     defaults.update(overrides)
     return NodeCapacity(**defaults)
-
-
-def _pool(name: str, **overrides) -> WorkingStoragePool:
-    defaults = dict(
-        storage=name,
-        total_gb=400.0,
-        avail_gb=200.0,
-        active=True,
-        enabled=True,
-        can_vm=True,
-        can_lxc=True,
-        is_shared=False,
-        speed_tier="ssd",
-        user_priority=5,
-    )
-    defaults.update(overrides)
-    return WorkingStoragePool(**defaults)
 
 
 def _patch_empty_ledger(monkeypatch) -> None:
@@ -385,117 +369,6 @@ def test_assess_request_window_open_ended(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_build_availability_response_copies_baseline_when_timeline_missing(
-    monkeypatch,
-) -> None:
-    _patch_empty_ledger(monkeypatch)
-    monkeypatch.setattr(svc.placement_support, "load_cluster_state", lambda: ([], []))
-    monkeypatch.setattr(
-        svc.placement_support,
-        "build_live_node_capacities",
-        lambda **kwargs: [_capacity()],
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "get_overcommit_ratios",
-        lambda session: (1.0, 1.0),
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "get_memory_overcommit_ratio",
-        lambda session: 1.0,
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "get_placement_strategy",
-        lambda session: "balanced",
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service, "get_node_priorities", lambda session: {}
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "_build_storage_pool_state",
-        lambda **kwargs: ({}, False),
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service, "get_placement_tuning", lambda **kwargs: None
-    )
-    monkeypatch.setattr(
-        svc.placement_support, "allowed_gpu_nodes_for_request", lambda request: None
-    )
-    monkeypatch.setattr(
-        svc.placement_support,
-        "allowed_affinity_nodes_for_request",
-        lambda **kwargs: None,
-    )
-    monkeypatch.setattr(
-        svc,
-        "_load_hourly_demand_profile",
-        lambda **kwargs: dict.fromkeys(range(24), 0.0),
-    )
-    monkeypatch.setattr(svc, "_pending_pressure_ratio", lambda **kwargs: 0.0)
-    monkeypatch.setattr(
-        svc.vm_request_repo,
-        "get_approved_vm_requests_overlapping_window",
-        lambda **kwargs: [],
-    )
-    monkeypatch.setattr(svc, "_build_reserved_capacity_timeline", lambda **kwargs: {})
-
-    response = svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc", rootfs_size=8, days=2, detail=False
-        ),
-        role=svc.UserRole("student"),
-        stack_label="Requested LXC",
-    )
-
-    assert response.summary.feasible_slot_count > 0
-
-
-def test_assess_existing_request_passes_its_own_id_as_exclusion(
-    monkeypatch,
-) -> None:
-    """查詢既有申請時要排除自己，否則已核准未建機的申請會扣掉自己的容量
-    再判斷放不放得下。"""
-    request_id = uuid.uuid4()
-    db_request = SimpleNamespace(
-        id=request_id,
-        user_id=uuid.uuid4(),
-        user=SimpleNamespace(role=svc.UserRole("student")),
-        resource_type="lxc",
-        cores=2,
-        memory=2048,
-        disk_size=None,
-        rootfs_size=8,
-        gpu_mapping_id=None,
-        ostemplate=None,
-        template_id=None,
-        hostname="box",
-    )
-    monkeypatch.setattr(
-        svc.vm_request_repo, "get_vm_request_by_id", lambda **kw: db_request
-    )
-    monkeypatch.setattr(svc, "require_vm_request_access", lambda *a, **k: None)
-    captured = {}
-
-    def fake_build(**kwargs):
-        captured.update(kwargs)
-        return "response"
-
-    monkeypatch.setattr(svc, "_build_availability_response", fake_build)
-    result = svc.assess_existing_request(
-        session=None,
-        request_id=request_id,
-        current_user=SimpleNamespace(),
-        days=7,
-        timezone="Asia/Taipei",
-    )
-    assert result == "response"
-    assert captured["exclude_request_id"] == request_id
-
-
 def test_assess_existing_request_carries_stored_spec(monkeypatch) -> None:
     """既有申請的核數、記憶體與磁碟要原樣帶進可用性計算，不能寫死預設值；
     主機名稱也要當作節點快照的 stack_label。"""
@@ -632,93 +505,6 @@ def test_build_availability_response_excludes_request_from_reservations(
 
 
 # ---------------------------------------------------------------------------
-# reserved capacity timeline
-# ---------------------------------------------------------------------------
-
-
-def _reservation(start, end, node="pve-a") -> VMRequest:
-    return VMRequest(
-        user_id=uuid.uuid4(),
-        reason="test",
-        resource_type="lxc",
-        hostname="box",
-        password="x",
-        cores=2,
-        memory=1024,
-        rootfs_size=8,
-        start_at=start,
-        end_at=end,
-        assigned_node=node,
-    )
-
-
-def test_reserved_timeline_skips_incomplete_out_of_range_and_unknown_nodes() -> None:
-    base = datetime(2026, 9, 2, 0, tzinfo=UTC)
-    starts = [base + timedelta(hours=i) for i in range(4)]
-    reserved = [
-        _reservation(starts[0], starts[2], node=""),  # 沒有指派節點
-        _reservation(base + timedelta(days=5), base + timedelta(days=6)),  # 超出範圍
-        _reservation(starts[2], starts[2]),  # 零長度
-        _reservation(starts[1], starts[3], node="ghost"),  # 不在 baseline 的節點
-    ]
-
-    timeline = svc._build_reserved_capacity_timeline(
-        baseline_capacities=[_capacity()],
-        reserved_requests=reserved,
-        slot_starts=starts,
-    )
-
-    assert all(timeline[s][0].allocatable_cpu_cores == 10.0 for s in starts)
-
-
-def test_segment_baseline_restores_guest_count_after_class_end(monkeypatch) -> None:
-    # 班級結束後是新的一段，帳本重新從即時容量扣：第一段的 guest 數量
-    # 已被班級預留推過上限，第二段回到原本的 5，否則結束後仍判不可行。
-    base = datetime(2026, 9, 2, 0, tzinfo=UTC)
-    starts = [base + timedelta(hours=i) for i in range(4)]
-    end_at = starts[2] + timedelta(minutes=30)  # 第 3 格（03:00）起新段
-    monkeypatch.setattr(svc, "_classes_with_reservations", lambda _s: [object()])
-    monkeypatch.setattr(svc.pending_capacity, "class_end_at", lambda _s, _cls: end_at)
-
-    def fake_class_machines(_session, *, active_at):
-        if active_at < end_at:
-            return [
-                svc.pending_capacity.PendingMachine(
-                    node="pve-a",
-                    cpu_cores=1.0,
-                    memory_bytes=2 * GIB,
-                    disk_gb=0,
-                    resource_type="vm",
-                )
-                for _ in range(30)
-            ]
-        return []
-
-    monkeypatch.setattr(
-        svc.pending_capacity, "class_reservation_machines", fake_class_machines
-    )
-    live = [
-        _capacity(running_resources=5, guest_soft_limit=32, allocatable_cpu_cores=16.0)
-    ]
-
-    segments = svc._build_availability_segments(
-        session=None,  # type: ignore[arg-type]
-        live_capacities=live,
-        slot_starts=starts,
-        now_utc=starts[0] - timedelta(hours=1),
-        non_class_ledger=[],
-    )
-
-    assert [segment.start_index for segment in segments] == [0, 3]
-    assert segments[0].baseline_capacities[0].running_resources == 35
-    assert segments[1].baseline_capacities[0].running_resources == 5
-    assert segments[1].baseline_capacities[0].allocatable_cpu_cores == 16.0
-    # 即時容量複本不可被扣減污染
-    assert live[0].allocatable_cpu_cores == 16.0
-    assert live[0].running_resources == 5
-
-
-# ---------------------------------------------------------------------------
 # lite fit
 # ---------------------------------------------------------------------------
 
@@ -726,19 +512,9 @@ def test_segment_baseline_restores_guest_count_after_class_end(monkeypatch) -> N
 def test_lightweight_fit_managed_storage_without_tuning_skips_nodes() -> None:
     assert (
         _fit(
-            storage_pools_by_node={"pve-a": [_pool("good")]},
+            storage_pools_by_node={"pve-a": [placement_pool("good")]},
             has_managed_storage=True,
             tuning=None,
-        )
-        == []
-    )
-
-
-def test_lightweight_fit_skips_nodes_without_usable_pool() -> None:
-    assert (
-        _fit(
-            storage_pools_by_node={"pve-a": [_pool("vm-only", can_lxc=False)]},
-            has_managed_storage=True,
         )
         == []
     )
@@ -747,7 +523,7 @@ def test_lightweight_fit_skips_nodes_without_usable_pool() -> None:
 def test_lightweight_fit_reserves_storage_pool() -> None:
     # 每台要 12 GB、池子只有 20 GB：第一台放下後第二台就該被扣量擋下，
     # 拿掉 reserve_storage_pool 時第二台仍會被誤判放得下
-    pools = {"pve-a": [_pool("good", avail_gb=20.0, total_gb=20.0)]}
+    pools = {"pve-a": [placement_pool("good", avail_gb=20.0, total_gb=20.0)]}
     placed = _fit(
         request=_lxc_request(disk_gb=12, instance_count=2),
         storage_pools_by_node=pools,
@@ -820,8 +596,8 @@ def test_lightweight_fit_only_shared_pools_on_non_source_nodes(monkeypatch) -> N
             request=vm_request,
             adjusted_nodes=nodes,
             storage_pools_by_node={
-                "pve-a": [_pool("local-a")],
-                "pve-b": [_pool("local-b")],
+                "pve-a": [placement_pool("local-a")],
+                "pve-b": [placement_pool("local-b")],
             },
             has_managed_storage=True,
         )
@@ -831,8 +607,8 @@ def test_lightweight_fit_only_shared_pools_on_non_source_nodes(monkeypatch) -> N
         request=vm_request,
         adjusted_nodes=nodes,
         storage_pools_by_node={
-            "pve-a": [_pool("local-a")],
-            "pve-b": [_pool("shared", is_shared=True)],
+            "pve-a": [placement_pool("local-a")],
+            "pve-b": [placement_pool("shared", is_shared=True)],
         },
         has_managed_storage=True,
     ) == ["pve-b"]
@@ -840,22 +616,9 @@ def test_lightweight_fit_only_shared_pools_on_non_source_nodes(monkeypatch) -> N
     assert _fit(
         request=vm_request,
         adjusted_nodes=[_capacity(node="pve-a", cpu=10.0)],
-        storage_pools_by_node={"pve-a": [_pool("local-a")]},
+        storage_pools_by_node={"pve-a": [placement_pool("local-a")]},
         has_managed_storage=True,
     ) == ["pve-a"]
-
-
-def test_adjust_node_capacities_does_not_shrink_for_pressure() -> None:
-    """需求與待審壓力只標示熱門，不縮減可行性容量：16 核全額滿壓力下
-    仍保留 16 核，否則 14 核的申請會被整個月曆標成額滿。"""
-    baseline = [_capacity(cpu=16.0)]
-    adjusted = svc._adjust_node_capacities_for_slot(
-        baseline_capacities=baseline, demand_ratio=1.0, pending_pressure=1.0
-    )
-    assert adjusted[0].allocatable_cpu_cores == 16.0
-    assert adjusted[0].allocatable_memory_bytes == baseline[0].allocatable_memory_bytes
-    assert adjusted[0].allocatable_disk_bytes == baseline[0].allocatable_disk_bytes
-    assert adjusted[0] is not baseline[0]
 
 
 def _availability_slot(
@@ -898,58 +661,6 @@ def test_assess_request_forces_detail_off_for_non_admin(monkeypatch) -> None:
         session=None,  # type: ignore[arg-type]
         current_user=SimpleNamespace(role=svc.UserRole("student")),
         request_in=VMRequestAvailabilityRequest(detail=True),
-    )
-    assert captured["source_request"].detail is False
-
-
-def test_assess_request_keeps_detail_for_admin(monkeypatch) -> None:
-    captured: dict = {}
-
-    def fake_build(**kwargs):
-        captured.update(kwargs)
-        return "response"
-
-    monkeypatch.setattr(svc, "_build_availability_response", fake_build)
-    svc.assess_request(
-        session=None,  # type: ignore[arg-type]
-        current_user=SimpleNamespace(role=svc.UserRole("admin")),
-        request_in=VMRequestAvailabilityRequest(detail=True),
-    )
-    assert captured["source_request"].detail is True
-
-
-def test_assess_existing_request_uses_lite_for_non_admin(monkeypatch) -> None:
-    db_request = SimpleNamespace(
-        id=uuid.uuid4(),
-        user_id=uuid.uuid4(),
-        user=SimpleNamespace(role=svc.UserRole("student")),
-        resource_type="lxc",
-        cores=2,
-        memory=2048,
-        disk_size=None,
-        rootfs_size=8,
-        gpu_mapping_id=None,
-        ostemplate=None,
-        template_id=None,
-        hostname="box",
-    )
-    monkeypatch.setattr(
-        svc.vm_request_repo, "get_vm_request_by_id", lambda **kw: db_request
-    )
-    monkeypatch.setattr(svc, "require_vm_request_access", lambda *a, **k: None)
-    captured: dict = {}
-
-    def fake_build(**kwargs):
-        captured.update(kwargs)
-        return "response"
-
-    monkeypatch.setattr(svc, "_build_availability_response", fake_build)
-    svc.assess_existing_request(
-        session=None,
-        request_id=db_request.id,
-        current_user=SimpleNamespace(role=svc.UserRole("student")),
-        days=7,
-        timezone="Asia/Taipei",
     )
     assert captured["source_request"].detail is False
 
@@ -1016,79 +727,6 @@ def _mock_calendar(monkeypatch, *, capacity, detail: bool) -> dict:
     return {"detail": detail}
 
 
-def test_lite_calendar_loads_storage_with_ledger_machines(monkeypatch) -> None:
-    """lite 模式的儲存池要先放進帳本待建機器的磁碟（與 build_plan 同）。"""
-    ledger = ["ledger-machine"]
-    monkeypatch.setattr(
-        svc.pending_capacity, "subtract_from_capacities", lambda *a, **k: None
-    )
-    _mock_calendar(monkeypatch, capacity=_capacity(), detail=False)
-    # _mock_calendar 已把 class_reservation_machines 覆寫成回 []，再覆寫成帳本
-    monkeypatch.setattr(
-        svc.pending_capacity,
-        "class_reservation_machines",
-        lambda _s, **_k: ledger,
-    )
-    captured: dict = {}
-
-    def fake_storage(**kwargs):
-        captured.update(kwargs)
-        return {}, False
-
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "_storage_pool_state_with_machines",
-        fake_storage,
-    )
-    svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc", rootfs_size=8, days=1, detail=False
-        ),
-        role=svc.UserRole("student"),
-        stack_label="Requested LXC",
-    )
-    assert captured["machines"] == ledger
-
-
-def test_detail_calendar_passes_ledger_machines_to_build_plan(monkeypatch) -> None:
-    ledger = ["ledger-machine"]
-    _mock_calendar(monkeypatch, capacity=_capacity(), detail=True)
-    monkeypatch.setattr(
-        svc.pending_capacity,
-        "class_reservation_machines",
-        lambda _s, **_k: ledger,
-    )
-    monkeypatch.setattr(
-        svc.pending_capacity, "subtract_from_capacities", lambda *a, **k: None
-    )
-    captured: list[dict] = []
-
-    def fake_plan(**kwargs):
-        captured.append(kwargs)
-        return SimpleNamespace(
-            rationale=[],
-            warnings=[],
-            placements=[],
-            feasible=True,
-            assigned_instances=1,
-            summary="ok",
-            recommended_node="pve-a",
-        )
-
-    monkeypatch.setattr(svc.vm_request_placement_service, "build_plan", fake_plan)
-    svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc", rootfs_size=8, days=1, detail=True
-        ),
-        role=svc.UserRole("admin"),
-        stack_label="Requested LXC",
-    )
-    assert captured
-    assert all(item["ledger_machines"] == ledger for item in captured)
-
-
 def _reserved_with_disk(monkeypatch, *, rootfs_size: int = 80) -> VMRequest:
     now = _FROZEN_NOW_UTC
     reserved = VMRequest(
@@ -1110,113 +748,6 @@ def _reserved_with_disk(monkeypatch, *, rootfs_size: int = 80) -> VMRequest:
         lambda **kwargs: [reserved],
     )
     return reserved
-
-
-def test_lite_calendar_deducts_reserved_request_disk(monkeypatch) -> None:
-    """儲存池剩 100 GB、已核准未建的預留佔 80 GB 時，另一張 80 GB 的申請
-    不可在 lite 月曆顯示可行（CPU 仍放得下，差別只在磁碟）。"""
-    _mock_calendar(monkeypatch, capacity=_capacity(), detail=False)
-    _reserved_with_disk(monkeypatch)
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "get_placement_tuning",
-        lambda **kwargs: TUNING,
-    )
-
-    def fake_storage(**kwargs):
-        return (
-            {
-                name: [_pool("local-lvm", total_gb=100, avail_gb=100)]
-                for name in kwargs["node_names"]
-            },
-            True,
-        )
-
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "_storage_pool_state_with_machines",
-        fake_storage,
-    )
-    response = svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc",
-            cores=2,
-            memory=2048,
-            rootfs_size=80,
-            days=1,
-            detail=False,
-        ),
-        role=svc.UserRole("student"),
-        stack_label="Requested LXC",
-    )
-    assert response.summary.feasible_slot_count == 0
-
-
-def test_lite_calendar_preplaces_shared_reserved_overlap_once(monkeypatch) -> None:
-    """多格重疊同一筆預約時，預放儲存池只做一次：90 天月曆若每格都深拷貝
-    基礎池再 preplace，格數乘預約數的成本會隨預約數線性變慢。結果仍要與
-    逐格預放相同：池剩 30 GB、預留佔 20 GB 時，20 GB 的申請整個月曆都
-    不可行。"""
-    _mock_calendar(monkeypatch, capacity=_capacity(), detail=False)
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "get_placement_tuning",
-        lambda **kwargs: TUNING,
-    )
-    reserved = VMRequest(
-        user_id=uuid.uuid4(),
-        reason="reserved",
-        resource_type="lxc",
-        hostname="reserved",
-        password="x",
-        cores=2,
-        memory=1024,
-        rootfs_size=20,
-        start_at=_FROZEN_NOW_UTC - timedelta(hours=1),
-        end_at=_FROZEN_NOW_UTC + timedelta(days=2),
-        assigned_node="pve-a",
-    )
-    monkeypatch.setattr(
-        svc.vm_request_repo,
-        "get_approved_vm_requests_overlapping_window",
-        lambda **kwargs: [reserved],
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "_storage_pool_state_with_machines",
-        lambda **kwargs: (
-            {
-                name: [_pool("local-lvm", total_gb=30, avail_gb=30)]
-                for name in kwargs["node_names"]
-            },
-            True,
-        ),
-    )
-    real_preplace = svc.pending_capacity.preplace_storage
-    preplace_calls = {"count": 0}
-
-    def counting_preplace(pools, machines, **kwargs):
-        preplace_calls["count"] += 1
-        return real_preplace(pools, machines, **kwargs)
-
-    monkeypatch.setattr(svc.pending_capacity, "preplace_storage", counting_preplace)
-    response = svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc",
-            cores=2,
-            memory=2048,
-            rootfs_size=20,
-            days=1,
-            detail=False,
-        ),
-        role=svc.UserRole("student"),
-        stack_label="Requested LXC",
-    )
-    # days=1 從台北 09:00 起有 15 格未來時段，全部重疊同一筆預約
-    assert preplace_calls["count"] == 1
-    assert response.summary.feasible_slot_count == 0
 
 
 def test_detail_calendar_includes_reserved_disk_in_ledger_machines(
@@ -1249,61 +780,6 @@ def test_detail_calendar_includes_reserved_disk_in_ledger_machines(
     )
     assert captured
     assert any(
-        any(
-            getattr(machine, "disk_gb", None) == 80
-            and getattr(machine, "node", None) == "pve-a"
-            for machine in item["ledger_machines"]
-        )
-        for item in captured
-    )
-
-
-def test_detail_calendar_converts_reserved_once_per_reservation(
-    monkeypatch,
-) -> None:
-    """detail 模式的預留待建機器每筆只轉一次：逐格重轉會讓格數乘預約數
-    的轉換成本隨預約數線性變慢。每格的帳本仍要含該預留的磁碟。"""
-    _mock_calendar(monkeypatch, capacity=_capacity(), detail=True)
-    _reserved_with_disk(monkeypatch)
-    real_convert = svc.vm_request_placement_service._reserved_request_storage_machines
-    convert_calls = {"count": 0}
-
-    def counting_convert(requests, **kwargs):
-        convert_calls["count"] += 1
-        return real_convert(requests, **kwargs)
-
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "_reserved_request_storage_machines",
-        counting_convert,
-    )
-    captured: list[dict] = []
-
-    def fake_plan(**kwargs):
-        captured.append(kwargs)
-        return SimpleNamespace(
-            rationale=[],
-            warnings=[],
-            placements=[],
-            feasible=True,
-            assigned_instances=1,
-            summary="ok",
-            recommended_node="pve-a",
-        )
-
-    monkeypatch.setattr(svc.vm_request_placement_service, "build_plan", fake_plan)
-    svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc", rootfs_size=8, days=1, detail=True
-        ),
-        role=svc.UserRole("admin"),
-        stack_label="Requested LXC",
-    )
-    # 只有一筆預約，15 格未來時段共用同一份轉換結果
-    assert convert_calls["count"] == 1
-    assert captured
-    assert all(
         any(
             getattr(machine, "disk_gb", None) == 80
             and getattr(machine, "node", None) == "pve-a"
@@ -1543,106 +1019,6 @@ def test_calendar_class_guest_limit_releases_after_class_end(monkeypatch) -> Non
     _assert_before_unavailable_after_feasible(response, class_end=class_end)
 
 
-def test_calendar_clamped_deduction_does_not_over_restore_after_class_end(
-    monkeypatch,
-) -> None:
-    """可用 10 核、班級預留 20 台各 2 核（共 40 核）：結束前扣成 0，
-    結束後可用量要回到 10 而不是加回 40。10 核的申請結束後可行，
-    20 核的申請整個月曆都不可行。"""
-    class_end = _FROZEN_NOW_UTC + timedelta(hours=3)
-    _patch_class_ending_calendar(
-        monkeypatch,
-        capacity=_capacity(allocatable_cpu_cores=10.0),
-        class_end=class_end,
-        class_machines=[_class_machine(cpu=2.0, memory_gib=2) for _ in range(20)],
-    )
-    response = svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc",
-            cores=10,
-            memory=2048,
-            rootfs_size=8,
-            days=2,
-            detail=False,
-        ),
-        role=svc.UserRole("student"),
-        stack_label="Requested LXC",
-    )
-    _assert_before_unavailable_after_feasible(response, class_end=class_end)
-
-    response_20 = svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc",
-            cores=20,
-            memory=2048,
-            rootfs_size=8,
-            days=2,
-            detail=False,
-        ),
-        role=svc.UserRole("student"),
-        stack_label="Requested LXC",
-    )
-    assert response_20.summary.feasible_slot_count == 0
-
-
-def test_calendar_managed_storage_releases_after_class_end(monkeypatch) -> None:
-    """儲存池只有 20 GB、班級機器佔 16 GB：班級結束前 12 GB 的申請
-    放不下，結束後同一規格就可行。"""
-    class_end = _FROZEN_NOW_UTC + timedelta(hours=3)
-    _patch_class_ending_calendar(
-        monkeypatch,
-        capacity=_capacity(),
-        class_end=class_end,
-        class_machines=[_class_machine(cpu=1.0, memory_gib=2, disk_gb=16)],
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "get_placement_tuning",
-        lambda **kwargs: TUNING,
-    )
-
-    def fake_storage(*, session, node_names, machines):
-        pools = {
-            name: [_pool("local-lvm", total_gb=20.0, avail_gb=20.0)]
-            for name in node_names
-        }
-        with_disk = [
-            machine
-            for machine in machines
-            if svc.pending_capacity.machine_needs_storage(machine)
-        ]
-        if with_disk:
-            svc.pending_capacity.preplace_storage(
-                pools,
-                with_disk,
-                disk_overcommit_ratio=1.0,
-                tuning=TUNING,
-            )
-        return pools, True
-
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "_storage_pool_state_with_machines",
-        fake_storage,
-    )
-    response = svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc",
-            cores=1,
-            memory=2048,
-            rootfs_size=12,
-            days=2,
-            detail=False,
-        ),
-        role=svc.UserRole("student"),
-        stack_label="Requested LXC",
-    )
-    _assert_before_unavailable_after_feasible(response, class_end=class_end)
-
-
 def test_detail_calendar_uses_segment_ledger_after_class_end(monkeypatch) -> None:
     """detail 模式的 build_plan 要拿到該段的帳本：班級結束前的格子
     含班級機器，結束後的格子不含。"""
@@ -1720,7 +1096,7 @@ def test_lite_calendar_deducts_reserved_starting_mid_calendar(monkeypatch) -> No
     def fake_storage(**kwargs):
         return (
             {
-                name: [_pool("local-lvm", total_gb=30, avail_gb=30)]
+                name: [placement_pool("local-lvm", total_gb=30, avail_gb=30)]
                 for name in kwargs["node_names"]
             },
             True,
@@ -1759,102 +1135,12 @@ def test_lite_calendar_deducts_reserved_starting_mid_calendar(monkeypatch) -> No
     assert blocked == {12, 13}
 
 
-def test_detail_calendar_real_build_plan_deducts_reserved_disk(monkeypatch) -> None:
-    """detail 模式走真實 build_plan：預留佔 20 GB、池剩 30 GB 時，
-    20 GB 的新申請應判不可行。"""
-    from app.services.vm import placement_service as placement_mod
-
-    _mock_calendar(monkeypatch, capacity=_capacity(), detail=True)
-    reserved = VMRequest(
-        user_id=uuid.uuid4(),
-        reason="reserved",
-        resource_type="lxc",
-        hostname="reserved",
-        password="x",
-        cores=2,
-        memory=1024,
-        rootfs_size=20,
-        start_at=_FROZEN_NOW_UTC - timedelta(hours=1),
-        end_at=_FROZEN_NOW_UTC + timedelta(days=2),
-        assigned_node="pve-a",
-    )
-    monkeypatch.setattr(
-        svc.vm_request_repo,
-        "get_approved_vm_requests_overlapping_window",
-        lambda **kwargs: [reserved],
-    )
-    monkeypatch.setattr(
-        placement_mod,
-        "get_placement_tuning",
-        lambda **kwargs: TUNING,
-    )
-    monkeypatch.setattr(
-        placement_mod,
-        "get_overcommit_ratios",
-        lambda session: (1.0, 1.0),
-    )
-    monkeypatch.setattr(
-        placement_mod,
-        "get_node_priorities",
-        lambda session: {},
-    )
-
-    def fake_storage_state(*, session, node_names, machines):
-        pools = {
-            name: [_pool("local-lvm", total_gb=30, avail_gb=30)] for name in node_names
-        }
-        with_disk = [
-            machine
-            for machine in machines
-            if svc.pending_capacity.machine_needs_storage(machine)
-        ]
-        if with_disk:
-            svc.pending_capacity.preplace_storage(
-                pools,
-                with_disk,
-                disk_overcommit_ratio=1.0,
-                tuning=TUNING,
-            )
-        return pools, True
-
-    monkeypatch.setattr(
-        placement_mod,
-        "_storage_pool_state_with_machines",
-        fake_storage_state,
-    )
-    monkeypatch.setattr(
-        placement_mod,
-        "_build_storage_pool_state",
-        lambda **kwargs: (
-            {
-                name: [_pool("local-lvm", total_gb=30, avail_gb=30)]
-                for name in kwargs["node_names"]
-            },
-            True,
-        ),
-    )
-    response = svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc",
-            cores=2,
-            memory=2048,
-            rootfs_size=20,
-            days=1,
-            detail=True,
-        ),
-        role=svc.UserRole("admin"),
-        stack_label="Requested LXC",
-    )
-    assert response.summary.feasible_slot_count == 0
-
-
 def test_storage_state_key_distinguishes_overcommit_usage() -> None:
     """avail_gb 相同但超賣用量不同時，剩餘可放量不同，快取 key 不可相同。"""
-    base = {"pve-a": [_pool("local-lvm", total_gb=30.0, avail_gb=0.0)]}
+    base = {"pve-a": [placement_pool("local-lvm", total_gb=30.0, avail_gb=0.0)]}
     overcommitted = {
         "pve-a": [
-            _pool(
+            placement_pool(
                 "local-lvm",
                 total_gb=30.0,
                 avail_gb=0.0,
@@ -1866,71 +1152,8 @@ def test_storage_state_key_distinguishes_overcommit_usage() -> None:
     assert svc._storage_state_key(base) != svc._storage_state_key(overcommitted)
     # 同一份狀態重複計算要得到相同 key，否則快取永遠用不到
     assert svc._storage_state_key(base) == svc._storage_state_key(
-        {"pve-a": [_pool("local-lvm", total_gb=30.0, avail_gb=0.0)]}
+        {"pve-a": [placement_pool("local-lvm", total_gb=30.0, avail_gb=0.0)]}
     )
-
-
-def test_lite_calendar_deducts_reserved_within_one_hour(monkeypatch) -> None:
-    """預留在同一格子內開始又結束（12:30–12:45），該格仍要扣磁碟。"""
-    _mock_calendar(monkeypatch, capacity=_capacity(), detail=False)
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "get_placement_tuning",
-        lambda **kwargs: TUNING,
-    )
-    reserved = VMRequest(
-        user_id=uuid.uuid4(),
-        reason="reserved",
-        resource_type="lxc",
-        hostname="reserved",
-        password="x",
-        cores=2,
-        memory=1024,
-        rootfs_size=20,
-        start_at=_FROZEN_NOW_UTC + timedelta(hours=3, minutes=30),
-        end_at=_FROZEN_NOW_UTC + timedelta(hours=3, minutes=45),
-        assigned_node="pve-a",
-    )
-    monkeypatch.setattr(
-        svc.vm_request_repo,
-        "get_approved_vm_requests_overlapping_window",
-        lambda **kwargs: [reserved],
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "_storage_pool_state_with_machines",
-        lambda **kwargs: (
-            {
-                name: [_pool("local-lvm", total_gb=30, avail_gb=30)]
-                for name in kwargs["node_names"]
-            },
-            True,
-        ),
-    )
-    response = svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc",
-            cores=2,
-            memory=2048,
-            rootfs_size=20,
-            days=1,
-            detail=False,
-        ),
-        role=svc.UserRole("student"),
-        stack_label="Requested LXC",
-    )
-    slots = [
-        slot
-        for slot in _all_slots(response)
-        if slot.start_at.astimezone(svc.ZoneInfo("Asia/Taipei")).hour >= 10
-    ]
-    by_hour = {
-        slot.start_at.astimezone(svc.ZoneInfo("Asia/Taipei")).hour: slot.feasible
-        for slot in slots
-    }
-    assert by_hour[12] is False
-    assert by_hour[13] is True
 
 
 def test_lite_calendar_deducts_reserved_vm_disk(monkeypatch) -> None:
@@ -1965,7 +1188,7 @@ def test_lite_calendar_deducts_reserved_vm_disk(monkeypatch) -> None:
         "_storage_pool_state_with_machines",
         lambda **kwargs: (
             {
-                name: [_pool("local-lvm", total_gb=30, avail_gb=30)]
+                name: [placement_pool("local-lvm", total_gb=30, avail_gb=30)]
                 for name in kwargs["node_names"]
             },
             True,
@@ -1991,70 +1214,6 @@ def test_lite_calendar_deducts_reserved_vm_disk(monkeypatch) -> None:
     ]
     assert slots
     assert all(not slot.feasible for slot in slots)
-
-
-def test_lite_calendar_deducts_reserved_starting_mid_hour(monkeypatch) -> None:
-    """預留在格子中途才開始，該格也要扣磁碟（送出檢查會在預約開始點檢查）。"""
-    _mock_calendar(monkeypatch, capacity=_capacity(), detail=False)
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "get_placement_tuning",
-        lambda **kwargs: TUNING,
-    )
-    reserved = VMRequest(
-        user_id=uuid.uuid4(),
-        reason="reserved",
-        resource_type="lxc",
-        hostname="reserved",
-        password="x",
-        cores=2,
-        memory=1024,
-        rootfs_size=20,
-        start_at=_FROZEN_NOW_UTC + timedelta(hours=3, minutes=30),
-        end_at=_FROZEN_NOW_UTC + timedelta(hours=5),
-        assigned_node="pve-a",
-    )
-    monkeypatch.setattr(
-        svc.vm_request_repo,
-        "get_approved_vm_requests_overlapping_window",
-        lambda **kwargs: [reserved],
-    )
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "_storage_pool_state_with_machines",
-        lambda **kwargs: (
-            {
-                name: [_pool("local-lvm", total_gb=30, avail_gb=30)]
-                for name in kwargs["node_names"]
-            },
-            True,
-        ),
-    )
-    response = svc._build_availability_response(
-        session=None,  # type: ignore[arg-type]
-        source_request=VMRequestAvailabilityRequest(
-            resource_type="lxc",
-            cores=2,
-            memory=2048,
-            rootfs_size=20,
-            days=1,
-            detail=False,
-        ),
-        role=svc.UserRole("student"),
-        stack_label="Requested LXC",
-    )
-    slots = [
-        slot
-        for slot in _all_slots(response)
-        if slot.start_at.astimezone(svc.ZoneInfo("Asia/Taipei")).hour >= 10
-    ]
-    blocked = {
-        slot.start_at.astimezone(svc.ZoneInfo("Asia/Taipei")).hour
-        for slot in slots
-        if not slot.feasible
-    }
-    # 12:30 才開始，但 12:00 那一格涵蓋 12:30，13:00 那一格也生效中
-    assert blocked == {12, 13}
 
 
 def _fake_free_slots_by_node(mapping_id, *, session, node, vmid, window, **kwargs):

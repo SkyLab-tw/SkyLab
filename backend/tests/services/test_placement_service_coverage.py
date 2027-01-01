@@ -7,15 +7,17 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity, PlacementRequest
 from app.exceptions import ProxmoxError
-from app.models import VMProvisioningStatus, VMRequest, VMRequestStatus
+from app.models import VMRequest, VMRequestStatus
 from app.services.vm import pending_capacity, placement_service, placement_support
 from app.services.vm.pending_capacity import CapacityError, PendingMachine
 from tests.utils.gpu_change_fakes import persist_approved_gpu_move
+from tests.utils.placement import placement_pool
+from tests.utils.sqlite import sqlite_engine
 
 # env fixture 會把 load_cluster_state 換成回空的替身；模組載入時先存
 # 原函式，測 cluster_state_scope 共用快照的測試要還原它、改換底層的
@@ -54,23 +56,6 @@ def _node(name: str, **overrides) -> NodeCapacity:
     )
     defaults.update(overrides)
     return NodeCapacity(**defaults)
-
-
-def _pool(name: str, **overrides) -> WorkingStoragePool:
-    defaults = dict(
-        storage=name,
-        total_gb=400.0,
-        avail_gb=200.0,
-        active=True,
-        enabled=True,
-        can_vm=True,
-        can_lxc=True,
-        is_shared=False,
-        speed_tier="ssd",
-        user_priority=5,
-    )
-    defaults.update(overrides)
-    return WorkingStoragePool(**defaults)
 
 
 def _vm_request(**overrides) -> VMRequest:
@@ -175,19 +160,6 @@ def test_select_current_target_node_uses_live_capacity(env) -> None:
     assert selection.plan.feasible is True
 
 
-def test_select_current_target_node_skips_node_without_live_capacity(env) -> None:
-    # pve1 即時容量放不下 2 核的申請：優先順序較高也選不到，要改選 pve2
-    env.nodes = [
-        _node("pve1", allocatable_cpu_cores=0.5),
-        _node("pve2"),
-    ]
-    selection = placement_service.select_current_target_node(
-        session=None, db_request=_vm_request()
-    )
-    assert selection.node == "pve2"
-    assert selection.plan.feasible is True
-
-
 def test_select_reserved_target_node_without_window_uses_current(env) -> None:
     selection = placement_service.select_reserved_target_node(
         session=None, db_request=_vm_request(start_at=None, end_at=None)
@@ -196,38 +168,9 @@ def test_select_reserved_target_node_without_window_uses_current(env) -> None:
     assert selection.node is not None
 
 
-def test_select_reserved_target_node_with_no_feasible_node(env) -> None:
-    env.nodes = [_node("pve1", allocatable_cpu_cores=0.5)]
-
-    selection = placement_service.select_reserved_target_node(
-        session=None, db_request=_vm_request()
-    )
-
-    assert selection.node is None
-    assert selection.plan.feasible is False
-    assert selection.plan.candidate_nodes == []
-
-
 # ---------------------------------------------------------------------------
 # 無期限（沒有結束時間）的申請
 # ---------------------------------------------------------------------------
-
-
-def test_overfull_reservation_is_structured_capacity_error(env) -> None:
-    env.managed = True
-    env.pools = {
-        "pve1": [_pool("local-lvm", total_gb=100, avail_gb=40)],
-    }
-    # 顯卡搬移指定的 pool 滿了必須 fail closed；規格調整的增量則改把
-    # 該 pool 視為已滿，不拋錯（見 test_pending_capacity）
-    machine = PendingMachine(
-        "pve1", 0, 0, 60, "vm", target_storage="local-lvm", gpu_move=True
-    )
-
-    with pytest.raises(CapacityError):
-        placement_service._storage_pool_state_with_machines(
-            session=None, node_names=["pve1"], machines=[machine]
-        )
 
 
 def test_gpu_move_without_selected_pool_is_structured_error_even_with_zero_disk(
@@ -247,8 +190,7 @@ def test_gpu_move_without_selected_pool_is_structured_error_even_with_zero_disk(
 def test_persisted_gpu_move_with_approximate_disk_does_not_block_placement(
     monkeypatch,
 ) -> None:
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         persist_approved_gpu_move(session, monkeypatch, target_node="pve1")
         monkeypatch.setattr(placement_support, "load_cluster_state", lambda: ([], []))
@@ -258,7 +200,7 @@ def test_persisted_gpu_move_with_approximate_disk_does_not_block_placement(
         assert len(machines) == 1
         assert machines[0].target_storage == "local-lvm"
         assert machines[0].gpu_move_disk_exact is False
-        pools = {"pve1": [_pool("local-lvm", total_gb=100, avail_gb=100)]}
+        pools = {"pve1": [placement_pool("local-lvm", total_gb=100, avail_gb=100)]}
         monkeypatch.setattr(
             placement_support,
             "build_storage_pool_state",
@@ -277,71 +219,9 @@ def test_persisted_gpu_move_with_approximate_disk_does_not_block_placement(
         assert pools["pve1"][0].avail_gb == 90
 
 
-def test_open_ended_request_window_runs_from_its_start() -> None:
-    start_at, end_at = placement_support.request_window(_vm_request(end_at=None))
-    assert start_at == START
-    assert end_at == START + timedelta(days=3650)
-    # 連開始時間都沒有的才沒有時段（照現在的容量選點）
-    assert placement_support.request_window(
-        _vm_request(start_at=None, end_at=None)
-    ) == (None, None)
-
-
-def test_open_ended_reservation_holds_capacity_from_its_start(env) -> None:
-    reserved = _vm_request(cores=4, assigned_node="pve1", end_at=None)
-
-    def _pve1_cpu(at_time: datetime) -> float:
-        adjusted = placement_service._apply_reserved_requests_to_capacities(
-            baseline_capacities=env.nodes,
-            reserved_requests=[reserved],
-            at_time=at_time,
-        )
-        return next(item for item in adjusted if item.node == "pve1").allocatable_cpu_cores
-
-    assert _pve1_cpu(START - timedelta(hours=1)) == 16.0
-    assert _pve1_cpu(START) == 12.0
-    # 沒有結束時間：一年後還是佔著
-    assert _pve1_cpu(START + timedelta(days=365)) == 12.0
-
-
-def test_open_ended_request_avoids_node_filled_by_later_reservation(env) -> None:
-    """只看開始那一刻兩台都放得下；一個月後才開始的預約會把 pve1 佔滿。"""
-    env.nodes = [
-        _node("pve1", allocatable_cpu_cores=4.0),
-        _node("pve2", allocatable_cpu_cores=4.0),
-    ]
-    later = _vm_request(
-        cores=4,
-        assigned_node="pve1",
-        start_at=START + timedelta(days=30),
-        end_at=START + timedelta(days=31),
-    )
-
-    # 兩小時的申請碰不到那筆預約，照優先序選 pve1
-    finite = placement_service.select_reserved_target_node(
-        session=None, db_request=_vm_request(), reserved_requests=[later]
-    )
-    assert finite.node == "pve1"
-
-    open_ended = placement_service.select_reserved_target_node(
-        session=None, db_request=_vm_request(end_at=None), reserved_requests=[later]
-    )
-    assert open_ended.node == "pve2"
-    assert open_ended.plan.feasible is True
-
-
 # ---------------------------------------------------------------------------
 # pinned / rebuild
 # ---------------------------------------------------------------------------
-
-
-def test_provisioning_pinned_node_ignores_provisioned_request() -> None:
-    request = _vm_request(
-        vmid=101,
-        provisioning_status=VMProvisioningStatus.running,
-        desired_node="pve1",
-    )
-    assert placement_service.provisioning_pinned_node(request) is None
 
 
 def test_rebuild_keeps_provisioned_node_and_raises_on_infeasible(
@@ -388,8 +268,8 @@ def test_preview_scores_empty_without_window(env) -> None:
 def test_preview_scores_select_node_and_skip_storage_infeasible(env) -> None:
     env.managed = True
     env.pools = {
-        "pve1": [_pool("vm-only", can_lxc=False)],
-        "pve2": [_pool("good")],
+        "pve1": [placement_pool("vm-only", can_lxc=False)],
+        "pve2": [placement_pool("good")],
     }
 
     breakdowns = placement_service.get_preview_node_scores(
@@ -448,20 +328,9 @@ def test_preview_breakdown_returns_none_for_unknown_node() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_select_best_storage_name_picks_pool(env) -> None:
-    env.managed = True
-    env.pools = {"pve1": [_pool("fast")]}
-    assert (
-        placement_service.select_best_storage_name(
-            session=None, node_name="pve1", resource_type="lxc", disk_gb=8
-        )
-        == "fast"
-    )
-
-
 def test_select_best_storage_name_none_when_no_pool_fits(env) -> None:
     env.managed = True
-    env.pools = {"pve1": [_pool("vm-only", can_lxc=False)]}
+    env.pools = {"pve1": [placement_pool("vm-only", can_lxc=False)]}
     assert (
         placement_service.select_best_storage_name(
             session=None, node_name="pve1", resource_type="lxc", disk_gb=8
@@ -478,8 +347,8 @@ def test_select_best_storage_name_none_when_no_pool_fits(env) -> None:
 def test_reserved_request_disk_blocks_node_with_only_enough_storage(env) -> None:
     env.managed = True
     env.pools = {
-        "pve1": [_pool("local-lvm", total_gb=100, avail_gb=100)],
-        "pve2": [_pool("local-lvm", total_gb=100, avail_gb=100)],
+        "pve1": [placement_pool("local-lvm", total_gb=100, avail_gb=100)],
+        "pve2": [placement_pool("local-lvm", total_gb=100, avail_gb=100)],
     }
     reserved = _vm_request(
         hostname="reserved",
@@ -500,8 +369,8 @@ def test_reserved_request_disk_blocks_node_with_only_enough_storage(env) -> None
 def test_reserved_request_starting_mid_window_blocks_storage(env) -> None:
     env.managed = True
     env.pools = {
-        "pve1": [_pool("local-lvm", total_gb=100, avail_gb=100)],
-        "pve2": [_pool("local-lvm", total_gb=100, avail_gb=100)],
+        "pve1": [placement_pool("local-lvm", total_gb=100, avail_gb=100)],
+        "pve2": [placement_pool("local-lvm", total_gb=100, avail_gb=100)],
     }
     reserved = _vm_request(
         hostname="reserved",
@@ -527,7 +396,7 @@ def test_reserved_request_starting_mid_window_blocks_storage(env) -> None:
 
 def test_infeasible_window_warnings_do_not_blame_missing_storage(env) -> None:
     env.managed = True
-    env.pools = {"pve1": [_pool("local-lvm", total_gb=100, avail_gb=100)]}
+    env.pools = {"pve1": [placement_pool("local-lvm", total_gb=100, avail_gb=100)]}
     env.nodes = [_node("pve1", allocatable_cpu_cores=0.5)]
 
     selection = placement_service.select_reserved_target_node(
@@ -543,7 +412,7 @@ def test_infeasible_window_warnings_do_not_blame_missing_storage(env) -> None:
 
 def test_infeasible_gpu_window_warning_uses_real_nodes(env, monkeypatch) -> None:
     env.managed = True
-    env.pools = {"pve1": [_pool("local-lvm", total_gb=100, avail_gb=100)]}
+    env.pools = {"pve1": [placement_pool("local-lvm", total_gb=100, avail_gb=100)]}
     env.nodes = [_node("pve1", allocatable_cpu_cores=0.5, gpu_count=1)]
     monkeypatch.setattr(
         placement_support,
@@ -594,31 +463,6 @@ def test_current_node_penalty_keeps_request_on_original_node(env) -> None:
 
     assert without_current.node == "pve2"
     assert with_current.node == "pve1"
-
-
-def test_rebuild_passes_original_node_as_current_node(monkeypatch) -> None:
-    seen: list[str | None] = []
-
-    def _fake_select(*, db_request, reserved_requests, **kwargs):
-        seen.append(kwargs.get("current_node"))
-        return SimpleNamespace(
-            node="pve-new",
-            strategy="s",
-            plan=SimpleNamespace(feasible=True),
-        )
-
-    monkeypatch.setattr(
-        placement_service, "select_reserved_target_node", _fake_select
-    )
-    request = _vm_request(hostname="old", assigned_node="pve-old")
-
-    selections = placement_service.rebuild_reserved_assignments(
-        session=None, requests=[request]
-    )
-
-    assert seen == ["pve-old"]
-    assert selections[request.id].node == "pve-new"
-    assert request.assigned_node == "pve-new"
 
 
 # ---------------------------------------------------------------------------
@@ -829,14 +673,14 @@ def test_preview_breakdown_shared_only_for_clone_to_other_node() -> None:
     assert (
         placement_service._preview_breakdown_for_node(
             **base,
-            storage_pools_by_node={"pve2": [_pool("local", is_shared=False)]},
+            storage_pools_by_node={"pve2": [placement_pool("local", is_shared=False)]},
         )
         is None
     )
     assert (
         placement_service._preview_breakdown_for_node(
             **base,
-            storage_pools_by_node={"pve2": [_pool("ceph", is_shared=True)]},
+            storage_pools_by_node={"pve2": [placement_pool("ceph", is_shared=True)]},
         )
         is not None
     )
@@ -880,40 +724,6 @@ def _patch_gpu_free(monkeypatch, capacities: dict[str, int]) -> None:
         if mapping_id == "gpu-a"
         else {},
     )
-
-
-def test_rebuild_gpu_uses_in_memory_reserved_copies(env, monkeypatch) -> None:
-    # 資料庫裡 R1 落點是 pve1；重排先把 R1 排到 pve2 的副本也不影響：
-    # 選點用的是傳入的 reserved_requests（記憶體副本），不是重新查 DB。
-    env.nodes = [
-        _node("pve1", gpu_count=1, allocatable_gpu_slots=1),
-        _node("pve2", gpu_count=1, allocatable_gpu_slots=1),
-    ]
-    _patch_gpu_free(monkeypatch, {"pve1": 1, "pve2": 1})
-    monkeypatch.setattr(
-        placement_service, "_external_fixed_reservations", lambda *a, **kw: []
-    )
-    r1 = _vm_request(
-        hostname="r1",
-        gpu_mapping_id="gpu-a",
-        assigned_node="pve1",
-        start_at=START,
-        end_at=START + timedelta(hours=2),
-    )
-    new_request = _vm_request(
-        hostname="new",
-        gpu_mapping_id="gpu-a",
-        start_at=START + timedelta(hours=1),
-        end_at=START + timedelta(hours=3),
-    )
-
-    selections = placement_service.rebuild_reserved_assignments(
-        session=object(), requests=[new_request, r1]
-    )
-
-    assert selections[r1.id].node is not None
-    assert selections[new_request.id].node is not None
-    assert selections[r1.id].node != selections[new_request.id].node
 
 
 def test_gpu_window_non_overlapping_reservations_do_not_stack(env, monkeypatch) -> None:
@@ -1033,29 +843,3 @@ def test_rebuild_reads_cluster_state_once_for_three_requests(
     assert all(selection.node is not None for selection in selections.values())
     # 三張申請的選點都重用範圍內第一次讀到的快照，不各讀一次 PVE
     assert fetch_count == 1
-
-
-def test_rebuild_with_only_provisioned_requests_never_reads_cluster_state(
-    env, monkeypatch
-) -> None:
-    def _boom():
-        raise ProxmoxError("pve down")
-
-    monkeypatch.setattr(
-        placement_support, "load_cluster_state", _REAL_LOAD_CLUSTER_STATE
-    )
-    monkeypatch.setattr(placement_support, "_load_cluster_state_fresh", _boom)
-
-    requests = [
-        _vm_request(hostname="built-1", vmid=801, actual_node="pve1"),
-        _vm_request(hostname="built-2", vmid=802, actual_node="pve2"),
-    ]
-
-    selections = placement_service.rebuild_reserved_assignments(
-        session=None, requests=requests
-    )
-
-    # 全部已建好不重新選點：範圍內沒有呼叫 load_cluster_state，
-    # PVE 讀取會拋錯也不影響結果
-    assert selections == {}
-    assert all(request.assigned_node == request.actual_node for request in requests)

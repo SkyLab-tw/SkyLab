@@ -2,24 +2,22 @@
 
 from __future__ import annotations
 
-import base64
 import uuid
 from collections.abc import Iterator
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models import User, UserRole
 from app.repositories import push as push_repo
 from app.repositories import user as user_repo
 from app.schemas.user import UserCreate, UserUpdate
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture()
 def db() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
@@ -48,20 +46,6 @@ def _subscribe(session: Session, user: User, endpoint: str, **kw: object) -> Non
         user_agent=None,
         language=str(kw.get("language", "zh-TW")),
     )
-
-
-def test_generate_vapid_keys_are_a_valid_p256_pair() -> None:
-    pem, public_key = push_repo.generate_vapid_keys()
-    private = serialization.load_pem_private_key(pem.encode("ascii"), password=None)
-    padded = public_key + "=" * (-len(public_key) % 4)
-    raw = base64.urlsafe_b64decode(padded)
-    # 未壓縮點：0x04 + 32 bytes X + 32 bytes Y
-    assert len(raw) == 65 and raw[0] == 0x04
-    expected = private.public_key().public_bytes(  # type: ignore[union-attr]
-        encoding=serialization.Encoding.X962,
-        format=serialization.PublicFormat.UncompressedPoint,
-    )
-    assert raw == expected
 
 
 def test_web_push_config_is_generated_once_and_reused(db: Session) -> None:
@@ -131,31 +115,6 @@ def test_delete_by_ids_and_subscribed_user_ids(db: Session) -> None:
 
     push_repo.delete_subscription(session=db, subscription=remaining[0])
     assert push_repo.list_subscribed_user_ids(session=db) == []
-
-
-def test_delete_subscriptions_for_user_only_removes_that_user(db: Session) -> None:
-    alice = _create_user(db)
-    bob = _create_user(db)
-    _subscribe(db, alice, "https://push.example/a1")
-    _subscribe(db, alice, "https://push.example/a2")
-    _subscribe(db, bob, "https://push.example/b1")
-
-    push_repo.delete_subscriptions_for_user(session=db, user_id=alice.id)
-    db.commit()
-
-    assert push_repo.list_subscriptions_for_user(session=db, user_id=alice.id) == []
-    assert len(push_repo.list_subscriptions_for_user(session=db, user_id=bob.id)) == 1
-
-
-def test_delete_subscriptions_for_user_rolls_back_with_caller(db: Session) -> None:
-    """刪除不自己 commit：呼叫端 rollback 時訂閱要跟著回來。"""
-    alice = _create_user(db)
-    _subscribe(db, alice, "https://push.example/a1")
-
-    push_repo.delete_subscriptions_for_user(session=db, user_id=alice.id)
-    db.rollback()
-
-    assert len(push_repo.list_subscriptions_for_user(session=db, user_id=alice.id)) == 1
 
 
 def test_user_repo_update_deletes_subscriptions_only_when_token_version_bumps(

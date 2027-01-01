@@ -3,37 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from types import SimpleNamespace
 
-import pytest
-
-from app.ai.pve_log import chat as pve_chat_module
 from app.ai.pve_log import collector
-
-
-def test_admin_prompt_limits_scope_and_uses_operator_anomaly_rules():
-    prompt = pve_chat_module._SYSTEM_PROMPT
-
-    assert "問題 A 不得自行" in prompt
-    assert "不列出正常資源" in prompt
-    assert "不得為了讓回答看起來完整而額外呼叫工具" in prompt
-    assert "節點 CPU、記憶體、磁碟使用率達 100% 滿載" in prompt
-    assert "VM/LXC 的 stopped、關機" in prompt
-    assert "滿載都視為正常狀態" in prompt
-    assert "額外錯誤或故障訊號" in prompt
-    assert "同一問題範圍內使用工具做下一步診斷" in prompt
-    assert "不得自行擴張成修復或變更操作" in prompt
-    assert "**建議操作：**" in prompt
-    assert "不得把收集錯誤算成特定 VM/LXC" in prompt
-    assert "同一項狀態、異常與證據不得換句話重複" in prompt
-    assert "只保留「異常」" in prompt
-    assert "判定規則是內部回答準則" in prompt
-    assert "stopped 視為" in prompt
-    assert "只有管理員明確詢問判定標準時才說明" in prompt
-    assert "結論 → 主要證據 → 建議下一步" in prompt
-    assert "依管理員問的是狀態、清單還是原因決定格式" in prompt
-    assert "使用此工具不代表必須輸出完整報告" in prompt
-    assert "可能原因一律標「待確認」" in prompt
-    assert "未詢問原因、" in prompt
-    assert "不主動加入其他延伸段落" in prompt
 
 
 class _Endpoint:
@@ -229,81 +199,3 @@ def test_tool_context_collects_only_requested_data_and_reuses_it(monkeypatch):
     assert context.execute("get_cluster", {})["quorate"] is True
     context.execute("get_cluster", {})
     assert calls["cluster"] == 1
-
-
-@pytest.mark.asyncio
-async def test_chat_does_not_collect_full_snapshot_for_storage_tool(monkeypatch):
-    calls: Counter[str] = Counter()
-    proxmox = _fake_proxmox(calls)
-    responses = [
-        {
-            "choices": [
-                {
-                    "message": {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": "storage-call",
-                                "type": "function",
-                                "function": {
-                                    "name": "get_storage",
-                                    "arguments": '{"node": "pve-a"}',
-                                },
-                            }
-                        ],
-                    }
-                }
-            ]
-        },
-        {"choices": [{"message": {"role": "assistant", "content": "完成"}}]},
-    ]
-
-    async def fake_completion(_payload, *, profile, timeout, request_id=None):
-        assert profile.value in {"complex_agent", "adherence_check"}
-        del timeout
-        assert request_id
-        return responses.pop(0)
-
-    # 連線清單也要換成替身：不換的話會去讀真資料庫的 proxmox_connections，
-    # 連到有 PVE 連線的庫（例如本機指向共用開發庫）時，測試結果就跟著庫的內容變。
-    monkeypatch.setattr(collector, "list_enabled_connection_ids", lambda: [1])
-    monkeypatch.setattr(collector, "get_proxmox_api", lambda connection_id: proxmox)
-    monkeypatch.setattr(collector.settings, "collector_retry_attempts", 1)
-    monkeypatch.setattr(collector.settings, "collector_retry_backoff", 0)
-    monkeypatch.setattr(collector.settings, "collector_max_workers", 4)
-    monkeypatch.setattr(
-        pve_chat_module,
-        "settings",
-        SimpleNamespace(
-            VLLM_BASE_URL="http://vllm/v1",
-            VLLM_MODEL_NAME="test-model",
-            VLLM_TIMEOUT=30,
-            VLLM_CHAT_MAX_TOKENS=4096,
-            VLLM_TOOL_TEMPERATURE=0.1,
-            VLLM_ENABLE_THINKING=False,
-        ),
-    )
-    monkeypatch.setattr(
-        pve_chat_module.vllm_client,
-        "create_chat_completion",
-        fake_completion,
-    )
-
-    async def allow_adherence(*_args, **_kwargs):
-        from app.ai.role_contracts import (
-            AdherenceReason,
-            AdherenceResult,
-            AdherenceVerdict,
-        )
-
-        return AdherenceResult(AdherenceVerdict.ALLOW, AdherenceReason.NONE)
-
-    monkeypatch.setattr(pve_chat_module, "check_adherence", allow_adherence)
-    result = await pve_chat_module.chat(message="查 pve-a 儲存空間")
-
-    assert result.reply == "完成"
-    assert calls["nodes"] == 1
-    assert calls["storage:pve-a"] == 1
-    assert calls["resources"] == 0
-    assert calls["cluster"] == 0

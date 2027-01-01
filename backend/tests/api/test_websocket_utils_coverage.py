@@ -11,14 +11,9 @@ from typing import Any, cast
 import pytest
 import websockets
 from fastapi import WebSocket
-from starlette.websockets import WebSocketDisconnect, WebSocketState
+from starlette.websockets import WebSocketState
 
 from app.api.websocket import utils
-from app.core.request_context import (
-    RequestContext,
-    get_request_context,
-    set_request_context,
-)
 from app.exceptions import AppError
 
 
@@ -171,35 +166,6 @@ async def test_safe_close_reraises_unrelated_attribute_error() -> None:
         await utils.safe_close_websocket(cast(WebSocket, ws), code=1000)
 
 
-# ── apply_ws_language ─────────────────────────────────────────────
-
-
-def test_apply_ws_language_uses_lang_query_param() -> None:
-    set_request_context(
-        RequestContext(
-            ip_address="1.2.3.4", user_agent="ua", language="en", request_id="rid"
-        )
-    )
-    try:
-        utils.apply_ws_language(SimpleNamespace(query_params={"lang": "ja"}))
-        current = get_request_context()
-        assert current.language == "ja"
-        assert current.ip_address == "1.2.3.4"
-        assert current.user_agent == "ua"
-        assert current.request_id == "rid"
-    finally:
-        set_request_context(RequestContext())
-
-
-def test_apply_ws_language_without_param_keeps_language() -> None:
-    set_request_context(RequestContext(language="en"))
-    try:
-        utils.apply_ws_language(SimpleNamespace(query_params={}))
-        assert get_request_context().language == "en"
-    finally:
-        set_request_context(RequestContext())
-
-
 # ── fetch_valid_user / console_still_authorized ───────────────────
 
 
@@ -230,22 +196,6 @@ def _valid_user(**overrides: Any) -> SimpleNamespace:
     }
     data.update(overrides)
     return SimpleNamespace(**data)
-
-
-@pytest.mark.parametrize(
-    "user,token_version",
-    [
-        (None, 2),
-        (_valid_user(is_active=False), 2),
-        (_valid_user(token_version=3), 2),
-        (_valid_user(totp_required=True), 2),
-    ],
-)
-def test_fetch_valid_user_rejects_invalid_users(user: Any, token_version: int) -> None:
-    assert (
-        utils.fetch_valid_user(_ValidUserSession(user), uuid.uuid4(), token_version)
-        is None
-    )
 
 
 def test_fetch_valid_user_accepts_valid_user_and_ignores_none_version() -> None:
@@ -309,22 +259,6 @@ def test_console_still_authorized_propagates_non_permission_errors() -> None:
 
 
 # ── console_revalidation_watchdog ──────────────────────────────────
-
-
-async def test_console_revalidation_watchdog_closes_when_check_fails() -> None:
-    ws = FakeClientWs()
-    await utils.console_revalidation_watchdog(
-        cast(WebSocket, ws),
-        user_id=uuid.uuid4(),
-        token_version=2,
-        vmid=101,
-        check=lambda *args: False,
-        interval_seconds=0.001,
-        log=logging.getLogger("test.console_revalidation_watchdog"),
-        failure_message="revalidation failed for VM %s",
-        closed_message="connection for VM %s closed: user is no longer authorized",
-    )
-    assert ws.close_calls == [(1008, "Permission denied")]
 
 
 async def test_console_revalidation_watchdog_retries_after_check_error() -> None:

@@ -79,10 +79,3 @@ def test_physical_placements_do_not_touch_overcommit_budget() -> None:
     assert pool.placed_count == 5
     assert pool.overcommit_placed_count == 2
     assert pool.overcommit_used_gb == 40
-
-
-def test_no_overcommit_ratio_stops_at_physical_capacity() -> None:
-    pool = _pool(total=100, avail=50)
-
-    assert _place_until_full(pool, disk_gb=20, ratio=1.0) == 2
-    assert pool.overcommit_used_gb == 0

@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models import (
     Resource,
@@ -21,14 +20,7 @@ from app.models import (
 )
 from app.services.course import reminder_service
 from app.utils.hostname import to_punycode_hostname
-
-
-@pytest.fixture
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
+from tests.utils.fake_rows import Rows
 
 
 def test_reminders_cover_today_tomorrow_rejected_and_fallback_name(
@@ -200,25 +192,17 @@ def test_class_task_reminder_does_not_wait_for_the_class_to_open(
     ]
 
 
-class _Rows:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def all(self) -> list[Any]:
-        return self._rows
-
-
 class _FakeSession:
     """Returns a resource without expiry for the first query, nothing afterwards."""
 
     def __init__(self) -> None:
         self.calls = 0
 
-    def exec(self, _statement: Any) -> _Rows:
+    def exec(self, _statement: Any) -> Rows:
         self.calls += 1
         if self.calls == 1:
-            return _Rows([(Resource(vmid=1, user_id=uuid.uuid4()), None, None)])
-        return _Rows([])
+            return Rows([(Resource(vmid=1, user_id=uuid.uuid4()), None, None)])
+        return Rows([])
 
 
 def test_reminders_skip_resource_without_expiry_date() -> None:

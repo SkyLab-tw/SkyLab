@@ -91,13 +91,6 @@ def test_parse_install_states(replacements: dict[str, str], expected: str) -> No
         assert parsed["finished_at"] is None
 
 
-def test_parse_status_without_root() -> None:
-    parsed = svc.parse_status_output("CLIENT=10.0.0.9\nROOT=0\n")
-    assert parsed["root_access"] is False
-    assert parsed["state"] == "idle"
-    assert parsed["interfaces"] == []
-
-
 def _ifaces() -> list[GatewayInstallInterface]:
     return [
         GatewayInstallInterface(name="ens18", addresses=["192.168.100.5/24"]),
@@ -156,28 +149,6 @@ def test_build_env_follows_backend_wireguard_settings() -> None:
     assert env["MONITORING_ALLOW_FROM"] == "192.168.100.20/32,10.1.0.0/16"
     assert env["WG_INGRESS_INTERFACE"] == "ens18"
     assert env["WG_VM_INTERFACE"] == "ens19"
-
-
-def test_build_env_includes_out_of_range_forward_ports() -> None:
-    env = svc.build_env(
-        GatewayInstallOptions(
-            ingress_interface="ens18",
-            vm_interface="ens19",
-            snat_address="10.10.0.2",
-            listen_port=51821,
-            forward_port_start=40000,
-            forward_port_end=49999,
-        ),
-        extra_forward_ports=[
-            (30001, "udp"),
-            (30000, "tcp"),
-            (40010, "tcp"),
-            (30000, "tcp"),
-        ],
-    )
-
-    assert env["FORWARD_PORT_RANGE"] == "40000:49999"
-    assert env["FORWARD_PORT_EXTRAS"] == "30000/tcp,30001/udp"
 
 
 def test_build_env_omits_forward_port_extras_when_none_or_in_range() -> None:

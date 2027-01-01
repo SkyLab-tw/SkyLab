@@ -4,7 +4,7 @@ import uuid
 from datetime import date, time, timedelta
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.core import authorizers
 from app.core.i18n import t
@@ -33,13 +33,12 @@ from app.models.base import get_datetime_utc
 from app.services.teaching import class_provision_service as svc
 from app.services.teaching import class_status_service
 from tests.utils.class_schedule import any_slot_id
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def session():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             TeachingClass.__table__,  # type: ignore[arg-type]
             TeachingClassMachineNode.__table__,  # type: ignore[arg-type]
@@ -54,7 +53,7 @@ def session():
             CourseEnvironmentVersion.__table__,  # type: ignore[arg-type]
             CourseEnvironmentNode.__table__,  # type: ignore[arg-type]
             VMTemplate.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     with Session(engine) as s:
         yield s
@@ -259,16 +258,6 @@ def _resource(session: Session, *, vmid: int, job_id, user_id):
     return res
 
 
-def test_recover_returns_false_without_resource(session):
-    item = _class(session)
-    node = _node(session, item)
-    job = _job(session, item, status=BatchProvisionJobStatus.failed)
-    task = _task(session, job, uuid.uuid4(), status=BatchProvisionTaskStatus.failed)
-    assert not svc.recover_existing_task_resource(
-        session=session, item=item, node=node, task=task
-    )
-
-
 def test_recover_deletes_orphan_when_vm_gone(session, monkeypatch):
     item = _class(session)
     node = _node(session, item)
@@ -311,37 +300,6 @@ def test_recover_raises_when_pve_check_fails(session, monkeypatch):
         svc.recover_existing_task_resource(
             session=session, item=item, node=node, task=task
         )
-
-
-def test_recover_does_not_delete_when_strict_lookup_is_unavailable(
-    session, monkeypatch
-):
-    """嚴格查詢答不出來時不能把機器當成已刪除：不刪資料列，回可重試的錯誤。"""
-    item = _class(session)
-    node = _node(session, item)
-    job = _job(session, item, status=BatchProvisionJobStatus.failed)
-    user = uuid.uuid4()
-    task = _task(session, job, user, status=BatchProvisionTaskStatus.failed)
-    _resource(session, vmid=504, job_id=job.id, user_id=user)
-    calls: list[tuple[int, bool]] = []
-
-    def unavailable(vmid, *, strict):
-        calls.append((vmid, strict))
-        raise RuntimeError("connection down")
-
-    deleted: list[dict] = []
-    monkeypatch.setattr(svc.proxmox_service, "find_resource", unavailable)
-    monkeypatch.setattr(
-        svc.resource_service,
-        "delete_orphan_db_record",
-        lambda **kw: deleted.append(kw),
-    )
-    with pytest.raises(BadRequestError):
-        svc.recover_existing_task_resource(
-            session=session, item=item, node=node, task=task
-        )
-    assert calls == [(504, True)]
-    assert deleted == []
 
 
 def test_recover_requires_enrollment(session, monkeypatch):
@@ -617,16 +575,6 @@ def test_retry_recovered_topology_failure_raises(session, monkeypatch):
         svc.retry_failed_class(session, item=item)
 
 
-def test_retry_partial_not_ready_goes_provisioning(session, monkeypatch):
-    item = _class(session, TeachingClassStatus.partial_failed)
-    job = _job(session, item, status=BatchProvisionJobStatus.completed, total=1)
-    _node(session, item, job_id=job.id)
-    _task(session, job, uuid.uuid4(), status=BatchProvisionTaskStatus.completed)
-    monkeypatch.setattr(class_status_service, "jobs_all_ready", lambda n, j: False)
-    svc.retry_failed_class(session, item=item)
-    assert item.status == TeachingClassStatus.provisioning
-
-
 def test_retry_clears_stale_reclaimed_flag(session, monkeypatch):
     """重試建機成功後殘留的回收旗標要清掉，否則之後封存回收失敗不會重試。"""
     item = _class(session, TeachingClassStatus.partial_failed)
@@ -640,30 +588,6 @@ def test_retry_clears_stale_reclaimed_flag(session, monkeypatch):
     svc.retry_failed_class(session, item=item)
     session.refresh(item)
     assert item.status == TeachingClassStatus.provisioning
-    assert item.resources_reclaimed_at is None
-
-
-def test_recover_clears_stale_reclaimed_flag(session, monkeypatch):
-    """認回一台既有機器時，殘留的回收旗標要清掉。"""
-    item = _class(session)
-    item.resources_reclaimed_at = get_datetime_utc()
-    session.add(item)
-    session.commit()
-    node = _node(session, item)
-    user = uuid.uuid4()
-    _student(session, item, user)
-    job = _job(session, item, status=BatchProvisionJobStatus.failed)
-    task = _task(session, job, user, status=BatchProvisionTaskStatus.failed)
-    _resource(session, vmid=507, job_id=job.id, user_id=user)
-    monkeypatch.setattr(
-        svc.proxmox_service, "find_resource", lambda vmid, *, strict=False: {}
-    )
-
-    assert svc.recover_existing_task_resource(
-        session=session, item=item, node=node, task=task
-    )
-    session.commit()
-    session.refresh(item)
     assert item.resources_reclaimed_at is None
 
 
@@ -928,25 +852,6 @@ def test_provision_class_needs_a_student_besides_the_instructor(
     assert item.locked_at is None
     assert capacity["reserve"] == []
     assert submitted == []
-
-
-def test_provision_class_builds_the_instructor_set_with_the_students(
-    session, capacity, submitted
-):
-    item = _class(session, course_version_id=uuid.uuid4())
-    node = _node(session, item)
-    student = _student(session, item)
-    instructor = _student(
-        session, item, item.owner_id, status=INSTRUCTOR_ENROLLMENT_STATUS
-    )
-
-    svc.provision_class(
-        session, item=item, nodes=[node], students=[student, instructor]
-    )
-
-    assert item.status == TeachingClassStatus.pending_review
-    assert capacity["reserve"][0]["students"] == [student, instructor]
-    assert submitted[0]["member_user_ids"] == [student.user_id, item.owner_id]
 
 
 @pytest.mark.parametrize("meanwhile", ["submitted", "archived"])

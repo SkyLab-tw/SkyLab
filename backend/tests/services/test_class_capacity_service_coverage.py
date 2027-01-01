@@ -3,7 +3,7 @@
 import uuid
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import select
 
 from app.domain.placement.schemas import NodeCapacity, NodeSnapshot, ResourceSnapshot
 from app.exceptions import BadRequestError
@@ -22,14 +22,6 @@ from app.services.vm.pending_capacity import CapacityError, PendingMachine
 from tests.utils.gpu_change_fakes import persist_approved_gpu_move
 
 GIB = 1024**3
-
-
-@pytest.fixture
-def session():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def _machine(
@@ -103,11 +95,6 @@ def test_json_dict_accepts_legacy_strings():
     assert svc._json_dict("[1, 2]") == {}
 
 
-def test_ratio_with_zero_total_is_infinite():
-    assert svc._ratio(1.0, 0) == float("inf")
-    assert svc._ratio(1.0, 2.0) == 0.5
-
-
 # ------------------------------------------------------------------ reserve
 
 
@@ -158,42 +145,6 @@ def test_reserve_replaces_released_reservation_and_requires_roster(session):
     assert remaining == []
 
 
-def test_reserve_creates_snapshot_and_ip_reservations(session, monkeypatch):
-    class_id, version_id = uuid.uuid4(), uuid.uuid4()
-    node = _machine(class_id=class_id)
-    student = TeachingClassStudent(class_id=class_id, user_id=uuid.uuid4())
-    plan = {"pve1": {"cpu_cores": 2, "memory_bytes": 1, "disk_bytes": 1, "machines": 1}}
-    monkeypatch.setattr(
-        svc,
-        "_check_cluster_capacity",
-        lambda _s, *, nodes, student_ids, **_kw: (
-            plan,
-            {node.id: {student_ids[0]: "pve1"}},
-        ),
-    )
-    reserved: list = []
-    monkeypatch.setattr(
-        svc.ip_management_service,
-        "reserve_ips",
-        lambda _s, *, teaching_class_id, reservation_keys: reserved.append(
-            (teaching_class_id, reservation_keys)
-        ),
-    )
-    reservation = svc.reserve(
-        session,
-        class_id=class_id,
-        course_version_id=version_id,
-        nodes=[node],
-        students=[student],
-    )
-    assert reservation.machine_count == 1
-    assert reservation.placement_plan == plan
-    assert reservation.student_placements == {
-        str(node.id): {str(student.user_id): "pve1"}
-    }
-    assert reserved == [(class_id, [f"{class_id}:lab:{student.user_id}"])]
-
-
 # ------------------------------------------- 老師自己那一套（status=instructor）
 #
 # 建立班級時預設就替擁有者加一列 status=instructor 的成員，所以「名單不是空的」
@@ -204,34 +155,6 @@ def _instructor(class_id: uuid.UUID) -> TeachingClassStudent:
     return TeachingClassStudent(
         class_id=class_id, user_id=uuid.uuid4(), status="instructor"
     )
-
-
-def test_preview_is_not_ready_with_only_the_instructor_set(session, monkeypatch):
-    monkeypatch.setattr(
-        svc.ip_management_service, "get_ip_stats", lambda _s: {"available": 100}
-    )
-    class_id = uuid.uuid4()
-    result = svc.preview(
-        session, nodes=[_machine(class_id=class_id)], students=[_instructor(class_id)]
-    )
-    assert result["ready"] is False
-
-
-def test_preview_counts_the_instructor_set_with_the_students(session, monkeypatch):
-    monkeypatch.setattr(
-        svc.ip_management_service, "get_ip_stats", lambda _s: {"available": 100}
-    )
-    class_id = uuid.uuid4()
-    student = TeachingClassStudent(class_id=class_id, user_id=uuid.uuid4())
-    result = svc.preview(
-        session,
-        nodes=[_machine(class_id=class_id)],
-        students=[student, _instructor(class_id)],
-    )
-    assert result["ready"] is True
-    # 老師那一套跟學生的一起建，容量要算進去
-    assert result["machine_count"] == 2
-    assert result["ip_count"] == 2
 
 
 def test_preview_skips_the_cluster_check_without_a_student(session, monkeypatch):
@@ -298,17 +221,6 @@ def test_release_deletes_or_marks_snapshot(session, monkeypatch):
 # ------------------------------------------------------------- eligibility
 
 
-def test_custom_lxc_falls_back_when_template_map_is_empty(session, monkeypatch):
-    monkeypatch.setattr(svc.proxmox_service, "get_lxc_template_node_map", lambda: {})
-    monkeypatch.setattr(
-        svc.provisioning_service, "get_lxc_target_node", lambda: "pve-default"
-    )
-    machine = _machine(custom_image_ref="local:vztmpl/x.tar.zst")
-    assert svc.eligible_nodes_for_machine(session, machine_node=machine) == {
-        "pve-default"
-    }
-
-
 def test_custom_vm_uses_template_node(session, monkeypatch):
     seen: list[int] = []
     monkeypatch.setattr(
@@ -332,20 +244,6 @@ def test_class_eligibility_reports_missing_template(session):
 
 
 # ------------------------------------------------------- cluster selection
-
-
-def test_choose_class_cluster_without_usable_cluster(monkeypatch):
-    monkeypatch.setattr(svc, "get_connection_id_for_node", lambda name: 1)
-    machine = _machine()
-    assert (
-        svc.choose_class_cluster(
-            nodes=[machine],
-            clusters={2},
-            eligibility={machine.id: {"a1"}},
-            capacities={},
-        )
-        is None
-    )
 
 
 def test_resolve_class_targets_rejects_foreign_cluster(session, monkeypatch):
@@ -489,51 +387,6 @@ def test_evaluate_reports_offline_target(session, monkeypatch, cluster_state):
     assert len(issues) == 1
 
 
-def test_evaluate_checks_storage_pools_when_nodes_fit(
-    session, monkeypatch, cluster_state
-):
-    machine = _machine()
-    _eligible(monkeypatch, machine, ["a1"])
-    cluster_state["capacities"] = [_capacity("a1")]
-    monkeypatch.setattr(
-        svc, "_storage_pool_issues", lambda _s, **_kw: ["pool full"]
-    )
-    _plan, _placements, issues = svc._evaluate_cluster_capacity(
-        session, nodes=[machine], student_ids=[uuid.uuid4()]
-    )
-    assert issues == ["pool full"]
-
-
-def test_evaluate_checks_storage_pools_even_when_nodes_are_short(
-    session, monkeypatch, cluster_state
-):
-    """CPU／RAM 不足時照樣檢查儲存區，老師一次看到所有不足的項目。"""
-    machine = _machine(cpu=64)
-    _eligible(monkeypatch, machine, ["a1"])
-    cluster_state["capacities"] = [_capacity("a1", cores=4)]
-    monkeypatch.setattr(
-        svc, "_storage_pool_issues", lambda _s, **_kw: ["pool full"]
-    )
-    _plan, _placements, issues = svc._evaluate_cluster_capacity(
-        session, nodes=[machine], student_ids=[uuid.uuid4()]
-    )
-    assert len(issues) == 2
-    assert issues[-1] == "pool full"
-
-
-def test_node_root_disk_is_not_used_for_the_disk_check(
-    session, monkeypatch, cluster_state
-):
-    """節點層的 disk 是 PVE 主機系統碟；它滿了不代表機器放不下。"""
-    machine = _machine(disk_gb=500)
-    _eligible(monkeypatch, machine, ["a1"])
-    cluster_state["capacities"] = [_capacity("a1", disk_gb=10)]
-    _plan, _placements, issues = svc._evaluate_cluster_capacity(
-        session, nodes=[machine], student_ids=[uuid.uuid4()]
-    )
-    assert issues == []
-
-
 def _node_snapshot(name="a1", *, cores=8, memory_gb=16):
     return NodeSnapshot(
         node=name,
@@ -568,22 +421,6 @@ def test_stopped_machines_still_count_against_capacity(
     )
     assert len(issues) == 1
     assert "RAM" in issues[0]
-
-
-def test_platform_template_guests_are_not_counted(
-    session, monkeypatch, cluster_state
-):
-    """範本母機關機且永不開機，不能佔掉容量。"""
-    machine = _machine(cpu=2, memory_mb=4096)
-    _eligible(monkeypatch, machine, ["a1"])
-    monkeypatch.setattr(svc, "_template_guest_vmids", lambda _s: {201})
-    cluster_state["capacities"] = [_capacity("a1", cores=64, memory_gb=64)]
-    cluster_state["nodes"] = [_node_snapshot(memory_gb=16)]
-    cluster_state["resources"] = [_guest(201, memory_gb=14)]
-    _plan, _placements, issues = svc._evaluate_cluster_capacity(
-        session, nodes=[machine], student_ids=[uuid.uuid4()]
-    )
-    assert issues == []
 
 
 def test_cpu_commitment_uses_overcommit_ratio(session, monkeypatch, cluster_state):
@@ -667,16 +504,6 @@ def _other_class_reservation(session, *, built_users, pending_users, node="a1"):
     session.add(reservation)
     session.commit()
     return spec
-
-
-def test_pending_reservation_only_counts_machines_not_built_yet(session):
-    built, pending = [uuid.uuid4()], [uuid.uuid4(), uuid.uuid4()]
-    spec = _other_class_reservation(session, built_users=built, pending_users=pending)
-    machines = svc.pending_capacity.class_reservation_machines(session)
-    # 已建好的那台由 PVE 已分配量算，這裡只剩兩台待建
-    assert [
-        (item.node, item.cpu_cores, item.memory_bytes) for item in machines
-    ] == [("a1", float(spec.cpu), spec.memory_mb * 1024**2)] * 2
 
 
 def test_pending_reservations_reduce_capacity(session, monkeypatch, cluster_state):

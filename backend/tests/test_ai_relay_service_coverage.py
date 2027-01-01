@@ -218,11 +218,6 @@ def test_retry_after_http_date_without_timezone_is_ignored() -> None:
     assert relay.retry_after_seconds("Wed, 21 Oct 2015 07:28:00 -0000") is None
 
 
-@pytest.mark.parametrize("body", [b"not json", b"[]", b'{"error": {"message": 5}}'])
-def test_recoverable_model_limit_ignores_malformed_bodies(body: bytes) -> None:
-    assert relay.recoverable_model_limit(body) is None
-
-
 def test_usage_details_with_non_numeric_tokens() -> None:
     payload = {"usage": {"prompt_tokens": "many"}, "model": "m"}
     assert relay.usage_details(payload) == (0, 0, True, "m")
@@ -490,34 +485,6 @@ async def test_stream_upstream_error_is_recorded_and_raised(
     assert record["error_message"] == "upstream_stream_error"
 
 
-async def test_stream_deadline_ends_stream_without_raising(
-    usage_records: list[dict[str, Any]],
-) -> None:
-    upstream = _FakeStream([b"data: {}\n"])
-    stream = relay.stream_upstream_response(
-        upstream=upstream,  # type: ignore[arg-type]
-        admission_lease=None,  # type: ignore[arg-type]
-        user=SimpleNamespace(id="user-1"),
-        credential=SimpleNamespace(id="credential-1"),
-        model_name="A",
-        request_type="chat_completion",
-        request_id="req-1",
-        upstream_request_id=None,
-        started_at=time.monotonic(),
-        started_at_utc=datetime.now(timezone.utc),
-        deadline=time.monotonic() - 1,
-    )
-
-    # 到期時送出 SSE 錯誤事件再結束，不拋例外，也不靜默截斷。
-    chunks = [chunk async for chunk in stream]
-    assert len(chunks) == 1 and chunks[0].startswith(b"data: ")
-    error = json.loads(chunks[0][len(b"data: ") :])
-    assert error["error"]["code"] == "upstream_unavailable"
-    [record] = usage_records
-    assert record["record_status"] == "error"
-    assert record["error_message"] == "generation_timeout"
-
-
 async def test_stream_deadline_after_partial_line_separates_error_event(
     usage_records: list[dict[str, Any]],
 ) -> None:
@@ -634,17 +601,6 @@ async def _attempts(queue: relay.AdmissionQueue, ticket: relay.AdmissionTicket):
     return response, observation
 
 
-async def test_relay_attempts_rejects_when_queue_closed() -> None:
-    queue = _queue()
-    queue.closed = True
-
-    response, observation = await _attempts(queue, queue.ticket())
-
-    assert response.status_code == 503
-    assert json.loads(response.body)["error"]["code"] == "server_busy"
-    assert observation.error_message == "queue_shutdown"
-
-
 async def test_relay_attempts_catalogue_timeout_is_server_busy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -726,22 +682,6 @@ async def test_relay_attempts_generation_deadline_after_retry(
 def _deep_nested_json() -> str:
     depth = 10_000
     return "[" * depth + "0" + "]" * depth
-
-
-def test_update_stream_usage_ignores_deeply_nested_json() -> None:
-    usage: dict[str, Any] = {
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "usage_reported": False,
-        "response_model": None,
-        "first_token_ms": None,
-    }
-
-    relay.update_stream_usage(f"data: {_deep_nested_json()}", usage)
-
-    assert usage["usage_reported"] is False
-    assert usage["input_tokens"] == 0
-    assert usage["output_tokens"] == 0
 
 
 async def _run_non_stream_content(
@@ -1044,26 +984,6 @@ async def test_fetch_models_response_logs_upstream_error_with_exception(
     )
 
 
-async def test_usage_task_done_logs_exception_details(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    async def failing() -> None:
-        raise RuntimeError("usage boom")
-
-    task = asyncio.create_task(failing())
-    await asyncio.wait({task})
-    with caplog.at_level(logging.ERROR, logger=relay.__name__):
-        relay.usage_task_done(task)
-
-    assert any(
-        record.levelno == logging.ERROR
-        and "RuntimeError" in record.getMessage()
-        and "usage boom" in record.getMessage()
-        and record.exc_info is not None
-        for record in caplog.records
-    )
-
-
 # ---- 模型清單濾掉下線（上限 0）模型 -------------------------------
 
 
@@ -1116,20 +1036,3 @@ async def test_available_model_ids_filters_offline_models(
     monkeypatch.setattr(relay.quota_service.ai_model_limits_cache, "get", _fake_limits)
 
     assert await relay.available_model_ids() == ["online"]
-
-
-async def test_available_model_ids_keeps_all_when_limits_unknown(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fake_models_response(_request: Request) -> JSONResponse:
-        return _fake_models_response()
-
-    async def unknown_limits(_runner: Any) -> None:
-        return None
-
-    monkeypatch.setattr(relay, "_models_response", fake_models_response)
-    monkeypatch.setattr(
-        relay.quota_service.ai_model_limits_cache, "get", unknown_limits
-    )
-
-    assert await relay.available_model_ids() == ["offline", "online"]

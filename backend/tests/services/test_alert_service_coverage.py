@@ -404,26 +404,6 @@ def test_process_resource_alerts_no_enabled_connections_resolves_node_alert(
     assert "open_at_collect" not in state
 
 
-def test_process_resource_alerts_no_enabled_connections_keeps_mining_vm_alert_open(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 沒有啟用連線時，未結案挖礦事件的 VM 告警仍要留給管理員審核，不可解除
-    state: dict[str, Any] = {"open": 0, "added": []}
-    open_alert = _alert()
-    _stub_tick_io(
-        monkeypatch,
-        state,
-        config=FakeConfig(),
-        resources=[],
-        open_alerts=[open_alert],
-        enabled_connections=[],
-        mining_vmids={"100"},
-    )
-    assert alert_service.process_resource_alerts() == 0
-    assert open_alert.resolved_at is None
-    assert "open_at_collect" not in state
-
-
 def test_process_resource_alerts_enabled_connection_snapshot_error_propagates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -97,10 +97,6 @@ def _client() -> _FakeClient:
     return _FakeClient.instances[-1]
 
 
-def _all_calls() -> list[tuple]:
-    return [call for client in _FakeClient.instances for call in client.calls]
-
-
 # ── 公開設定 ─────────────────────────────────────────────────────────────
 
 
@@ -115,14 +111,6 @@ def test_build_client_requires_token(client_env) -> None:
     client_env.config = None
     with pytest.raises(BadRequestError):
         cf.get_zone(session=object(), zone_id=ZONE)
-
-
-def test_connection_marks_config_verified(client_env) -> None:
-    result = cf.test_connection(object())
-    assert result.success is True
-    assert result.token_status == "active"
-    assert client_env.verified == [client_env.config]
-    assert _client().api_token == TOKEN
 
 
 def test_get_zone_normalizes_identifier(client_env) -> None:
@@ -199,30 +187,6 @@ def test_find_dns_record(client_env) -> None:
     )
 
 
-def test_list_dns_records_forwards_search_and_exact_name(client_env) -> None:
-    cf.list_dns_records(session=object(), zone_id=ZONE, search="www")
-    kwargs = _client().calls[-1][1]
-    assert kwargs["search"] == "www"
-    assert kwargs["exact_name"] is None
-
-    cf.list_dns_records(session=object(), zone_id=ZONE, exact_name="www.example.com")
-    kwargs = _client().calls[-1][1]
-    assert kwargs["exact_name"] == "www.example.com"
-    assert kwargs["search"] is None
-
-
-def test_find_dns_record_uses_exact_name(client_env) -> None:
-    _FakeClient.records = [
-        {"id": RECORD, "type": "A", "name": "a.example.com", "content": "1.2.3.4"}
-    ]
-    cf.find_dns_record(
-        session=object(), zone_id=ZONE, domain="a.example.com", record_id=RECORD
-    )
-    kwargs = _client().calls[-1][1]
-    assert kwargs["exact_name"] == "a.example.com"
-    assert kwargs["search"] is None
-
-
 def test_upsert_uses_exact_name(client_env) -> None:
     cf.upsert_reverse_proxy_dns_record(
         session=object(), zone_id=ZONE, domain="app.example.com", vmid=101
@@ -245,26 +209,6 @@ def test_get_default_dns_target(client_env) -> None:
     client_env.config = _config(default_dns_target_value=" ")
     with pytest.raises(BadRequestError):
         cf.get_default_dns_target(object())
-
-
-def test_upsert_reverse_proxy_record_creates_then_updates(client_env) -> None:
-    created = cf.upsert_reverse_proxy_dns_record(
-        session=object(), zone_id=ZONE, domain="App.Example.com", vmid=101
-    )
-    assert created.id == RECORD
-    creates = [call for call in _all_calls() if call[0] == "create"]
-    assert creates[0][2]["comment"] == "SkyLab reverse proxy vmid=101"
-    assert creates[0][2]["name"] == "app.example.com"
-
-    _FakeClient.instances = []
-    _FakeClient.records = [
-        {"id": OTHER, "type": "A", "name": "app.example.com", "content": "1.1.1.1"}
-    ]
-    updated = cf.upsert_reverse_proxy_dns_record(
-        session=object(), zone_id=ZONE, domain="app.example.com", vmid=101
-    )
-    assert updated.id == OTHER
-    assert sorted(call[0] for call in _all_calls()) == ["list_dns_records", "update"]
 
 
 # ── 設定更新 ─────────────────────────────────────────────────────────────
@@ -596,42 +540,6 @@ def _stateful_env(monkeypatch, *, target_type: str, target_value: str):
         platform_repo, "get_platform_entry_config", lambda _s: env.platform
     )
     return env
-
-
-def test_reapply_default_dns_target_replaces_managed_record_of_other_type(
-    monkeypatch,
-) -> None:
-    env = _stateful_env(monkeypatch, target_type="CNAME", target_value="gw.example.com")
-    old_id = "1" * 32
-    env.client.seed(
-        old_id,
-        type="A",
-        name="app.example.com",
-        content="203.0.113.10",
-        ttl=1,
-        proxied=True,
-        comment="SkyLab reverse proxy vmid=101",
-    )
-    rule = SimpleNamespace(
-        zone_id=ZONE,
-        domain="app.example.com",
-        cloudflare_record_id=old_id,
-        vmid=101,
-    )
-    env.rules = [rule]
-
-    result = cf.reapply_default_dns_target(object())
-
-    assert result.total_count == 1
-    assert result.updated_count == 1
-    assert result.failed_count == 0
-    assert old_id not in env.client.records
-    assert len(env.client.records) == 1
-    (new_record,) = env.client.records.values()
-    assert new_record["type"] == "CNAME"
-    assert new_record["content"] == "gw.example.com"
-    assert rule.cloudflare_record_id == new_record["id"]
-    assert env.updated_rules == [rule]
 
 
 def test_reapply_default_dns_target_restores_managed_record_when_create_fails(

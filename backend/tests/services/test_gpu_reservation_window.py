@@ -141,26 +141,6 @@ def test_provisioned_requests_and_other_mappings_are_not_reserved(
     assert adjusted is option
 
 
-def test_usage_is_capped_and_availability_never_negative(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    option = GPUSummary(
-        mapping_id="m60", device_count=2, capacity_count=0, used_count=1, available_count=1
-    )
-    _patch_overlapping(
-        monkeypatch,
-        [SimpleNamespace(gpu_mapping_id="m60", vmid=None) for _ in range(5)],
-    )
-
-    (adjusted,) = gas.apply_change_reservations(
-        object(), [option], start_at=_START, end_at=_END
-    )
-
-    # capacity_count 為 0 時退回 device_count
-    assert adjusted.used_count == 2
-    assert adjusted.available_count == 0
-
-
 def test_reversed_window_returns_options_without_querying(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

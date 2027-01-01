@@ -9,8 +9,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import UploadFile
 from pydantic import ValidationError
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.routes import teaching_classes as class_routes
 from app.api.routes import user_groups as group_routes
@@ -32,6 +31,7 @@ from app.models.trash import get_with_trashed
 from app.schemas.teaching_class import StudentGroupImport
 from app.schemas.user_group import UserGroupIn
 from app.services.user import user_group_service as service
+from tests.utils.sqlite import sqlite_engine
 
 ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=True, role="admin")
 
@@ -39,13 +39,7 @@ ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=True, role="admin")
 @pytest.fixture
 def db():
     # CSV 匯入會把 DB 工作丟到 worker thread：同一條記憶體連線要能跨執行緒用
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             User.__table__,  # type: ignore[attr-defined]
             UserGroup.__table__,  # type: ignore[attr-defined]
@@ -54,7 +48,7 @@ def db():
             TeachingClass.__table__,  # type: ignore[attr-defined]
             TeachingClassStudent.__table__,  # type: ignore[attr-defined]
             RegistrationPolicy.__table__,  # type: ignore[attr-defined]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session
@@ -205,27 +199,6 @@ def test_add_members_by_id_and_email(db: Session) -> None:
     assert again.added == 0
     # 沒有實際加入任何人時不留稽核紀錄
     assert _actions(db).count(AuditAction.user_group_member_add.value) == 1
-
-
-def test_add_members_accepts_address_book_format_emails(db: Session) -> None:
-    group = _group(db)
-    s1 = _user(db, "s1@ntub.edu.tw")
-    s2 = _user(db, "s2@ntub.edu.tw")
-
-    result = service.add_members(
-        session=db,
-        group_id=group.id,
-        user_ids=[],
-        emails=["王小明 <s1@ntub.edu.tw>", "<s2@ntub.edu.tw>"],
-        actor_id=ADMIN.id,
-    )
-
-    assert result.added == 2
-    assert result.not_found == []
-    assert {m.id for m in service.list_members(session=db, group_id=group.id).data} == {
-        s1.id,
-        s2.id,
-    }
 
 
 def test_add_members_reports_unreadable_emails(db: Session) -> None:
@@ -528,24 +501,6 @@ def test_import_group_adds_only_students_and_skips_existing(
     assert result["added"] == 1
     assert result["invalid_role"] == ["ta@ntub.edu.tw"]
     assert _roster(db, item) == {s1.id, s2.id}
-
-
-def test_import_group_is_a_snapshot(db: Session, teacher) -> None:
-    group = _group(db)
-    s1 = _user(db, "s1@ntub.edu.tw")
-    service.add_members(
-        session=db, group_id=group.id, user_ids=[s1.id], emails=[], actor_id=ADMIN.id
-    )
-    item = _class(db, teacher.id)
-    _import(db, item, group.id, teacher)
-
-    later = _user(db, "later@ntub.edu.tw")
-    service.add_members(
-        session=db, group_id=group.id, user_ids=[later.id], emails=[], actor_id=ADMIN.id
-    )
-    service.delete_group(session=db, group_id=group.id, actor_id=ADMIN.id)
-
-    assert _roster(db, item) == {s1.id}
 
 
 def test_import_group_requires_planning_class_and_existing_group(

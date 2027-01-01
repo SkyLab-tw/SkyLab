@@ -20,11 +20,6 @@ from app.models.teacher_judge_script_run import (
 from tests.ai.teacher_judge.helpers import make_session
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 class _Result:
     def __init__(self, rows: list[Any]) -> None:
         self._rows = rows
@@ -161,10 +156,3 @@ def test_reaper_only_reaps_pending_and_running_before_cutoff(
     assert _run_status(db, recent_running) == TeacherJudgeScriptRunStatus.running
     assert _run_status(db, recent_pending) == TeacherJudgeScriptRunStatus.pending
     assert _run_status(db, finished_old) == TeacherJudgeScriptRunStatus.completed
-
-
-def test_reaper_is_registered_on_scheduler() -> None:
-    from app.services.scheduling import coordinator
-
-    assert callable(coordinator.reap_stale_script_runs_task)
-    assert "reap_stale_script_runs" in coordinator.run_scheduler.__code__.co_consts

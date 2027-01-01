@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import httpx
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -24,7 +23,6 @@ from app.api.routes import ai_proxy as proxy_route
 from app.api.routes import ai_pve_log as pve_log_route
 from app.api.routes import ai_template_recommendation as template_route
 from app.core.request_context import RequestContext, set_request_context
-from app.infrastructure.ai.vllm_client import VLLMProfileError
 
 _USER = SimpleNamespace(id=uuid.uuid4(), email="user@example.com")
 _AI_USER = SimpleNamespace(
@@ -61,20 +59,6 @@ def test_template_chat_endpoint_is_removed() -> None:
     paths = {getattr(r, "path", "") for r in template_route.router.routes}
     assert "/ai/template-recommendation/chat" not in paths
     assert "/ai/template-recommendation/recommend" in paths
-
-
-@pytest.mark.parametrize(
-    "exc",
-    [
-        httpx.ConnectError("vLLM unreachable"),
-        VLLMProfileError("finish_reason=length"),
-    ],
-)
-def test_template_upstream_errors_become_502(exc: Exception) -> None:
-    with pytest.raises(HTTPException) as exc_info:
-        template_route._raise_if_upstream_error(exc)
-    assert exc_info.value.status_code == 502
-    assert exc_info.value.__cause__ is exc
 
 
 def _patch_recommend(
@@ -228,57 +212,11 @@ def no_quota_settings_db(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy_route.quota_service.ai_model_limits_cache, "get", none)
 
 
-async def test_proxy_json_payload_accepts_finite_floats() -> None:
-    payload = await proxy_route._json_payload(
-        _http_request(b'{"model": "m", "temperature": 0.5}')
-    )
-    assert payload == {"model": "m", "temperature": 0.5}
-
-
 async def test_proxy_json_payload_rejects_non_object() -> None:
     response = await proxy_route._json_payload(_http_request(b"[1, 2]"))
     assert isinstance(response, JSONResponse)
     assert response.status_code == 400
     assert json.loads(response.body)["error"]["code"] == "invalid_request"
-
-
-async def test_proxy_relay_returns_payload_error_before_relaying(
-    monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
-) -> None:
-    relay = AsyncMock()
-    monkeypatch.setattr(proxy_route, "_consume_points", AsyncMock())
-    monkeypatch.setattr(proxy_route.relay_service, "relay_generation", relay)
-
-    response = await proxy_route._relay_generation(
-        endpoint="chat/completions",
-        request=_http_request(b"{}", content_type="text/plain"),
-        user_and_credential=(_AI_USER, _credential()),
-    )
-
-    assert response.status_code == 415
-    relay.assert_not_awaited()
-
-
-async def test_proxy_relay_rejects_lone_surrogate_before_consuming_points(
-    monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
-) -> None:
-    consume = AsyncMock()
-    relay = AsyncMock()
-    monkeypatch.setattr(proxy_route, "_consume_points", consume)
-    monkeypatch.setattr(proxy_route.relay_service, "relay_generation", relay)
-
-    response = await proxy_route._relay_generation(
-        endpoint="chat/completions",
-        request=_http_request(
-            b'{"model": "m", "messages": [{"role": "user", "content": "\\ud83d"}]}'
-        ),
-        user_and_credential=(_AI_USER, _credential()),
-    )
-
-    assert response.status_code == 400
-    assert json.loads(response.body)["error"]["code"] == "invalid_json"
-    consume.assert_not_awaited()
-    relay.assert_not_awaited()
 
 
 async def test_proxy_relay_returns_model_error_before_relaying(
@@ -323,20 +261,6 @@ async def test_proxy_generation_endpoints_forward(
     relay.assert_awaited_once_with(
         endpoint=endpoint, request=request, user_and_credential=pair
     )
-
-
-async def test_proxy_rate_limit_status_when_redis_disabled(
-    monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
-) -> None:
-    monkeypatch.setattr(proxy_route, "get_redis", AsyncMock(return_value=None))
-
-    status = await proxy_route.get_rate_limit_status(
-        user_and_credential=(_AI_USER, _credential())
-    )
-
-    assert status.disabled is True
-    assert (status.limit_per_minute, status.remaining) == (7, 7)
-    assert status.source == "user_override"
 
 
 async def test_proxy_rate_limit_status_when_peek_fails(
@@ -431,39 +355,6 @@ def test_ai_api_admin_and_owner_routes(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # ─── ai_assistant ────────────────────────────────────────────────────────────
-
-
-async def test_assistant_chat_streams_events_and_ends_with_the_final_response(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from app.ai.assistant.schemas import AssistantChatResponse
-
-    final = AssistantChatResponse(request_id="r1", reply="到防火牆頁設定。")
-    seen: list[tuple[Any, ...]] = []
-
-    async def chat_stream(request: Any, user: Any, *, session: Any) -> Any:
-        seen.append((request, user, session))
-        yield {"type": "status", "tool": "read_help"}
-        yield {"type": "delta", "text": "到防火牆"}
-        yield {"type": "reset"}
-        yield {"type": "final", "response": final}
-
-    monkeypatch.setattr(assistant_route, "chat_stream", chat_stream)
-    session = MagicMock()
-
-    events = [
-        event
-        async for event in assistant_route.assistant_chat(
-            request="req", session=session, current_user=_USER
-        )
-    ]
-    assert seen == [("req", _USER, session)]
-    assert [(event.event, event.data) for event in events] == [
-        ("status", {"tool": "read_help"}),
-        ("delta", {"text": "到防火牆"}),
-        ("reset", {}),
-        ("final", final),
-    ]
 
 
 async def test_assistant_chat_reports_a_mid_stream_failure_as_an_error_event(

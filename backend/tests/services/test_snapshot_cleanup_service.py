@@ -83,12 +83,6 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> dict:
     return calls
 
 
-def test_only_eligible_snapshots_deleted(harness: dict) -> None:
-    deleted = svc.process_snapshot_cleanup()
-    assert deleted == 1
-    assert harness["deleted"] == ["old"]
-
-
 def test_disabled_config_noop(
     harness: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:

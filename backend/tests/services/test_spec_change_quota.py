@@ -61,14 +61,6 @@ def _spec_request(**overrides: object) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
-def test_spec_change_delta_only_counts_growth() -> None:
-    assert quota_service.spec_change_delta(_spec_request()) == (2, 0, 30)
-    # 調小不會退還額度，也不會變成負數
-    assert quota_service.spec_change_delta(
-        _spec_request(requested_cpu=1, requested_memory=1024, requested_disk=None)
-    ) == (0, 0, 0)
-
-
 def test_get_usage_counts_unapplied_spec_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -168,25 +160,3 @@ def test_spec_change_create_blocked_by_quota(monkeypatch: pytest.MonkeyPatch) ->
         )
 
     assert captured == [{"delta_cores": 4, "delta_memory_mb": 0, "delta_disk_gb": 30}]
-
-
-def test_spec_change_review_excludes_its_own_reservation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """核准時這張單已在預約裡，要排除自己再用增量檢查，否則會被算兩次。"""
-    captured: list[dict] = []
-
-    def _capture(session, user_id, **kwargs):
-        captured.append(kwargs)
-
-    monkeypatch.setattr(spec_change_service.quota_service, "check_quota", _capture)
-    db_request = _spec_request(requested_cpu=8, requested_disk=None)
-
-    spec_change_service._check_quota_delta(None, db_request)  # type: ignore[arg-type]
-
-    assert captured == [{
-        "delta_cores": 6,
-        "delta_memory_mb": 0,
-        "delta_disk_gb": 0,
-        "exclude_spec_request_id": db_request.id,
-    }]

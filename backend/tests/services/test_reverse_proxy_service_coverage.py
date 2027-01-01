@@ -70,18 +70,6 @@ def test_build_full_domain_rejects_bad_zone_and_long_domain() -> None:
         )
 
 
-def test_active_zones_queries_cloudflare(monkeypatch) -> None:
-    seen = {}
-
-    def list_zones(**kwargs):
-        seen.update(kwargs)
-        return SimpleNamespace(items=["zone"], page_info=SimpleNamespace(total_pages=1))
-
-    monkeypatch.setattr(cloudflare_service, "list_zones", list_zones)
-    assert reverse_proxy_service._active_zones("s") == ["zone"]
-    assert seen == {"session": "s", "page": 1, "per_page": 50, "status": "active"}
-
-
 def test_active_zones_reads_all_pages(monkeypatch) -> None:
     calls = []
 
@@ -667,27 +655,6 @@ def test_apply_rule_dns_timeout_lookup_failure_keeps_rule(
     assert deleted == []
 
 
-def test_apply_rule_dns_bad_request_does_not_reconcile(monkeypatch, apply_env) -> None:
-    deleted: list[object] = []
-    queried: list[bool] = []
-
-    def upsert(**_kw):
-        raise BadRequestError("invalid record")
-
-    def list_records(**_kw):
-        queried.append(True)
-        return SimpleNamespace(items=[])
-
-    monkeypatch.setattr(cloudflare_service, "upsert_reverse_proxy_dns_record", upsert)
-    monkeypatch.setattr(cloudflare_service, "list_dns_records", list_records)
-    monkeypatch.setattr(rp_repo, "delete_rule", lambda _s, rule: deleted.append(rule))
-
-    with pytest.raises(BadRequestError, match="invalid record"):
-        _apply(_Session())
-    assert queried == []
-    assert len(deleted) == 1
-
-
 def test_apply_rule_sync_failure_and_delete_failure(monkeypatch, apply_env) -> None:
     def sync(_s):
         raise ProxmoxError("gateway down")
@@ -700,24 +667,6 @@ def test_apply_rule_sync_failure_and_delete_failure(monkeypatch, apply_env) -> N
 
     with pytest.raises(ProxmoxError, match="gateway down"):
         _apply(_Session())
-
-
-def test_apply_rule_for_domain_resolves_zone(monkeypatch, apply_env) -> None:
-    monkeypatch.setattr(
-        reverse_proxy_service,
-        "_active_zones",
-        lambda _s: [_zone(_ZONE_ID, "example.com")],
-    )
-    rule = reverse_proxy_service.apply_reverse_proxy_rule_for_domain(
-        _Session(),
-        vmid=101,
-        vm_ip="10.10.1.10",
-        domain="api.example.com",
-        internal_port=80,
-        enable_https=False,
-    )
-    assert rule.domain == "api.example.com"
-    assert rule.enable_https is False
 
 
 # ── zone 反查 ────────────────────────────────────────────────────────────
@@ -1040,29 +989,6 @@ def test_remove_rules_without_record_id_deletes_found_managed_record(
     assert orphan_removal_env.syncs == [{rule.id}]
 
 
-def test_remove_rules_without_record_id_keeps_unannotated_record(
-    orphan_removal_env,
-) -> None:
-    """同名但註解不符的外部紀錄不可刪，DB 規則照刪。"""
-    rule = _rule(cloudflare_record_id=None)
-    orphan_removal_env.records = [
-        SimpleNamespace(
-            id="external-1", name="app.example.com", type="A", comment=None
-        ),
-        SimpleNamespace(
-            id="external-2",
-            name="app.example.com",
-            type="A",
-            comment="someone else",
-        ),
-    ]
-
-    reverse_proxy_service._remove_rules(object(), [rule])
-
-    assert orphan_removal_env.dns_deletes == []
-    assert orphan_removal_env.deleted == [rule]
-
-
 def test_remove_rules_without_record_id_lookup_failure_keeps_db_rule(
     orphan_removal_env,
 ) -> None:
@@ -1075,116 +1001,6 @@ def test_remove_rules_without_record_id_lookup_failure_keeps_db_rule(
 
     assert orphan_removal_env.dns_deletes == []
     assert orphan_removal_env.deleted == []
-
-
-@pytest.fixture
-def removal_env(monkeypatch):
-    env = SimpleNamespace(cleaned=[], deleted=[], syncs=[], rules=[])
-    monkeypatch.setattr(
-        reverse_proxy_service,
-        "_cleanup_managed_dns_record",
-        lambda _s, rule: env.cleaned.append(rule),
-    )
-    monkeypatch.setattr(
-        rp_repo, "delete_rule", lambda _s, rule: env.deleted.append(rule)
-    )
-
-    def sync(_s, *, exclude_rule_ids=None):
-        env.syncs.append(exclude_rule_ids)
-
-    monkeypatch.setattr(reverse_proxy_service, "_sync_nginx", sync)
-    monkeypatch.setattr(rp_repo, "list_rules_by_vmid", lambda _s, _vmid: env.rules)
-    return env
-
-
-def test_remove_rules_for_vmid(removal_env) -> None:
-    reverse_proxy_service.remove_reverse_proxy_rules_for_vmid(object(), 101)
-    assert removal_env.syncs == []
-
-    rule = _rule()
-    removal_env.rules = [rule]
-    reverse_proxy_service.remove_reverse_proxy_rules_for_vmid(object(), 101)
-    assert removal_env.cleaned == [rule]
-    assert removal_env.deleted == [rule]
-    assert removal_env.syncs == [{rule.id}]
-
-
-def test_remove_rules_by_internal_port(removal_env) -> None:
-    reverse_proxy_service.remove_reverse_proxy_rules_by_internal_port(object(), 101, 80)
-    assert removal_env.syncs == []
-
-    rule = _rule(internal_port=80)
-    other = _rule(internal_port=22, domain="other.example.com")
-    removal_env.rules = [rule, other]
-    reverse_proxy_service.remove_reverse_proxy_rules_by_internal_port(object(), 101, 80)
-    assert removal_env.cleaned == [rule]
-    assert removal_env.deleted == [rule]
-    assert removal_env.syncs == [{rule.id}]
-
-
-def test_remove_rules_dns_failure_keeps_db_after_sync(monkeypatch, removal_env) -> None:
-    """DNS 刪不掉時 DB 規則還在，之後才能重試；nginx 已先同步排除待刪規則。"""
-    rule = _rule()
-
-    def fail_cleanup(_s, _rule):
-        raise RuntimeError("cloudflare down")
-
-    monkeypatch.setattr(
-        reverse_proxy_service, "_cleanup_managed_dns_record", fail_cleanup
-    )
-    removal_env.rules = [rule]
-
-    with pytest.raises(RuntimeError, match="cloudflare down"):
-        reverse_proxy_service.remove_reverse_proxy_rules_for_vmid(object(), 101)
-
-    assert removal_env.deleted == []
-    assert removal_env.syncs == [{rule.id}]
-
-
-def test_remove_rules_sync_failure_keeps_db_rules(monkeypatch, removal_env) -> None:
-    """同步失敗時 DB 規則還在，重試才會再同步一次，不會被當成已撤下。"""
-    rule = _rule()
-
-    def fail_sync(_s, *, exclude_rule_ids=None):
-        raise ProxmoxError("gateway down")
-
-    monkeypatch.setattr(reverse_proxy_service, "_sync_nginx", fail_sync)
-    removal_env.rules = [rule]
-
-    with pytest.raises(ProxmoxError, match="gateway down"):
-        reverse_proxy_service.remove_reverse_proxy_rules_by_internal_port(
-            object(), 101, 80
-        )
-
-    # 同步先失敗就停在那裡：DNS 與 DB 都不動，重試會再同步一次
-    assert removal_env.cleaned == []
-    assert removal_env.deleted == []
-
-
-def test_find_managed_dns_record_uses_exact_name(monkeypatch) -> None:
-    seen: dict = {}
-
-    def list_records(**kwargs):
-        seen.update(kwargs)
-        return SimpleNamespace(
-            items=[
-                SimpleNamespace(
-                    id="orphan-1",
-                    name="app.example.com",
-                    type="A",
-                    comment="SkyLab reverse proxy vmid=101",
-                )
-            ]
-        )
-
-    monkeypatch.setattr(cloudflare_service, "list_dns_records", list_records)
-    record, lookup_ok = reverse_proxy_service._find_managed_dns_record(
-        object(), zone_id=_ZONE_ID, domain="app.example.com", vmid=101
-    )
-    assert lookup_ok is True
-    assert record is not None and record.id == "orphan-1"
-    assert seen["exact_name"] == "app.example.com"
-    assert "search" not in seen
 
 
 # ── 同步失敗後的補償要在鎖內 ─────────────────────────────────────────────

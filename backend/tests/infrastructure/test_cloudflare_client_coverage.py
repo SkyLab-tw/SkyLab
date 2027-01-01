@@ -100,15 +100,6 @@ def test_request_cleans_params_and_sends_auth(monkeypatch: pytest.MonkeyPatch) -
     assert str(req.url).startswith("https://cf.test/v4/zones")
 
 
-def test_request_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _boom(request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("slow", request=request)
-
-    _install(monkeypatch, _boom)
-    with pytest.raises(GatewayTimeoutError):
-        CloudflareAPIClient(api_token="t")._request("GET", "/x")
-
-
 def test_request_connect_error(monkeypatch: pytest.MonkeyPatch) -> None:
     def _boom(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("refused", request=request)

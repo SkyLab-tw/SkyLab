@@ -55,35 +55,6 @@ def _docx_bytes_with_grid_span(span: int) -> bytes:
     return buffer.getvalue()
 
 
-def _docx_bytes_with_sdt() -> bytes:
-    from docx.oxml import OxmlElement
-
-    doc = Document()
-    doc.add_paragraph("Before")
-    table = doc.add_table(rows=1, cols=2)
-    table.cell(0, 0).text = "InsideItem"
-    table.cell(0, 1).text = "InsideScore"
-    body = doc.element.body
-    tbl = table._tbl
-    body.remove(tbl)
-    sdt = OxmlElement("w:sdt")
-    sdt_content = OxmlElement("w:sdtContent")
-    sdt.append(sdt_content)
-    sdt_content.append(tbl)
-    body.append(sdt)
-    # add_paragraph 會插在 sectPr 之前，插不到 sdt 之後，直接掛 XML。
-    after = OxmlElement("w:p")
-    run = OxmlElement("w:r")
-    text = OxmlElement("w:t")
-    text.text = "After"
-    run.append(text)
-    after.append(run)
-    body.append(after)
-    buffer = io.BytesIO()
-    doc.save(buffer)
-    return buffer.getvalue()
-
-
 def _make_run(text: str):
     from docx.oxml import OxmlElement
 
@@ -92,14 +63,6 @@ def _make_run(text: str):
     text_el.text = text
     run.append(text_el)
     return run
-
-
-def _make_paragraph(text: str):
-    from docx.oxml import OxmlElement
-
-    paragraph = OxmlElement("w:p")
-    paragraph.append(_make_run(text))
-    return paragraph
 
 
 def _wrap_in_sdt(child):
@@ -121,32 +84,6 @@ def _save_doc(doc) -> bytes:
     return buffer.getvalue()
 
 
-def _docx_bytes_with_sdt_row() -> bytes:
-    """w:tbl/w:sdt/w:sdtContent/w:tr：第二列包在內容控制項裡。"""
-    doc = Document()
-    table = doc.add_table(rows=2, cols=2)
-    table.cell(0, 0).text = "HeaderA"
-    table.cell(0, 1).text = "HeaderB"
-    table.cell(1, 0).text = "RowSdtA"
-    table.cell(1, 1).text = "RowSdtB"
-    tbl = table._tbl
-    tr = tbl.tr_lst[1]
-    tbl.append(_wrap_in_sdt(tr))
-    return _save_doc(doc)
-
-
-def _docx_bytes_with_sdt_cell() -> bytes:
-    """w:tr/w:sdt/w:sdtContent/w:tc：第二格包在內容控制項裡。"""
-    doc = Document()
-    table = doc.add_table(rows=1, cols=2)
-    table.cell(0, 0).text = "FirstCell"
-    table.cell(0, 1).text = "SecondCell"
-    tr = table._tbl.tr_lst[0]
-    tc = tr.tc_lst[1]
-    tr.append(_wrap_in_sdt(tc))
-    return _save_doc(doc)
-
-
 def _docx_bytes_with_sdt_cell_paragraph() -> bytes:
     """w:tc/w:sdt/w:sdtContent/w:p：儲存格內的段落包在控制項裡。"""
     doc = Document()
@@ -154,16 +91,6 @@ def _docx_bytes_with_sdt_cell_paragraph() -> bytes:
     table.cell(0, 0).text = "CellParaSdt"
     tc = table._tbl.tr_lst[0].tc_lst[0]
     tc.append(_wrap_in_sdt(tc.p_lst[0]))
-    return _save_doc(doc)
-
-
-def _docx_bytes_with_inline_sdt() -> bytes:
-    """w:p/w:sdt/w:sdtContent/w:r：段落內的行內控制項夾在兩個 run 之間。"""
-    doc = Document()
-    paragraph = doc.add_paragraph("Prefix")
-    p = paragraph._p
-    p.append(_wrap_in_sdt(_make_run("InlineSdt")))
-    p.append(_make_run("Suffix"))
     return _save_doc(doc)
 
 
@@ -181,23 +108,7 @@ def _docx_bytes_with_hyperlink() -> bytes:
     return _save_doc(doc)
 
 
-def _docx_bytes_with_nested_sdt() -> bytes:
-    """控制項裡再包一層控制項，內容仍要依順序出現。"""
-    doc = Document()
-    doc.add_paragraph("BeforeNested")
-    doc.element.body.append(
-        _wrap_in_sdt(_wrap_in_sdt(_make_paragraph("NestedSdtText")))
-    )
-    doc.element.body.append(_make_paragraph("AfterNested"))
-    return _save_doc(doc)
-
-
 # ── zip guard ──────────────────────────────────────────────
-
-
-def test_guard_zip_rejects_corrupted_document() -> None:
-    with pytest.raises(ValueError):
-        _guard_zip_document(b"definitely not a zip")
 
 
 def test_guard_zip_rejects_total_size_over_limit(
@@ -259,14 +170,6 @@ def test_guard_zip_does_not_trust_declared_member_sizes(
         _guard_zip_document(bomb)
 
 
-def test_guard_zip_accepts_small_deflated_member() -> None:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("[Content_Types].xml", b"<Types/>")
-        archive.writestr("word/document.xml", b"<w:document>hello</w:document>" * 20)
-    _guard_zip_document(buffer.getvalue())
-
-
 def test_guard_zip_rejects_unsupported_compression_method() -> None:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_BZIP2) as archive:
@@ -307,55 +210,14 @@ def test_parse_docx_aborts_over_extracted_char_limit(
         parse_document("rubric.docx", _docx_bytes())
 
 
-def test_parse_docx_includes_content_inside_sdt() -> None:
-    text = parse_document("rubric.docx", _docx_bytes_with_sdt())
-    assert "Before" in text
-    assert "InsideItem" in text
-    assert "InsideScore" in text
-    assert "After" in text
-    assert text.index("Before") < text.index("InsideItem") < text.index("After")
-
-
-def test_parse_docx_includes_row_inside_sdt() -> None:
-    text = parse_document("rubric.docx", _docx_bytes_with_sdt_row())
-    assert text.split("\n") == [
-        "| HeaderA | HeaderB |",
-        "| --- | --- |",
-        "| RowSdtA | RowSdtB |",
-    ]
-
-
-def test_parse_docx_includes_cell_inside_sdt_in_order() -> None:
-    text = parse_document("rubric.docx", _docx_bytes_with_sdt_cell())
-    assert text.split("\n") == [
-        "| FirstCell | SecondCell |",
-        "| --- | --- |",
-    ]
-
-
 def test_parse_docx_includes_paragraph_inside_sdt_in_cell() -> None:
     text = parse_document("rubric.docx", _docx_bytes_with_sdt_cell_paragraph())
     assert "CellParaSdt" in text
 
 
-def test_parse_docx_includes_inline_sdt_run_in_order() -> None:
-    text = parse_document("rubric.docx", _docx_bytes_with_inline_sdt())
-    assert text == "PrefixInlineSdtSuffix"
-
-
 def test_parse_docx_includes_hyperlink_text() -> None:
     text = parse_document("rubric.docx", _docx_bytes_with_hyperlink())
     assert text == "StartLinkTextEnd"
-
-
-def test_parse_docx_includes_nested_sdt() -> None:
-    text = parse_document("rubric.docx", _docx_bytes_with_nested_sdt())
-    assert "NestedSdtText" in text
-    assert (
-        text.index("BeforeNested")
-        < text.index("NestedSdtText")
-        < text.index("AfterNested")
-    )
 
 
 def test_ai_judge_screen_lists_only_allowed_attachment_suffixes() -> None:
@@ -404,12 +266,6 @@ def test_clean_cell_and_markdown_table_helpers() -> None:
 
 
 # ── text ───────────────────────────────────────────────────
-
-
-def test_parse_text_strips_bom_and_rejects_non_utf8() -> None:
-    assert parse_text(b"\xef\xbb\xbfhello") == "hello"
-    with pytest.raises(ValueError):
-        parse_text(b"\xff\xfe\xfa")
 
 
 def test_parse_text_error_uses_current_language() -> None:

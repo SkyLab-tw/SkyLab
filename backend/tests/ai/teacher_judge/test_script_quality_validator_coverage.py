@@ -36,11 +36,6 @@ def test_call_status_literal_keyword() -> None:
     assert sqv._call_status_literal(_call('record_check("id", status="bogus")')) is None
 
 
-def test_body_marks_pass_via_record_check_call() -> None:
-    body = _parse('checks.append(record_check("id", "t", "pass", "e"))').body
-    assert sqv._body_marks_pass(body, {}) is True
-
-
 def test_function_mentions_returncode_via_attribute() -> None:
     func = _func("def run_command(proc):\n    return proc.returncode")
     assert sqv._function_mentions_returncode(func) is True

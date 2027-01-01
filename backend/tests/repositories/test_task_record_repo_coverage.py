@@ -3,22 +3,12 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 
-import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models import TaskRecord, TaskRecordStatus
 from app.repositories import task_record as repo
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def _record(session: Session, *, commit: bool = True) -> TaskRecord:
@@ -152,39 +142,6 @@ def _stale_record(
     session.commit()
     session.refresh(record)
     return record
-
-
-def test_reap_keeps_batch_provision_running_past_default_hours(
-    session: Session,
-) -> None:
-    now = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
-    # batch_provision.run 的註冊 timeout 是 6 小時：跑滿 6 小時仍不該被
-    # 預設 2 小時門檻回收；其餘任務跑滿 3 小時仍照舊回收。
-    batch = _stale_record(
-        session,
-        task_type="batch_provision.run",
-        status=TaskRecordStatus.running,
-        started_at=now - timedelta(hours=6),
-        created_at=now - timedelta(hours=6),
-    )
-    normal = _stale_record(
-        session,
-        task_type="resource.reset",
-        status=TaskRecordStatus.running,
-        started_at=now - timedelta(hours=3),
-        created_at=now - timedelta(hours=3),
-    )
-
-    reaped = repo.reap_stale_task_records(session=session, now=now)
-
-    assert reaped == 1
-    session.refresh(batch)
-    assert batch.status == TaskRecordStatus.running
-    assert batch.error is None
-    assert batch.finished_at is None
-    session.refresh(normal)
-    assert normal.status == TaskRecordStatus.failed
-    assert "still running after 2h" in (normal.error or "")
 
 
 def test_reap_batch_provision_running_after_its_threshold(

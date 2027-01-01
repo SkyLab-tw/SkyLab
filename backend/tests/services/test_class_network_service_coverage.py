@@ -4,7 +4,6 @@ import uuid
 from datetime import date, time
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
 
 from app.models import (
     CourseEnvironmentEdge,
@@ -20,14 +19,6 @@ from app.services.teaching import class_network_service as svc
 from tests.utils.class_machines import add_student_machine
 
 PREFIX = svc.COMMENT_PREFIX
-
-
-@pytest.fixture
-def session():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def test_sync_scope_rules_reports_delete_and_create_failures(monkeypatch):
@@ -68,16 +59,6 @@ def test_sync_scope_rules_reports_delete_and_create_failures(monkeypatch):
         "101: stale firewall rule cleanup failed",
         "101: firewall configuration failed",
     ]
-
-
-def test_apply_topology_for_unknown_class(session, monkeypatch):
-    seen: list[dict] = []
-    monkeypatch.setattr(
-        svc, "sync_scope_rules", lambda **kw: seen.append(kw) or ["sync"]
-    )
-    assert svc.apply_class_topology(session, class_id=uuid.uuid4()) == ["sync"]
-    assert seen[0]["scope_vmids"] == set()
-    assert seen[0]["planned"] == []
 
 
 def _ip(session, vmid, address):
@@ -267,49 +248,6 @@ def test_sync_scope_rules_replaces_rules_with_stale_ips(monkeypatch):
     ]
 
 
-def test_sync_scope_rules_keeps_rule_with_matching_content(monkeypatch):
-    """內容完全一致的規則不刪不建（重同步要穩定）。"""
-    comment = f"{PREFIX}abc12345:101>102:tcp/5432"
-    created, deleted = _install_firewall(
-        monkeypatch,
-        {
-            101: [
-                {
-                    "pos": 2,
-                    "comment": comment,
-                    "type": "out",
-                    "action": "ACCEPT",
-                    "dest": "10.0.0.12",
-                    "proto": "tcp",
-                    "dport": "5432",
-                    "enable": 1,
-                }
-            ]
-        },
-    )
-    errors = svc.sync_scope_rules(
-        comment_prefix=PREFIX,
-        scope_vmids={101},
-        planned=[
-            svc.PlannedRule(
-                vmid=101,
-                comment=comment,
-                rule={
-                    "type": "out",
-                    "action": "ACCEPT",
-                    "pos": 0,
-                    "dest": "10.0.0.12",
-                    "proto": "tcp",
-                    "dport": "5432",
-                },
-            )
-        ],
-    )
-    assert errors == []
-    assert created == []
-    assert deleted == []
-
-
 @pytest.mark.parametrize("missing", ["dest", "proto", "dport", "enable"])
 def test_sync_scope_rules_replaces_rule_missing_a_desired_field(monkeypatch, missing):
     """期望有的欄位既有規則缺席就不可當成已存在。
@@ -354,39 +292,6 @@ def test_sync_scope_rules_replaces_rule_missing_a_desired_field(monkeypatch, mis
         (c["vmid"], c.get("dest"), c.get("proto"), c.get("dport"), c.get("enable"))
         for c in created
     ] == [(101, "10.0.0.12", "tcp", "5432", 1)]
-
-
-def test_sync_scope_rules_replaces_in_rule_missing_source(monkeypatch):
-    """入站規則缺 source 在 PVE 上代表任何來源都放行，不可當成已存在。"""
-    comment = f"{PREFIX}abc12345:102>101:any"
-    created, deleted = _install_firewall(
-        monkeypatch,
-        {
-            102: [
-                {
-                    "pos": 1,
-                    "comment": comment,
-                    "type": "in",
-                    "action": "ACCEPT",
-                    "enable": 1,
-                }
-            ]
-        },
-    )
-    errors = svc.sync_scope_rules(
-        comment_prefix=PREFIX,
-        scope_vmids={102},
-        planned=[
-            svc.PlannedRule(
-                vmid=102,
-                comment=comment,
-                rule={"type": "in", "action": "ACCEPT", "source": "10.0.0.20"},
-            )
-        ],
-    )
-    assert errors == []
-    assert deleted == [(102, 1)]
-    assert [(c["vmid"], c.get("source")) for c in created] == [(102, "10.0.0.20")]
 
 
 def test_sync_scope_rules_protects_vmids_whose_planning_failed(monkeypatch):

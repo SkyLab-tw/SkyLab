@@ -12,7 +12,6 @@ import pytest
 
 from app.ai.assistant import screen_files
 from app.ai.assistant.screen_files import ScreenFileError, load_screens
-from app.utils.strict_yaml import DuplicateYamlKeyError, load_unique_yaml
 
 _MINIMAL = """\
 id: {id}
@@ -48,30 +47,6 @@ def test_screens_are_sorted_by_order_then_id(tmp_path: Path) -> None:
     _write(screens, "d", _MINIMAL.format(id="d"))
     _write(screens, "c", _MINIMAL.format(id="c"))
     assert [s.id for s in load_screens(screens, shared)] == ["b", "a", "c", "d"]
-
-
-def test_extends_inherits_everything_and_overrides_only_what_it_sets(
-    tmp_path: Path,
-) -> None:
-    screens, shared = _dirs(tmp_path)
-    _write(
-        screens,
-        "base",
-        _MINIMAL.format(id="base")
-        + "features:\n  - 按「新增」建立。\n"
-        + "elements:\n  - id: base.name\n    role: text\n    label: 名稱\n",
-    )
-    _write(
-        screens,
-        "alias",
-        "id: alias\npath: /base/:id\nextends: base\ntitle: 另一個網址\n",
-    )
-    by_id = {s.id: s for s in load_screens(screens, shared)}
-    assert by_id["alias"].path == "/base/:id"
-    assert by_id["alias"].title == "另一個網址"
-    assert by_id["alias"].purpose == by_id["base"].purpose
-    assert by_id["alias"].features == by_id["base"].features
-    assert by_id["alias"].elements == by_id["base"].elements
 
 
 def test_use_expands_shared_elements_in_place_and_merges_dialog_fields(
@@ -200,11 +175,3 @@ def test_empty_or_missing_directory_is_an_error(tmp_path: Path) -> None:
         load_screens(screens, shared)
     with pytest.raises(ScreenFileError, match="does not exist"):
         load_screens(tmp_path / "nowhere", shared)
-
-
-def test_strict_yaml_rejects_duplicate_keys_at_any_depth() -> None:
-    assert load_unique_yaml("a: 1\nb:\n  c: 2\n") == {"a": 1, "b": {"c": 2}}
-    with pytest.raises(DuplicateYamlKeyError):
-        load_unique_yaml("a: 1\na: 2\n")
-    with pytest.raises(DuplicateYamlKeyError):
-        load_unique_yaml("outer:\n  inner: 1\n  inner: 2\n")

@@ -6,14 +6,7 @@ import uuid
 from typing import Any
 
 from app.services.resource import kind
-
-
-class _Rows:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def all(self) -> list[Any]:
-        return self._rows
+from tests.utils.fake_rows import Rows
 
 
 class _FakeSession:
@@ -23,9 +16,9 @@ class _FakeSession:
         self.results = list(results)
         self.statements: list[Any] = []
 
-    def exec(self, stmt: Any) -> _Rows:
+    def exec(self, stmt: Any) -> Rows:
         self.statements.append(stmt)
-        return _Rows(self.results.pop(0))
+        return Rows(self.results.pop(0))
 
 
 def test_request_kinds_empty_skips_query() -> None:

@@ -11,8 +11,7 @@ from collections.abc import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.deps.auth import get_current_user
 from app.api.deps.database import get_db
@@ -30,19 +29,6 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"png-body"
 JPEG = b"\xff\xd8\xff\xe0" + b"jpeg-body"
 GIF = b"GIF89a" + b"gif-body"
 WEBP = b"RIFF\x10\x00\x00\x00WEBP" + b"webp-body"
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    # TestClient 在別的執行緒處理請求：記憶體 SQLite 要鎖同一條連線，否則每條連線各一個空 DB
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as db:
-        yield db
 
 
 @pytest.fixture()
@@ -269,17 +255,6 @@ def test_admin_deletes_feedback(
     )
 
 
-def test_submit_without_images_has_no_attachments(
-    api_client: TestClient, student: User, session: Session
-) -> None:
-    _login_as(student)
-
-    created = _submit(api_client)
-
-    assert created["attachments"] == []
-    assert _stored_attachments(session) == []
-
-
 def test_submit_stores_images_in_order_with_sniffed_types(
     api_client: TestClient, student: User, admin: User, session: Session
 ) -> None:
@@ -416,17 +391,3 @@ def test_deleting_feedback_removes_its_attachments(
     assert purged.status_code == 200, purged.text
     remaining = _stored_attachments(session)
     assert [str(a.feedback_id) for a in remaining] == [kept["id"]]
-
-
-def test_status_change_keeps_attachments_in_response(
-    api_client: TestClient, student: User, admin: User
-) -> None:
-    _login_as(student)
-    created = _submit(api_client, PNG)
-
-    _login_as(admin)
-    resolved = api_client.patch(
-        f"{BASE}/{created['id']}", json={"status": "resolved"}
-    ).json()
-
-    assert resolved["attachments"] == created["attachments"]

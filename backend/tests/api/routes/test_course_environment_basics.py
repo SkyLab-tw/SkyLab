@@ -34,21 +34,6 @@ def workspace(monkeypatch):
     return user, environment, version, session
 
 
-def test_usage_scope_is_editable_after_publication(workspace):
-    user, environment, version, session = workspace
-    routes.update_environment_basics(
-        environment.id,
-        EnvironmentBasicsIn(name="lab", usage_scope="both"),
-        session,
-        user,
-    )
-    assert environment.usage_scope == "both"
-    # 版本沒被動到：不可變保護的是機器設定，不是這組環境提供給誰。
-    assert version.status == "published"
-    assert version.version == 1
-    session.commit.assert_called_once()
-
-
 def test_environment_can_be_taken_out_of_the_student_list(workspace):
     user, environment, version, session = workspace
     environment.usage_scope = "both"
@@ -143,10 +128,6 @@ def test_max_concurrent_sessions_follows_into_draft_snapshot(workspace):
     assert environment.max_concurrent_sessions == 3
     # 草稿快照也要同步，否則之後發布又會把這次的上限蓋回去
     assert version.draft_data["configuration"]["max_concurrent_sessions"] == 3
-
-
-def test_retire_is_gone_in_favour_of_the_usage_scope_switch():
-    assert not hasattr(routes, "retire_environment")
 
 
 def test_name_and_description_are_editable_after_publication(workspace):

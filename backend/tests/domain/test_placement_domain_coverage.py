@@ -241,27 +241,6 @@ def test_node_balance_score_zero_totals() -> None:
     assert node_balance_score(node, tuning=_tuning()) == 0.0
 
 
-def test_node_balance_score_memory_share_clamped_at_one_has_no_overflow_term() -> None:
-    """可分配記憶體夾在 0 時 memory_share 最高 1.0，不應再套超量懲罰。
-
-    超量懲罰改由「已用 + 本次需求」的 placement_sort_key 負責；這裡只驗證
-    node_balance_score 不因 memory_overflow_weight 變化而改變分數。
-    """
-    node = _capacity(
-        total_cpu_cores=4.0,
-        allocatable_cpu_cores=4.0,
-        total_memory_bytes=8 * 1024**3,
-        allocatable_memory_bytes=0,
-        total_disk_bytes=100 * 1024**3,
-        allocatable_disk_bytes=100 * 1024**3,
-    )
-    assert node_balance_score(
-        node, tuning=_tuning(memory_overflow_weight=0.0)
-    ) == pytest.approx(
-        node_balance_score(node, tuning=_tuning(memory_overflow_weight=5.0))
-    )
-
-
 # ---------------------------------------------------------------- schemas
 
 

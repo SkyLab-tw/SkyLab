@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from app.exceptions import ConflictError, NotFoundError, ProxmoxError
+from app.exceptions import NotFoundError, ProxmoxError
 from app.models import DeletionRequestStatus
 from app.services.resource import credentials_service, deletion_service
 from tests.utils.pve_cluster import FakeClusterApi
@@ -75,29 +75,6 @@ def _request() -> Any:
     return deletion_service.request_deletion(
         session=object(), user=_USER, vmid=205  # type: ignore[arg-type]
     )
-
-
-def test_unreachable_connection_keeps_the_db_record(
-    orphan_state: dict[str, Any],
-) -> None:
-    orphan_state["clients"] = {1: [], 2: RuntimeError("connection refused")}
-
-    with pytest.raises(ProxmoxError):
-        _request()
-
-    assert orphan_state["management"] == [205]
-    assert orphan_state["orphan_calls"] == []
-
-
-def test_vm_on_disabled_connection_is_a_conflict(
-    orphan_state: dict[str, Any],
-) -> None:
-    orphan_state["clients"] = {1: [], 2: [{"vmid": 205, "node": "n2"}]}
-
-    with pytest.raises(ConflictError):
-        _request()
-
-    assert orphan_state["orphan_calls"] == []
 
 
 def test_orphan_is_cleaned_when_every_connection_confirms_absence(

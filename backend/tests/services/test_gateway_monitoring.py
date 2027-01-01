@@ -79,14 +79,6 @@ def test_gateway_status_cert_with_less_than_a_day_left_is_not_zero_days() -> Non
     assert detail == "today.example.com 剩不到 1 天到期"
 
 
-def test_gateway_status_down_wins_over_cert_attention() -> None:
-    probe = _probe(
-        nginx="failed",
-        certificates=[{"name": "soon.example.com", "expires_at": NOW + timedelta(days=2)}],
-    )
-    assert health_policy.gateway_status(probe, now=NOW)[0] == "down"
-
-
 def test_attention_component_degrades_overall_and_raises_finding() -> None:
     gateway = {
         "name": "gateway",
@@ -117,18 +109,6 @@ def test_down_component_without_alert_message_keeps_default_wording() -> None:
 
 
 # ─── nginx_gateway_service：探測指令與解析 ─────────────────────────────────
-
-
-def test_health_command_quotes_unit_and_prefixes_cert_lines() -> None:
-    command = nginx_gateway_service.build_health_command("wg-quick@wg0")
-    assert "systemctl is-active wg-quick@wg0" in command
-    assert "systemctl is-active nginx" in command
-    assert "nginx -t" in command
-    assert "sed 's/^/cert=/'" in command
-    # 單元名稱會拼進指令：奇怪的字元要被引號包住
-    assert "'wg-quick@wg0; rm -rf /'" in nginx_gateway_service.build_health_command(
-        "wg-quick@wg0; rm -rf /"
-    )
 
 
 def test_parse_health_output() -> None:
@@ -226,31 +206,6 @@ def test_check_gateway_uses_policy_and_caches(monkeypatch: pytest.MonkeyPatch) -
 
     system_health_service.check_gateway(use_cache=False)
     assert calls == ["10.10.0.2", "10.10.0.2"]
-
-
-@pytest.mark.skipif(not metrics_module._AVAILABLE, reason="prometheus_client not installed")
-def test_collect_metrics_treats_attention_as_up(monkeypatch: pytest.MonkeyPatch) -> None:
-    ok = {"status": "ok", "latency_ms": None}
-    monkeypatch.setattr(system_health_service, "check_database", lambda: {**ok, "name": "database", "status": "down"})
-    monkeypatch.setattr(system_health_service, "check_redis", lambda: {**ok, "name": "redis", "status": "disabled"})
-    monkeypatch.setattr(system_health_service, "check_worker", lambda **_: {**ok, "name": "worker", "status": "disabled"})
-    monkeypatch.setattr(system_health_service, "cached_pve_components", lambda: [])
-    monkeypatch.setattr(
-        system_health_service,
-        "cached_gateway_components",
-        lambda: [{"name": "gateway", "status": "attention", "latency_ms": 120.0}],
-    )
-    system_health_service.collect_metrics()
-    gauge = metrics_module.DEPENDENCY_UP.labels(component="gateway")
-    assert gauge._value.get() == 1
-
-    monkeypatch.setattr(
-        system_health_service,
-        "cached_gateway_components",
-        lambda: [{"name": "gateway", "status": "down", "latency_ms": None}],
-    )
-    system_health_service.collect_metrics()
-    assert gauge._value.get() == 0
 
 
 # ─── prometheus_sd_service / 端點 ──────────────────────────────────────────

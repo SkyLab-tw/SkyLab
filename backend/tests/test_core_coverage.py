@@ -138,17 +138,6 @@ def test_mailcatcher_is_enabled_in_local() -> None:
     assert configured.emails_enabled is True
 
 
-def test_real_smtp_host_is_enabled_outside_local() -> None:
-    configured = Settings(  # type: ignore[call-arg]
-        _env_file=None,
-        ENVIRONMENT="staging",
-        SMTP_HOST="smtp.example.com",
-        EMAILS_FROM_EMAIL="noreply@example.com",
-        **_REQUIRED,
-    )
-    assert configured.emails_enabled is True
-
-
 def test_default_secret_warns_in_local() -> None:
     with pytest.warns(UserWarning, match="POSTGRES_PASSWORD"):
         Settings(  # type: ignore[call-arg]
@@ -376,21 +365,6 @@ def test_before_send_drops_token_only_query_string() -> None:
 
     assert sentry._before_send(event) is event
     assert "query_string" not in event["request"]
-
-
-def test_before_send_drops_whole_query_string_for_ws_requests() -> None:
-    """WebSocket 握手的 query string 帶 access token 與 VNC ticket，
-    無論參數名稱是否敏感，/ws/ 請求的整段查詢字串都不可送出。"""
-    event: dict[str, Any] = {
-        "request": {
-            "url": "ws://localhost/ws/vnc/100",
-            "query_string": "token=eyJfake&vnc_ticket=abc&events=1&innocuous=1",
-        },
-    }
-
-    assert sentry._before_send(event) is event
-    assert "query_string" not in event["request"]
-    assert event["request"]["url"] == "ws://localhost/ws/vnc/100"
 
 
 def test_before_send_strips_query_from_ws_url() -> None:

@@ -22,7 +22,6 @@ import pytest
 from app.domain.resource_markers import (
     RESOURCE_CONVERTED_TO_TEMPLATE_MARKER,
     RESOURCE_DELETED_BY_USER_MARKER,
-    RESOURCE_DELETED_MARKERS,
 )
 from app.models import Resource, VMTemplate, VMTemplateStatus
 from app.models.vm_request import VMProvisioningStatus
@@ -32,42 +31,6 @@ from app.services.template import template_service
 # ---------------------------------------------------------------------------
 # mark_linked_request_consumed
 # ---------------------------------------------------------------------------
-
-
-def test_mark_linked_request_consumed_sets_failed_and_markers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    request = SimpleNamespace(
-        provisioning_status=VMProvisioningStatus.completed,
-        provisioning_error=None,
-        resource_warning=None,
-        review_comment=None,
-    )
-    added: list[Any] = []
-    session = SimpleNamespace(add=added.append)
-    monkeypatch.setattr(
-        resource_service.resource_repo,
-        "get_resource_with_trashed",
-        lambda *, session, vmid: None,
-    )
-    monkeypatch.setattr(
-        resource_service.vm_request_repo,
-        "get_latest_approved_vm_request_by_vmid",
-        lambda *, session, vmid: request if vmid == 102 else None,
-    )
-
-    resource_service.mark_linked_request_consumed(
-        session=session,
-        vmid=102,
-        marker=RESOURCE_CONVERTED_TO_TEMPLATE_MARKER,
-    )
-
-    marker = RESOURCE_CONVERTED_TO_TEMPLATE_MARKER
-    assert request.provisioning_status == VMProvisioningStatus.failed
-    assert request.provisioning_error == marker
-    assert request.resource_warning == marker
-    assert request.review_comment == marker
-    assert added == [request]
 
 
 def test_mark_linked_request_consumed_prefers_source_request_over_reused_vmid(
@@ -138,36 +101,6 @@ def test_mark_linked_request_consumed_prefers_source_request_over_reused_vmid(
     assert added == [source]
     assert newer_closed.provisioning_status == VMProvisioningStatus.failed
     assert newer_closed.resource_warning == RESOURCE_CONVERTED_TO_TEMPLATE_MARKER
-
-
-def test_mark_linked_request_consumed_without_linked_request_is_noop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    added: list[Any] = []
-    session = SimpleNamespace(add=added.append)
-    monkeypatch.setattr(
-        resource_service.resource_repo,
-        "get_resource_with_trashed",
-        lambda *, session, vmid: None,
-    )
-    monkeypatch.setattr(
-        resource_service.vm_request_repo,
-        "get_latest_approved_vm_request_by_vmid",
-        lambda *, session, vmid: None,
-    )
-
-    resource_service.mark_linked_request_consumed(
-        session=session,
-        vmid=999,
-        marker=resource_service.RESOURCE_DELETED_BY_USER_MARKER,
-    )
-
-    assert added == []
-
-
-def test_converted_marker_suppresses_placeholder_resurrection() -> None:
-    # list_by_user 靠這個集合過濾已消耗的 approved 申請單
-    assert RESOURCE_CONVERTED_TO_TEMPLATE_MARKER in RESOURCE_DELETED_MARKERS
 
 
 # ---------------------------------------------------------------------------

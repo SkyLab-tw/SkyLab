@@ -9,8 +9,7 @@ from typing import Any
 import jwt
 import pytest
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, SQLModel, select
 
 import app.infrastructure.redis as redis_module
 from app.core import security
@@ -23,18 +22,14 @@ from app.infrastructure.google.tokeninfo import (
 from app.models import AuditLog, PushSubscription, User
 from app.services.user import auth_service as svc
 from app.utils import generate_password_reset_token
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture()
 def db() -> Session:
     # StaticPool：refresh 的作廢與稽核寫入在 threadpool 執行緒跑，
     # 記憶體 SQLite 必須共用同一條連線，否則新執行緒看到的是空庫。
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
@@ -375,18 +370,12 @@ async def test_refresh_reuse_audit_failure_still_rejects_and_invalidates(
     停在需要 rollback 的狀態，再存取已過期的 user.id 會拋出
     PendingRollbackError，把這次 401 變成 500。用不建 audit_logs 表的
     SQLite 重現稽核寫入失敗。"""
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             table
             for table in SQLModel.metadata.sorted_tables
             if table is not AuditLog.__table__
-        ],
+        ]
     )
     with Session(engine) as db:
         user = _user(db, token_version=0)

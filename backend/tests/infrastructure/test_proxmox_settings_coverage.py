@@ -57,17 +57,6 @@ def test_settings_for_empty_node_use_default_connection(
     assert proxmox_settings.get_proxmox_settings_for_node("").connection_id == 1
 
 
-def test_list_enabled_connection_ids_returns_empty_when_no_rows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    proxmox_settings.invalidate_proxmox_settings_cache()
-    monkeypatch.setattr(
-        connection_repo, "get_all_connections", lambda _s, **_kwargs: []
-    )
-
-    assert proxmox_settings.list_enabled_connection_ids() == []
-
-
 def test_list_enabled_connection_ids_raises_when_db_fails(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

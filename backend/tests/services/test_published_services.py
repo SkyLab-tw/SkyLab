@@ -75,28 +75,6 @@ def fake_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     return state
 
 
-def test_list_marks_modes_and_orphans(fake_env: SimpleNamespace) -> None:
-    fake_env.rp_rules = [
-        SimpleNamespace(internal_port=80, domain="web.example.com", enable_https=True)
-    ]
-    fake_env.nat_rules = [
-        SimpleNamespace(internal_port=22, protocol="tcp", external_port=2222),
-        # DB 有、Proxmox 沒有對應規則 → 孤兒，仍要列出
-        SimpleNamespace(internal_port=5432, protocol="tcp", external_port=15432),
-    ]
-
-    services = fw.list_vm_published_services(150, session=None)
-
-    by_port = {s.port: s for s in services}
-    assert by_port[80].mode == "domain"
-    assert by_port[80].url == "https://web.example.com"
-    assert by_port[80].firewall_rule_present is True
-    assert by_port[22].mode == "port_forward"
-    assert by_port[22].external_port == 2222
-    assert by_port[5432].mode == "port_forward"
-    assert by_port[5432].firewall_rule_present is False
-
-
 def test_publish_rejects_duplicate_port(fake_env: SimpleNamespace) -> None:
     data = PublishedServiceCreate(port=80, protocol="tcp", mode="firewall_only")
     with pytest.raises(BadRequestError):

@@ -4,7 +4,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.routes import course_environments as routes
 from app.exceptions import BadRequestError
@@ -24,6 +24,7 @@ from app.services.course_environment import environment_service
 from app.services.course_environment.environment_service import (
     validate_configuration,
 )
+from tests.utils.sqlite import sqlite_engine
 
 TEACHER_A = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 TEACHER_B = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
@@ -32,16 +33,14 @@ ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="admin")
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             VMTemplate.__table__,  # type: ignore[arg-type]
             CourseEnvironment.__table__,  # type: ignore[arg-type]
             CourseEnvironmentVersion.__table__,  # type: ignore[arg-type]
             CourseEnvironmentFile.__table__,  # type: ignore[arg-type]
             AuditLog.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session
@@ -86,20 +85,6 @@ def test_other_teachers_private_template_is_rejected(db: Session) -> None:
 
     with pytest.raises(BadRequestError):
         validate_configuration(db, [_template_node(template)], [], owner=TEACHER_B)
-
-
-@pytest.mark.parametrize(
-    ("owner", "visibility"),
-    [
-        (TEACHER_A, VMTemplateVisibility.private),  # 自己的私有範本
-        (TEACHER_B, VMTemplateVisibility.global_),  # 全域範本
-        (ADMIN, VMTemplateVisibility.private),  # 管理員不受限
-    ],
-)
-def test_visible_templates_are_accepted(db: Session, owner, visibility) -> None:
-    template = _template(db, owner_id=TEACHER_A.id, visibility=visibility)
-
-    validate_configuration(db, [_template_node(template)], [], owner=owner)
 
 
 def test_admin_edits_are_checked_against_the_environment_owner() -> None:

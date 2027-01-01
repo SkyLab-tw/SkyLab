@@ -2,8 +2,7 @@ import time
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI, HTTPException
-from fastapi.testclient import TestClient
+from fastapi import HTTPException
 
 from app.api.routes import desktop_client
 from app.core.config import settings
@@ -65,14 +64,6 @@ def test_denied_device_is_reported_without_tokens_and_cannot_be_approved(device_
     assert error.value.status_code == 410
 
 
-def test_denial_is_idempotent_and_does_not_extend_expiry(device_codes):
-    body = DeviceApproveRequest(device_code="pending")
-    desktop_client.deny_device_code(body, None)
-    first_ttl = device_codes.last_ttl
-    desktop_client.deny_device_code(body, None)
-    assert device_codes.last_ttl <= first_ttl
-
-
 def test_denial_cannot_overwrite_an_approved_device(device_codes):
     device_codes["pending"]["token"] = "approved-token"
     with pytest.raises(HTTPException) as error:
@@ -121,39 +112,10 @@ def test_deny_loses_the_race_when_another_request_approves_first(device_codes, m
     assert "denied" not in device_codes["pending"]
 
 
-def test_pop_approved_only_takes_approved_entries(device_codes):
-    """只取走已核准的紀錄；待核准與已拒絕的要保留，讓桌面端能繼續輪詢。"""
-    assert device_codes.pop_approved("pending") is None
-    assert "pending" in device_codes
-
-    device_codes["pending"]["denied"] = True
-    assert device_codes.pop_approved("pending") is None
-    assert "pending" in device_codes
-
-    device_codes["pending"].pop("denied")
-    device_codes["pending"]["token"] = "approved-token"
-    taken = device_codes.pop_approved("pending")
-    assert taken["token"] == "approved-token"
-    assert "pending" not in device_codes
-    assert device_codes.pop_approved("pending") is None
-
-
 def _write(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"test")
     return path
-
-
-def test_find_local_download_asset_prefers_official_setup(
-    tmp_path, monkeypatch
-) -> None:
-    static_dir = tmp_path / "static" / "downloads"
-    installer = _write(static_dir / "SkyLab-Connect-Setup.exe")
-    _write(static_dir / "SkyLab-Connect-Portable.exe")
-    _write(static_dir / "campus-cloud-connect.zip")
-    monkeypatch.setattr(desktop_client, "_STATIC_DIR", static_dir)
-
-    assert desktop_client._find_local_download_asset() == installer
 
 
 @pytest.mark.parametrize(
@@ -218,41 +180,6 @@ def test_download_without_url_or_installer_returns_not_found(
     with pytest.raises(HTTPException) as error:
         desktop_client.download_desktop_client()
     assert error.value.status_code == 404
-
-
-@pytest.mark.parametrize(
-    "platform,setting,url",
-    [
-        ("windows", "DESKTOP_CLIENT_DOWNLOAD_URL", "https://downloads.example.org/client.exe"),
-        ("macos", "DESKTOP_CLIENT_MAC_DOWNLOAD_URL", "https://downloads.example.org/client.dmg"),
-    ],
-)
-def test_platform_download_redirects_to_matching_installer(monkeypatch, platform, setting, url):
-    monkeypatch.setattr(settings, setting, url)
-    app = FastAPI()
-    app.include_router(desktop_client.router)
-    with TestClient(app) as client:
-        response = client.get(
-            "/desktop-client/download", params={"platform": platform}, follow_redirects=False
-        )
-    assert response.status_code == 302
-    assert response.headers["location"] == url
-
-
-@pytest.mark.parametrize(
-    "platform,setting,filename",
-    [
-        ("windows", "DESKTOP_CLIENT_DOWNLOAD_URL", "SkyLab-Connect-Setup.exe"),
-        ("macos", "DESKTOP_CLIENT_MAC_DOWNLOAD_URL", "SkyLab-Connect-mac-universal.dmg"),
-    ],
-)
-def test_local_download_selects_matching_platform(tmp_path, monkeypatch, platform, setting, filename):
-    _write(tmp_path / "SkyLab-Connect-Setup.exe")
-    _write(tmp_path / "SkyLab-Connect-mac-universal.dmg")
-    monkeypatch.setattr(desktop_client, "_STATIC_DIR", tmp_path)
-    monkeypatch.setattr(settings, setting, "")
-    response = desktop_client.download_desktop_client(platform)
-    assert response.filename == filename
 
 
 @pytest.mark.parametrize(

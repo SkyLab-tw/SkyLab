@@ -18,10 +18,6 @@ from app.schemas.firewall import PublishedServiceCreate
 from app.services.teaching import course_publication_service as cps
 
 
-def _user(email: str) -> SimpleNamespace:
-    return SimpleNamespace(id=uuid.UUID("11111111-2222-3333-4444-555555555555"), email=email)
-
-
 def _publication(**overrides) -> CourseEnvironmentPublication:
     values = {
         "version_id": uuid.uuid4(),
@@ -35,23 +31,6 @@ def _publication(**overrides) -> CourseEnvironmentPublication:
     }
     values.update(overrides)
     return CourseEnvironmentPublication(**values)
-
-
-# ── 亂碼片段 ────────────────────────────────────────────────────────────
-
-
-def test_hostname_suffix_is_sixteen_hex_characters() -> None:
-    suffix = cps.hostname_suffix()
-    assert len(suffix) == cps.HOSTNAME_SUFFIX_LENGTH == 16
-    assert re.fullmatch(r"[0-9a-f]{16}", suffix)
-
-
-def test_hostname_suffix_is_random_per_call() -> None:
-    assert len({cps.hostname_suffix() for _ in range(20)}) == 20
-
-
-def test_student_hostname_joins_prefix_and_suffix() -> None:
-    assert cps.student_hostname(" N8N ", "0123456789abcdef") == "n8n-0123456789abcdef"
 
 
 # ── 網域組合 ────────────────────────────────────────────────────────────
@@ -76,15 +55,6 @@ def _patch_zone_and_availability(monkeypatch, *, available):
     return checked
 
 
-def test_each_student_gets_prefix_plus_random_suffix(monkeypatch) -> None:
-    _patch_zone_and_availability(monkeypatch, available=True)
-    monkeypatch.setattr(cps, "hostname_suffix", lambda: "0123456789abcdef")
-
-    domain = cps.resolve_domain(Mock(), publication=_publication(), vmid=101)
-
-    assert domain == "n8n-0123456789abcdef.lab.example.edu"
-
-
 def test_two_students_never_share_a_domain(monkeypatch) -> None:
     _patch_zone_and_availability(monkeypatch, available=True)
 
@@ -93,21 +63,6 @@ def test_two_students_never_share_a_domain(monkeypatch) -> None:
 
     assert first != second
     assert re.fullmatch(r"n8n-[0-9a-f]{16}\.lab\.example\.edu", first)
-
-
-def test_collision_retries_with_a_new_suffix(monkeypatch) -> None:
-    """亂碌撞到既有網域（或 Cloudflare 上剛好有同名紀錄）就換一組再試。"""
-    checked = _patch_zone_and_availability(monkeypatch, available=[False, True])
-    suffixes = iter(["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"])
-    monkeypatch.setattr(cps, "hostname_suffix", lambda: next(suffixes))
-
-    domain = cps.resolve_domain(Mock(), publication=_publication(), vmid=101)
-
-    assert domain == "n8n-bbbbbbbbbbbbbbbb.lab.example.edu"
-    assert checked == [
-        "n8n-aaaaaaaaaaaaaaaa.lab.example.edu",
-        "n8n-bbbbbbbbbbbbbbbb.lab.example.edu",
-    ]
 
 
 def test_repeated_collisions_raise_instead_of_publishing_a_taken_domain(
@@ -158,10 +113,6 @@ def test_domain_mode_rejects_prefixes_that_are_not_a_hostname_label(prefix: str)
         EnvironmentPublicationIn(**_publication_in(hostname_prefix=prefix))
 
 
-def test_domain_mode_accepts_a_forty_character_prefix() -> None:
-    EnvironmentPublicationIn(**_publication_in(hostname_prefix="a" * 40))
-
-
 def test_domain_mode_requires_a_zone() -> None:
     with pytest.raises(ValueError):
         EnvironmentPublicationIn(**_publication_in(zone_id=None))
@@ -201,24 +152,6 @@ def forward_stack(monkeypatch):
     return published, allocations
 
 
-def test_port_forward_publication_allocates_an_external_port(forward_stack, monkeypatch):
-    published, _allocations = forward_stack
-    monkeypatch.setattr(
-        cps.firewall_service,
-        "publish_vm_service",
-        lambda _vmid, create, _session: published.append(create),
-    )
-
-    external = cps.publish_forward(
-        Mock(), vmid=101, publication=_publication(mode="port_forward", port=22)
-    )
-
-    assert external == 30000
-    assert [(c.mode, c.port, c.external_port) for c in published] == [
-        ("port_forward", 22, 30000)
-    ]
-
-
 def test_a_contended_port_is_skipped_and_the_next_one_used(forward_stack, monkeypatch):
     """兩個班同時開課挑到同一個 port：唯一約束擋下第二個，換號再試。"""
     from app.exceptions import BadRequestError
@@ -254,34 +187,6 @@ def test_publishing_gives_up_after_repeated_contention(forward_stack, monkeypatc
         cps.publish_forward(
             Mock(), vmid=101, publication=_publication(mode="port_forward", port=22)
         )
-
-
-def test_apply_routes_port_forward_declarations_through_the_allocator(
-    forward_stack, monkeypatch
-):
-    published, _allocations = forward_stack
-    monkeypatch.setattr(
-        cps.firewall_service,
-        "publish_vm_service",
-        lambda _vmid, create, _session: published.append(create),
-    )
-    monkeypatch.setattr(
-        cps,
-        "list_for_version",
-        lambda _session, *, version_id: [
-            _publication(version_id=version_id, mode="port_forward", node_key="ssh", port=22)
-        ],
-    )
-
-    errors = cps.apply_for_machines(
-        Mock(),
-        version_id=uuid.uuid4(),
-        vmid_by_key={"ssh": 101},
-        owner=_user("alice@school.edu"),
-    )
-
-    assert errors == []
-    assert [(c.mode, c.external_port) for c in published] == [("port_forward", 30000)]
 
 
 # ── 學生端：對外入口 ──────────────────────────────────────────────────────

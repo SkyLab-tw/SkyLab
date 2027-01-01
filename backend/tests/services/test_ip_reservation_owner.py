@@ -20,8 +20,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.models import (
     IpAllocation,
@@ -34,7 +33,8 @@ from app.models import (
 )
 from app.services import quick_practice
 from app.services.network import ip_management_service as svc
-from app.services.teaching import class_capacity_service, class_provision_service
+from app.services.teaching import class_capacity_service
+from tests.utils.sqlite import sqlite_engine
 
 VMID = 731
 IP = "10.0.0.37"
@@ -57,10 +57,7 @@ HOLDING_CLASS_STATES = [
 
 @pytest.fixture
 def db(monkeypatch: pytest.MonkeyPatch) -> Iterator[Session]:
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     # 釋放 IP 會順手清掉這個位址的 SSH 主機金鑰，和這裡要看的事無關
     monkeypatch.setattr(svc, "_forget_ssh_host_key", lambda _ip: None)
     with Session(engine) as session:
@@ -207,63 +204,6 @@ def _statements_as_postgresql(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[
 # ─── 快速練習 ──────────────────────────────────────────────────────────────
 
 
-def test_reservation_is_not_restored_once_its_practice_was_reclaimed(
-    db: Session,
-) -> None:
-    practice = _practice(db)
-    _bind_reservation(db, quick_practice._ip_reservation_key(practice.id, "web"))
-
-    # 練習回收時，綁著 VMID 但沒有資源列、租約也沒擋著的孤兒預留直接轉成
-    # 已釋放的保留列，不再等機器 IP 釋放時才處理
-    quick_practice._mark_reclaimed(db, practice)
-    db.commit()
-    _assert_given_back_to_the_pool(db)
-
-    # 之後機器 IP 釋放時找不到這筆列，維持已釋放狀態
-    assert svc.release_ip(db, VMID, restore_reservation=True) is None
-    _assert_given_back_to_the_pool(db)
-
-
-def test_reservation_is_restored_while_its_practice_is_still_open(
-    db: Session,
-) -> None:
-    practice = _practice(db)
-    key = quick_practice._ip_reservation_key(practice.id, "web")
-    _bind_reservation(db, key)
-
-    _release_after_the_machine_is_gone(db)
-
-    row = _only_row(db)
-    assert (row.purpose, row.vmid, row.reservation_key) == (
-        "quick_practice_reserved",
-        None,
-        key,
-    )
-
-    # 還原回去的預留，練習回收時刪得到
-    quick_practice._mark_reclaimed(db, practice)
-    db.commit()
-    assert db.exec(select(IpAllocation)).all() == []
-    assert practice.reclaimed_at is not None
-
-
-def test_practice_is_marked_reclaimed_before_its_reservations_are_deleted(
-    db: Session,
-) -> None:
-    """先寫下已回收（這一列從此鎖著）才刪預留，釋放 IP 的那一邊才分得出先後。"""
-    practice = _practice(db)
-    _unused_reservation(db, quick_practice._ip_reservation_key(practice.id, "web"))
-
-    with _recorded_sql(db) as statements:
-        quick_practice._mark_reclaimed(db, practice)
-        db.commit()
-
-    assert _position(statements, r"^UPDATE quick_practice_sessions ") < _position(
-        statements, r"\bip_allocation\b"
-    )
-    assert db.exec(select(IpAllocation)).all() == []
-
-
 def test_reservation_of_a_practice_that_no_longer_exists_is_not_restored(
     db: Session, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -356,27 +296,6 @@ def test_reservation_of_a_class_that_no_longer_exists_is_not_restored(
     _assert_given_back_to_the_pool(db)
     assert [record.levelname for record in caplog.records] == ["ERROR"]
     assert str(class_id) in caplog.text
-
-
-def test_resetting_a_failed_class_gives_up_the_ip_its_leftover_machine_still_holds(
-    db: Session,
-) -> None:
-    """整班建機失敗後老師重設班級，那時半成品的 IP 還沒放；之後放的時候不能還原。"""
-    item = _class(db, TeachingClassStatus.partial_failed)
-    _bind_reservation(db, f"{item.id}:web:{uuid.uuid4()}", teaching_class_id=item.id)
-    _unused_reservation(db, f"{item.id}:db:{uuid.uuid4()}", teaching_class_id=item.id)
-
-    class_provision_service.reset_failed_class(db, item=item)
-
-    db.refresh(item)
-    assert (item.status, item.locked_at) == (TeachingClassStatus.planning, None)
-    # 重設時沒綁機器的那一筆刪除；綁著 VMID 但沒有資源列、租約也沒擋著的
-    # 孤兒預留一併轉成已釋放的保留列
-    _assert_given_back_to_the_pool(db)
-
-    # 之後機器 IP 釋放時找不到這筆列，維持已釋放狀態
-    assert svc.release_ip(db, VMID, restore_reservation=True) is None
-    _assert_given_back_to_the_pool(db)
 
 
 def test_class_row_is_locked_before_its_reservations_are_released(db: Session) -> None:

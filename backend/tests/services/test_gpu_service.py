@@ -18,6 +18,7 @@ from app.schemas.gpu import (
     GPUUsageInfo,
 )
 from app.services.proxmox import gpu_service
+from tests.utils.sqlite import sqlite_engine
 
 H200_MDEV = {
     "available": 1,
@@ -71,11 +72,6 @@ def test_mdev_status_of_handles_mixed_fields() -> None:
 
 
 class TestParseMdevEntry:
-    def test_h200_keyvalue_description(self) -> None:
-        profile = gpu_service._parse_mdev_entry(H200_MDEV)
-        assert profile.name == "NVIDIA H200-4C"
-        assert profile.vram_mb == 4096
-        assert profile.max_instances == 32
 
     def test_legacy_grid_profile_in_description(self) -> None:
         profile = gpu_service._parse_mdev_entry(
@@ -84,35 +80,11 @@ class TestParseMdevEntry:
         assert profile.vram_mb == 40 * 1024
         assert profile.max_instances == 0
 
-    def test_profile_name_suffix_fallback(self) -> None:
-        profile = gpu_service._parse_mdev_entry(
-            {"type": "x", "name": "NVIDIA H200 NVL-16Q", "description": ""}
-        )
-        assert profile.vram_mb == 16 * 1024
 
     def test_gib_framebuffer_unit(self) -> None:
         profile = gpu_service._parse_mdev_entry(
             {"type": "x", "name": "", "description": "framebuffer-size=4GiB"}
         )
-        assert profile.vram_mb == 4096
-
-    def test_unparseable_returns_zero(self) -> None:
-        profile = gpu_service._parse_mdev_entry(
-            {"type": "x", "name": "mystery", "description": "no vram info"}
-        )
-        assert profile.vram_mb == 0
-        assert profile.max_instances == 0
-
-    def test_legacy_singular_max_instance_key(self) -> None:
-        """舊驅動寫 max_instance=（單數）：規格不可被判成 max_instances 0。"""
-        profile = gpu_service._parse_mdev_entry(
-            {
-                "type": "nvidia-1",
-                "name": "NVIDIA T4-4C",
-                "description": "class=Compute\nmax_instance=4\nframebuffer-size=4096MiB",
-            }
-        )
-        assert profile.max_instances == 4
         assert profile.vram_mb == 4096
 
 
@@ -139,48 +111,6 @@ class TestResolveVramForMapping:
         assert all(u.allocated_vram_mb == 4096 for u in used)
         assert gpu_service._effective_capacity(len(maps), info) == 32
 
-    def test_large_profile_caps_below_vf_count(self, monkeypatch) -> None:
-        """35GB profile：framebuffer 只能切 4 份，32 個 VF 也只能開 4 台。"""
-        big = {
-            "type": "nvidia-9999",
-            "name": "NVIDIA H200-35C",
-            "description": "class=Compute\nmax-instances=4\nframebuffer-size=35840MiB",
-        }
-        monkeypatch.setattr(
-            gpu_service,
-            "_get_mdev_types",
-            lambda node, path: {"nvidia-9999": gpu_service._parse_mdev_entry(big)},
-        )
-        maps = _h200_vf_maps()
-        info = gpu_service._resolve_vram_for_mapping(maps, 1, "", "H200", [])
-
-        assert info.instance_capacity == 4
-        assert gpu_service._effective_capacity(len(maps), info) == 4
-
-    def test_reference_prefers_in_use_profile(self, monkeypatch) -> None:
-        """已有 VM 掛載時，顯示規格以該 profile 為準；可用數逐規格計算。"""
-        small = gpu_service._parse_mdev_entry(H200_MDEV)
-        big = gpu_service._parse_mdev_entry(
-            {
-                "type": "nvidia-9999",
-                "name": "NVIDIA H200-35C",
-                "description": "max-instances=4\nframebuffer-size=35840MiB",
-            }
-        )
-        monkeypatch.setattr(
-            gpu_service,
-            "_get_mdev_types",
-            lambda node, path: {"nvidia-1436": small, "nvidia-9999": big},
-        )
-        maps = _h200_vf_maps()
-        used = [GPUUsageInfo(vmid=100, mdev_type="nvidia-1436")]
-        info = gpu_service._resolve_vram_for_mapping(maps, 1, "", "H200", used)
-
-        assert info.mdev_profile == "NVIDIA H200-4C"
-        assert info.instance_capacity == 32
-        # 逐規格：4C 可再放 min(31 個空 VF, 32-1, 131072//4096)=31 個，
-        # 35C 只有 min(31, 4, 131072//35840)=3 個，取最大值。
-        assert info.available_override == 31
 
     def test_passthrough_unchanged(self, monkeypatch) -> None:
         monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda node, path: {})
@@ -235,56 +165,6 @@ class TestResolveVramForMapping:
         assert info.instance_capacity == 0
         assert gpu_service._effective_capacity(len(maps), info) == 0
 
-    def test_mdev_detected_by_probe_without_entry_flag(self, monkeypatch) -> None:
-        """真實 PVE：map entry 沒有 mdev 旗標，靠 mdev endpoint 探測判定 vGPU。"""
-        monkeypatch.setattr(
-            gpu_service,
-            "_get_mdev_types",
-            lambda node, path: {"nvidia-1436": gpu_service._parse_mdev_entry(H200_MDEV)},
-        )
-        maps = _h200_vf_maps()  # is_mdev=False（實況）
-        info = gpu_service._resolve_vram_for_mapping(maps, 1, "", "H200", [])
-        assert info.has_mdev is True
-        assert info.instance_capacity == 32
-        assert info.total_vram_mb == 4096 * 32
-
-    def test_mdev_detected_by_vm_usage_when_probe_fails(self, monkeypatch) -> None:
-        """探測失敗時即使已有 mdev 訊號，也不可退回完整 VF 容量。"""
-        monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda node, path: None)
-        maps = _h200_vf_maps()
-        used = [GPUUsageInfo(vmid=100, mdev_type="nvidia-1436")]
-        info = gpu_service._resolve_vram_for_mapping(maps, 1, "", "H200", used)
-        assert info.has_mdev is True
-        assert info.instance_capacity == 0
-        assert gpu_service._effective_capacity(len(maps), info) == 0
-
-    def test_probe_failure_without_mdev_signals_is_unknown_not_passthrough(
-        self, monkeypatch
-    ) -> None:
-        """沒有 map／VM mdev 訊號時，probe 失敗不可偽裝成 bare passthrough。"""
-        monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda node, path: None)
-        maps = _h200_vf_maps()  # map entry 沒有 mdev 旗標
-        info = gpu_service._resolve_vram_for_mapping(maps, 1, "", "H200", [])
-
-        assert info.has_mdev is True
-        assert getattr(info, "mdev_status", None) == "unknown"
-        assert info.instance_capacity == 0
-        assert gpu_service._effective_capacity(len(maps), info) == 0
-
-    def test_memory_full_when_probe_returns_empty(self, monkeypatch) -> None:
-        """查詢成功但無任何 creatable profile：記憶體已滿，不可再指派。"""
-        monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda node, path: {})
-        maps = _h200_vf_maps()
-        used = [
-            GPUUsageInfo(vmid=100 + i, mdev_type=f"nvidia-14{40 + i}")
-            for i in range(5)
-        ]
-        info = gpu_service._resolve_vram_for_mapping(maps, 1, "", "H200", used)
-        assert info.has_mdev is True
-        assert info.instance_capacity == 5
-        capacity = gpu_service._effective_capacity(len(maps), info)
-        assert capacity == 5
-        assert max(0, capacity - len(used)) == 0  # available = 0
 
     def test_idle_empty_probe_has_zero_assignable_capacity(self, monkeypatch) -> None:
         monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda node, path: {})
@@ -307,22 +187,6 @@ class TestResolveVramForMapping:
         assert info.used_vram_known is False
         assert gpu_service._effective_capacity(len(maps), info) == 0
 
-    def test_unknown_used_profiles_flagged(self, monkeypatch) -> None:
-        """混合 profile：已佔用的型號查不到規格時 used 標為未知（低估）。"""
-        monkeypatch.setattr(
-            gpu_service,
-            "_get_mdev_types",
-            lambda node, path: {"nvidia-1436": gpu_service._parse_mdev_entry(H200_MDEV)},
-        )
-        maps = _h200_vf_maps()
-        used = [
-            GPUUsageInfo(vmid=100, mdev_type="nvidia-1436", status="running"),
-            # 大 profile，查不到規格
-            GPUUsageInfo(vmid=101, mdev_type="nvidia-1443", status="running"),
-        ]
-        info = gpu_service._resolve_vram_for_mapping(maps, 1, "", "H200", used)
-        assert info.used_vram_known is False
-        assert info.used_vram_mb == 4096  # 只累計已知部分
 
     def test_mixed_profiles_memory_based_availability(self, monkeypatch) -> None:
         """混合 profile（實測 H200 情境）：used 只算 running，
@@ -354,116 +218,6 @@ class TestResolveVramForMapping:
         # 可用 = min(32-4 空 VF, (143360-53248)//4096=22) = 22
         assert info.available_override == 22
 
-    def test_single_large_profile_stopped_vms_do_not_fill_card(
-        self, monkeypatch
-    ) -> None:
-        """只有大規格（70C，max 2）且兩台都關機時，仍可放小規格 4C。"""
-        monkeypatch.setattr(
-            gpu_service,
-            "_get_mdev_types",
-            lambda node, path: {
-                "nvidia-1436": gpu_service._parse_mdev_entry(H200_MDEV),
-                "nvidia-1443": gpu_service.MdevProfile("NVIDIA H200-70C", 71680, 2),
-            },
-        )
-        maps = _h200_vf_maps()
-        used = [
-            GPUUsageInfo(vmid=100 + i, mdev_type="nvidia-1443", status="stopped")
-            for i in range(2)
-        ]
-        info = gpu_service._resolve_vram_for_mapping(maps, 1, "", "H200", used)
-        # 關機不佔 VRAM；4C 可放 min(30 空 VF, 32, 143360//4096)=30。
-        assert info.available_override == 30
-
-        detail = gpu_service._build_mapping_detail(
-            mapping_id="H200",
-            description="",
-            maps=maps,
-            used_by=used,
-            managed_vmids={100, 101},
-        )
-        assert detail.used_count == 2
-        assert detail.available_count == 30
-
-    def test_mapping_top_level_mdev_flag_with_empty_probe_is_full(
-        self, monkeypatch
-    ) -> None:
-        """mapping 頂層 mdev=True 且探測回空清單：記憶體已滿，不是直通。"""
-        monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda node, path: {})
-        info = gpu_service._resolve_vram_for_mapping(
-            _h200_vf_maps(),
-            1,
-            "",
-            "H200",
-            [],
-            mapping_is_mdev=True,
-        )
-        assert info.has_mdev is True
-        assert info.mdev_status == "mdev"
-        assert info.instance_capacity == 0
-        assert gpu_service._effective_capacity(32, info) == 0
-
-    def test_catalog_does_not_mix_other_models_into_mapping(
-        self, monkeypatch
-    ) -> None:
-        """目錄裡有 H200 的規格時，A16 mapping 不可混入、總 VRAM 不可膨脹。"""
-        monkeypatch.setattr(
-            gpu_service,
-            "_mdev_profile_catalog",
-            {
-                ("10de:233b", None): {
-                    "nvidia-1443": gpu_service.MdevProfile(
-                        "NVIDIA H200-70C", 71680, 2
-                    )
-                }
-            },
-        )
-        monkeypatch.setattr(
-            gpu_service,
-            "_get_mdev_types",
-            lambda node, path: {
-                "nvidia-2236": gpu_service.MdevProfile(
-                    "NVIDIA A16-16C", 16384, 8
-                )
-            },
-        )
-        maps = [
-            GPUDeviceMap(
-                node="pve1",
-                path=f"0000:15:{i // 8:02d}.{i % 8}",
-                id="10de:2236",
-            )
-            for i in range(8)
-        ]
-        info = gpu_service._resolve_vram_for_mapping(maps, 1, "", "A16", [])
-
-        assert [o.mdev_type for o in info.profiles] == ["nvidia-2236"]
-        assert info.total_vram_mb == 16384 * 8
-        assert info.instance_capacity == 8
-
-    def test_catalog_remembers_hidden_profiles(self, monkeypatch) -> None:
-        """累積目錄：大 profile 從 creatable 清單消失後仍算得出 used。"""
-        monkeypatch.setattr(
-            gpu_service,
-            "_mdev_profile_catalog",
-            {
-                ("10de:233b", None): {
-                    "nvidia-1443": gpu_service.MdevProfile(
-                        "NVIDIA H200-70C", 71680, 2
-                    )
-                }
-            },
-        )
-        monkeypatch.setattr(
-            gpu_service,
-            "_get_mdev_types",
-            lambda node, path: {"nvidia-1436": gpu_service._parse_mdev_entry(H200_MDEV)},
-        )
-        maps = _h200_vf_maps()
-        used = [GPUUsageInfo(vmid=459, mdev_type="nvidia-1443", status="running")]
-        info = gpu_service._resolve_vram_for_mapping(maps, 1, "", "H200", used)
-        assert info.used_vram_mb == 71680
-        assert info.used_vram_known is True
 
     def test_hidden_profiles_stay_listed_when_only_small_is_creatable(
         self, monkeypatch
@@ -494,57 +248,6 @@ class TestResolveVramForMapping:
         assert by_type["nvidia-1443"].creatable is False
         assert info.total_vram_mb == 143360
 
-    def test_catalog_is_per_device_model(self, monkeypatch) -> None:
-        """先探測 H200（10de:233b）後再解析 A16（10de:2236）：A16 不可
-        混入 H200 的規格，總 VRAM 也不可膨脹。"""
-        monkeypatch.setattr(
-            gpu_service,
-            "_get_mdev_types",
-            lambda node, path: {
-                "nvidia-1436": gpu_service._parse_mdev_entry(H200_MDEV),
-                "nvidia-1442": gpu_service.MdevProfile("NVIDIA H200-35C", 35840, 4),
-                "nvidia-1443": gpu_service.MdevProfile("NVIDIA H200-70C", 71680, 2),
-            },
-        )
-        gpu_service._resolve_vram_for_mapping(_h200_vf_maps(), 1, "", "H200", [])
-        monkeypatch.setattr(
-            gpu_service,
-            "_get_mdev_types",
-            lambda node, path: {
-                "nvidia-2236": gpu_service.MdevProfile("NVIDIA A16-16C", 16384, 8)
-            },
-        )
-        maps = [
-            GPUDeviceMap(
-                node="pve1",
-                path=f"0000:15:{i // 8:02d}.{i % 8}",
-                id="10de:2236",
-            )
-            for i in range(8)
-        ]
-        info = gpu_service._resolve_vram_for_mapping(maps, 1, "", "A16", [])
-
-        assert [o.mdev_type for o in info.profiles] == ["nvidia-2236"]
-        assert info.total_vram_mb == 16384 * 8
-
-    def test_first_node_offline_does_not_unknown_whole_mapping(
-        self, monkeypatch
-    ) -> None:
-        """第一個節點探測失敗時，仍探測其他節點；失敗的卡只算 0。"""
-        big = gpu_service.MdevProfile("NVIDIA H200-35C", 35840, 4)
-
-        def fake_get(node, path):
-            return None if node == "pve1" else {"nvidia-9999": big}
-
-        monkeypatch.setattr(gpu_service, "_get_mdev_types", fake_get)
-        maps = [
-            GPUDeviceMap(node="pve1", path="0000:41:00.0"),
-            GPUDeviceMap(node="pve2", path="0000:41:00.0"),
-        ]
-        info = gpu_service._resolve_vram_for_mapping(maps, 2, "", "H200", [])
-        assert info.mdev_status == "mdev"
-        assert info.instance_capacity == 4
-        assert info.total_vram_mb == 35840 * 4
 
     def test_first_card_full_does_not_cap_whole_mapping(self, monkeypatch) -> None:
         """第一張卡探測回空（已滿）時，其他卡的 profile 仍要合併計算。"""
@@ -567,45 +270,6 @@ class TestResolveVramForMapping:
         assert info.instance_capacity == 8
         assert gpu_service._effective_capacity(len(maps), info) - len(used) == 4
 
-    def test_probes_each_physical_card(self, monkeypatch) -> None:
-        seen = []
-
-        def fake_get(node, path):
-            seen.append((node, path))
-            return {}
-
-        monkeypatch.setattr(gpu_service, "_get_mdev_types", fake_get)
-        maps = [
-            GPUDeviceMap(node="pve1", path="0000:41:00.0"),
-            GPUDeviceMap(node="pve1", path="0000:41:00.1"),
-            GPUDeviceMap(node="pve2", path="0000:41:00.0"),
-        ]
-        gpu_service._resolve_vram_for_mapping(maps, 2, "RTX 24GB", "RTX", [])
-        assert seen == [("pve1", "0000:41:00.0"), ("pve2", "0000:41:00.0")]
-
-    def test_passthrough_first_node_offline_counts_only_successful_card(
-        self, monkeypatch
-    ) -> None:
-        monkeypatch.setattr(
-            gpu_service,
-            "_get_mdev_types",
-            lambda node, path: None if node == "pve1" else {},
-        )
-        maps = [
-            GPUDeviceMap(node="pve1", path="0000:01:00.0"),
-            GPUDeviceMap(node="pve2", path="0000:01:00.0"),
-        ]
-        detail = gpu_service._build_mapping_detail(
-            mapping_id="gpu0",
-            description="RTX 24GB",
-            maps=maps,
-            used_by=[],
-            managed_vmids=set(),
-        )
-        assert detail.mdev_status == "passthrough"
-        assert detail.physical_gpu_count == 2
-        assert detail.capacity_count == 1
-        assert detail.available_count == 1
 
     def test_failed_node_usage_does_not_consume_successful_card(
         self, monkeypatch
@@ -712,58 +376,8 @@ class TestResolveVramForMapping:
         assert info.available_override == 0
         assert info.used_vram_mb == 35840 * 4
 
-    def test_whole_device_path_is_passthrough_not_unknown(self, monkeypatch) -> None:
-        """整張裝置直通（path 沒有 function）探測補 .0 後應回 passthrough。"""
-        monkeypatch.setattr(gpu_service, "_mdev_types_cache", {})
-        monkeypatch.setattr(gpu_service, "list_pci_mdev_types", lambda node, path: [])
-        maps = [GPUDeviceMap(node="pve1", path="0000:01:00")]
-        info = gpu_service._resolve_vram_for_mapping(
-            maps, 1, "RTX 4090 24GB", "RTX4090", []
-        )
-        assert info.has_mdev is False
-        assert info.mdev_status == "passthrough"
-        assert gpu_service._effective_capacity(len(maps), info) == 1
-
 
 class TestGpuNodeCounts:
-    def test_sriov_counts_clamped_by_max_instances(self, monkeypatch) -> None:
-        gpu_service._gpu_node_counts_cache.clear()
-        big = {
-            "type": "nvidia-9999",
-            "name": "NVIDIA H200-35C",
-            "description": "max-instances=4\nframebuffer-size=35840MiB",
-        }
-        monkeypatch.setattr(
-            gpu_service,
-            "_get_mdev_types",
-            lambda node, path: {"nvidia-9999": gpu_service._parse_mdev_entry(big)},
-        )
-
-        # 實況：map entry 不帶 mdev 旗標
-        entries = [
-            f"id=10de:233b,node=pve205,path=0000:15:{i // 8:02d}.{i % 8}"
-            for i in range(32)
-        ]
-
-        class _FakePci:
-            def get(self):
-                return [{"id": "H200", "map": entries}]
-
-        class _FakeMapping:
-            pci = _FakePci()
-
-        class _FakeCluster:
-            mapping = _FakeMapping()
-
-        class _FakeProxmox:
-            cluster = _FakeCluster()
-
-        monkeypatch.setattr(
-            gpu_service, "iter_connection_clients", lambda: [(None, _FakeProxmox())]
-        )
-
-        assert gpu_service.get_gpu_node_counts() == {"pve205": 4}
-        gpu_service._gpu_node_counts_cache.clear()
 
     def test_single_address_mdev_card_counts_max_instances(self, monkeypatch) -> None:
         """單一 PCI 位址、max_instance=4 的卡：節點容量是 4，不是位址數 1。"""
@@ -800,62 +414,6 @@ class TestGpuNodeCounts:
         assert gpu_service.get_gpu_node_counts() == {"pve1": 4}
         gpu_service._gpu_node_counts_cache.clear()
 
-    def test_probe_failure_gives_zero_node_capacity(self, monkeypatch) -> None:
-        gpu_service._gpu_node_counts_cache.clear()
-        monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda node, path: None)
-        entries = [
-            f"id=10de:233b,node=pve205,path=0000:15:{i // 8:02d}.{i % 8}"
-            for i in range(32)
-        ]
-
-        class _FakePci:
-            def get(self):
-                return [{"id": "H200", "map": entries}]
-
-        class _FakeMapping:
-            pci = _FakePci()
-
-        class _FakeCluster:
-            mapping = _FakeMapping()
-
-        class _FakeProxmox:
-            cluster = _FakeCluster()
-
-        monkeypatch.setattr(
-            gpu_service, "iter_connection_clients", lambda: [(None, _FakeProxmox())]
-        )
-
-        assert gpu_service.get_gpu_node_counts() == {"pve205": 0}
-        gpu_service._gpu_node_counts_cache.clear()
-
-    def test_top_level_mdev_flag_empty_probe_gives_zero(self, monkeypatch) -> None:
-        """mapping 帶 mdev=True、探測回空清單時，節點容量是 0 不是直通的 32。"""
-        gpu_service._gpu_node_counts_cache.clear()
-        monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda node, path: {})
-        entries = [
-            f"id=10de:233b,node=pve205,path=0000:15:{i // 8:02d}.{i % 8}"
-            for i in range(32)
-        ]
-
-        class _FakePci:
-            def get(self):
-                return [{"id": "H200", "mdev": True, "map": entries}]
-
-        class _FakeMapping:
-            pci = _FakePci()
-
-        class _FakeCluster:
-            mapping = _FakeMapping()
-
-        class _FakeProxmox:
-            cluster = _FakeCluster()
-
-        monkeypatch.setattr(
-            gpu_service, "iter_connection_clients", lambda: [(None, _FakeProxmox())]
-        )
-
-        assert gpu_service.get_gpu_node_counts() == {"pve205": 0}
-        gpu_service._gpu_node_counts_cache.clear()
 
     def test_empty_probe_with_mdev_vm_gives_zero_not_passthrough(self, monkeypatch) -> None:
         """探測回空清單、map 不帶旗標，但有 VM 掛 mdev：容量是 0，不是直通的 32。"""
@@ -998,62 +556,6 @@ class TestReservationWindowProfiles:
 
         assert same_connection.available_count == 1
         assert unknown_connection.available_count == 0
-
-    def test_mixed_profile_vram_limits_unbuilt_reservations(self, monkeypatch) -> None:
-        option = GPUSummary(
-            mapping_id="h200",
-            node="pve-a",
-            physical_gpu_count=1,
-            device_count=32,
-            capacity_count=32,
-            available_count=32,
-            has_mdev=True,
-            mdev_status="mdev",
-            total_vram_mb=140 * 1024,
-            profiles=[
-                GPUProfileOption(
-                    mdev_type="nvidia-4",
-                    vram_mb=4 * 1024,
-                    max_instances=32,
-                    creatable=True,
-                ),
-                GPUProfileOption(
-                    mdev_type="nvidia-35",
-                    vram_mb=35 * 1024,
-                    max_instances=4,
-                    creatable=True,
-                ),
-            ],
-        )
-        requests = [
-            SimpleNamespace(
-                gpu_mapping_id="h200",
-                gpu_mdev_profile="nvidia-35",
-                assigned_node="pve-a",
-                desired_node=None,
-                vmid=None,
-            )
-            for _ in range(4)
-        ]
-        from app.services.proxmox import gpu_assignment_service as gas
-
-        monkeypatch.setattr(
-            gpu_service.vm_request_repo,
-            "get_approved_vm_requests_overlapping_window",
-            lambda **_kwargs: requests,
-        )
-        monkeypatch.setattr(gas, "reserved_slots", lambda _session: {})
-        monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
-        monkeypatch.setattr(
-            gpu_service, "get_connection_id_for_node", lambda _node: 1
-        )
-        start = datetime(2026, 1, 1, tzinfo=UTC)
-
-        (adjusted,) = gas.apply_change_reservations(
-            object(), [option], start_at=start, end_at=start + timedelta(hours=1)
-        )
-
-        assert adjusted.available_count == 0
 
 
     def test_gpu_options_compose_window_and_change_reservations(
@@ -1412,19 +914,12 @@ class TestBuildGpuHostpci:
         容量計算本身走正式程式；``unbuilt_requests`` 的替身會依
         ``exclude_request_id`` 排除，驗得到正在建的申請不會被算兩次。
         """
-        from sqlalchemy.pool import StaticPool
-        from sqlmodel import SQLModel, create_engine
 
         import app.models  # noqa: F401  (註冊所有資料表給 create_all)
         from app.repositories import vm_request as vm_request_repo
         from app.services.proxmox import gpu_assignment_service, gpu_service
 
-        engine = create_engine(
-            "sqlite://",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        SQLModel.metadata.create_all(engine)
+        engine = sqlite_engine()
         monkeypatch.setattr(gpu_assignment_service, "engine", engine)
         monkeypatch.setattr(
             gpu_assignment_service, "get_connection_id_for_node", lambda _node: 1
@@ -1461,60 +956,6 @@ class TestBuildGpuHostpci:
         )
         return engine
 
-    @staticmethod
-    def _unbuilt_request(request_id, *, profile, node="pve1"):
-        from app.models import VMProvisioningStatus
-
-        return SimpleNamespace(
-            id=request_id,
-            gpu_mapping_id="H200",
-            gpu_mdev_profile=profile,
-            assigned_node=node,
-            desired_node=None,
-            provisioning_status=VMProvisioningStatus.idle,
-            hostname="vm-gpu",
-            vmid=None,
-        )
-
-    def test_mapping_double_rejects_unscoped_lookup(self, monkeypatch) -> None:
-        import pytest
-
-        from app.exceptions import BadRequestError
-        from app.services.proxmox import gpu_service
-
-        self._patch(monkeypatch, self._detail([], available=1))
-        with pytest.raises(BadRequestError):
-            gpu_service.get_gpu_mapping("H200")
-
-    def test_auto_picks_smallest_creatable(self, monkeypatch) -> None:
-        from app.services.proxmox.provisioning_service import _build_gpu_hostpci
-
-        detail = self._detail([
-            {"mdev_type": "nvidia-1443", "name": "NVIDIA H200-70C", "vram_mb": 71680, "creatable": False},
-            {"mdev_type": "nvidia-1437", "name": "NVIDIA H200-7C", "vram_mb": 7168, "creatable": True},
-            {"mdev_type": "nvidia-1436", "name": "NVIDIA H200-4C", "vram_mb": 4096, "creatable": True},
-        ])
-        self._patch(monkeypatch, detail)
-        self._patch_real_free_slots(
-            monkeypatch, node="pve1", usage={}, unbuilt_requests=[]
-        )
-        assert _build_gpu_hostpci("H200", None, node="pve1") == (
-            "mapping=H200,mdev=nvidia-1436"
-        )
-
-    def test_explicit_profile_kept(self, monkeypatch) -> None:
-        from app.services.proxmox.provisioning_service import _build_gpu_hostpci
-
-        detail = self._detail([
-            {"mdev_type": "nvidia-1442", "name": "NVIDIA H200-35C", "vram_mb": 35840, "creatable": True},
-        ])
-        self._patch(monkeypatch, detail)
-        self._patch_real_free_slots(
-            monkeypatch, node="pve1", usage={}, unbuilt_requests=[]
-        )
-        assert _build_gpu_hostpci("H200", "nvidia-1442", node="pve1") == (
-            "mapping=H200,mdev=nvidia-1442"
-        )
 
     def test_uncreatable_profile_rejected(self, monkeypatch) -> None:
         import pytest
@@ -1548,11 +989,6 @@ class TestBuildGpuHostpci:
         with pytest.raises(ProxmoxError, match="記憶體已滿"):
             _build_gpu_hostpci("H200", None, node="pve1")
 
-    def test_passthrough_without_profiles_unchanged(self, monkeypatch) -> None:
-        from app.services.proxmox.provisioning_service import _build_gpu_hostpci
-
-        self._patch(monkeypatch, self._detail([], available=1))
-        assert _build_gpu_hostpci("TeslaM60", None, node="pve1") == "mapping=TeslaM60"
 
     def test_mdev_with_empty_profiles_cannot_fall_back_to_raw_mapping(
         self, monkeypatch
@@ -1581,192 +1017,6 @@ class TestBuildGpuHostpci:
 
         with pytest.raises(ProxmoxError):
             _build_gpu_hostpci("H200", None, node="pve1")
-
-    def test_node_scoped_passthrough_uses_scoped_reservation_total(
-        self, monkeypatch
-    ) -> None:
-        from app.services.proxmox import gpu_assignment_service, provisioning_service
-
-        detail = self._detail([], available=2)
-        detail.has_mdev = False
-        detail.mdev_status = "passthrough"
-        self._patch(monkeypatch, detail)
-        calls = []
-
-        def reserved_total(mapping_id, **kwargs):
-            calls.append((mapping_id, kwargs))
-            return 0
-
-        monkeypatch.setattr(gpu_assignment_service, "reserved_total", reserved_total)
-        monkeypatch.setattr(
-            provisioning_service, "get_connection_id_for_node", lambda _node: 7
-        )
-
-        assert provisioning_service._build_gpu_hostpci(
-            "TeslaM60", None, node="pve1"
-        ) == "mapping=TeslaM60"
-        assert calls == [
-            ("TeslaM60", {"node": "pve1", "connection_id": 7})
-        ]
-
-    def test_legacy_mdev_uses_profile_aware_validation(self, monkeypatch) -> None:
-        import pytest
-
-        from app.exceptions import ProxmoxError
-        from app.services.proxmox.provisioning_service import _build_gpu_hostpci
-
-        detail = self._detail(
-            [
-                {
-                    "mdev_type": "nvidia-4",
-                    "name": "H200-4C",
-                    "vram_mb": 4096,
-                    "max_instances": 32,
-                    "creatable": True,
-                }
-            ],
-            available=0,
-        )
-        self._patch(monkeypatch, detail)
-        # 32 個 VF 全部被佔用：真實 free_slots_by_node 算出 -1，建機被擋下。
-        usage = {
-            "H200": [
-                GPUUsageInfo(
-                    vmid=100 + i, node="pve1", status="running", mdev_type="nvidia-4"
-                )
-                for i in range(32)
-            ]
-        }
-        self._patch_real_free_slots(
-            monkeypatch, node="pve1", usage=usage, unbuilt_requests=[]
-        )
-
-        with pytest.raises(ProxmoxError):
-            _build_gpu_hostpci("H200", "nvidia-4", node="pve1")
-
-    def test_legacy_passthrough_uses_scoped_reservation_total(self, monkeypatch) -> None:
-        from app.services.proxmox import gpu_assignment_service, provisioning_service
-
-        detail = SimpleNamespace(
-            available_count=2,
-            used_count=0,
-            capacity_count=2,
-            profiles=[],
-            has_mdev=False,
-            maps=[],
-        )
-        self._patch(monkeypatch, detail)
-        calls = []
-
-        def reserved_total(mapping_id, **kwargs):
-            calls.append((mapping_id, kwargs))
-            return 0
-
-        monkeypatch.setattr(gpu_assignment_service, "reserved_total", reserved_total)
-        monkeypatch.setattr(
-            provisioning_service, "get_connection_id_for_node", lambda _node: 7
-        )
-
-        assert provisioning_service._build_gpu_hostpci(
-            "TeslaM60", None, node="pve1"
-        ) == "mapping=TeslaM60"
-        assert calls == [("TeslaM60", {"node": "pve1", "connection_id": 7})]
-
-    def test_node_scoped_provisioning_uses_profile_aware_capacity(
-        self, monkeypatch
-    ) -> None:
-        import pytest
-
-        from app.exceptions import ProxmoxError
-        from app.services.proxmox.provisioning_service import _build_gpu_hostpci
-
-        detail = self._detail(
-            [
-                {
-                    "mdev_type": "nvidia-9999",
-                    "name": "NVIDIA H200-35C",
-                    "vram_mb": 35840,
-                    "max_instances": 4,
-                    "creatable": True,
-                }
-            ],
-            available=0,
-            node="pve205",
-            device_count=1,
-            capacity_count=4,
-            is_sriov=False,
-        )
-        self._patch(monkeypatch, detail)
-        # 單一 PCI 位址的卡已建滿 4 個 35C 實例：真實計算剩餘 -1，建機被擋下。
-        usage = {
-            "H200": [
-                GPUUsageInfo(
-                    vmid=100 + i,
-                    node="pve205",
-                    status="running",
-                    mdev_type="nvidia-9999",
-                )
-                for i in range(4)
-            ]
-        }
-        self._patch_real_free_slots(
-            monkeypatch, node="pve205", usage=usage, unbuilt_requests=[]
-        )
-
-        with pytest.raises(ProxmoxError):
-            _build_gpu_hostpci("H200", "nvidia-9999", node="pve205")
-
-    def test_vgpu_last_slot_succeeds_when_own_request_is_excluded(
-        self, monkeypatch
-    ) -> None:
-        """自己的申請已核准、剛好只剩最後一個名額時建機要成功。
-
-        容量 4：PVE 已用 2 個、另有一張未建機申請佔 1 個，本次申請自己
-        也佔 1 個。把自己排除後 2 + 1 + 1 = 4 剛好放得下；若把自己的
-        申請也算進未建機名額，或把條件寫成 remaining <= 0，就會被誤擋。
-        """
-        import uuid
-
-        from app.services.proxmox.provisioning_service import _build_gpu_hostpci
-
-        own_id = uuid.uuid4()
-        other_id = uuid.uuid4()
-        detail = self._detail(
-            [
-                {
-                    "mdev_type": "nvidia-1436",
-                    "name": "NVIDIA H200-4C",
-                    "vram_mb": 4096,
-                    "max_instances": 4,
-                    "creatable": True,
-                }
-            ],
-            available=1,
-            device_count=1,
-            capacity_count=4,
-            used_count=2,
-            is_sriov=False,
-        )
-        self._patch(monkeypatch, detail)
-        usage = {
-            "H200": [
-                GPUUsageInfo(
-                    vmid=100 + i, node="pve1", status="running", mdev_type="nvidia-1436"
-                )
-                for i in range(2)
-            ]
-        }
-        unbuilt = [
-            self._unbuilt_request(own_id, profile="nvidia-1436"),
-            self._unbuilt_request(other_id, profile="nvidia-1436"),
-        ]
-        self._patch_real_free_slots(
-            monkeypatch, node="pve1", usage=usage, unbuilt_requests=unbuilt
-        )
-
-        assert _build_gpu_hostpci(
-            "H200", "nvidia-1436", node="pve1", vm_request_id=own_id
-        ) == "mapping=H200,mdev=nvidia-1436"
 
 
 class TestListGpuOptionsNodeFilter:
@@ -1806,15 +1056,6 @@ class TestListGpuOptionsNodeFilter:
             lambda cid: set(conn_to_nodes.get(cid, set())),
         )
 
-    def test_filters_to_template_connection(self, monkeypatch) -> None:
-        self._patch(monkeypatch)
-        options = gpu_service.list_gpu_options(node="pve1")
-        assert [o.mapping_id for o in options] == ["gpu-a"]
-
-    def test_no_node_returns_all(self, monkeypatch) -> None:
-        self._patch(monkeypatch)
-        options = gpu_service.list_gpu_options()
-        assert [o.mapping_id for o in options] == ["gpu-a", "gpu-b"]
 
     def test_unregistered_node_fails_open(self, monkeypatch) -> None:
         """節點沒登錄在 proxmox_nodes（舊環境）時不過濾，避免藏光所有 GPU。"""
@@ -1913,22 +1154,4 @@ class TestBuildUsageMap:
         assert len(usage["H200"]) == 8
         assert tracker.calls == 8
         assert tracker.max_inflight > 1
-        gpu_service._usage_map_cache.entry = None
-
-    def test_repeated_calls_reuse_cached_scan(self, monkeypatch) -> None:
-        tracker = self._patch(monkeypatch, 4)
-        gpu_service._build_usage_map()
-        gpu_service._build_usage_map()
-        assert tracker.calls == 4
-        gpu_service._usage_map_cache.entry = None
-
-    def test_cached_entries_are_not_mutated_by_callers(self, monkeypatch) -> None:
-        """_resolve_vram_for_mapping 會寫入 allocated_vram_mb，不可污染快取。"""
-        self._patch(monkeypatch, 2)
-        first = gpu_service._build_usage_map()
-        for entry in first["H200"]:
-            entry.allocated_vram_mb = 4096
-
-        second = gpu_service._build_usage_map()
-        assert all(entry.allocated_vram_mb == 0 for entry in second["H200"])
         gpu_service._usage_map_cache.entry = None

@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from datetime import UTC, date, datetime, time
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session
 
 from app.exceptions import NotFoundError
 from app.models.teacher_judge_script_artifact import (
@@ -22,18 +21,9 @@ from app.models.teacher_judge_session import TeacherJudgeSession
 from app.models.teaching_class import (
     TeachingClass,
     TeachingClassStudent,
-    TeachingClassWeek,
 )
 from app.services.course import ai_assignment_service
-from tests.utils.class_schedule import any_slot_id
-
-
-@pytest.fixture
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
+from tests.utils.class_schedule import published_week
 
 
 def _run(**kwargs: object) -> TeacherJudgeScriptRun:
@@ -76,24 +66,8 @@ def _artifact(
     return artifact
 
 
-def _published_week(session: Session, teaching_class_id: uuid.UUID) -> TeachingClassWeek:
-    """作業跟著每週內容發布：測試裡的對話都綁在已發布的週次上。"""
-    number = len(
-        session.exec(
-            select(TeachingClassWeek).where(TeachingClassWeek.class_id == teaching_class_id)
-        ).all()
-    ) + 1
-    week = TeachingClassWeek(
-        class_id=teaching_class_id, slot_id=any_slot_id(session, teaching_class_id), week_number=number,
-        session_date=date(2026, 9, number), title=f"第 {number} 週", status="published",
-    )
-    session.add(week)
-    session.flush()
-    return week
-
-
 def _judge(session: Session, teaching_class_id: uuid.UUID, title: str) -> TeacherJudgeSession:
-    week = _published_week(session, teaching_class_id)
+    week = published_week(session, teaching_class_id)
     judge = TeacherJudgeSession(
         teaching_class_id=teaching_class_id, title=title, teaching_class_week_id=week.id
     )

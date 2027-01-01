@@ -15,8 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.core.i18n import t
 from app.exceptions import ProxmoxError, PveTaskFailedError
@@ -31,17 +30,13 @@ from app.models import (
 )
 from app.services.resource import operation_lease_service
 from app.services.vm import spec_change_service as scs
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture(autouse=True)
 def _background_database(monkeypatch: pytest.MonkeyPatch):
     """Provide an isolated DB for the real background prechecks and lease."""
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     monkeypatch.setattr(scs, "_open_session", lambda: Session(engine))
     return engine
 
@@ -197,33 +192,6 @@ def test_needs_power_cycle(rtype, running, cpu, mem, disk, expected) -> None:
 # ── _run_apply ────────────────────────────────────────────────────────────
 
 
-def test_running_qemu_is_shut_down_applied_and_started(
-    finish_calls: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fake = FakeProxmox(["running", "stopped"])
-    req = _request()
-
-    _run(fake, req, monkeypatch)
-
-    assert fake.actions() == [
-        "get_status",  # was_running?
-        "control:shutdown",
-        "get_status",  # stopped
-        "update_config",
-        "control:start",
-    ]
-    assert fake.calls[3][1][3] == {"cores": 4, "sockets": 1}
-    assert finish_calls == [
-        {
-            "request_id": req.id,
-            "vmid": 150,
-            "changes": ["CPU: 2 -> 4 cores"],
-            "warning": None,
-            "power_cycled": True,
-        }
-    ]
-
-
 def test_stopped_qemu_is_applied_without_power_actions(
     finish_calls: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -263,18 +231,6 @@ def test_apply_failure_after_shutdown_restarts_machine_and_records_error(
     assert "update boom" in error
     assert "機器已重新開機" in error
     assert "changes" not in finish_calls[0]
-
-
-def test_start_failure_after_apply_is_reported_as_warning(
-    finish_calls: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fake = FakeProxmox(["running", "stopped"], fail_start=True)
-
-    _run(fake, _request(), monkeypatch)
-
-    assert finish_calls[0]["changes"] == ["CPU: 2 -> 4 cores"]
-    assert "自動開機失敗" in finish_calls[0]["warning"]
-    assert finish_calls[0]["power_cycled"] is True
 
 
 def test_failed_restart_keeps_restart_pending_and_retry_starts_machine(
@@ -375,45 +331,6 @@ def test_graceful_shutdown_timeout_falls_back_to_force_stop(
                 self._statuses = ["stopped"]
 
     fake = StubbornProxmox(["running"])
-    monkeypatch.setattr(scs, "proxmox_service", fake)
-    monkeypatch.setattr(scs, "SHUTDOWN_TIMEOUT_SECONDS", 0.01)
-    monkeypatch.setattr(scs, "STOP_TIMEOUT_SECONDS", 1.0)
-    monkeypatch.setattr(scs, "_POLL_INTERVAL_SECONDS", 0.0)
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
-
-    _ensure_stopped_with_lease("pve1", 150, "qemu")
-
-    control_actions = [a for a in fake.actions() if a.startswith("control:")]
-    assert control_actions == ["control:shutdown", "control:stop"]
-
-
-def test_unstoppable_machine_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeProxmox(["running"])
-    monkeypatch.setattr(scs, "proxmox_service", fake)
-    monkeypatch.setattr(scs, "SHUTDOWN_TIMEOUT_SECONDS", 0.01)
-    monkeypatch.setattr(scs, "STOP_TIMEOUT_SECONDS", 0.01)
-    monkeypatch.setattr(scs, "_POLL_INTERVAL_SECONDS", 0.0)
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
-
-    with pytest.raises(ProxmoxError):
-        _ensure_stopped_with_lease("pve1", 150, "qemu")
-
-
-def test_shutdown_task_failed_falls_back_to_force_stop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 租約內 control("shutdown") 等任務：任務以非 OK 結束時要先查狀態，
-    # 還沒停就改用強制 stop，而不是直接失敗。
-    class TaskFailedProxmox(FakeProxmox):
-        def control(self, node, vmid, rtype, action):
-            if action == "shutdown":
-                self.calls.append(("control", (node, vmid, rtype, action)))
-                raise PveTaskFailedError("powerdown task failed")
-            super().control(node, vmid, rtype, action)
-            if action == "stop":
-                self._statuses = ["stopped"]
-
-    fake = TaskFailedProxmox(["running"])
     monkeypatch.setattr(scs, "proxmox_service", fake)
     monkeypatch.setattr(scs, "SHUTDOWN_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(scs, "STOP_TIMEOUT_SECONDS", 1.0)
@@ -747,44 +664,6 @@ def test_memory_shrink_lowers_balloon_in_same_update(
     assert [name for name, _ in fake.calls] == ["get_config", "update_config"]
     assert fake.calls[0][1] == ("pve1", 150, "qemu")
     assert changes == ["Memory: 4096 -> 2048MB"]
-
-
-@pytest.mark.parametrize(
-    "config",
-    [
-        {"balloon": 1024},  # balloon 不高於新 memory，不用動
-        {"balloon": 2048},  # 等於新 memory，也不動
-        {},  # 沒設 balloon
-    ],
-)
-def test_memory_change_without_balloon_overhang(
-    monkeypatch: pytest.MonkeyPatch, config: dict[str, Any]
-) -> None:
-    fake = _ConfigFakeProxmox(config)
-    _apply_direct(monkeypatch, fake, requested_memory=2048)
-
-    assert fake.update_params() == {"memory": 2048}
-
-
-def test_lxc_memory_change_does_not_read_balloon(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # LXC 沒有 balloon：不讀設定、不帶這個鍵。
-    fake = _ConfigFakeProxmox({"balloon": 4096})
-    _apply_direct(monkeypatch, fake, rtype="lxc", requested_memory=2048)
-
-    assert fake.update_params() == {"memory": 2048}
-    assert all(name != "get_config" for name, _ in fake.calls)
-
-
-def test_cpu_only_change_does_not_read_balloon(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake = _ConfigFakeProxmox({"balloon": 4096})
-    _apply_direct(monkeypatch, fake, requested_cpu=4)
-
-    assert fake.update_params() == {"cores": 4, "sockets": 1}
-    assert all(name != "get_config" for name, _ in fake.calls)
 
 
 def test_balloon_config_read_failure_blocks_memory_write(

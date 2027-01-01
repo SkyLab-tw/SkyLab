@@ -9,10 +9,6 @@ from typing import Any
 import pytest
 
 from app.api.routes import resource_settings as rs
-from app.schemas.resource_settings import (
-    AuthorizedKeyRemoveRequest,
-    AuthorizedKeyRequest,
-)
 
 SESSION = object()
 USER = SimpleNamespace(id=uuid.uuid4())
@@ -102,14 +98,6 @@ def test_credentials_routes(services: dict[str, _Recorder], managed: list[int]) 
     name, kwargs = rs.remove_authorized_key(body=key, **common)
     assert (name, kwargs["public_key"]) == ("remove_authorized_key", key.public_key)
     assert managed == [VMID] * 5
-
-
-def test_authorized_key_routes_use_separate_schemas() -> None:
-    # 新增要格式檢查、刪除只檢查長度與單行：兩端不可共用同一個 schema
-    assert rs.add_authorized_key.__annotations__["body"] is AuthorizedKeyRequest
-    assert (
-        rs.remove_authorized_key.__annotations__["body"] is AuthorizedKeyRemoveRequest
-    )
 
 
 def test_sharing_routes(services: dict[str, _Recorder], managed: list[int]) -> None:

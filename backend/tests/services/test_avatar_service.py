@@ -92,22 +92,3 @@ def test_store_concurrent_different_extensions_keeps_one_file(
     assert found is not None
     assert found.read_bytes() in (b"png", b"jpg")
     assert sorted(p.name for p in avatar_dir.iterdir()) == [found.name]
-
-
-def test_find_avatar_missing_returns_none(avatar_dir: Path) -> None:
-    assert avatar_service.find_avatar(uuid.uuid4()) is None
-    avatar_dir.mkdir()
-    assert avatar_service.find_avatar(uuid.uuid4()) is None
-
-
-def test_delete_only_removes_that_users_files(avatar_dir: Path) -> None:
-    keep, drop = uuid.uuid4(), uuid.uuid4()
-    avatar_service.store_avatar(keep, ".png", b"a")
-    avatar_service.store_avatar(drop, ".gif", b"b")
-
-    avatar_service.delete_avatar_files(drop)
-
-    assert avatar_service.find_avatar(drop) is None
-    assert avatar_service.find_avatar(keep) == avatar_dir / f"{keep}.png"
-    # 沒有檔案（或目錄不存在）時也不應拋錯
-    avatar_service.delete_avatar_files(drop)

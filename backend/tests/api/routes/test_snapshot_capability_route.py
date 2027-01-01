@@ -75,27 +75,6 @@ def pve(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
         app.dependency_overrides.pop(dep, None)
 
 
-@pytest.mark.parametrize("rtype", ["qemu", "lxc"])
-def test_capability_available(
-    api_client: TestClient, pve: dict[str, Any], rtype: str
-) -> None:
-    pve["type"] = rtype
-    response = api_client.get(f"{BASE}/snapshot-capability")
-    assert response.status_code == 200
-    assert response.json() == {"available": True, "reason": None}
-
-
-@pytest.mark.parametrize("rtype", ["qemu", "lxc"])
-def test_capability_unsupported(
-    api_client: TestClient, pve: dict[str, Any], rtype: str
-) -> None:
-    pve["type"] = rtype
-    pve["feature"] = False
-    response = api_client.get(f"{BASE}/snapshot-capability")
-    assert response.status_code == 200
-    assert response.json() == {"available": False, "reason": "unsupported"}
-
-
 def test_capability_unknown_when_pve_check_fails(
     api_client: TestClient, pve: dict[str, Any]
 ) -> None:

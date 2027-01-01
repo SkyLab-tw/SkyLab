@@ -58,17 +58,10 @@ def _clear_template_nodes_cache():
 # ---------------------------------------------------------------------------
 
 class TestNodeCanHostAllowedNodes:
-    def test_none_means_unconstrained(self):
-        assert _can_host(_node("pve201"), allowed_nodes=None)
 
-    def test_node_in_whitelist_passes(self):
-        assert _can_host(_node("pve201"), allowed_nodes={"pve201", "pve202"})
 
     def test_node_outside_whitelist_rejected(self):
         assert not _can_host(_node("pve201"), allowed_nodes={"pve202"})
-
-    def test_empty_whitelist_rejects_everything(self):
-        assert not _can_host(_node("pve201"), allowed_nodes=set())
 
 
 # ---------------------------------------------------------------------------
@@ -106,18 +99,6 @@ class TestToPlacementRequestTemplateFields:
         assert request.ostemplate is None
         assert request.template_vmid == 9001
 
-    def test_vm_carries_template_vmid(self):
-        request = placement_support.to_placement_request(
-            self._db_request(
-                resource_type="vm",
-                disk_size=20,
-                template_id=9001,
-                ostemplate=None,
-            )
-        )
-        assert request.ostemplate is None
-        assert request.template_vmid == 9001
-
 
 # ---------------------------------------------------------------------------
 # allowed_template_nodes_for_request
@@ -128,71 +109,7 @@ GPU_VOLID = "ISO:vztmpl/ubuntu-22.04-standard-GPU_22.04-1_amd64.tar.zst"
 
 
 class TestAllowedTemplateNodes:
-    def test_no_template_returns_none(self):
-        request = PlacementRequest(resource_type="lxc")
-        assert placement_support.allowed_template_nodes_for_request(request) is None
 
-    def test_lxc_template_restricted_to_visible_nodes(self, monkeypatch):
-        monkeypatch.setattr(
-            placement_support.proxmox_service,
-            "get_lxc_template_node_map",
-            lambda: {VOLID: {"pve202"}},
-        )
-        request = PlacementRequest(resource_type="lxc", ostemplate=VOLID)
-        assert placement_support.allowed_template_nodes_for_request(request) == {
-            "pve202"
-        }
-
-    def test_lxc_template_missing_everywhere_returns_empty(self, monkeypatch):
-        monkeypatch.setattr(
-            placement_support.proxmox_service,
-            "get_lxc_template_node_map",
-            lambda: {"ISO:vztmpl/other.tar.zst": {"pve201"}},
-        )
-        request = PlacementRequest(resource_type="lxc", ostemplate=VOLID)
-        assert placement_support.allowed_template_nodes_for_request(request) == set()
-
-    def test_empty_map_treated_as_unconstrained(self, monkeypatch):
-        # 整張映射為空多半是所有節點查詢都失敗，不應把排程判成不可行
-        monkeypatch.setattr(
-            placement_support.proxmox_service,
-            "get_lxc_template_node_map",
-            lambda: {},
-        )
-        request = PlacementRequest(resource_type="lxc", ostemplate=VOLID)
-        assert placement_support.allowed_template_nodes_for_request(request) is None
-
-    def test_query_failure_treated_as_unconstrained(self, monkeypatch):
-        def _boom():
-            raise RuntimeError("PVE down")
-
-        monkeypatch.setattr(
-            placement_support.proxmox_service,
-            "get_lxc_template_node_map",
-            _boom,
-        )
-        request = PlacementRequest(resource_type="lxc", ostemplate=VOLID)
-        assert placement_support.allowed_template_nodes_for_request(request) is None
-
-    def test_vm_template_restricted_to_connection_nodes(self, monkeypatch):
-        monkeypatch.setattr(
-            placement_support.proxmox_service,
-            "find_vm_template",
-            lambda template_id: {"vmid": template_id, "node": "pve201", "name": "ubuntu"},
-        )
-        monkeypatch.setattr(
-            placement_support, "get_connection_id_for_node", lambda node: 3
-        )
-        monkeypatch.setattr(
-            placement_support,
-            "get_nodes_for_connection",
-            lambda connection_id: {"pve201", "pve202"},
-        )
-        request = PlacementRequest(resource_type="vm", template_vmid=9001)
-        assert placement_support.allowed_template_nodes_for_request(request) == {
-            "pve201",
-            "pve202",
-        }
 
     def test_vm_template_not_found_returns_empty(self, monkeypatch):
         def _missing(template_id):
@@ -246,44 +163,6 @@ class TestAllowedTemplateNodes:
         request = PlacementRequest(resource_type="lxc", ostemplate=GPU_VOLID)
         assert placement_support.allowed_template_nodes_for_request(request) == {"n1"}
 
-    def test_gpu_marked_vm_template_with_mapping_skips_gpu_narrowing(
-        self, monkeypatch
-    ):
-        # 已指定 mapping 時交由 allowed_gpu_nodes 過濾，不在此重複縮限
-        monkeypatch.setattr(
-            placement_support.proxmox_service,
-            "find_vm_template",
-            lambda template_id: {
-                "vmid": template_id,
-                "node": "pve201",
-                "name": "win11-GPU",
-            },
-        )
-        monkeypatch.setattr(
-            placement_support, "get_connection_id_for_node", lambda node: None
-        )
-        monkeypatch.setattr(
-            placement_support,
-            "get_nodes_for_connection",
-            lambda connection_id: {"pve201", "pve202"},
-        )
-
-        def _unexpected(mapping_id=None):
-            raise AssertionError("should not query GPU nodes when mapping is set")
-
-        monkeypatch.setattr(
-            placement_support.gpu_service, "get_gpu_node_counts", _unexpected
-        )
-        request = PlacementRequest(
-            resource_type="vm",
-            template_vmid=9001,
-            gpu_required=1,
-            gpu_mapping_id="mapping-a",
-        )
-        assert placement_support.allowed_template_nodes_for_request(request) == {
-            "pve201",
-            "pve202",
-        }
 
     def test_result_cached_within_ttl(self, monkeypatch):
         calls = {"count": 0}

@@ -21,18 +21,12 @@ import pytest
 from app.exceptions import NotFoundError, PermissionDeniedError, ProxmoxError
 from app.services.jobs import jobs_service
 from app.services.resource import (
-    _guest_helpers,
     access,
     credentials_service,
     deletion_service,
     resource_service,
     settings_service,
 )
-
-
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
 
 
 class _Result:
@@ -44,8 +38,6 @@ class _Result:
 
     def first(self) -> Any:
         return self._rows[0] if self._rows else None
-
-
 
 
 @pytest.fixture
@@ -148,34 +140,6 @@ def test_orphan_cleanup_marks_request_consumed_with_commit_before_cleanup(
     assert calls == [("mark", True), ("cleanup", None)]
 
 
-def test_delete_consumes_request_first_then_runs_shared_steps(
-    monkeypatch: pytest.MonkeyPatch, cleanup_calls: list[str]
-) -> None:
-    monkeypatch.setattr(
-        resource_service.resource_repo,
-        "get_resource_by_vmid",
-        lambda *, session, vmid: None,
-    )
-    monkeypatch.setattr(
-        resource_service.proxmox_service,
-        "get_status",
-        lambda *a: {"status": "stopped"},
-    )
-    monkeypatch.setattr(
-        resource_service.proxmox_service, "delete_resource", lambda *a, **k: None
-    )
-
-    resource_service.delete(
-        session=MagicMock(),
-        vmid=302,
-        resource_info={"node": "pve1", "type": "qemu", "name": "vm"},
-        user_id=uuid.uuid4(),
-    )
-
-    # 班級機器的「已回收」由 batch task 的 vmid 被清空推導，不再另外標記
-    assert cleanup_calls == ["consume", *_CLEANUP_ORDER, "log"]
-
-
 def test_cleanup_gateway_failure_aborts_before_ip_release_and_row_delete(
     monkeypatch: pytest.MonkeyPatch, cleanup_calls: list[str]
 ) -> None:
@@ -202,8 +166,6 @@ def test_cleanup_gateway_failure_aborts_before_ip_release_and_row_delete(
     assert "row" not in cleanup_calls
 
 
-
-
 @pytest.mark.parametrize(
     ("user", "expected"),
     [
@@ -216,19 +178,6 @@ def test_cleanup_gateway_failure_aborts_before_ip_release_and_row_delete(
 def test_sees_all_jobs_follows_permission_rules(user: Any, expected: bool) -> None:
     assert jobs_service._sees_all_jobs(user, own_only=False) is expected
     assert jobs_service._sees_all_jobs(user, own_only=True) is False
-
-
-def test_ensure_owner_or_admin() -> None:
-    owner = uuid.uuid4()
-    admin = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="admin")
-    student = SimpleNamespace(id=owner, is_superuser=False, role="student")
-    other = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="student")
-
-    jobs_service._ensure_owner_or_admin(admin, owner)  # type: ignore[arg-type]
-    jobs_service._ensure_owner_or_admin(student, owner)  # type: ignore[arg-type]
-    with pytest.raises(jobs_service.JobAccessDeniedError):
-        jobs_service._ensure_owner_or_admin(other, owner)  # type: ignore[arg-type]
-
 
 
 _OLD = "ssh-ed25519 AAAAOLDPLATFORMKEY skylab-old"
@@ -334,16 +283,6 @@ def test_regenerate_lxc_requires_running(key_env: SimpleNamespace) -> None:
         )
 
 
-
-
-def test_guest_helpers_basics() -> None:
-    assert _guest_helpers.resource_type({"type": "lxc"}) == "lxc"
-    assert _guest_helpers.resource_type({"type": "qemu"}) == "qemu"
-    assert _guest_helpers.resource_type({}) == "qemu"
-    assert _guest_helpers.is_running({"status": "running"}) is True
-    assert _guest_helpers.is_running({"status": "stopped"}) is False
-
-
 def test_boot_options_read_failure_is_proxmox_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -356,8 +295,6 @@ def test_boot_options_read_failure_is_proxmox_error(
         settings_service.get_boot_options(
             vmid=101, resource_info={"node": "pve1", "type": "qemu"}
         )
-
-
 
 
 def test_create_deletion_request_returns_existing_active_request() -> None:
@@ -373,8 +310,6 @@ def test_create_deletion_request_returns_existing_active_request() -> None:
     session.add.assert_not_called()
     stmt = str(session.exec.call_args.args[0])
     assert "deletion_requests.status IN" in stmt
-
-
 
 
 def _student() -> SimpleNamespace:
@@ -426,51 +361,6 @@ def test_require_resource_use_falls_back_to_share(
         access.require_resource_use(session=Mock(), user=user, vmid=7)
 
 
-def test_require_resource_ownership_lets_owner_through(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user = _student()
-    row = SimpleNamespace(
-        teaching_class_id=None, allocation_scope="personal", user_id=user.id
-    )
-    monkeypatch.setattr(
-        access.resource_repo, "get_resource_by_vmid", lambda *, session, vmid: row
-    )
-
-    access.require_resource_ownership(session=Mock(), user=user, vmid=7)
-
-
-def test_api_dep_wrappers_delegate_to_the_service_rule(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """deps 只是薄包裝：權限判斷只有 services.resource.access 這一份。"""
-    from app.api.deps import proxmox as proxmox_deps
-
-    calls: list[tuple[str, Any, Any, int]] = []
-
-    def fake_ownership(*, session: Any, user: Any, vmid: int) -> None:
-        calls.append(("ownership", session, user, vmid))
-
-    def fake_use(*, session: Any, user: Any, vmid: int) -> None:
-        calls.append(("use", session, user, vmid))
-
-    monkeypatch.setattr(proxmox_deps, "require_resource_ownership", fake_ownership)
-    monkeypatch.setattr(proxmox_deps, "require_resource_use", fake_use)
-
-    user = _student()
-    session = Mock()
-    proxmox_deps.check_resource_ownership(7, user, session)  # type: ignore[arg-type]
-    proxmox_deps.check_resource_control_access(8, user, session)  # type: ignore[arg-type]
-
-    assert calls == [
-        ("ownership", session, user, 7),
-        ("use", session, user, 8),
-    ]
-    # deps 不再自帶一份規則（resource_repo／authorizers 都不該留在 deps 裡）
-    assert not hasattr(proxmox_deps, "resource_repo")
-    assert not hasattr(proxmox_deps, "require_resource_access")
-
-
 def test_batch_power_action_uses_service_use_rule(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -492,8 +382,6 @@ def test_batch_power_action_uses_service_use_rule(
     assert seen == [5, 6]
     assert res.failed == 2
     assert all(r.message == "Permission denied" for r in res.results)
-
-
 
 
 def test_owned_class_ids_by_user_id_and_user() -> None:

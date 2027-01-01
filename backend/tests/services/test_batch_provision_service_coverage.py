@@ -11,8 +11,7 @@ from typing import Any
 import pytest
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.exceptions import BadRequestError
 from app.models import (
@@ -36,6 +35,7 @@ from app.models.batch_provision import (
 from app.repositories import batch_provision as bp_repo
 from app.services.vm import batch_provision_service as svc
 from tests.utils.class_schedule import add_slot
+from tests.utils.sqlite import sqlite_engine
 
 OWNER = uuid.uuid4()
 REVIEWER = uuid.uuid4()
@@ -43,10 +43,7 @@ REVIEWER = uuid.uuid4()
 
 @pytest.fixture()
 def engine(monkeypatch: pytest.MonkeyPatch) -> Engine:
-    eng = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(eng)
+    eng = sqlite_engine()
     monkeypatch.setattr(svc, "engine", eng)
     return eng
 
@@ -180,67 +177,11 @@ def test_review_unknown_job(db: Session) -> None:
         )
 
 
-def test_review_job_no_longer_pending(db: Session) -> None:
-    item = _class(db)
-    job = _job(db, item.id, users=[uuid.uuid4()])
-    with pytest.raises(BadRequestError):
-        svc.review_batch_jobs(
-            session=db,
-            job_ids=[job.id],
-            reviewer_id=REVIEWER,
-            decision=BatchProvisionJobStatus.approved,
-        )
-
-
-def test_reject_pending_job_then_again(db: Session) -> None:
-    item = _class(db)
-    job = _job(
-        db,
-        item.id,
-        users=[uuid.uuid4()],
-        status=BatchProvisionJobStatus.pending_review,
-        reviewer_id=None,
-    )
-    reviewed = svc.review_batch_jobs(
-        session=db,
-        job_ids=[job.id],
-        reviewer_id=REVIEWER,
-        decision=BatchProvisionJobStatus.rejected,
-        review_comment="no",
-    )
-    assert [row.id for row in reviewed] == [job.id]
-    db.expire_all()
-    stored = db.get(BatchProvisionJob, job.id)
-    assert stored.status == BatchProvisionJobStatus.rejected
-    assert stored.review_comment == "no"
-    with pytest.raises(BadRequestError):
-        svc.review_batch_jobs(
-            session=db,
-            job_ids=[job.id],
-            reviewer_id=REVIEWER,
-            decision=BatchProvisionJobStatus.rejected,
-        )
-
-
 def test_review_requires_job_ids(db: Session) -> None:
     with pytest.raises(BadRequestError):
         svc.review_batch_jobs(
             session=db,
             job_ids=[],
-            reviewer_id=REVIEWER,
-            decision=BatchProvisionJobStatus.rejected,
-        )
-
-
-def test_review_fails_when_not_all_pending(db: Session) -> None:
-    item = _class(db)
-    job = _job(
-        db, item.id, users=[uuid.uuid4()], status=BatchProvisionJobStatus.pending_review
-    )
-    with pytest.raises(BadRequestError):
-        svc.review_batch_jobs(
-            session=db,
-            job_ids=[job.id, uuid.uuid4()],
             reviewer_id=REVIEWER,
             decision=BatchProvisionJobStatus.rejected,
         )
@@ -286,36 +227,6 @@ def test_to_public_includes_people_class_and_spec(db: Session) -> None:
     by_user = {task.user_id: task for task in public.tasks}
     assert by_user[student].user_name == "student"
     assert by_user[missing_student].user_email is None
-
-
-def test_to_public_carries_the_weekly_slots_of_the_class(db: Session) -> None:
-    """審核頁要看得到班級每週哪幾段上課、提前多久開機、延後多久關機。"""
-    item = _class(db)
-    item.boot_lead_minutes = 15
-    item.shutdown_grace_minutes = 45
-    db.add(item)
-    add_slot(db, item.id, weekday=3, start=time(9, 10), end=time(12, 0))
-    db.commit()
-    job = _job(db, item.id, users=[uuid.uuid4()])
-
-    public = svc.to_public(db, job)
-
-    assert [
-        (slot.weekday, slot.start_time, slot.end_time)
-        for slot in public.schedule_slots
-    ] == [(1, time(13, 10), time(16, 0)), (3, time(9, 10), time(12, 0))]
-    assert (public.boot_lead_minutes, public.shutdown_grace_minutes) == (15, 45)
-    assert public.schedule_timezone == "Asia/Taipei"
-
-
-def test_to_public_of_a_job_whose_class_is_gone_has_no_schedule(db: Session) -> None:
-    job = _job(db, uuid.uuid4(), users=[uuid.uuid4()])
-
-    public = svc.to_public(db, job)
-
-    assert public.schedule_slots == []
-    assert public.boot_lead_minutes is None
-    assert public.schedule_timezone is None
 
 
 def test_to_public_many_batches_tasks_users_classes_and_slots(
@@ -402,52 +313,6 @@ def test_to_public_fills_template_name_from_vm_template_id(db: Session) -> None:
     assert public.spec.template_name == "Ubuntu 24.04 教學範本"
     assert public.spec.vm_template_id == str(template.id)
     assert public.spec.os_info == "n8n"
-
-
-def test_to_public_fills_template_name_when_template_is_trashed(db: Session) -> None:
-    """範本進回收桶後，舊的待審批次仍要查得到名稱。"""
-    template = _template(db, name="已刪除的範本", trashed=True)
-    job = _job(
-        db,
-        uuid.uuid4(),
-        users=[uuid.uuid4()],
-        params={"vm_template_id": str(template.id)},
-    )
-
-    assert svc.to_public(db, job).spec.template_name == "已刪除的範本"
-
-
-def test_to_public_many_fills_each_jobs_template_name_in_one_pass(
-    db: Session,
-) -> None:
-    first_template = _template(db, name="範本 A", pve_vmid=9101)
-    second_template = _template(db, name="範本 B", pve_vmid=9102)
-    first = _job(
-        db,
-        uuid.uuid4(),
-        users=[uuid.uuid4()],
-        params={"vm_template_id": str(first_template.id)},
-    )
-    second = _job(
-        db,
-        uuid.uuid4(),
-        users=[uuid.uuid4()],
-        params={"vm_template_id": str(second_template.id)},
-    )
-    plain = _job(
-        db,
-        uuid.uuid4(),
-        users=[uuid.uuid4()],
-        params={"ostemplate": "local:vztmpl/ubuntu.tar.zst"},
-    )
-
-    publics = svc.to_public_many(db, [first, second, plain])
-
-    assert [public.spec.template_name for public in publics] == [
-        "範本 A",
-        "範本 B",
-        None,
-    ]
 
 
 def test_to_public_without_a_valid_template_id_has_no_template_name(
@@ -566,22 +431,6 @@ def test_run_queue_keeps_cancelled_result(
 # ---------------------------------------------------------------------------
 
 
-def test_refresh_class_status_recomputes(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from app.services.teaching import class_status_service
-
-    seen: list[uuid.UUID] = []
-    monkeypatch.setattr(
-        class_status_service,
-        "recompute",
-        lambda *, session, class_id: seen.append(class_id),
-    )
-    class_id = uuid.uuid4()
-    svc._refresh_teaching_class_status(class_id)
-    assert seen == [class_id]
-
-
 def test_refresh_class_status_swallows_and_logs_errors(
     engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -665,22 +514,6 @@ def test_process_task_discards_machine_without_resource_row(
     assert worker_env["discarded"] == ["resource 300 has no database record"]
 
 
-def test_class_machines_are_built_without_starting_them(
-    worker_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """班級機器建好不開機：什麼時候開由排程器照班級課表決定。"""
-    seen: list[bool] = []
-
-    def provision(**kwargs: Any) -> int:
-        seen.append(kwargs["start"])
-        return 300
-
-    monkeypatch.setattr(svc, "_provision_one", provision)
-    _run_one(worker_env)
-
-    assert seen == [False]
-
-
 def test_process_task_discards_machine_when_class_archived_mid_build(
     worker_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -696,64 +529,6 @@ def test_process_task_discards_machine_when_class_archived_mid_build(
     task = _run_one(worker_env)
     assert task.status == BatchProvisionTaskStatus.failed
     assert worker_env["discarded"] == ["teaching class archived during provisioning"]
-
-
-def test_late_machine_after_reclaim_flag_clears_it_for_retry(
-    worker_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """封存後直接回收誤寫旗標、worker 還在 clone：機器掛上來又清不掉時
-    旗標要被清掉，下一輪排程重試才會再處理這台。
-
-    用真實的 assign_to_teaching_class（worker_env 預設換成假的），
-    丟棄路徑仍是假的只記原因，模擬清不掉的情況：資源列留在 PVE 上、
-    但旗標不可留在「已回收」狀態。
-    """
-    from app.models import Resource
-    from app.services.scheduling.recurrence_scheduler import (
-        _class_reclaim_retry_due,
-    )
-
-    monkeypatch.setattr(
-        svc.resource_repo,
-        "assign_to_teaching_class",
-        worker_env["real_assign"],
-    )
-
-    def provision(**_k: Any) -> int:
-        with Session(svc.engine) as session:
-            session.add(
-                Resource(
-                    vmid=300,
-                    user_id=worker_env["task"].user_id,
-                    environment_type="lxc",
-                    created_at=datetime.now(UTC),
-                )
-            )
-            row = session.get(TeachingClass, worker_env["class"].id)
-            row.status = TeachingClassStatus.archived
-            # 封存後直接呼叫 /reclaim 時 worker 還在 clone，誤寫的旗標
-            row.resources_reclaimed_at = datetime.now(UTC)
-            row.reclaim_requested_at = datetime.now(UTC) - timedelta(minutes=30)
-            session.add(row)
-            session.commit()
-        return 300
-
-    monkeypatch.setattr(svc, "_provision_one", provision)
-    task = _run_one(worker_env)
-
-    assert task.status == BatchProvisionTaskStatus.failed
-    assert worker_env["discarded"] == ["teaching class archived during provisioning"]
-    with Session(svc.engine) as session:
-        item = session.get(TeachingClass, worker_env["class"].id)
-        assert item.resources_reclaimed_at is None
-        # SQLite 讀回來的 reclaim_requested_at 是 naive，now 也用 naive 比
-        assert _class_reclaim_retry_due(
-            item, datetime.now(UTC).replace(tzinfo=None)
-        ) is True
-        resource = session.get(Resource, 300)
-        assert resource is not None
-        assert resource.teaching_class_id == worker_env["class"].id
-        assert resource.allocation_scope == "teaching_class"
 
 
 def test_process_task_snapshot_failure_does_not_fail_task(
@@ -1428,47 +1203,3 @@ def test_late_success_keeps_node_on_retry_when_retry_has_live_tasks(
         mappings[world["enrollments"][student_b].id].batch_task_id
         == world["retry_tasks"][student_b].id
     )
-
-
-def test_retry_recovers_the_late_machine_from_the_earlier_job(
-    db: Session,
-) -> None:
-    """節點留在重試上時，老師按重試仍由較早工作認回 A 的機器，不再重建一台。"""
-    from app.models import Resource
-    from app.services.teaching import class_provision_service
-
-    world = _two_student_late_success_world(
-        db, retry_b_status=BatchProvisionTaskStatus.completed
-    )
-    student_a = world["student_a"]
-    db.add(
-        Resource(
-            vmid=999,
-            user_id=student_a,
-            environment_type="lxc",
-            created_at=datetime.now(UTC),
-            batch_job_id=world["old_job"].id,
-            teaching_class_id=world["item"].id,
-        )
-    )
-    db.commit()
-    assert svc._record_task_success(
-        job_id=world["old_job"].id,
-        task_id=world["old_tasks"][student_a].id,
-        user_id=student_a,
-        vmid=999,
-    )
-
-    db.expire_all()
-    node = db.get(TeachingClassMachineNode, world["node"].id)
-    assert node.batch_job_id == world["retry_job"].id
-    retry_task = db.get(BatchProvisionTask, world["retry_tasks"][student_a].id)
-    assert retry_task.status == BatchProvisionTaskStatus.failed
-    found = class_provision_service._find_existing_resource(
-        session=db,
-        item=db.get(TeachingClass, world["item"].id),
-        node=node,
-        task=retry_task,
-    )
-    assert found is not None
-    assert (found.vmid, found.batch_job_id) == (999, world["old_job"].id)

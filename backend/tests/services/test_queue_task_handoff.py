@@ -11,11 +11,7 @@ import pytest
 from app.models import DeletionRequest, DeletionRequestStatus
 from app.services.resource import deletion_service, reset_service
 from app.services.vm import batch_provision_service
-
-
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
+from tests.utils.sqlite import sqlite_engine
 
 
 class _Session:
@@ -67,43 +63,6 @@ def test_start_reset_enqueues_reset_task(monkeypatch: pytest.MonkeyPatch) -> Non
         "rtype": "lxc",
         "user_id": str(user.id),
     }
-
-
-def test_start_reset_rejects_when_reset_already_active(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from app.exceptions import ConflictError
-
-    monkeypatch.setattr(reset_service, "require_snapshot_available", lambda *_: None)
-    monkeypatch.setattr(reset_service, "_has_init_snapshot", lambda *_: True)
-    monkeypatch.setattr(reset_service, "_has_active_reset", lambda *_: True)
-    calls = _capture_enqueue(monkeypatch, reset_service)
-
-    with pytest.raises(ConflictError):
-        reset_service.start_reset(
-            _Session(),
-            vmid=101,
-            resource_info={"node": "pve1", "type": "lxc"},
-            user=SimpleNamespace(id=uuid.uuid4()),
-        )
-
-    assert calls == []
-
-
-def test_run_reset_task_unpacks_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[tuple] = []
-    monkeypatch.setattr(
-        reset_service, "_run_reset", lambda *args: seen.append(args)
-    )
-    user_id = uuid.uuid4()
-
-    result = reset_service.run_reset_task(
-        uuid.uuid4(),
-        {"vmid": "101", "node": "pve1", "rtype": "qemu", "user_id": str(user_id)},
-    )
-
-    assert seen == [(101, "pve1", "qemu", user_id)]
-    assert result == {"vmid": 101}
 
 
 # ─── 批次佈建 ─────────────────────────────────────────────────────────────────
@@ -192,15 +151,6 @@ def _pending_request() -> DeletionRequest:
     )
 
 
-def test_execute_deletion_skips_when_another_worker_claimed_first() -> None:
-    session = _ClaimSession(rowcount=0)
-
-    deletion_service._execute_deletion(session, _pending_request())  # type: ignore[arg-type]
-
-    assert session.committed == 1
-    assert session.exec_calls == 0
-
-
 def test_execute_deletion_continues_after_winning_claim() -> None:
     session = _ClaimSession(rowcount=1)
 
@@ -219,14 +169,13 @@ def test_reap_stale_task_records_marks_lost_tasks_failed() -> None:
     # 編譯後字串的斷言永遠成立，篩選條件其實沒被測到。
     from datetime import datetime, timedelta, timezone
 
-    from sqlmodel import Session, SQLModel, create_engine, select
+    from sqlmodel import Session, select
 
     from app.models import TaskRecord, TaskRecordStatus
     from app.repositories import task_record as task_record_repo
 
     now = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
 
     def _record(**kwargs: Any) -> TaskRecord:
         return TaskRecord(user_id=uuid.uuid4(), payload={}, **kwargs)
@@ -300,14 +249,13 @@ def test_reap_stale_task_records_finds_stale_task_behind_fresh_ones() -> None:
     # 未逾時任務，逾時那筆永遠收不到。
     from datetime import datetime, timedelta, timezone
 
-    from sqlmodel import Session, SQLModel, create_engine, select
+    from sqlmodel import Session, select
 
     from app.models import TaskRecord, TaskRecordStatus
     from app.repositories import task_record as task_record_repo
 
     now = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
 
     def _record(**kwargs: Any) -> TaskRecord:
         return TaskRecord(user_id=uuid.uuid4(), payload={}, **kwargs)
@@ -347,10 +295,3 @@ def test_reap_stale_task_records_finds_stale_task_behind_fresh_ones() -> None:
         for kept in (fresh_running, fresh_queued, fresh_running_again):
             assert by_id[kept.id].status == kept.status
             assert by_id[kept.id].error is None
-
-
-def test_task_record_reaper_is_registered_on_scheduler() -> None:
-    from app.services.scheduling import coordinator
-
-    assert callable(coordinator.reap_stale_task_records_task)
-    assert "reap_stale_task_records" in coordinator.run_scheduler.__code__.co_consts

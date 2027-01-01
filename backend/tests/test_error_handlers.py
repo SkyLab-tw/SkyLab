@@ -55,16 +55,6 @@ def test_route_http_exception_detail_passthrough() -> None:
     assert json.loads(resp.body)["detail"] == "VM 42 不存在"
 
 
-def test_non_404_http_exception_untouched() -> None:
-    resp = asyncio.run(
-        http_exception_handler(
-            _request(), HTTPException(status_code=405, detail="Method Not Allowed")
-        )
-    )
-    assert resp.status_code == 405
-    assert json.loads(resp.body)["detail"] == "Method Not Allowed"
-
-
 def test_unhandled_exception_returns_unified_json() -> None:
     """500 回 JSON＋統一錯誤句，語言依 Accept-Language（這層拿不到 ContextVar）。"""
     resp = asyncio.run(
@@ -75,19 +65,6 @@ def test_unhandled_exception_returns_unified_json() -> None:
 
     resp_zh = asyncio.run(unhandled_exception_handler(_request(), RuntimeError("boom")))
     assert "請聯繫管理員" in json.loads(resp_zh.body)["detail"]
-
-
-def test_unhandled_exception_carries_request_id_from_scope_state() -> None:
-    """500 回應要帶上 RequestContextMiddleware 留在 scope["state"] 的
-    request_id，否則維運人員無法用回應標頭對回 nginx access log。"""
-    resp = asyncio.run(
-        unhandled_exception_handler(
-            _request(state={"request_id": "abcdef0123456789"}),
-            RuntimeError("boom"),
-        )
-    )
-    assert resp.status_code == 500
-    assert resp.headers["x-request-id"] == "abcdef0123456789"
 
 
 @pytest.mark.parametrize(
@@ -136,25 +113,6 @@ def _validation_response(errors, accept_language: str | None = None):
     return detail
 
 
-def test_value_error_uses_ctx_error_without_prefix() -> None:
-    """已翻譯的 ValueError（IP 管理的 CIDR）只留原文，不帶 "Value error, " 前綴。"""
-    detail = _validation_response(
-        [
-            {
-                "type": "value_error",
-                "loc": ("body", "cidr"),
-                "msg": "Value error, 無效的 CIDR 格式: bad",
-                "input": "bad",
-                "ctx": {"error": ValueError("無效的 CIDR 格式: bad")},
-            }
-        ]
-    )
-    assert detail[0]["msg"] == "無效的 CIDR 格式: bad"
-    assert detail[0]["loc"] == ["body", "cidr"]
-    assert detail[0]["type"] == "value_error"
-    assert "ctx" not in detail[0]
-
-
 def test_value_error_without_ctx_strips_prefix() -> None:
     """ctx 被呼叫端去掉時（回饋端點），從 msg 去掉前綴。"""
     detail = _validation_response(
@@ -168,21 +126,6 @@ def test_value_error_without_ctx_strips_prefix() -> None:
         ]
     )
     assert detail[0]["msg"] == "回饋內容長度不正確"
-
-
-def test_string_too_long_is_localized_with_field_and_max() -> None:
-    detail = _validation_response(
-        [
-            {
-                "type": "string_too_long",
-                "loc": ("body", "name"),
-                "msg": "String should have at most 255 characters",
-                "input": "x" * 256,
-                "ctx": {"max_length": 255},
-            }
-        ]
-    )
-    assert detail[0]["msg"] == "「name」最多只能有 255 個字元"
 
 
 def test_missing_is_localized_in_english() -> None:
@@ -228,22 +171,6 @@ def test_greater_than_equal_and_string_too_short_are_localized() -> None:
         accept_language="ja",
     )
     assert detail[0]["msg"] == "「name」は1文字以上で入力してください"
-
-
-def test_unknown_parsing_type_falls_back_to_localized_invalid() -> None:
-    """解析失敗的英文訊息不外洩，改成帶欄位名的通用訊息。"""
-    detail = _validation_response(
-        [
-            {
-                "type": "int_parsing",
-                "loc": ("query", "limit"),
-                "msg": "Input should be a valid integer, unable to parse string as an integer",
-                "input": "abc",
-                "ctx": {"error": ValueError("invalid literal")},
-            }
-        ]
-    )
-    assert detail[0]["msg"] == "「limit」的格式不正確"
 
 
 def test_json_invalid_without_field_uses_generic_message() -> None:

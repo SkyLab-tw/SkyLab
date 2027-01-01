@@ -8,11 +8,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.domain.placement.schemas import NodeCapacity, NodeSnapshot
 from app.exceptions import ConflictError, NotFoundError, ProxmoxError
@@ -81,14 +80,6 @@ def _cluster_b(trouble: str | None = None) -> FakeConnection:
 
 
 TROUBLES = ["down", "disabled-and-down", "mapping-list-fails"]
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def _errors(caplog: pytest.LogCaptureFixture) -> list[str]:

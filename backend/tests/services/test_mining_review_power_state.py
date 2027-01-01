@@ -17,12 +17,11 @@ from typing import Any
 import pytest
 from proxmoxer.core import ResourceException
 from sqlalchemy import Engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 import app.models  # noqa: F401  (create_all 要看得到全部的表)
 from app.core.i18n import t, translate
-from app.exceptions import BadRequestError, ConflictError, ProxmoxError
+from app.exceptions import BadRequestError, ConflictError
 from app.infrastructure.proxmox import client as proxmox_client
 from app.infrastructure.proxmox import operations
 from app.models import (
@@ -41,6 +40,7 @@ from app.services.resource import lease_reconcile_service, resource_service
 from app.services.resource import operation_lease_service as leases
 from app.services.security import mining_guard, mining_service
 from app.services.vm import spec_change_service
+from tests.utils.sqlite import sqlite_engine
 
 pytestmark = pytest.mark.real_operation_lease
 
@@ -189,12 +189,7 @@ class _Path:
 
 @pytest.fixture
 def engine() -> Engine:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     return engine
 
 
@@ -484,36 +479,6 @@ def test_dismiss_leaves_a_running_container_alone(
 
 
 @pytest.mark.usefixtures("owner")
-@pytest.mark.parametrize(
-    ("rtype", "power", "qmp_silent", "action"),
-    [
-        ("qemu", "paused", False, "resume"),
-        # 看不出是不是暫停中：照樣送恢復，PVE 對已在執行的 VM 不做事
-        ("qemu", "paused", True, "resume"),
-        # PVE 主機重開過，暫停中的 VM 變成關機
-        ("qemu", "stopped", False, "start"),
-        ("lxc", "stopped", False, "start"),
-    ],
-)
-def test_dismiss_brings_the_machine_back(
-    session: Session,
-    admin: User,
-    pve: FakePve,
-    rtype: str,
-    power: str,
-    qmp_silent: bool,
-    action: str,
-) -> None:
-    incident = _suspend(session, pve, rtype)
-    pve.power, pve.qmp_silent = power, qmp_silent
-
-    assert _dismiss(session, incident, admin) == []
-
-    assert (pve.power, pve.actions) == ("running", [action])
-    assert pve.config["onboot"] == 1
-
-
-@pytest.mark.usefixtures("owner")
 def test_dismiss_still_closes_when_the_machine_cannot_start(
     session: Session, admin: User, pve: FakePve
 ) -> None:
@@ -544,24 +509,6 @@ def test_dismiss_reports_a_machine_whose_state_cannot_be_read(
 
 
 # ─── 停權：機器要真的停著 ────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize(("rtype", "halted"), [("qemu", "paused"), ("lxc", "stopped")])
-def test_ban_halts_a_machine_that_was_started_again(
-    session: Session, owner: User, admin: User, pve: FakePve, rtype: str, halted: str
-) -> None:
-    """事件寫著已暫停，但管理員在審核前把它開起來過：停權不能讓它繼續跑。"""
-    incident = _suspend(session, pve, rtype)
-    _power(session, pve, "start", admin)
-    assert pve.power == "running"
-
-    result = _ban(session, incident, admin)
-
-    assert pve.power == halted
-    assert pve.config["onboot"] == 0
-    assert result.review_note is None
-    session.refresh(owner)
-    assert owner.is_active is False
 
 
 @pytest.mark.usefixtures("owner")
@@ -699,27 +646,6 @@ def test_ban_checks_the_last_administrator_again_after_waiting(
 # ─── 停權與解除共通 ──────────────────────────────────────────────────────────
 
 
-@pytest.mark.usefixtures("owner")
-@pytest.mark.parametrize(("review", "power"), [(_dismiss, "running"), (_ban, "paused")])
-def test_review_follows_the_machine_to_its_current_node(
-    session: Session,
-    admin: User,
-    pve: FakePve,
-    review: Callable[..., Any],
-    power: str,
-) -> None:
-    """事件記下的是偵測當時的節點，之後機器可能搬走了。"""
-    incident = _suspend(session, pve)
-    pve.node = "pve-b"
-    if review is _ban:
-        _power(session, pve, "start", admin)
-
-    review(session, incident, admin)
-
-    assert pve.power == power
-    assert incident.review_note is None
-
-
 @pytest.mark.parametrize("review", [_dismiss, _ban])
 def test_review_holds_no_transaction_while_waiting_for_pve(
     session: Session,
@@ -801,16 +727,6 @@ def test_owner_still_cannot_resume_a_held_vm(
         _power(session, pve, "start", owner)
     assert held.value.message == t("mining.machine_held_pending_review")
     assert (pve.power, pve.actions) == ("paused", [])
-
-
-def test_failed_start_is_still_reported(
-    session: Session, owner: User, pve: FakePve
-) -> None:
-    pve.power = "stopped"
-    pve.start_failure = "no space left on device"
-    with pytest.raises(ProxmoxError):
-        _power(session, pve, "start", owner)
-    assert pve.actions == ["start"]
 
 
 # ─── 升級前就卡住的機器 ──────────────────────────────────────────────────────

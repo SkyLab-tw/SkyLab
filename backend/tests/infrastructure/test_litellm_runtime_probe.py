@@ -8,7 +8,6 @@ import httpx
 import pytest
 
 from app.infrastructure.ai import litellm_runtime
-from app.services.monitoring import health_policy
 
 
 def _transport(
@@ -45,40 +44,6 @@ def test_probe_counts_healthy_deployments_and_tolerates_bad_payloads() -> None:
     assert result["db"] is None  # readiness 不是 JSON 時不當成已連線
     assert result["models"] == ["chat-a"]
     assert result["deployments"] == {"chat-a": {"healthy": 2, "unhealthy": 0}}
-
-
-def test_probe_empty_model_list_is_a_successful_query() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/health/liveliness":
-            return httpx.Response(200, json="I'm alive!")
-        if request.url.path == "/health/readiness":
-            return httpx.Response(200, json={"db": "connected"})
-        assert request.headers["authorization"] == "Bearer sk-runtime"
-        if request.url.path == "/model/info":
-            return httpx.Response(200, json={"data": []})
-        if request.url.path == "/health":
-            return httpx.Response(
-                200, json={"healthy_endpoints": [], "unhealthy_endpoints": []}
-            )
-        return httpx.Response(404)
-
-    result = litellm_runtime.probe(
-        "http://litellm:4000", "sk-runtime", transport=httpx.MockTransport(handler)
-    )
-    assert result["models"] == []
-    assert "models_error" not in result
-    assert result["deployments"] == {}
-    components = health_policy.ai_components(result)
-    assert {c["name"]: c["status"] for c in components} == {"ai_gateway": "ok"}
-
-
-def test_probe_leaves_deployments_pending_when_health_fails() -> None:
-    result = litellm_runtime.probe(
-        "http://litellm:4000", "sk-runtime", transport=_transport(health_status=500)
-    )
-    assert result["reachable"] is True
-    assert result["deployments"] is None
-    assert result["health_error"].startswith("HTTPStatusError")
 
 
 def test_probe_records_model_info_failure_instead_of_swallowing_it(

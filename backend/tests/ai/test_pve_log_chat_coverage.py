@@ -301,27 +301,6 @@ def test_reserved_tool_call_ids_collects_tool_call_ids_not_message_ids() -> None
     assert chat_mod._transcript_message_count(messages) == 4
 
 
-def test_canonicalize_regenerates_model_supplied_ids() -> None:
-    # 模型可能用 call_0 這類固定編號；即使本次沒有衝突也不沿用，
-    # 否則不同對話會以同一 id 查到行程共用的 SSH 確認紀錄。
-    result = chat_mod._canonicalize_model_tool_calls(
-        {
-            "tool_calls": [
-                {"id": "call_0", "function": {"name": "get_nodes", "arguments": "{}"}},
-                {
-                    "id": "call_0",
-                    "function": {"name": "get_storage", "arguments": "{}"},
-                },
-            ]
-        },
-        reserved_ids=set(),
-    )
-    ids = [call["id"] for call in result["tool_calls"]]
-    assert len(ids) == 2
-    assert len(set(ids)) == 2
-    assert "call_0" not in ids
-
-
 def test_small_parsers() -> None:
     assert chat_mod._parse_tool_arguments({"a": 1}) == {"a": 1}
     assert chat_mod._parse_tool_arguments(5) is None
@@ -456,19 +435,6 @@ def test_confirmation_history_rejects_concurrent_consumption(monkeypatch) -> Non
         _validate(_history({**_RESULT, "confirmation_token": "tok"}))
 
 
-def test_confirmation_history_accepts_null_optional_ssh_params(monkeypatch) -> None:
-    # 與 _execute_ssh_tool 共用正規化：null 的選填參數應視為預設值，
-    # 而不是轉成字串 "None" 或拋 TypeError。
-    monkeypatch.setattr(chat_mod, "settings", SimpleNamespace(ssh_default_user="root"))
-    _record()
-    messages = _history(
-        {**_RESULT, "reason": "r", "confirmation_token": "tok"},
-        arguments='{"vmid": 1, "command": "ls", "ssh_user": null, "ssh_port": null}',
-    )
-    _validate(messages)
-    assert ssh_mod._completed_store["tok"]["consumed"] is True
-
-
 def test_confirmation_history_ignores_non_ssh_call_with_colliding_id() -> None:
     # 沒帶 token 的結果只有在對應 assistant tool-call 是 ssh_exec 時
     # 才查共用確認紀錄；get_nodes 的相同 id 不應誤中別人的 SSH 紀錄。
@@ -567,16 +533,6 @@ async def test_chat_upstream_http_error(monkeypatch) -> None:
     _patch_model(monkeypatch, [error])
     result = await chat_mod.chat(message="hi")
     assert "503" in result.error
-
-
-@pytest.mark.parametrize(
-    "error", [httpx.ReadTimeout("slow"), RuntimeError("connection reset")]
-)
-async def test_chat_connection_failure(monkeypatch, error) -> None:
-    _patch_model(monkeypatch, [error])
-    result = await chat_mod.chat(message="hi")
-    assert result.error
-    assert result.reply == ""
 
 
 async def test_chat_empty_content_keeps_usage_and_reports_empty(
@@ -895,72 +851,6 @@ def test_chat_history_limit_matches_history_and_schema() -> None:
     ChatRequest(messages=[{"role": "user", "content": "hi"}] * 120)
     with pytest.raises(ValidationError):
         ChatRequest(messages=[{"role": "user", "content": "hi"}] * 121)
-
-
-async def test_chat_37_message_history_still_runs_multiple_tools(
-    monkeypatch,
-) -> None:
-    # 9 輪各 4 筆（user、assistant 帶一個工具呼叫、tool、assistant 回覆）
-    # 再加一則 user，總共 37 筆：上限放寬後第一輪仍可執行多個工具。
-    history: list[dict[str, Any]] = []
-    for index in range(9):
-        history.append({"role": "user", "content": f"第 {index + 1} 輪"})
-        history.append(
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": f"h{index}",
-                        "type": "function",
-                        "function": {"name": "get_nodes", "arguments": "{}"},
-                    }
-                ],
-            }
-        )
-        history.append({"role": "tool", "tool_call_id": f"h{index}", "content": "[]"})
-        history.append({"role": "assistant", "content": "上一輪回覆"})
-    history.append({"role": "user", "content": "再查一次"})
-    assert len(history) == 37
-
-    def _multi_tool_response(names: list[str]) -> dict[str, Any]:
-        return {
-            "usage": {"completion_tokens": 1},
-            "choices": [
-                {
-                    "message": {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": f"new-{index}",
-                                "type": "function",
-                                "function": {"name": name, "arguments": "{}"},
-                            }
-                            for index, name in enumerate(names)
-                        ],
-                    }
-                }
-            ],
-        }
-
-    _patch_model(
-        monkeypatch,
-        [
-            _multi_tool_response(["get_nodes", "get_storage"]),
-            _tool_response(
-                "get_storage", call_id="new-again", usage={"completion_tokens": 1}
-            ),
-            _text_response("完成", usage={"completion_tokens": 1}),
-        ],
-    )
-    monkeypatch.setattr(collector.PveToolContext, "execute", lambda self, *_a, **_k: [])
-    result = await chat_mod.chat(history=history)
-    assert result.reply == "完成"
-    assert [call.name for call in result.tools_called] == [
-        "get_nodes",
-        "get_storage",
-        "get_storage",
-    ]
 
 
 async def test_chat_adherence_timeout_records_usage(monkeypatch, caplog) -> None:

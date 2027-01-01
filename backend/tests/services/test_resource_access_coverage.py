@@ -10,6 +10,7 @@ import pytest
 
 from app.exceptions import NotFoundError, PermissionDeniedError
 from app.services.resource import access
+from tests.utils.fake_rows import Rows
 
 USER = SimpleNamespace(id=uuid.uuid4(), email="s@example.com")
 TEACHER_ID = uuid.uuid4()
@@ -27,14 +28,6 @@ def _resource(**kw: Any) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
-class _Rows:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def all(self) -> list[Any]:
-        return self._rows
-
-
 class _FakeSession:
     def __init__(
         self, classes: dict[Any, Any] | None = None, rows: list[Any] | None = None
@@ -45,8 +38,8 @@ class _FakeSession:
     def get(self, _model: Any, key: Any) -> Any:
         return self.classes.get(key)
 
-    def exec(self, _stmt: Any) -> _Rows:
-        return _Rows(self.rows)
+    def exec(self, _stmt: Any) -> Rows:
+        return Rows(self.rows)
 
 
 @pytest.fixture()

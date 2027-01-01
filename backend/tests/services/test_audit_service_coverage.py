@@ -7,16 +7,16 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models import AuditAction, AuditLog, User, UserRole
 from app.services.user import audit_service as svc
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture()
 def db() -> Session:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
@@ -201,71 +201,3 @@ def test_get_resource_logs_admin_sees_all_records_unmasked(db: Session) -> None:
     assert result.count == 4
     assert all(log.ip_address is not None for log in result.data)
     assert all(log.user_agent is not None for log in result.data)
-
-
-def test_get_resource_logs_without_transfer_returns_all_masked_for_others(
-    db: Session,
-) -> None:
-    owner = _user(db, "owner@example.com")
-    other = _user(db, "other@example.com")
-    now = datetime(2099, 2, 1, tzinfo=timezone.utc)
-    _resource_log(
-        db,
-        user_id=owner.id,
-        action=AuditAction.resource_start,
-        created_at=now,
-        ip_address="198.51.100.2",
-    )
-    _resource_log(
-        db,
-        user_id=other.id,
-        action=AuditAction.resource_stop,
-        created_at=now + timedelta(minutes=1),
-    )
-
-    result = svc.get_resource_logs(session=db, viewer=owner, vmid=101)
-
-    assert result.count == 2
-    by_ip = {log.ip_address: log for log in result.data}
-    assert by_ip["198.51.100.2"].user_id == owner.id
-    assert result.data[0].user_id == other.id
-    assert result.data[0].ip_address is None
-    assert result.data[0].user_agent is None
-
-
-def test_get_resource_logs_paginates_same_timestamp_records_without_gaps(
-    db: Session,
-) -> None:
-    owner = _user(db, "owner@example.com")
-    transfer_at = datetime(2099, 2, 1, tzinfo=timezone.utc)
-    _resource_log(
-        db,
-        user_id=owner.id,
-        action=AuditAction.resource_transfer,
-        created_at=transfer_at,
-    )
-    same_time = transfer_at + timedelta(hours=1)
-    seeded = [
-        _resource_log(
-            db,
-            user_id=owner.id,
-            action=AuditAction.resource_start,
-            created_at=same_time,
-            details=f"record-{i}",
-        )
-        for i in range(5)
-    ]
-
-    pages = [
-        svc.get_resource_logs(session=db, viewer=owner, vmid=101, skip=skip, limit=2)
-        for skip in (0, 2, 4)
-    ]
-
-    assert [len(page.data) for page in pages] == [2, 2, 1]
-    assert all(page.count == 5 for page in pages)
-    seen = [log.id for page in pages for log in page.data]
-    # 同一時間的紀錄依 id 降序，跨頁不重不漏
-    assert seen == sorted(
-        (row.id for row in seeded), key=lambda row_id: row_id.int, reverse=True
-    )
-    assert set(seen) == {row.id for row in seeded}

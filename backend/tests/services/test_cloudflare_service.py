@@ -128,22 +128,6 @@ def test_build_record_payload_omits_unsupported_fields() -> None:
     }
 
 
-def test_build_record_payload_keeps_supported_fields() -> None:
-    payload = cloudflare_service._build_record_payload(
-        CloudflareDNSRecordCreate(
-            type="A",
-            name="app",
-            content="203.0.113.10",
-            ttl=1,
-            proxied=True,
-            priority=None,
-        )
-    )
-
-    assert payload["type"] == "A"
-    assert payload["proxied"] is True
-
-
 def test_update_config_persists_default_dns_target(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

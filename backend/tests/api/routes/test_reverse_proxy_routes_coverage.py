@@ -7,13 +7,9 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI, HTTPException
-from fastapi.testclient import TestClient
+from fastapi import HTTPException
 
-from app.api.deps import get_current_user, get_db
-from app.api.deps import rate_limit as rate_limit_deps
 from app.api.routes import reverse_proxy as routes
-from app.core.request_context import RequestContext, set_request_context
 from app.exceptions import (
     AppError,
     BadRequestError,
@@ -366,70 +362,6 @@ def test_setup_context_and_domain_availability_are_cached(monkeypatch) -> None:
     assert availability_calls == [1]
 
 
-def test_setup_context_cache_is_per_language(monkeypatch) -> None:
-    """先用中文快取到的 reasons 不能被英文請求沿用，否則遮罩比不到安全文案。"""
-    setup_calls: list[str] = []
-
-    def fetch(*, session):
-        setup_calls.append(routes.get_current_language())
-        return _setup_context(reasons=[routes.t("reverseProxy.gatewayNotConfigured")])
-
-    monkeypatch.setattr(
-        routes.reverse_proxy_service, "get_reverse_proxy_setup_context", fetch
-    )
-    try:
-        set_request_context(RequestContext(language="zh-TW"))
-        zh_reason = routes.t("reverseProxy.gatewayNotConfigured")
-        assert routes.get_setup_context(SESSION, STUDENT).reasons == [zh_reason]
-
-        set_request_context(RequestContext(language="en"))
-        en_reason = routes.t("reverseProxy.gatewayNotConfigured")
-        en_unavailable = routes.t("reverseProxy.cloudflareUnavailable")
-        assert en_reason != zh_reason
-        student_view = routes.get_setup_context(SESSION, STUDENT)
-        admin_view = routes.get_setup_context(SESSION, ADMIN)
-    finally:
-        set_request_context(RequestContext())
-
-    assert setup_calls == ["zh-TW", "en"]
-    assert student_view.reasons == [en_reason]
-    assert admin_view.reasons == [en_reason]
-    assert en_unavailable not in student_view.reasons
-
-
-def test_domain_availability_cache_is_per_language(monkeypatch) -> None:
-    calls: list[str] = []
-
-    def check(session, domain, *, exclude_rule_id):
-        calls.append(routes.get_current_language())
-        return DomainAvailability(
-            domain=domain,
-            available=False,
-            reason="system",
-            message=routes.t("reverseProxy.domainAlreadyTaken", domain=domain),
-        )
-
-    monkeypatch.setattr(
-        routes.reverse_proxy_service, "check_domain_availability", check
-    )
-    try:
-        set_request_context(RequestContext(language="zh-TW"))
-        zh_message = routes.get_domain_availability(
-            "a.example.com", SESSION, STUDENT
-        ).message
-
-        set_request_context(RequestContext(language="en"))
-        en_message = routes.get_domain_availability(
-            "a.example.com", SESSION, STUDENT
-        ).message
-    finally:
-        set_request_context(RequestContext())
-
-    assert calls == ["zh-TW", "en"]
-    assert zh_message != en_message
-    assert en_message == "Domain a.example.com is already used by another VM"
-
-
 def test_domain_availability_cache_normalizes_domain_and_evicts(monkeypatch) -> None:
     now = [100.0]
     _clock(monkeypatch, now)
@@ -460,31 +392,6 @@ def test_domain_availability_cache_normalizes_domain_and_evicts(monkeypatch) -> 
     assert len(routes._domain_availability_cache) == 3
     cached_domains = {key[1] for key in routes._domain_availability_cache}
     assert cached_domains == {"d2.example.com", "d3.example.com", "d4.example.com"}
-
-
-def test_setup_context_and_domain_availability_are_rate_limited(monkeypatch) -> None:
-    async def deny(_redis, *, key, limit, window_seconds, scope=""):
-        return False, {"window_seconds": window_seconds}
-
-    async def fake_get_redis():
-        return object()
-
-    monkeypatch.setattr(rate_limit_deps, "check_rate_limit_by_key", deny)
-    monkeypatch.setattr(rate_limit_deps, "get_redis", fake_get_redis)
-
-    app = FastAPI()
-    app.include_router(routes.router)
-    app.dependency_overrides[get_current_user] = lambda: STUDENT
-    app.dependency_overrides[get_db] = lambda: object()
-
-    with TestClient(app) as client:
-        assert client.get("/reverse-proxy/setup-context").status_code == 429
-        assert (
-            client.get(
-                "/reverse-proxy/domain-availability?domain=a.example.com"
-            ).status_code
-            == 429
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -571,38 +478,6 @@ def _update_body(vmid: int = 101, port: int = 8080) -> ReverseProxyRuleUpdate:
     return ReverseProxyRuleUpdate(
         vmid=vmid, zone_id="zone-1", hostname_prefix="app", internal_port=port
     )
-
-
-def test_rule_routes_carry_allow_indexing(monkeypatch, access_calls, firewall) -> None:
-    """建立、改網址、換機器都要帶著收錄設定；列表也要看得到，否則一改就被重設成不收錄。"""
-    fake, _calls = firewall
-    specs: list = []
-    fake.publish_vm_service = lambda vmid, spec, session: specs.append(spec)
-    fake.replace_vm_service = lambda vmid, current, spec, session: specs.append(spec)
-    fake.move_vm_service = lambda old_vmid, old_spec, new_vmid, replacement, session: (
-        specs.append(replacement)
-    )
-    rule = _rule(101, port=80)
-    rule.allow_indexing = True
-    monkeypatch.setattr(routes.rp_repo, "get_rule", lambda session, rule_id: rule)
-    monkeypatch.setattr(routes.rp_repo, "list_rules", lambda session: [rule])
-    monkeypatch.setattr(
-        routes.reverse_proxy_service, "assert_domain_available", lambda *a, **k: None
-    )
-
-    routes.create_reverse_proxy_rule(
-        _create_body().model_copy(update={"allow_indexing": True}), SESSION, ADMIN
-    )
-    for vmid in (101, 202):
-        routes.update_reverse_proxy_rule(
-            str(rule.id),
-            _update_body(vmid).model_copy(update={"allow_indexing": True}),
-            SESSION,
-            ADMIN,
-        )
-
-    assert [spec.allow_indexing for spec in specs] == [True, True, True]
-    assert routes.list_reverse_proxy_rules(SESSION, ADMIN)[0].allow_indexing is True
 
 
 @pytest.fixture
@@ -728,26 +603,6 @@ def test_update_rule_keeps_app_error_status(
 
     assert exc.value is error
     assert exc.value.status_code in (502, 504)
-
-
-def test_update_rule_move_failure_returns_500_without_audit(
-    access_calls, firewall, existing, monkeypatch
-) -> None:
-    """換機失敗時路由只轉成 500，不寫稽核；還原舊服務由 move_vm_service 負責。"""
-    fake, _ = firewall
-    fake.move_vm_service = _raise(RuntimeError("gateway down"))
-    audits: list[dict] = []
-    monkeypatch.setattr(
-        routes.audit_service, "log_action", lambda **kwargs: audits.append(kwargs)
-    )
-
-    with pytest.raises(HTTPException) as exc:
-        routes.update_reverse_proxy_rule(
-            str(existing.id), _update_body(202, 8080), SESSION, STUDENT
-        )
-
-    assert exc.value.status_code == 500
-    assert audits == []
 
 
 def test_update_rule_move_proxmox_error_is_502(

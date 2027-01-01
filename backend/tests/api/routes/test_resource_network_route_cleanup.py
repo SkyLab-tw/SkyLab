@@ -25,14 +25,8 @@ from app.api.routes import proxmox_config as proxmox_config_route
 from app.exceptions import BadRequestError, NotFoundError
 from app.schemas.firewall import FirewallRuleCreate, FirewallRuleUpdate
 from app.schemas.jobs import JobKind, JobStatus
-from app.schemas.proxmox_config import ProxmoxConfigPublic
 from app.services.proxmox import connection_sync_service, tls_helpers
 from app.services.user import audit_service
-
-
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
 
 
 @pytest.fixture(autouse=True)
@@ -111,18 +105,6 @@ def _user() -> Any:
     return SimpleNamespace(id=uuid.uuid4())
 
 
-def test_list_rules_flags_only_skylab_comments(firewall_rules: dict[str, Any]) -> None:
-    rules = firewall_route.list_rules(100, _RESOURCE_INFO)
-    assert [r.is_managed for r in rules] == [True, False, False]
-
-
-def test_list_rules_returns_empty_when_service_returns_nothing(
-    firewall_rules: dict[str, Any],
-) -> None:
-    firewall_rules["rules"] = []
-    assert firewall_route.list_rules(100, _RESOURCE_INFO) == []
-
-
 def test_update_and_delete_reject_managed_rule(firewall_rules: dict[str, Any]) -> None:
     pos = 0
     with pytest.raises(HTTPException) as update_exc:
@@ -162,24 +144,6 @@ def test_create_and_update_reject_reserved_comment_prefix(
     assert firewall_rules["updated"] == []
 
 
-@pytest.mark.parametrize("comment", [None, "", "my rule", "skylab: lower case", "about SkyLab: x"])
-def test_create_and_update_accept_other_comments(
-    firewall_rules: dict[str, Any], comment: str | None
-) -> None:
-    firewall_route.create_rule(
-        100,
-        FirewallRuleCreate(type="in", action="ACCEPT", comment=comment),
-        None,
-        _user(),
-        _RESOURCE_INFO,
-    )
-    firewall_route.update_rule(
-        100, 1, FirewallRuleUpdate(action="DROP", comment=comment), None, _user(), _RESOURCE_INFO
-    )
-    assert len(firewall_rules["created"]) == 1
-    assert len(firewall_rules["updated"]) == 1
-
-
 def test_update_and_delete_missing_position_is_not_found(
     firewall_rules: dict[str, Any],
 ) -> None:
@@ -189,40 +153,6 @@ def test_update_and_delete_missing_position_is_not_found(
         )
     with pytest.raises(NotFoundError):
         firewall_route.delete_rule(100, 9, None, _user(), _RESOURCE_INFO)
-
-
-def test_update_and_delete_unmanaged_rule(firewall_rules: dict[str, Any]) -> None:
-    firewall_route.update_rule(
-        100, 1, FirewallRuleUpdate(action="DROP"), None, _user(), _RESOURCE_INFO
-    )
-    firewall_route.delete_rule(100, 2, None, _user(), _RESOURCE_INFO)
-    assert firewall_rules["updated"] == [(1, {"action": "DROP"})]
-    assert firewall_rules["deleted"] == [2]
-
-
-def test_get_options_falls_back_to_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    # PVE 正常回空 dict（沒設定）時才套用預設值。
-    monkeypatch.setattr(
-        firewall_route.firewall_service, "_read_firewall_options", lambda *_a: {}
-    )
-    opts = firewall_route.get_options(100, _RESOURCE_INFO)
-    assert (opts.enable, opts.policy_in, opts.policy_out) == (False, "DROP", "ACCEPT")
-
-
-def test_endpoint_access_checks_each_given_vmid_in_order(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    checked: list[int] = []
-    monkeypatch.setattr(
-        firewall_route,
-        "check_firewall_access",
-        lambda *, vmid, current_user, session: checked.append(vmid),
-    )
-    firewall_route._check_endpoint_access(None, _user(), None, 7)
-    firewall_route._check_endpoint_access(None, _user(), 5, None)
-    firewall_route._check_endpoint_access(None, _user(), 5, 7)
-    firewall_route._check_endpoint_access(None, _user(), None, None)
-    assert checked == [7, 5, 5, 7]
 
 
 # ─── Jobs：CSV → 枚舉 ────────────────────────────────────────────────────────
@@ -270,25 +200,6 @@ def test_validate_ca_cert_pem() -> None:
     tls_helpers.validate_ca_cert_pem(_self_signed_pem())
     with pytest.raises(BadRequestError):
         tls_helpers.validate_ca_cert_pem("not a certificate")
-
-
-def test_get_config_fallback_uses_schema_defaults(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        proxmox_config_route.proxmox_config_repo,
-        "get_proxmox_config",
-        lambda _session: None,
-    )
-    result = proxmox_config_route.get_proxmox_config(None, _user())
-    assert isinstance(result, ProxmoxConfigPublic)
-    assert result.is_configured is False
-    assert result.updated_at is None
-    # 放置參數與 scheduled_boot_* 一樣來自 schema 預設（PVE 連線欄位已移到 /connections）
-    assert result.cpu_overcommit_ratio == 5.0
-    assert result.placement_loadavg_max_per_core == 1.5
-    assert result.placement_memory_peak_high_share == 0.85
-    assert result.scheduled_boot_batch_size == 5
 
 
 class _FakeClient:

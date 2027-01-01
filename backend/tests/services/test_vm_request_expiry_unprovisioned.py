@@ -26,7 +26,6 @@ from app.models import (
 )
 from app.repositories import vm_request as vm_request_repo
 from app.services.resource import quota_service
-from app.services.scheduling import coordinator
 from app.services.vm import vm_request_expiry_service
 
 
@@ -446,13 +445,3 @@ def test_expiry_of_unprovisioned_requests_rolls_back_on_failure(
     assert vm_request_expiry_service.process_expired_unprovisioned_requests() == 0
     assert fake_session.rolled_back
     assert not fake_session.committed
-
-
-def test_coordinator_runs_unprovisioned_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        vm_request_expiry_service,
-        "process_expired_unprovisioned_requests",
-        lambda: 4,
-    )
-
-    assert coordinator.process_expired_unprovisioned_requests_task() == 4

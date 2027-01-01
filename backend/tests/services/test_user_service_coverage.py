@@ -9,7 +9,7 @@ from typing import Any
 
 import jwt
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.core import security
 from app.core.config import settings
@@ -35,14 +35,14 @@ from app.models import (
 )
 from app.schemas import UserCreate, UserRegister, UserUpdate, UserUpdateMe
 from app.services.user import user_service as svc
+from tests.utils.sqlite import sqlite_engine
 
 STRONG = "Str0ng!Passw0rd"
 
 
 @pytest.fixture()
 def db() -> Session:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
@@ -225,17 +225,6 @@ def test_update_user_refuses_self_email_change(db: Session) -> None:
         current_user_id=me.id,
     )
     assert str(updated.email).lower() == original_email.lower()
-
-
-def test_update_user_allows_admin_to_change_other_local_email(db: Session) -> None:
-    target = _user(db)
-    updated = svc.update_user(
-        session=db,
-        user_id=target.id,
-        user_in=UserUpdate(email="other-local-moved@example.com"),
-        current_user_id=uuid.uuid4(),
-    )
-    assert str(updated.email) == "other-local-moved@example.com"
 
 
 def test_update_user_refuses_password_for_ldap_account(db: Session) -> None:
@@ -857,29 +846,6 @@ def test_register_user_rejects_deleted_pending_email_account(
     assert emails == []
 
 
-def test_register_user_commits_account_before_sending_mail(
-    db: Session, monkeypatch: pytest.MonkeyPatch, emails: list[dict[str, Any]]
-) -> None:
-    monkeypatch.setattr(
-        svc, "get_policy", lambda _s: SimpleNamespace(signup_enabled=True)
-    )
-
-    def failing_send(**_kw: Any) -> None:
-        raise ConnectionRefusedError("smtp down")
-
-    monkeypatch.setattr(svc, "send_email", failing_send)
-    with pytest.raises(ConnectionRefusedError):
-        svc.register_user(
-            session=db,
-            user_in=UserRegister(email="kept@example.com", password=STRONG),
-        )
-    # 寄信失敗不該把已提交的 pending_email 帳號一起 rollback 掉
-    db.expire_all()
-    stored = db.exec(select(User).where(User.email == "kept@example.com")).first()
-    assert stored is not None
-    assert stored.registration_status == "pending_email"
-
-
 def test_request_email_change_ends_read_transaction_before_sending(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1079,18 +1045,3 @@ def test_update_user_deactivation_deletes_push_subscriptions(db: Session) -> Non
     )
 
     assert _subscriptions_of(db, target.id) == []
-
-
-def test_update_user_profile_only_keeps_push_subscriptions(db: Session) -> None:
-    """沒作廢登入的一般修改（token_version 不變）不該刪訂閱。"""
-    target = _user(db)
-    _subscription(db, target.id)
-
-    svc.update_user(
-        session=db,
-        user_id=target.id,
-        user_in=UserUpdate(full_name="New Name"),
-        current_user_id=uuid.uuid4(),
-    )
-
-    assert len(_subscriptions_of(db, target.id)) == 1

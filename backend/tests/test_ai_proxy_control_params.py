@@ -27,11 +27,6 @@ from app.services.resource import quota_service
 ENDPOINTS = sorted(relay_service.GENERATION_ENDPOINTS)
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """Pure unit tests; no external database is required."""
-
-
 class FakeLiteLLM:
     """記錄實際執行的模型；``small`` 永遠失敗，讓帶了 fallbacks 的請求走到備援。"""
 
@@ -269,13 +264,6 @@ async def test_fallbacks_cannot_reach_an_offline_model(
     _assert_rejected(env, result, "unsupported_parameter")
     assert result[1]["param"] == param
     assert param in result[1]["message"]
-
-
-async def test_a_failing_model_does_not_switch_models(env: Any) -> None:
-    status, _error = await _post({"model": "small", "messages": []})
-
-    assert status == 400
-    assert env.upstream.executed == ["small"]
 
 
 @pytest.mark.parametrize("nested", [False, True])

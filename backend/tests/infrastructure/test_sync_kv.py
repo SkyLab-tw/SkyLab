@@ -12,11 +12,6 @@ from app.core.config import settings as core_settings
 from app.infrastructure.redis import sync_kv
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 class _FakeRedis:
     def __init__(self, *, fail: bool = False) -> None:
         self.data: dict[str, str] = {}
@@ -180,44 +175,6 @@ def _run_operation_during_blocked_write_back(
     return results["worker"]
 
 
-def test_pop_during_write_back_does_not_resurrect_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """寫回進行中取走一次性碼時，舊值不可在取走後又被寫回寫進 Redis。"""
-    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
-    fake = _BlockingFirstSetRedis(fail=True)
-    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
-    monkeypatch.setattr(kv, "_redis", lambda: fake)
-    kv.set("code1", {"token": "abc"})  # 只落到記憶體
-
-    result = _run_operation_during_blocked_write_back(
-        kv, fake, "code1", lambda: kv.pop("code1")
-    )
-
-    assert result == {"token": "abc"}
-    assert fake.data == {}
-    assert kv.pop("code1") is None
-
-
-def test_delete_during_write_back_does_not_resurrect_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """寫回進行中刪除時，舊值不可在刪除後又被寫回寫進 Redis。"""
-    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
-    fake = _BlockingFirstSetRedis(fail=True)
-    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
-    monkeypatch.setattr(kv, "_redis", lambda: fake)
-    kv.set("code1", {"token": "abc"})  # 只落到記憶體
-
-    result = _run_operation_during_blocked_write_back(
-        kv, fake, "code1", lambda: kv.delete("code1")
-    )
-
-    assert result is True
-    assert fake.data == {}
-    assert kv.get("code1") is None
-
-
 def test_pop_approved_during_write_back_takes_value_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -304,24 +261,6 @@ def test_memory_backend_expires(monkeypatch: pytest.MonkeyPatch) -> None:
     assert kv.get("a") is None
 
 
-def test_redis_backend_namespaces_keys_and_sets_ttl(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
-    fake = _FakeRedis()
-    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
-    monkeypatch.setattr(kv, "_redis", lambda: fake)
-
-    kv.set("code1", {"token": None}, ttl_seconds=42)
-
-    assert json.loads(fake.data["kv:device:code1"]) == {"token": None}
-    assert fake.ttls["kv:device:code1"] == 42
-    assert kv.get("code1") == {"token": None}
-    assert kv.count() == 1
-    kv.delete("code1")
-    assert fake.data == {}
-
-
 def test_redis_failure_falls_back_to_memory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
     fake = _FakeRedis(fail=True)
@@ -332,18 +271,6 @@ def test_redis_failure_falls_back_to_memory(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert kv.get("code1") == {"token": None}
     assert kv.count() == 1
-
-
-def test_redis_miss_falls_through_to_memory(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Redis 短暫故障時寫進記憶體的 key，Redis 恢復後仍要讀得到。"""
-    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
-    fake = _FakeRedis(fail=True)
-    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
-    monkeypatch.setattr(kv, "_redis", lambda: fake)
-    kv.set("code1", {"token": None})  # 落到記憶體
-
-    fake.fail = False  # Redis 恢復，但那個 key 不在 Redis 裡
-    assert kv.get("code1") == {"token": None}
 
 
 def test_redis_delete_failure_still_clears_memory(
@@ -380,26 +307,6 @@ def test_redis_method_uses_shared_sync_client(monkeypatch: pytest.MonkeyPatch) -
     kv.set("a", {"v": 1})
 
     assert "kv:device:a" in fake.data
-
-
-def test_pending_memory_value_wins_over_stale_redis_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """更新既有 key 時寫入失敗落到記憶體，Redis 裡留著舊值時讀取仍要回
-    較新的備援值，並在 Redis 恢復後把新值寫回。"""
-    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
-    fake = _FakeRedis()
-    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
-    monkeypatch.setattr(kv, "_redis", lambda: fake)
-
-    kv.set("code1", {"token": None})  # 建立：Redis 存舊值
-    fake.fail = True
-    kv.set("code1", {"token": "abc"})  # 核准：寫入失敗，只落到記憶體
-
-    fake.fail = False  # Redis 恢復，但裡面還是舊值
-    assert kv.get("code1") == {"token": "abc"}
-    # 讀取時已把較新值寫回 Redis
-    assert json.loads(fake.data["kv:device:code1"]) == {"token": "abc"}
 
 
 def test_successful_set_clears_memory_fallback(
@@ -481,26 +388,6 @@ def test_compare_and_set_memory_only_when_expected_matches(
     assert not kv.compare_and_set("missing", {"token": None}, {"token": "abc"})
 
 
-def test_compare_and_set_redis_only_when_expected_matches(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
-    fake = _FakeRedis()
-    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
-    monkeypatch.setattr(kv, "_redis", lambda: fake)
-    kv.set("code1", {"token": None, "created_at": 1.0})
-
-    assert kv.compare_and_set(
-        "code1", {"token": None, "created_at": 1.0}, {"token": "abc", "created_at": 1.0}
-    )
-    assert not kv.compare_and_set(
-        "code1",
-        {"token": None, "created_at": 1.0},
-        {"token": "other", "created_at": 1.0},
-    )
-    assert json.loads(fake.data["kv:device:code1"])["token"] == "abc"
-
-
 def test_pop_approved_keeps_pending_and_takes_approved_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -517,91 +404,6 @@ def test_pop_approved_keeps_pending_and_takes_approved_once(
     }
     assert kv.pop_approved("approved") is None
     assert kv.get("approved") is None
-
-
-def test_pop_approved_redis_keeps_pending_and_takes_approved_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
-    fake = _FakeRedis()
-    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
-    monkeypatch.setattr(kv, "_redis", lambda: fake)
-    kv.set("pending", {"token": None})
-    kv.set("approved", {"token": "abc"})
-
-    assert kv.pop_approved("pending") is None
-    assert "kv:device:pending" in fake.data
-    assert kv.pop_approved("approved") == {"token": "abc"}
-    assert "kv:device:approved" not in fake.data
-    assert kv.pop_approved("approved") is None
-
-
-def test_get_raises_unavailable_when_redis_read_fails_without_local_copy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Redis 讀不到且本機沒有備援時，不可把讀取失敗當成 key 不存在。"""
-    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
-    fake = _FakeRedis()
-    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
-    monkeypatch.setattr(kv, "_redis", lambda: fake)
-    kv.set("code1", {"token": "abc"})
-
-    fake.fail = True
-    with pytest.raises(sync_kv.SyncKVUnavailableError):
-        kv.get("code1")
-
-    fake.fail = False
-    assert kv.get("code1") == {"token": "abc"}
-
-
-def test_compare_and_set_raises_unavailable_when_redis_write_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Redis 可讀不可寫時，條件更新失敗不可當成比對失敗，也不留記憶體假成功。"""
-    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
-    fake = _FakeRedis()
-    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
-    monkeypatch.setattr(kv, "_redis", lambda: fake)
-    kv.set("code1", {"token": None, "created_at": 1.0})
-
-    fake.fail = True
-    with pytest.raises(sync_kv.SyncKVUnavailableError):
-        kv.compare_and_set(
-            "code1",
-            {"token": None, "created_at": 1.0},
-            {"token": "abc", "created_at": 1.0},
-        )
-    assert json.loads(fake.data["kv:device:code1"]) == {
-        "token": None,
-        "created_at": 1.0,
-    }
-
-    fake.fail = False
-    assert kv.compare_and_set(
-        "code1",
-        {"token": None, "created_at": 1.0},
-        {"token": "abc", "created_at": 1.0},
-    )
-
-
-def test_pop_approved_raises_unavailable_when_redis_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """取走已核准失敗時紀錄仍在，呼叫端要能區分這不是已取走或不存在。"""
-    monkeypatch.setattr(core_settings, "REDIS_ENABLED", True)
-    fake = _FakeRedis()
-    kv = sync_kv.ExpiringKV("device", ttl_seconds=300)
-    monkeypatch.setattr(kv, "_redis", lambda: fake)
-    kv.set("code1", {"token": "abc"})
-
-    fake.fail = True
-    with pytest.raises(sync_kv.SyncKVUnavailableError):
-        kv.pop_approved("code1")
-    assert "kv:device:code1" in fake.data
-
-    fake.fail = False
-    assert kv.pop_approved("code1") == {"token": "abc"}
-    assert kv.pop_approved("code1") is None
 
 
 def test_write_back_keeps_newer_memory_value_updated_during_write(

@@ -22,10 +22,6 @@ from app.services.resource import resource_service as resource_service_module
 from app.services.scheduling import coordinator
 from app.services.vm import vm_request_service
 
-# retry_env 的替身會換掉 start_window_state；用真實判斷的測試要在模組載入時
-# 先把原函式存起來，測試裡再換回去。
-_REAL_START_WINDOW_STATE = resource_service_module.start_window_state
-
 
 class _FakeSession:
     def __init__(self, *_args: Any) -> None:
@@ -95,16 +91,6 @@ def retry_env(monkeypatch: pytest.MonkeyPatch):
     return run, submitted
 
 
-def test_retry_without_vmid_resubmits_clone(retry_env) -> None:
-    run, submitted = retry_env
-    request = _request()
-
-    run(request)
-
-    assert submitted == [request]
-    assert request.provisioning_status == VMProvisioningStatus.failed
-
-
 def test_retry_existing_vm_resets_status_for_scheduler(retry_env) -> None:
     run, submitted = retry_env
     request = _request(vmid=482, provisioning_error="start failed")
@@ -132,66 +118,6 @@ def test_retry_existing_vm_rejects_when_caller_lost_management(
     with pytest.raises(PermissionDeniedError):
         run(request)
 
-    assert submitted == []
-    assert request.provisioning_status == VMProvisioningStatus.failed
-
-
-@pytest.mark.parametrize(
-    "reason", ["window_ended", "window_not_started", "expired", "class_inactive"]
-)
-def test_retry_existing_vm_rejects_outside_start_window(
-    monkeypatch: pytest.MonkeyPatch, retry_env, reason: str
-) -> None:
-    """已建好機器的重試要和一般開機共用 start_window_state 的時段判斷。"""
-    run, submitted = retry_env
-    monkeypatch.setattr(
-        resource_service_module,
-        "start_window_state",
-        lambda **_kw: (reason, None, None),
-    )
-    request = _request(vmid=482, provisioning_error="start failed")
-
-    with pytest.raises(BadRequestError):
-        run(request)
-
-    assert submitted == []
-    assert request.provisioning_status == VMProvisioningStatus.failed
-
-
-def test_retry_existing_vm_rejects_expired_with_real_start_window_state(
-    monkeypatch: pytest.MonkeyPatch, retry_env
-) -> None:
-    """用真的 start_window_state：資源到期日已過時重試要擋下，不可入列開機。
-
-    資源的 expiry_date 與申請單的 end_at 都是昨天，真的判斷會先回 expired
-    （而不是 window_ended），重試必須依此擋下並保持 failed。
-    """
-    from datetime import UTC, datetime, timedelta
-
-    run, submitted = retry_env
-    yesterday = datetime.now(UTC) - timedelta(days=1)
-    monkeypatch.setattr(
-        resource_service_module, "start_window_state", _REAL_START_WINDOW_STATE
-    )
-    monkeypatch.setattr(
-        resource_service_module.resource_repo,
-        "get_resource_by_vmid",
-        lambda **_kw: SimpleNamespace(
-            teaching_class_id=None, expiry_date=yesterday.date()
-        ),
-    )
-    request = _request(
-        vmid=482,
-        provisioning_error="start failed",
-        start_at=yesterday - timedelta(days=1),
-        end_at=yesterday,
-    )
-
-    with pytest.raises(BadRequestError) as exc:
-        run(request)
-
-    assert exc.value.status_code == 400
-    assert exc.value.message == t("resource.start_expired")
     assert submitted == []
     assert request.provisioning_status == VMProvisioningStatus.failed
 

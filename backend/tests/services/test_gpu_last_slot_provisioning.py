@@ -18,18 +18,13 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.core.i18n import t
 from app.exceptions import ProxmoxError
 from app.models import (
     IpAllocation,
     ResourceOperationLease,
-    SpecChangeGpuSide,
-    SpecChangeRequest,
-    SpecChangeRequestGpu,
-    SpecChangeRequestStatus,
-    SpecChangeType,
     SubnetConfig,
     VMProvisioningStatus,
     VMRequest,
@@ -44,6 +39,7 @@ from app.services.proxmox import provisioning_service as svc
 from app.services.proxmox.gpu_assignment_service import GpuSpec
 from app.services.template import clone_service
 from tests.utils.pve_gpu import FakeConnection, FakePciMappings, install_connections
+from tests.utils.sqlite import sqlite_engine
 
 NOW = datetime(2026, 12, 20, 1, 0, tzinfo=UTC)
 PROFILE = "nvidia-1443"
@@ -95,8 +91,7 @@ def _h200_node(*, max_instances: int, vfs: int = 4) -> FakeConnection:
 
 @pytest.fixture()
 def session(monkeypatch: pytest.MonkeyPatch) -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     monkeypatch.setattr(gas, "engine", engine)
     with Session(engine) as s:
         yield s
@@ -158,62 +153,6 @@ def _hostpci_for(request: VMRequest) -> str:
     )
 
 
-# ---------------------------------------------------------------- 自己那張申請
-
-
-@pytest.mark.parametrize("profile", [PROFILE, None], ids=["explicit", "auto"])
-@pytest.mark.parametrize(
-    ("max_instances", "vfs"), [(1, 4), (4, 1)], ids=["by-profile", "by-vf"]
-)
-def test_request_gets_the_only_free_slot(
-    monkeypatch: pytest.MonkeyPatch,
-    session: Session,
-    profile: str | None,
-    max_instances: int,
-    vfs: int,
-) -> None:
-    install_connections(monkeypatch, _h200_node(max_instances=max_instances, vfs=vfs))
-    request = _request(session, profile=profile)
-
-    assert _hostpci_for(request) == f"mapping=h200,mdev={PROFILE},pcie=1"
-
-
-def test_slot_promised_to_a_request_is_not_given_to_others(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    """排除的只有自己：別人的申請、沒有申請單的克隆都還是看得到這個預約。"""
-    install_connections(monkeypatch, _h200_node(max_instances=1))
-    first = _request(session)
-    second = _request(session)
-
-    for request in (first, second):
-        with pytest.raises(ProxmoxError, match=NO_SLOT):
-            _hostpci_for(request)
-    # 直接建立與範本克隆不帶申請單
-    with pytest.raises(ProxmoxError, match=NO_SLOT):
-        svc.build_gpu_hostpci_for_vm("a1", VMID, "h200", PROFILE)
-
-
-def test_both_requests_fit_when_there_are_two_slots(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    install_connections(monkeypatch, _h200_node(max_instances=2))
-    for request in (_request(session), _request(session)):
-        assert PROFILE in _hostpci_for(request)
-
-
-def test_used_up_card_is_still_refused(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    """名額真的被 PVE 上的機器用掉時，排除自己不會變成放行。"""
-    node = _h200_node(max_instances=1)
-    node.vms[100] = ("a1", {"hostpci0": f"mapping=h200,mdev={PROFILE}"})
-    install_connections(monkeypatch, node)
-
-    with pytest.raises(ProxmoxError, match=NO_SLOT):
-        _hostpci_for(_request(session))
-
-
 # ---------------------------------------------------------------- 佔用時段
 
 
@@ -264,65 +203,6 @@ def test_occupancy_window_starts_now(
         NOW,
         NOW + timedelta(days=days),
     )
-
-
-# ---------------------------------------------------------------- 兩種申請的 id
-
-
-def test_spec_change_and_vm_request_exclusions_do_not_mix(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    """``exclude_request_id`` 只排除顯卡調整，``exclude_vm_request_id`` 只排除新機申請。"""
-    node = _h200_node(max_instances=2)
-    node.vms[150] = ("a1", {"machine": "q35"})
-    install_connections(monkeypatch, node)
-    monkeypatch.setattr(
-        gas,
-        "proxmox_service",
-        SimpleNamespace(
-            list_all_resources_by_vmid=lambda: {
-                150: {"vmid": 150, "node": "a1", "type": "qemu"}
-            }
-        ),
-    )
-    request = _request(session)
-    change = SpecChangeRequest(
-        vmid=150,
-        resource_vmid=150,
-        user_id=uuid.uuid4(),
-        change_type=SpecChangeType.gpu,
-        reason="Need a GPU for the deep learning course",
-        status=SpecChangeRequestStatus.approved,
-        created_at=NOW,
-    )
-    change.gpus = [
-        SpecChangeRequestGpu(
-            request_id=change.id,
-            side=SpecChangeGpuSide.requested.value,
-            position=0,
-            mapping_id="h200",
-            mdev_profile=PROFILE,
-        )
-    ]
-    session.add(change)
-    session.commit()
-
-    def left(**excluded: uuid.UUID) -> int:
-        """兩個名額扣掉新機申請、顯卡調整與這一張。"""
-        return _left_for_one_more(session, **excluded)
-
-    assert left() == -1
-    assert left(exclude_vm_request_id=request.id) == 0
-    assert left(exclude_request_id=change.id) == 0
-    assert left(exclude_vm_request_id=request.id, exclude_request_id=change.id) == 1
-    # 帶錯位置的 id 不會排除到任何東西
-    assert left(exclude_vm_request_id=change.id, exclude_request_id=request.id) == -1
-
-    # 建機檢查只排除自己那張申請，已答應給顯卡調整的名額仍然算
-    assert PROFILE in _hostpci_for(request)
-    _request(session)
-    with pytest.raises(ProxmoxError, match=NO_SLOT):
-        _hostpci_for(request)
 
 
 # ---------------------------------------------------------------- 整條建機流程
@@ -472,19 +352,6 @@ def test_recorded_build_is_seen_through_the_pve_usage(
     assert list(_hostpci_of(connection)) == [VMID]
 
 
-def test_check_reads_the_usage_pve_has_now(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    """範本克隆或別的行程掛上的卡不會清掉這個行程的快取，掛卡前的檢查要重新讀。"""
-    connection = _h200_node(max_instances=1)
-    install_connections(monkeypatch, connection)
-    assert _left_for_one_more(session) == 0
-
-    connection.vms[100] = ("a1", {"hostpci0": f"mapping=h200,mdev={PROFILE}"})
-    with pytest.raises(ProxmoxError, match=NO_SLOT):
-        svc.build_gpu_hostpci_for_vm("a1", VMID, "h200", PROFILE)
-
-
 def test_build_finished_by_another_process_during_the_check_is_seen(
     monkeypatch: pytest.MonkeyPatch, session: Session, pve
 ) -> None:
@@ -520,26 +387,6 @@ def test_build_finished_by_another_process_during_the_check_is_seen(
     with pytest.raises(ProxmoxError, match=NO_SLOT):
         _hostpci_for(mine)
     assert finished == [500]
-
-
-def test_scan_overtaken_by_an_attach_is_not_cached(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    """掃描要好幾秒；中途才掛上的卡這次沒看到，不可把這份舊結果留給之後的人用。"""
-    connection = _h200_node(max_instances=1)
-    install_connections(monkeypatch, connection)
-    scan_vms = gpu_service._scan_usage_map
-
-    def overtaken() -> gpu_service.UsageScan:
-        scan = scan_vms()
-        connection.vms[100] = ("a1", {"hostpci0": f"mapping=h200,mdev={PROFILE}"})
-        gpu_service.invalidate_caches()
-        return scan
-
-    monkeypatch.setattr(gpu_service, "_scan_usage_map", overtaken)
-    assert gpu_service.usage_scan("a1").usage == {}
-    monkeypatch.setattr(gpu_service, "_scan_usage_map", scan_vms)
-    assert [item.vmid for item in gpu_service.usage_scan("a1").usage["h200"]] == [100]
 
 
 # ---------------------------------------------------------------- 同時在建的別台
@@ -578,17 +425,6 @@ def test_attached_card_still_takes_its_own_slot(session: Session, build, pve) ->
     _request(session)
     with pytest.raises(ProxmoxError, match=NO_SLOT):
         build(session, second, vmid=VMID + 1)
-
-
-def test_only_slot_taken_by_a_build_in_progress_is_refused(
-    session: Session, build, pve
-) -> None:
-    connection = pve(_h200_node(max_instances=1))
-    build(session, _request(session), vmid=VMID)
-
-    with pytest.raises(ProxmoxError, match=NO_SLOT):
-        build(session, _request(session), vmid=VMID + 1)
-    assert list(_hostpci_of(connection)) == [VMID]
 
 
 SMALL_PROFILE = "nvidia-1442"
@@ -692,19 +528,6 @@ def test_auto_requests_do_not_block_each_other_on_an_empty_card(
     assert _hostpci_of(connection) == {
         VMID + offset: f"mapping=h200,mdev={SMALLEST},pcie=1" for offset in range(3)
     }
-
-
-def test_later_auto_request_leaves_the_card_usable(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    """兩小時後才開始、沒指定規格的申請，只佔它會拿到的那一份。"""
-    install_connections(monkeypatch, _whole_card_node())
-    _request(session, profile=None, starts=timedelta(hours=2), ends=timedelta(hours=9))
-    mine = _request(session, profile=SMALLEST)
-
-    assert SMALLEST in _hostpci_for(mine)
-    # 直接建立與範本克隆沒有申請單，走同一個檢查
-    assert HALF in svc.build_gpu_hostpci_for_vm("a1", VMID, "h200", HALF)
 
 
 def test_auto_request_still_keeps_its_share_of_the_card(

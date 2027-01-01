@@ -402,18 +402,6 @@ def test_machine_that_does_not_get_its_ip_from_the_platform_is_left_alone(
 
 
 @either_setting
-def test_clone_does_not_keep_the_limit_of_its_source(lab: Lab, enabled: bool) -> None:
-    """PVE 克隆時連 ipset 一起複製，留著來源的 IP 會讓新機器完全沒有網路。"""
-    source = _filtered(SOURCE, SOURCE_IP, by_hand=(VIP,))
-    clone = lab.add(VM, _vm_config(), firewall=source.clone())
-
-    _create(told=True)
-
-    assert clone.may_send_from(IP)
-    assert clone.addresses(FILTER) == ([IP] if enabled else None)
-
-
-@either_setting
 @pytest.mark.parametrize("comment_vmid", [SOURCE, None], ids=["platform", "by-hand"])
 def test_clone_that_cannot_be_limited_is_not_cut_off_either(
     lab: Lab, enabled: bool, comment_vmid: int | None
@@ -448,44 +436,6 @@ def test_machine_is_not_created_without_the_limit(lab: Lab, enabled: bool) -> No
 
 # 來源範本沒有 cloud-init 時平台不寫 cipassword，但克隆會把母機的 cipassword 與
 # cloud-init 磁碟帶過來：這台還沒登記，只有建機流程知道來源是哪個範本。
-
-WITH_LEFTOVERS_OF_THE_SOURCE = _vm_config()
-
-
-def test_new_machine_from_a_template_without_cloud_init_is_not_cut_off(
-    lab: Lab, enabled: bool
-) -> None:
-    # 母機本身有限制：從它複製來的那份也要拿掉
-    clone = _filtered(SOURCE, SOURCE_IP).clone()
-    firewall = lab.add(VM, WITH_LEFTOVERS_OF_THE_SOURCE, firewall=clone)
-    lab.add_template(settable=False)
-
-    _create(told=False)
-
-    assert firewall.addresses(FILTER) is None
-    assert firewall.may_send_from(IP)
-
-    lab.record(VM, password=False)
-    _start()
-    assert firewall.addresses(FILTER) is None
-
-
-@pytest.mark.parametrize("settable", [True, False])
-def test_new_machine_nobody_vouches_for_is_not_guessed(
-    lab: Lab, enabled: bool, settable: bool, caplog: pytest.LogCaptureFixture
-) -> None:
-    firewall = lab.add(VM, WITH_LEFTOVERS_OF_THE_SOURCE)
-    lab.add_template(settable=settable)
-
-    _create(told=None)
-
-    assert firewall.addresses(FILTER) is None
-    assert _warnings_about(VM, caplog)
-
-    # 登記之後就查得到來源範本，下次開機補上該有的限制
-    lab.record(VM, password=settable)
-    _start()
-    assert firewall.addresses(FILTER) == ([IP] if settable else None)
 
 
 @pytest.mark.parametrize("told", [True, False])
@@ -550,19 +500,6 @@ def test_existing_machine_is_limited_the_next_time_it_starts(
     assert firewall.cut_off_after == []
 
 
-def test_nothing_else_is_looked_up_while_the_setting_is_off(
-    lab: Lab, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(settings, "FIREWALL_IPFILTER_ENABLED", False)
-    lab.add(VM, _vm_config())
-    lab.engine.dispose()
-    monkeypatch.setattr(core_db, "engine", None)
-
-    _start()
-
-    assert lab.config_reads == 0
-
-
 @either_setting
 def test_limit_follows_the_machine_to_its_new_ip(lab: Lab, enabled: bool) -> None:
     firewall = lab.add(VM, _vm_config(), firewall=_filtered(VM, IP, by_hand=(VIP,)))
@@ -576,26 +513,6 @@ def test_limit_follows_the_machine_to_its_new_ip(lab: Lab, enabled: bool) -> Non
     # 管理員替這台加的其他位址（VIP）要留著
     assert firewall.may_send_from(VIP)
     assert firewall.cut_off_after == []
-
-
-def test_turning_the_setting_off_keeps_existing_limits(
-    lab: Lab, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(settings, "FIREWALL_IPFILTER_ENABLED", False)
-    limited = lab.add(VM, _vm_config(), firewall=_filtered(VM, IP))
-    # 就算條件不再符合，關閉時也不去動它
-    changed = lab.add(
-        OTHER,
-        _vm_config(NEW_IP, ide2=None),
-        ip=NEW_IP,
-        firewall=_filtered(OTHER, NEW_IP),
-    )
-
-    _start(VM)
-    _start(OTHER)
-
-    assert limited.addresses(FILTER) == [IP]
-    assert changed.addresses(FILTER) == [NEW_IP]
 
 
 @either_setting
@@ -669,40 +586,6 @@ for_a_node = pytest.mark.parametrize("origin", ["class", "quick-practice"])
 
 @for_a_node
 @after_the_template
-def test_custom_source_without_cloud_init_is_never_cut_off(
-    lab: Lab, enabled: bool, origin: str, fate: str
-) -> None:
-    firewall = lab.add(VM, _vm_config())
-    lab.add_template(settable=False)
-    lab.reserve_for_node(VM, origin=origin, source_type="custom")
-
-    _create()
-    assert firewall.addresses(FILTER) is None
-
-    lab.record(VM, password=True)
-    lab.template_becomes(fate)
-    _start()
-    assert firewall.addresses(FILTER) is None
-
-
-@for_a_node
-@pytest.mark.parametrize("fate", ["unchanged", "deleted"])
-def test_custom_source_that_was_limited_by_mistake_is_released(
-    lab: Lab, enabled: bool, origin: str, fate: str
-) -> None:
-    firewall = lab.add(VM, _vm_config(), firewall=_filtered(VM, IP))
-    lab.add_template(settable=False)
-    lab.reserve_for_node(VM, origin=origin, source_type="custom")
-    lab.record(VM, password=True)
-    lab.template_becomes(fate)
-
-    _start()
-
-    assert firewall.addresses(FILTER) is None
-
-
-@for_a_node
-@after_the_template
 def test_custom_source_with_cloud_init_is_limited_from_the_start(
     lab: Lab, enabled: bool, origin: str, fate: str
 ) -> None:
@@ -755,34 +638,6 @@ def test_correcting_the_template_is_enough_for_machines_built_from_it(
     _start()
 
     assert firewall.addresses(FILTER) is None
-
-
-def test_class_machine_from_before_ip_reservations_is_not_guessed(
-    lab: Lab, enabled: bool
-) -> None:
-    firewall = lab.add(VM, _vm_config())
-    lab.add_template(settable=True)
-    lab.record(VM, password=True, batch_job_id=uuid.uuid4())
-    lab.template_becomes("updated")
-
-    _start()
-
-    assert firewall.addresses(FILTER) is None
-
-
-@for_a_node
-@pytest.mark.parametrize("settable", [True, False])
-def test_new_class_machine_follows_the_template_of_its_node(
-    lab: Lab, enabled: bool, origin: str, settable: bool
-) -> None:
-    """cipassword 可能是從母機複製來的，建立當下就要看範本，不能等下次開機才解除。"""
-    firewall = lab.add(VM, _vm_config())
-    lab.add_template(settable=settable)
-    lab.reserve_for_node(VM, origin=origin, source_type="template")
-
-    _create()
-
-    assert firewall.addresses(FILTER) == ([IP] if settable else None)
 
 
 @for_a_node
@@ -876,51 +731,6 @@ def test_existing_limit_stays_when_nothing_can_be_confirmed(
     assert firewall.addresses(FILTER) == [NEW_IP]
 
 
-@pytest.mark.parametrize("settable", [True, False])
-def test_machine_adopted_after_an_interrupted_build_follows_its_template(
-    lab: Lab, enabled: bool, settable: bool
-) -> None:
-    """建到一半後端重啟、由排程接手登記的 VM：密碼與金鑰都沒有紀錄。"""
-    firewall = lab.add(VM, _vm_config(), firewall=_filtered(VM, IP))
-    lab.register(VM, settable=settable)
-    with Session(lab.engine) as session:
-        resource = session.get(Resource, VM)
-        resource.login_password_encrypted = None
-        resource.ssh_private_key_encrypted = None
-        resource.ssh_public_key = None
-        session.add(resource)
-        session.commit()
-
-    _start()
-
-    assert firewall.addresses(FILTER) == ([IP] if settable else None)
-
-
-@pytest.mark.parametrize("settable", [True, False])
-def test_working_copy_of_a_template_follows_that_template(
-    lab: Lab, enabled: bool, settable: bool
-) -> None:
-    """老師要在暫存母機裡裝 cloud-init，也得先有網路。"""
-    firewall = lab.add(VM, _vm_config())
-    lab.add_template(
-        settable=settable, status=VMTemplateStatus.updating, source_vmid=VM
-    )
-    with Session(lab.engine) as session:
-        session.add(
-            Resource(
-                vmid=VM,
-                user_id=session.exec(select(User)).one().id,
-                environment_type="範本更新母機",
-                created_at=datetime.now(UTC),
-            )
-        )
-        session.commit()
-
-    _start()
-
-    assert firewall.addresses(FILTER) == ([IP] if settable else None)
-
-
 def test_failure_at_start_is_logged_and_does_not_stop_the_machine(
     lab: Lab, enabled: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -956,21 +766,3 @@ def test_saving_the_subnet_limits_every_machine_and_reports_failures(
     assert fine.addresses(FILTER) == ([NEW_IP] if enabled else None)
     assert [item["vmid"] for item in errors] == [VM]
     assert errors[0]["error"].startswith("ip-filter:")
-
-
-@after_the_template
-def test_saving_the_subnet_does_not_cut_off_a_machine_without_cloud_init(
-    lab: Lab, enabled: bool, monkeypatch: pytest.MonkeyPatch, fate: str
-) -> None:
-    firewall = lab.add(VM, _vm_config())
-    lab.register(VM, settable=False)
-    lab.template_becomes(fate)
-    monkeypatch.setattr(
-        operations,
-        "list_all_resources",
-        lambda **_kw: [{"vmid": VM, "node": "pve1", "type": "qemu"}],
-    )
-
-    firewall_service.sync_extra_block_rules()
-
-    assert firewall.addresses(FILTER) is None

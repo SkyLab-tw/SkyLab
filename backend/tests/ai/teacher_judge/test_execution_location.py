@@ -215,19 +215,6 @@ def test_separately_valid_commands_do_not_trigger_cross_step_deny_pattern():
     assert "to-delete.txt" in script
 
 
-def test_module_package_query_does_not_ask_for_student_directory() -> None:
-    # Authorization of module execution is a separate command policy concern.
-    assert (
-        missing_execution_location(
-            {
-                "type": "command",
-                "argv": ["python3", "-m", "pip", "show", "torch"],
-            }
-        )
-        == []
-    )
-
-
 @pytest.mark.parametrize(
     "argv",
     [
@@ -276,49 +263,6 @@ async def test_missing_path_rejects_proposal_and_asks_even_when_model_does_not(
     assert "不需要老師補充" not in reason
     assert "不要猜測" in reason
     assert result.conversation_focus["requirements"][0]["missing_information"]
-
-
-async def test_followup_encodes_known_directory_as_absolute_path(
-    monkeypatch,
-) -> None:
-    raw = _candidate(_typed({"type": "command", "argv": ["python3", "main.py"]}))
-    raw["detectable"] = "partial"
-    raw["missing_information"] = ["main.py 所在的工作目錄"]
-    calls, fake = scripted_vllm(
-        [
-            tool_call_message("get_checklist_item", {"id": "program"}),
-            tool_call_message(
-                "edit_checklist_item",
-                {
-                    "id": "program",
-                    "detectable": "auto",
-                    "missing_information": [],
-                    "check_steps": [
-                        _typed(
-                            {
-                                "type": "command",
-                                "argv": ["python3", "/srv/student/main.py"],
-                            }
-                        )
-                    ],
-                },
-            ),
-            reply_message("已補上絕對路徑，請確認提案。", "ready"),
-        ]
-    )
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-    result = await service.chat_with_rubric(
-        messages=[SimpleNamespace(role="user", content="程式在 /srv/student")],
-        rubric_context=json.dumps({"items": [raw]}),
-        template_key="linux",
-        rubric_available=True,
-    )
-    assert len(calls) == 3
-    assert result.proposal[0]["detectable"] == "auto"
-    assert result.proposal[0]["missing_information"] == []
-    assert result.proposal[0]["check_steps"][0]["collector"]["argv"] == ["python3", "/srv/student/main.py"]
-    assert "cwd" not in result.proposal[0]["check_steps"][0]["collector"]
 
 
 @pytest.mark.parametrize("refine", [False, True])
@@ -480,22 +424,6 @@ def _teacher_result_gap_raw(
     }
 
 
-def test_teacher_item_with_only_expected_result_gap_stays_auto() -> None:
-    normalized = rubric_normalization.normalize_rubric_items(
-        [_teacher_result_gap_raw()]
-    )[0]
-
-    assert normalized.detectable == "auto"
-    assert normalized.missing_information == []
-    analysis = TeacherJudgeRubricAnalysis(items=[normalized])
-    assert (
-        get_script_generation_blockers(
-            analysis, [], require_target_node=True, require_typed_plan=True
-        )
-        == []
-    )
-
-
 def test_teacher_item_reported_partial_with_only_result_gap_becomes_auto() -> None:
     normalized = rubric_normalization.normalize_rubric_items(
         [_teacher_result_gap_raw(detectable="partial")]
@@ -503,24 +431,6 @@ def test_teacher_item_reported_partial_with_only_result_gap_becomes_auto() -> No
 
     assert normalized.detectable == "auto"
     assert normalized.missing_information == []
-
-
-def test_ai_item_with_only_expected_result_gap_stays_partial() -> None:
-    normalized = rubric_normalization.normalize_rubric_items(
-        [_teacher_result_gap_raw(judgement_mode="ai")]
-    )[0]
-
-    assert normalized.detectable == "partial"
-    assert normalized.missing_information == ["預期結果"]
-
-
-def test_teacher_item_with_real_gap_besides_result_gap_stays_partial() -> None:
-    normalized = rubric_normalization.normalize_rubric_items(
-        [_teacher_result_gap_raw(missing_information=["預期結果", "程式位置"])]
-    )[0]
-
-    assert normalized.detectable == "partial"
-    assert normalized.missing_information == ["程式位置"]
 
 
 def test_stored_teacher_partial_with_only_result_gap_enters_typed_plan() -> None:

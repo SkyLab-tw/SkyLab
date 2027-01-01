@@ -13,11 +13,6 @@ from app.api.deps import rate_limit as rate_limit_deps
 from app.api.routes import desktop_client as routes
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 async def _exercise_limit(
     monkeypatch: pytest.MonkeyPatch,
     *,

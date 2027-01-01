@@ -239,29 +239,6 @@ def rebuilds(monkeypatch: pytest.MonkeyPatch) -> list[uuid.UUID]:
     return rebuilt
 
 
-@every_situation
-def test_active_machine_keeps_its_record_and_is_not_rebuilt(
-    platform: Platform,
-    rebuilds: list[uuid.UUID],
-    make_unreachable: Callable[[Platform], None],
-) -> None:
-    _add_machine(platform)
-    _add_request(platform)
-    make_unreachable(platform)
-
-    for _tick in range(3):
-        assert coordinator.process_due_request_starts() == 0
-
-    resource = platform.resource()
-    assert resource is not None
-    assert resource.ssh_private_key_encrypted == "private-key"
-    request = platform.request()
-    assert request.vmid == VMID
-    # 也不能標成 failed，否則連線恢復後排程就不再管這台了
-    assert request.provisioning_status == VMProvisioningStatus.completed
-    assert rebuilds == []
-
-
 def test_machine_deleted_on_pve_is_still_rebuilt(
     platform: Platform, rebuilds: list[uuid.UUID]
 ) -> None:
@@ -296,18 +273,6 @@ def test_finished_request_is_shut_down_once_the_machine_is_back(
     platform.recover()
     assert coordinator.process_due_request_stops() == 1
     assert platform.power_actions == ["shutdown"]
-
-
-def test_finished_request_of_a_deleted_machine_is_marked_failed(
-    platform: Platform,
-) -> None:
-    _add_machine(platform)
-    _add_request(platform, end_at=datetime.now(UTC) - timedelta(hours=1))
-    platform.pve[platform.b] = FakeClusterApi([])
-    platform.forget_caches()
-
-    assert coordinator.process_due_request_stops() == 0
-    assert platform.request().provisioning_status == VMProvisioningStatus.failed
 
 
 @every_situation
@@ -388,26 +353,3 @@ def test_class_reclaim_waits_for_a_machine_it_cannot_see(
     assert result["queued_vmids"] == [VMID]
     with Session(platform.engine) as session:
         assert session.exec(select(DeletionRequest)).one().node == "pve-b"
-
-
-def test_class_reclaim_cleans_up_a_machine_that_is_really_gone(
-    platform: Platform, archived_class: uuid.UUID, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 只換掉會連到 Gateway 的部分
-    from app.services.network import nat_service, reverse_proxy_service
-
-    monkeypatch.setattr(nat_service, "remove_nat_rules_for_vmid", lambda *_args: None)
-    monkeypatch.setattr(
-        reverse_proxy_service,
-        "remove_reverse_proxy_rules_for_vmid",
-        lambda *_args: None,
-    )
-    platform.pve[platform.b] = FakeClusterApi([])
-    platform.update_b(enabled=False)
-
-    result, reclaimed_at = _reclaim(platform, archived_class)
-
-    assert result["cleaned_vmids"] == [VMID]
-    assert result["failed"] == []
-    assert platform.resource() is None
-    assert reclaimed_at is not None

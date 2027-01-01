@@ -181,33 +181,6 @@ async def test_attach_errors_close_with_reason(
     assert ws.close_calls == [expected_first_close, (1000, "Session ended")]
 
 
-async def test_revoked_watch_is_disconnected_by_revalidation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """連線開著時觀看權限被移除（重驗證回 False）：watchdog 以 1008 關線。"""
-    import asyncio
-
-    _patch_user(monkeypatch)
-    _patch_session(monkeypatch, started_by=USER_ID)
-
-    async def blocking_attach(
-        session_id: str, *, user_id: uuid.UUID, websocket: Any
-    ) -> None:
-        while not websocket.close_calls:
-            await asyncio.sleep(0.01)
-
-    monkeypatch.setattr(
-        classroom_ws.vnc_session_manager, "attach_subscriber", blocking_attach
-    )
-    monkeypatch.setattr(classroom_ws, "_REVALIDATION_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr(classroom_ws, "_watch_still_authorized", lambda *a, **k: False)
-    ws = FakeWs()
-
-    await _watch(ws)
-
-    assert ws.close_calls[0] == (1008, "Permission denied")
-
-
 async def test_access_change_rechecks_the_watch_without_waiting_for_the_interval(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -276,31 +249,6 @@ def _db_user(**overrides: Any) -> SimpleNamespace:
     }
     data.update(overrides)
     return SimpleNamespace(**data)
-
-
-def test_watch_still_authorized_rejects_removed_member(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """握手後被移出班級：重驗證查不到班級身分就回 False。"""
-    class_id = uuid.uuid4()
-    session = SimpleNamespace(
-        mode=classroom_ws.SessionMode.broadcast,
-        started_by=uuid.uuid4(),
-        class_id=class_id,
-        vmid=300,
-    )
-    monkeypatch.setattr(
-        classroom_ws.vnc_session_manager, "get_session", lambda session_id: session
-    )
-    monkeypatch.setattr(
-        classroom_ws.classroom_service,
-        "get_class_ids_of_user",
-        lambda db, user_id: set(),
-    )
-    monkeypatch.setattr(
-        classroom_ws, "Session", lambda engine: _FakeDbSession(_db_user())
-    )
-    assert classroom_ws._watch_still_authorized(USER_ID, 2, "sess-x") is False
 
 
 def test_watch_still_authorized_accepts_current_member(

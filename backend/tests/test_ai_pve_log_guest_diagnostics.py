@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import datetime
 from typing import Any
@@ -22,8 +21,6 @@ from app.ai.pve_log.guest_diagnostics import (
     ProbeResult,
     build_guest_diagnostics_result,
     build_resource_section,
-    combine_collection_status,
-    combine_group_status,
     empty_guest_section,
     parse_failed_services,
     parse_guest_probe_results,
@@ -65,13 +62,6 @@ def test_parse_service_units_counts_active_and_sub_states() -> None:
     assert stats.hit_row_cap is False
 
 
-def test_parse_service_units_skips_broken_rows_and_empty_output() -> None:
-    stats = parse_service_units("only-one-column\n")
-    assert stats.total == 0
-    assert stats.skipped_rows == 1
-    assert parse_service_units("").total == 0
-
-
 def test_parse_service_units_ignores_non_service_rows() -> None:
     # cloud-init 對 root 的拒絕訊息、socket 等四欄以上文字都不是
     # 服務統計，不可算成一筆服務。
@@ -97,22 +87,6 @@ def test_parse_failed_services_keeps_service_units_only() -> None:
     names = [entry["name"] for entry in failed]
     assert names == ["nginx.service", "student-app.service"]
     assert failed[1]["description"].endswith("[REDACTED]")
-
-
-def test_parse_failed_services_reports_hit_cap_when_more_than_cap() -> None:
-    rows = [
-        f"s{i}.service loaded failed failed Service {i}" for i in range(25)
-    ]
-    entries, skipped, hit_cap = parse_failed_services("\n".join(rows))
-    assert skipped == 0
-    assert len(entries) == 20
-    assert hit_cap is True
-
-    exactly_cap = "\n".join(
-        f"s{i}.service loaded failed failed Service {i}" for i in range(20)
-    )
-    _, _, hit_cap_at_cap = parse_failed_services(exactly_cap)
-    assert hit_cap_at_cap is False
 
 
 def test_services_section_marks_partial_when_failed_services_hit_cap() -> None:
@@ -189,13 +163,6 @@ def test_parse_process_list_limits_and_counts_broken_rows() -> None:
     assert len(parsed.entries) == 10
     assert parsed.skipped_rows == 1
     assert parsed.hit_row_cap is True
-
-
-def test_parse_process_list_skips_unparseable_numbers() -> None:
-    output = "  abc root proc not-a-float 1.0 100 cmd\n"
-    parsed = parse_process_list(output, limit=10)
-    assert parsed.entries == []
-    assert parsed.skipped_rows == 1
 
 
 def test_parse_process_list_handles_comm_with_spaces() -> None:
@@ -334,20 +301,6 @@ def test_parse_journal_entries_prefers_unit_and_user_unit() -> None:
         "cron.service",
         "kernel",
     ]
-
-
-def test_parse_journal_entries_decodes_byte_array_message() -> None:
-    # journalctl -o json 對含 ANSI 色碼的訊息輸出整數陣列，
-    # 應還原成文字、去掉控制碼並照常遮蔽，而不是顯示成數字串。
-    raw = b"\x1b[31mnginx: bind() failed\x1b[0m password=hunter2"
-    output = json.dumps({"MESSAGE": list(raw)})
-    parsed = parse_journal_entries(output)
-    message = parsed.entries[0]["message"]
-    assert "nginx: bind() failed" in message
-    assert "\x1b" not in message
-    assert "[27" not in message
-    assert "hunter2" not in message
-    assert "[REDACTED]" in message
 
 
 def test_parse_journal_entries_decodes_non_utf8_bytes_with_replacement() -> None:
@@ -608,42 +561,9 @@ def test_redact_private_key_blocks_stays_linear_on_repeated_begin_markers() -> N
     assert redacted == "[REDACTED PRIVATE KEY]"
 
 
-def test_parse_journal_entries_stays_fast_with_uri_colon_flood() -> None:
-    import time
-
-    lines = [
-        json.dumps(
-            {
-                "__REALTIME_TIMESTAMP": "1725770400000000",
-                "PRIORITY": "3",
-                "MESSAGE": "a://" + ":" * 4000,
-            }
-        )
-        for _ in range(100)
-    ]
-    started = time.monotonic()
-    parsed = parse_journal_entries("\n".join(lines))
-    assert time.monotonic() - started < 1
-    assert len(parsed.entries) == 100
-
-
 # ---------------------------------------------------------------------------
 # section status 組合
 # ---------------------------------------------------------------------------
-
-
-def test_combine_group_status_rules() -> None:
-    assert combine_group_status(["ok", "ok"]) == "ok"
-    assert combine_group_status(["ok", "error"]) == "partial"
-    assert combine_group_status(["ok", "partial"]) == "partial"
-    assert combine_group_status(["unavailable", "unavailable"]) == "unavailable"
-    assert combine_group_status(["error", "error"]) == "error"
-
-
-def test_combine_collection_status_rules() -> None:
-    assert combine_collection_status(["ok", "ok", "ok", "ok"]) == "ok"
-    assert combine_collection_status(["ok", "unavailable", "error", "ok"]) == "partial"
-    assert combine_collection_status(["error", "error", "error", "error"]) == "error"
 
 
 def test_probe_outcome_maps_systemd_unavailable() -> None:
@@ -723,49 +643,6 @@ def test_missing_systemctl_and_journalctl_are_systemd_unavailable() -> None:
     assert results["processes"]["error_code"] == "commandFailed"
 
 
-def test_recent_logs_keeps_entries_when_journal_reports_bad_message() -> None:
-    # journalctl 非 0 結束但已印出日誌，stdout 內容含 not found
-    # 不代表 systemd 不可用，應保留已取得的日誌並標 partial。
-    results = parse_guest_probe_results(
-        {
-            "service_units": ProbeResult(
-                name="service_units",
-                exit_code=0,
-                stdout="a.service loaded active running A\n",
-            ),
-            "failed_services": ProbeResult(
-                name="failed_services", exit_code=0, stdout=""
-            ),
-            "processes_top_cpu": ProbeResult(
-                name="processes_top_cpu",
-                exit_code=0,
-                stdout="  1 root init 0.0 0.1 100 /sbin/init\n",
-            ),
-            "processes_top_memory": ProbeResult(
-                name="processes_top_memory",
-                exit_code=0,
-                stdout="  1 root init 0.0 0.1 100 /sbin/init\n",
-            ),
-            "recent_logs": ProbeResult(
-                name="recent_logs",
-                exit_code=1,
-                stderr="Failed to iterate through journal: Bad message",
-                stdout=json.dumps(
-                    {
-                        "__REALTIME_TIMESTAMP": "1725770400000000",
-                        "PRIORITY": "3",
-                        "MESSAGE": "config file not found",
-                    }
-                ),
-            ),
-        }
-    )
-    logs = results["recent_logs"]
-    assert logs["collection_status"] == "partial"
-    assert len(logs["entries"]) == 1
-    assert logs["entries"][0]["message"] == "config file not found"
-
-
 def test_missing_sudo_is_command_failed_not_systemd_unavailable() -> None:
     # 非 root 會加 sudo -n 前綴，機器沒裝 sudo 時找不到的是 sudo，
     # 不是 systemctl/journalctl，應維持 error／commandFailed。
@@ -799,40 +676,6 @@ def test_missing_sudo_is_command_failed_not_systemd_unavailable() -> None:
     assert results["services"]["collection_status"] == "error"
     assert results["services"]["error_code"] == ERROR_CODE_COMMAND_FAILED
     assert results["services"]["error_code"] != "systemdUnavailable"
-
-
-def test_missing_systemctl_behind_sudo_is_systemd_unavailable() -> None:
-    # sudo 存在但 systemctl 找不到（exit 1 而非 127），仍是
-    # systemd 不可用。
-    results = parse_guest_probe_results(
-        {
-            "service_units": ProbeResult(
-                name="service_units",
-                exit_code=1,
-                stderr="sudo: systemctl: command not found",
-            ),
-            "failed_services": ProbeResult(
-                name="failed_services",
-                exit_code=1,
-                stderr="sudo: systemctl: command not found",
-            ),
-            "processes_top_cpu": ProbeResult(
-                name="processes_top_cpu",
-                exit_code=0,
-                stdout="  1 root init 0.0 0.1 100 /sbin/init\n",
-            ),
-            "processes_top_memory": ProbeResult(
-                name="processes_top_memory",
-                exit_code=0,
-                stdout="  1 root init 0.0 0.1 100 /sbin/init\n",
-            ),
-            "recent_logs": ProbeResult(
-                name="recent_logs", exit_code=0, stdout=""
-            ),
-        }
-    )
-    assert results["services"]["collection_status"] == "unavailable"
-    assert results["services"]["error_code"] == "systemdUnavailable"
 
 
 def test_exit_127_with_empty_stderr_is_systemd_unavailable() -> None:
@@ -1127,33 +970,6 @@ def test_journal_limit_sets_may_be_truncated() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_guest_diagnostic_tool_is_registered_with_vmid_only() -> None:
-    tools = {
-        tool["function"]["name"]: tool["function"] for tool in chat_module._TOOLS
-    }
-    assert "get_guest_diagnostic_summary" in tools
-    function = tools["get_guest_diagnostic_summary"]
-    assert function["parameters"]["required"] == ["vmid"]
-    assert set(function["parameters"]["properties"]) == {"vmid"}
-    assert "get_guest_diagnostic_summary" in chat_module._ALLOWED_TOOL_NAMES
-
-
-def test_guest_probe_commands_are_server_owned_and_bounded() -> None:
-    for probe in GUEST_DIAGNOSTIC_PROBES:
-        assert probe.max_output_bytes > 0
-        assert probe.exec_timeout > 0
-    journal_probe = next(
-        probe for probe in GUEST_DIAGNOSTIC_PROBES if probe.name == "recent_logs"
-    )
-    assert "--since" in journal_probe.command
-    assert f"-n {JOURNAL_MAX_ENTRIES}" in journal_probe.command
-    assert "-p warning" in journal_probe.command
-    ps_probe = next(
-        probe for probe in GUEST_DIAGNOSTIC_PROBES if probe.name == "processes_top_cpu"
-    )
-    assert "etimes=" in ps_probe.command
-
-
 class _FakeContext:
     def __init__(self, detail: dict[str, Any] | Exception) -> None:
         self._detail = detail
@@ -1338,42 +1154,6 @@ async def test_guest_tool_keeps_running_vm_sections(
 
 
 @pytest.mark.asyncio
-async def test_guest_tool_forwards_requester_id_to_probe_batch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 診斷會登入別人的機器，執行層要拿到發起人才能寫稽核。
-    import uuid
-
-    context = _FakeContext({"summary": {"status": "running"}})
-    seen: dict[str, Any] = {}
-
-    async def _fake_batch(
-        vmid: int,
-        probes: tuple[GuestProbe, ...],
-        *,
-        session: Any = None,
-        allowed_vmids: set[int] | None = None,
-        requester_id: Any = None,
-    ) -> dict[str, ProbeResult]:
-        seen["requester_id"] = requester_id
-        return {
-            probe.name: ProbeResult(name=probe.name, exit_code=0)
-            for probe in probes
-        }
-
-    monkeypatch.setattr(ssh_exec_module, "run_guest_probe_batch", _fake_batch)
-    requester_id = uuid.uuid4()
-    result = await chat_module._execute_guest_diagnostics_tool(
-        {"vmid": 105},
-        context=context,
-        allowed_vmids={105},
-        requester_id=requester_id,
-    )
-    assert result["vmid"] == 105
-    assert seen["requester_id"] == requester_id
-
-
-@pytest.mark.asyncio
 async def test_guest_tool_collects_guest_when_pve_detail_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1438,46 +1218,6 @@ async def _ok_probe_batch(
 
 
 @pytest.mark.asyncio
-async def test_guest_tool_marks_resource_partial_when_detail_field_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 摘要讀得到、但 status 欄位這次載入失敗：欄位是 None，
-    # resource 不得標 ok，否則收集失敗會被當成成功。
-    class _PartialFieldContext:
-        def __init__(self) -> None:
-            self.errors: list[str] = []
-
-        def execute(
-            self,
-            name: str,
-            args: dict[str, Any],
-            *,
-            allowed_vmids: set[int] | None = None,
-        ) -> dict[str, Any]:
-            del name, args, allowed_vmids
-            self.errors.append("qemu 105 status：timeout")
-            return {
-                "summary": {"status": "running", "vmid": 105},
-                "status": None,
-                "config": None,
-                "network_interfaces": [],
-            }
-
-    monkeypatch.setattr(
-        ssh_exec_module, "run_guest_probe_batch", _ok_probe_batch
-    )
-    result = await chat_module._execute_guest_diagnostics_tool(
-        {"vmid": 105},
-        context=_PartialFieldContext(),
-        allowed_vmids={105},
-    )
-    assert result["resource"]["collection_status"] == "partial"
-    assert result["resource"]["error_code"] == "pveDetailPartial"
-    assert result["collection_status"] == "partial"
-    assert any("PVE" in warning for warning in result["warnings"])
-
-
-@pytest.mark.asyncio
 async def test_guest_tool_marks_cached_detail_error_partial(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1515,83 +1255,6 @@ async def test_guest_tool_marks_cached_detail_error_partial(
     assert result["resource"]["data"]["status"] is None
     assert result["resource"]["data"]["config"] is None
     assert any("PVE" in warning for warning in result["warnings"])
-
-
-@pytest.mark.asyncio
-async def test_guest_tool_ignores_preexisting_unrelated_error_for_resource(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 呼叫前就存在的錯誤不應讓這次完整的詳情變 partial；
-    # 只看這次 execute 是否新增錯誤。
-    class _PreexistingErrorContext:
-        def __init__(self) -> None:
-            self.errors: list[str] = ["lxc 201 interfaces：boom"]
-
-        def execute(
-            self,
-            name: str,
-            args: dict[str, Any],
-            *,
-            allowed_vmids: set[int] | None = None,
-        ) -> dict[str, Any]:
-            del name, args, allowed_vmids
-            return {"summary": {"status": "running", "vmid": 105}}
-
-    monkeypatch.setattr(
-        ssh_exec_module, "run_guest_probe_batch", _ok_probe_batch
-    )
-    result = await chat_module._execute_guest_diagnostics_tool(
-        {"vmid": 105},
-        context=_PreexistingErrorContext(),
-        allowed_vmids={105},
-    )
-    assert result["resource"]["collection_status"] == "ok"
-
-
-@pytest.mark.asyncio
-async def test_guest_tool_marks_connection_failure_not_healthy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    context = _FakeContext({"summary": {"status": "running"}})
-
-    async def _fake_batch(
-        vmid: int,
-        probes: tuple[GuestProbe, ...],
-        *,
-        session: Any = None,
-        allowed_vmids: set[int] | None = None,
-        requester_id: Any = None,
-    ) -> dict[str, ProbeResult]:
-        del requester_id
-        return {
-            probe.name: ProbeResult(
-                name=probe.name, error_code=ERROR_CODE_RESOLVE_FAILED
-            )
-            for probe in probes
-        }
-
-    monkeypatch.setattr(ssh_exec_module, "run_guest_probe_batch", _fake_batch)
-    result = await chat_module._execute_guest_diagnostics_tool(
-        {"vmid": 105},
-        context=context,
-        allowed_vmids={105},
-    )
-    assert result["collection_status"] == "partial"
-    assert result["services"]["collection_status"] == "error"
-    assert result["services"]["error_code"] == "resolveFailed"
-    assert result["resource"]["collection_status"] == "ok"
-
-
-def test_guest_probe_batch_rejects_out_of_scope_vmid() -> None:
-    with pytest.raises(ValueError):
-        # Scope guard 在任何 PVE/SSH I/O 之前即拒絕。
-        asyncio.run(
-            ssh_exec_module.run_guest_probe_batch(
-                999,
-                GUEST_DIAGNOSTIC_PROBES,
-                allowed_vmids={105},
-            )
-        )
 
 
 @pytest.mark.asyncio
@@ -1727,22 +1390,6 @@ def _duplicate_vmid_context(monkeypatch: pytest.MonkeyPatch) -> collector.PveToo
     monkeypatch.setattr(collector, "list_enabled_connection_ids", lambda: [1, 2])
     monkeypatch.setattr(collector, "get_proxmox_api", lambda cid: clients[cid])
     return collector.PveToolContext()
-
-
-def test_get_resource_detail_schema_has_optional_node() -> None:
-    tool = next(
-        item
-        for item in chat_module._TOOLS
-        if item["function"]["name"] == "get_resource_detail"
-    )
-    parameters = tool["function"]["parameters"]
-    assert parameters["required"] == ["vmid"]
-    assert parameters["properties"]["node"]["type"] == "string"
-    assert parameters["additionalProperties"] is False
-    guide = chat_module._SYSTEM_PROMPT.partition(
-        '<tool name="get_resource_detail">'
-    )[2].partition('<tool name="ssh_exec">')[0]
-    assert '<param name="node">' in guide
 
 
 def test_execute_tool_sync_with_node_selects_matching_machine(

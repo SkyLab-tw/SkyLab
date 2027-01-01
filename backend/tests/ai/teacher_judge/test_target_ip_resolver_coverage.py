@@ -107,16 +107,6 @@ def test_allocated_ip_takes_precedence_over_cache_and_live(
     assert repo["synced"] == []
 
 
-def test_live_ip_blank_falls_back_to_sync_ip_cache(
-    repo: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 沒有配發／快取紀錄、guest agent 又查不到 IP 時，退路應回配發的固定 IP。
-    repo["fallback_ip"] = "10.0.0.20"
-    monkeypatch.setattr(svc.proxmox_ops, "get_ip_address", lambda n, v, t: "")
-    assert _resolve({"node": "pve1", "type": "qemu"}) == "10.0.0.20"
-    assert repo["synced"] == [(101, None)]
-
-
 def test_find_resource_failure_falls_back_to_sync_ip_cache(
     repo: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:

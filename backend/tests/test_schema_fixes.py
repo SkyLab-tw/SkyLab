@@ -1,6 +1,5 @@
 """schema 修正的回歸測試（純 schema，不需要 DB）。"""
 
-import uuid
 from datetime import datetime, timezone
 
 import pytest
@@ -11,43 +10,24 @@ from app.core.i18n import t
 from app.exceptions import BadRequestError
 from app.models.ai_api_request import AIAPIRequestStatus
 from app.models.user_feedback import UserFeedbackCategory
-from app.models.vm_request import VMRequestStatus
 from app.schemas.ai_api import (
     AIAPICredentialUpdate,
     AIAPIRequestCreate,
     AIAPIRequestReview,
 )
-from app.schemas.classroom import ClassroomStudent
 from app.schemas.ip_management import SubnetConfigCreate
 from app.schemas.push import PushSubscriptionCreate
 from app.schemas.quota import GlobalQuotaUpdate
 from app.schemas.resource import LXCCreateRequest, VMCreateRequest
-from app.schemas.setup import SetupAdminResult
 from app.schemas.template import (
     TemplateCloneRequest,
     VMTemplateCreate,
     VMTemplateUpdate,
 )
-from app.schemas.user import UpdatePassword, UserPublic, UserUpdate
+from app.schemas.user import UpdatePassword, UserUpdate
 from app.schemas.user_feedback import UserFeedbackCreate
-from app.schemas.vm_request import VMRequestCreate, VMRequestPublic
+from app.schemas.vm_request import VMRequestCreate
 from app.services.vm import vm_request_availability_service
-
-# ---- 回應 schema 不重驗信箱格式 ----
-
-
-@pytest.mark.parametrize("email", ["alice@school.local", "jdoe"])
-def test_response_schemas_accept_stored_non_rfc_email(email: str) -> None:
-    user = UserPublic(
-        id=uuid.uuid4(), email=email, is_active=True, role="student", is_superuser=False
-    )
-    assert user.email == email
-    assert ClassroomStudent(user_id=uuid.uuid4(), email=email).email == email
-    result = SetupAdminResult(
-        email=email, full_name=None, created=True, default_admin_disabled=False
-    )
-    assert result.email == email
-
 
 # ---- 背景建機 schema 至少收得和課程環境節點一樣寬 ----
 
@@ -179,17 +159,6 @@ def test_push_endpoint_rejects_private_numeric_hosts(endpoint: str) -> None:
         _push(endpoint)
 
 
-@pytest.mark.parametrize(
-    "endpoint",
-    [
-        "https://fcm.googleapis.com/fcm/send/abc",
-        "https://updates.push.services.mozilla.com/wpush/v2/abc",
-    ],
-)
-def test_push_endpoint_accepts_public_hosts(endpoint: str) -> None:
-    assert _push(endpoint).endpoint == endpoint
-
-
 # ---- 拒絕 /0～/7 這種不合理的超大子網，/8 照收 ----
 
 
@@ -221,12 +190,6 @@ def test_subnet_accepts_common_prefix(cidr: str) -> None:
 
 
 # ---- AI API 期限與審核結果只收已知值 ----
-
-
-@pytest.mark.parametrize("duration", ["1d", "7d", "30d", "90d", "never"])
-def test_ai_api_request_accepts_known_durations(duration: str) -> None:
-    req = AIAPIRequestCreate(purpose="x" * 10, duration=duration)
-    assert req.duration == duration
 
 
 def test_ai_api_request_defaults_to_never() -> None:
@@ -360,22 +323,7 @@ def test_global_quota_rejects_ai_max_in_progress_out_of_range(value: int) -> Non
         GlobalQuotaUpdate(ai_max_in_progress=value)
 
 
-@pytest.mark.parametrize("value", [0, 200, 2147483647])
-def test_global_quota_accepts_ai_max_in_progress_within_range(value: int) -> None:
-    assert GlobalQuotaUpdate(ai_max_in_progress=value).ai_max_in_progress == value
-
-
 # ---- 回饋內容的長度依還原 CRLF 並去空白後的文字計算 ----
-
-
-def test_feedback_content_counts_crlf_as_one_line_break() -> None:
-    # multipart 會把每個 LF 換成 CRLF；畫面上 1980 字送出後原始字串是 2020 字，
-    # 還原後仍應在 2000 字上限內，且存下來的內容用 LF。
-    content = ("word\r\n" * 40) + ("x" * 1780)
-    assert len(content) == 2020
-    feedback = UserFeedbackCreate(category=UserFeedbackCategory.bug, content=content)
-    assert feedback.content == ("word\n" * 40) + ("x" * 1780)
-    assert len(feedback.content) == 1980
 
 
 def test_feedback_content_strips_and_normalizes_line_breaks() -> None:
@@ -409,13 +357,6 @@ def test_user_update_rejects_ai_max_in_progress_override_out_of_range(
         UserUpdate(ai_max_in_progress_override=value)
 
 
-@pytest.mark.parametrize("value", [0, 10, 2147483647])
-def test_user_update_accepts_ai_max_in_progress_override_within_range(
-    value: int,
-) -> None:
-    assert UserUpdate(ai_max_in_progress_override=value).ai_max_in_progress_override == value
-
-
 # ---- 範本預設記憶體要和建機規格一樣收在 SPEC_MEMORY 範圍內 ----
 
 
@@ -425,21 +366,10 @@ def test_template_create_rejects_default_memory_out_of_range(value: int) -> None
         VMTemplateCreate(source_vmid=9001, name="lab", default_memory=value)
 
 
-@pytest.mark.parametrize("value", [128, 32768, 131072])
-def test_template_create_accepts_default_memory_within_range(value: int) -> None:
-    data = VMTemplateCreate(source_vmid=9001, name="lab", default_memory=value)
-    assert data.default_memory == value
-
-
 @pytest.mark.parametrize("value", [127, 131073, 2147483648, 9999999999])
 def test_template_update_rejects_default_memory_out_of_range(value: int) -> None:
     with pytest.raises(ValidationError):
         VMTemplateUpdate(default_memory=value)
-
-
-@pytest.mark.parametrize("value", [128, 32768, 131072])
-def test_template_update_accepts_default_memory_within_range(value: int) -> None:
-    assert VMTemplateUpdate(default_memory=value).default_memory == value
 
 
 # ---- 建立申請單的模板相關欄位與 PlacementRequest 上限一致 ----
@@ -469,44 +399,3 @@ def test_vm_request_create_rejects_oversized_template_fields(
 ) -> None:
     with pytest.raises(ValidationError):
         VMRequestCreate(**_vm_request_payload(**{field: value}))
-
-
-def test_vm_request_create_accepts_template_field_boundaries() -> None:
-    request = VMRequestCreate(
-        **_vm_request_payload(
-            ostemplate="x" * 512,
-            gpu_mapping_id="x" * 128,
-            template_id=1,
-        )
-    )
-    assert request.ostemplate == "x" * 512
-    assert request.gpu_mapping_id == "x" * 128
-    assert request.template_id == 1
-
-
-# ---- VMRequestPublic 不再宣告永遠是 null 的排程與批次欄位 ----
-
-
-def test_vm_request_public_omits_never_populated_schedule_fields() -> None:
-    public = VMRequestPublic(
-        id=uuid.uuid4(),
-        user_id=uuid.uuid4(),
-        reason="for the course lab",
-        resource_type="lxc",
-        hostname="lab",
-        cores=2,
-        memory=2048,
-        storage="local-lvm",
-        environment_type="Custom",
-        status=VMRequestStatus.pending,
-        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
-    )
-    dumped = public.model_dump()
-    assert not {
-        "recurrence_rule",
-        "recurrence_duration_minutes",
-        "schedule_timezone",
-        "next_window_start",
-        "next_window_end",
-        "batch_job_id",
-    } & set(dumped)

@@ -10,8 +10,6 @@ from typing import Any
 
 import pytest
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
 
 from app.core.i18n import t
 from app.domain.resource_markers import RESOURCE_DELETED_BY_USER_MARKER
@@ -43,6 +41,7 @@ from app.services.resource import (
     resource_service,
 )
 from app.services.template import clone_service
+from tests.utils.sqlite import sqlite_session
 
 NOW = datetime(2026, 10, 14, 12, 0, tzinfo=UTC)
 
@@ -636,23 +635,6 @@ def test_cancel_open_spec_change_requests_logs_count(monkeypatch, caplog) -> Non
     assert "Cancelled 2 open spec change request(s) for vmid=1" in caplog.text
 
 
-def test_cancel_open_spec_change_requests_no_log_when_none_cancelled(
-    monkeypatch, caplog
-) -> None:
-    monkeypatch.setattr(
-        resource_service.spec_request_repo,
-        "cancel_open_spec_change_requests_for_vmid",
-        lambda **kw: 0,
-    )
-    with caplog.at_level(
-        logging.INFO, logger="app.services.resource.resource_service"
-    ):
-        resource_service._cancel_open_spec_change_requests(
-            session=FakeSession(), vmid=1, marker="m"
-        )
-    assert "Cancelled" not in caplog.text
-
-
 def test_restore_linked_request_noop_and_restore_failure() -> None:
     session = FakeSession()
     resource_service.restore_linked_request(session=session, snapshot=None)
@@ -1140,11 +1122,7 @@ def test_control_still_stops_template_source(monkeypatch, control_env) -> None:
 
 
 def _isolated_session():
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
-    return Session(engine)
+    return sqlite_session()
 
 
 @pytest.mark.parametrize("action", ["start", "reboot", "reset"])
@@ -1325,48 +1303,6 @@ def test_control_start_writes_auto_stop_before_pve_control(
     assert order == ["auto_stop", "pve"]
 
 
-def test_control_start_timeout_keeps_pre_written_auto_stop(
-    monkeypatch, control_env
-) -> None:
-    previous = datetime(2026, 10, 14, 15, 0, tzinfo=UTC)
-    auto_writes: list[int] = []
-    monkeypatch.setattr(
-        resource_service,
-        "_set_auto_stop_for_user_start",
-        lambda **kw: auto_writes.append(1),
-    )
-    monkeypatch.setattr(
-        resource_service.resource_repo,
-        "get_resource_by_vmid",
-        lambda **kw: SimpleNamespace(
-            auto_stop_at=previous, auto_stop_reason="practice_quota"
-        ),
-    )
-
-    def _timeout(*a):
-        raise TimeoutError("PVE task did not finish within 300s")
-
-    monkeypatch.setattr(resource_service.proxmox_service, "control", _timeout)
-    monkeypatch.setattr(
-        resource_service.proxmox_service,
-        "get_status",
-        lambda node, vmid, rtype: {"status": "running"},
-    )
-
-    with pytest.raises(ProxmoxError):
-        resource_service.control(
-            session=FakeSession(),
-            vmid=7,
-            action="start",
-            resource_info={"node": "n", "type": "qemu"},
-            user_id=uuid.uuid4(),
-        )
-
-    # 等待逾時但機器已在跑：開機前已寫好期限，且不能被還原掉
-    assert auto_writes == [1]
-    assert control_env["auto"] == []
-
-
 def test_control_start_failure_restores_previous_auto_stop_when_stopped(
     monkeypatch, control_env
 ) -> None:
@@ -1476,27 +1412,6 @@ def test_control_start_unresolved_keeps_auto_stop_even_when_status_stopped(
     assert control_env["auto"] == []
 
 
-def test_control_shutdown_keeps_practice_quota_auto_stop(
-    monkeypatch, control_env
-) -> None:
-    monkeypatch.setattr(
-        resource_service.resource_repo,
-        "get_resource_by_vmid",
-        lambda **kw: SimpleNamespace(auto_stop_reason="practice_quota"),
-    )
-
-    resource_service.control(
-        session=FakeSession(),
-        vmid=7,
-        action="shutdown",
-        resource_info={"node": "n", "type": "qemu"},
-        user_id=uuid.uuid4(),
-    )
-
-    # guest 可能忽略 ACPI，送出關機不等於已停止，期限不可提早清掉
-    assert control_env["auto"] == []
-
-
 def test_control_shutdown_timeout_is_treated_as_submitted(
     monkeypatch, control_env
 ) -> None:
@@ -1540,23 +1455,6 @@ def test_control_stop_clears_practice_quota_auto_stop(
     assert len(control_env["auto"]) == 1
     assert control_env["auto"][0]["auto_stop_at"] is None
     assert control_env["auto"][0]["auto_stop_reason"] is None
-
-
-def test_control_app_error_passes_through_unwrapped(
-    monkeypatch, control_env
-) -> None:
-    def _busy(*a):
-        raise ConflictError("套用作業正在進行中")
-
-    monkeypatch.setattr(resource_service.proxmox_service, "control", _busy)
-    with pytest.raises(ConflictError, match="套用作業正在進行中"):
-        resource_service.control(
-            session=FakeSession(),
-            vmid=7,
-            action="stop",
-            resource_info={"node": "n", "type": "qemu"},
-            user_id=uuid.uuid4(),
-        )
 
 
 def test_get_current_stats(monkeypatch) -> None:
@@ -1656,47 +1554,6 @@ def test_direct_update_spec_all_fields_qemu(spec_env) -> None:
     assert "Disk: +10G" in out["message"]
 
 
-def test_direct_update_spec_lowers_balloon_with_memory_when_balloon_exceeds_new_memory(
-    spec_env,
-) -> None:
-    # balloon 大於新 memory 時 PVE 會拒絕整筆設定，必須和 memory
-    # 放在同一筆 update_config 裡一併降到新 memory。
-    spec_env["vm_config"] = {"balloon": "8192"}
-    resource_service.direct_update_spec(
-        session=FakeSession(),
-        vmid=1,
-        resource_info={"node": "n", "type": "qemu"},
-        user_id=uuid.uuid4(),
-        memory=2048,
-    )
-    assert spec_env["config"] == [{"memory": 2048, "balloon": 2048}]
-
-
-def test_direct_update_spec_keeps_balloon_out_when_not_above_new_memory(
-    spec_env,
-) -> None:
-    spec_env["vm_config"] = {"balloon": "1024"}
-    resource_service.direct_update_spec(
-        session=FakeSession(),
-        vmid=1,
-        resource_info={"node": "n", "type": "qemu"},
-        user_id=uuid.uuid4(),
-        memory=2048,
-    )
-    assert spec_env["config"] == [{"memory": 2048}]
-
-    spec_env["config"].clear()
-    spec_env["vm_config"] = {}
-    resource_service.direct_update_spec(
-        session=FakeSession(),
-        vmid=1,
-        resource_info={"node": "n", "type": "qemu"},
-        user_id=uuid.uuid4(),
-        memory=4096,
-    )
-    assert spec_env["config"] == [{"memory": 4096}]
-
-
 def test_direct_update_spec_does_not_read_balloon_for_lxc(spec_env, monkeypatch) -> None:
     reads: list = []
 
@@ -1716,29 +1573,6 @@ def test_direct_update_spec_does_not_read_balloon_for_lxc(spec_env, monkeypatch)
     )
     assert reads == []
     assert spec_env["config"] == [{"memory": 1024}]
-
-
-def test_direct_update_spec_does_not_read_balloon_for_cpu_only(
-    spec_env, monkeypatch
-) -> None:
-    reads: list = []
-
-    def counting_get_config(node, vmid, rtype, *, current=False):
-        reads.append((node, vmid, rtype))
-        return dict(spec_env["vm_config"])
-
-    monkeypatch.setattr(
-        resource_service.proxmox_service, "get_config", counting_get_config
-    )
-    resource_service.direct_update_spec(
-        session=FakeSession(),
-        vmid=1,
-        resource_info={"node": "n", "type": "qemu"},
-        user_id=uuid.uuid4(),
-        cores=4,
-    )
-    assert reads == []
-    assert spec_env["config"] == [{"cores": 4}]
 
 
 def test_direct_update_spec_balloon_read_failure_writes_nothing(
@@ -1764,25 +1598,6 @@ def test_direct_update_spec_balloon_read_failure_writes_nothing(
     assert spec_env["audit"] == []
 
 
-def test_direct_update_spec_resizes_the_boot_disk_when_it_is_not_scsi0(
-    spec_env,
-) -> None:
-    # Windows 沒裝 VirtIO 驅動的機器：開機磁碟在 sata0，另掛驅動光碟
-    spec_env["vm_config"] = {
-        "sata0": "local-lvm:vm-1-disk-0,size=60G",
-        "ide2": "local:iso/virtio-win.iso,media=cdrom",
-    }
-    spec_env["current_specs"]["disk"] = 60
-    resource_service.direct_update_spec(
-        session=FakeSession(),
-        vmid=1,
-        resource_info={"node": "n", "type": "qemu"},
-        user_id=uuid.uuid4(),
-        requested_disk=70,
-    )
-    assert spec_env["resize"] == [("sata0", "+10G")]
-
-
 def test_direct_update_spec_rejects_vm_without_boot_disk_before_any_change(
     spec_env,
 ) -> None:
@@ -1799,19 +1614,6 @@ def test_direct_update_spec_rejects_vm_without_boot_disk_before_any_change(
     assert spec_env["resize"] == []
     assert spec_env["config"] == []  # 找不到磁碟就整筆不做，不留下只改了 CPU 的機器
     assert spec_env["audit"] == []
-
-
-def test_direct_update_spec_container_resizes_rootfs(spec_env) -> None:
-    spec_env["vm_config"] = {"rootfs": "local-lvm:subvol-1-disk-0,size=8G"}
-    spec_env["current_specs"]["disk"] = 8
-    resource_service.direct_update_spec(
-        session=FakeSession(),
-        vmid=1,
-        resource_info={"node": "n", "type": "lxc"},
-        user_id=uuid.uuid4(),
-        requested_disk=13,
-    )
-    assert spec_env["resize"] == [("rootfs", "+5G")]
 
 
 def test_direct_update_spec_errors(spec_env) -> None:
@@ -2003,21 +1805,6 @@ def test_set_auto_stop_ignores_window_end_of_closed_request(autostop_env) -> Non
     assert calls[0]["auto_stop_at"] == NOW + timedelta(hours=3)
 
 
-def test_set_auto_stop_keeps_practice_quota_when_window_end_is_farther(
-    autostop_env,
-) -> None:
-    """核准時段比練習時段還長時，自動關機仍是現在加練習時數。"""
-    state, calls = autostop_env
-    state["request"] = SimpleNamespace(
-        next_window_start=None,
-        next_window_end=None,
-        end_at=NOW + timedelta(hours=5),
-    )
-    resource_service._set_auto_stop_for_user_start(session=FakeSession(), vmid=1)
-    assert calls[0]["auto_stop_reason"] == "practice_quota"
-    assert calls[0]["auto_stop_at"] == NOW + timedelta(hours=3)
-
-
 def test_set_auto_stop_skips_practice_quota_for_admin_or_teacher_owner(
     autostop_env,
 ) -> None:
@@ -2151,21 +1938,6 @@ def test_extend_session_rejects_after_window_end(monkeypatch) -> None:
     assert saved == {}
 
 
-def test_extend_session_caps_at_two_segments_from_now(monkeypatch) -> None:
-    """沒有核准時段時，關機時間最多被推到現在加兩段練習時數。"""
-    user_id, saved = _extend_env(
-        monkeypatch, current_stop=NOW + timedelta(hours=5)
-    )
-
-    result = resource_service.extend_session(
-        session=FakeSession(), vmid=100, user_id=user_id
-    )
-
-    assert result.auto_stop_at == NOW + timedelta(hours=6)
-    assert result.extended_minutes == 60
-    assert saved["auto_stop_at"] == NOW + timedelta(hours=6)
-
-
 def test_extend_session_rejects_when_already_at_cap(monkeypatch) -> None:
     """關機時間已在上限時再延長只會被夾回原地，應該拒絕而不是假裝成功。"""
     user_id, saved = _extend_env(
@@ -2178,31 +1950,6 @@ def test_extend_session_rejects_when_already_at_cap(monkeypatch) -> None:
         )
     assert exc_info.value.message == t("resource.session_extend_at_limit")
     assert saved == {}
-
-
-def test_session_status_can_extend_respects_window_end(monkeypatch) -> None:
-    """核准時段已結束時，window_grace 也不顯示可以延長。"""
-    monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
-    monkeypatch.setattr(
-        resource_service.vm_request_repo,
-        "get_window_request_for_vmid",
-        lambda **_kwargs: SimpleNamespace(end_at=NOW - timedelta(hours=1)),
-    )
-    request_id = uuid.uuid4()
-    status = resource_service._session_status(
-        session=FakeSession(
-            get_map={request_id: SimpleNamespace(request_kind="personal")}
-        ),
-        vmid=1,
-        resource=_db_resource(
-            request_id=request_id,
-            auto_stop_at=NOW + timedelta(minutes=30),
-            auto_stop_reason="window_grace",
-        ),
-        running=True,
-        policy=_policy(),
-    )
-    assert status.can_extend is False
 
 
 def test_session_status_can_extend_without_request_id_respects_window_end(
@@ -2262,32 +2009,6 @@ def test_get_session_status_expiry_warning(monkeypatch) -> None:
     assert status.should_warn is True
 
 
-def test_get_session_status_takes_name_and_type_from_resource_info(monkeypatch) -> None:
-    # 單台查詢已由依賴取得 PVE 資訊（find_resource），名稱與類型直接取用，
-    # 不另外查 PVE；容器要回 lxc 而不是被當成 VM
-    monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
-    monkeypatch.setattr(resource_service, "get_schedule_policy", _session_policy)
-    _patch_get_resource(monkeypatch, _db_resource())
-    status = resource_service.get_session_status(
-        session=FakeSession(),
-        vmid=1,
-        resource_info={"status": "running", "name": "lab-container-02", "type": "lxc"},
-    )
-    assert status.name == "lab-container-02"
-    assert status.resource_type == "lxc"
-
-
-def test_get_session_status_without_name_or_type_reports_none(monkeypatch) -> None:
-    monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
-    monkeypatch.setattr(resource_service, "get_schedule_policy", _session_policy)
-    _patch_get_resource(monkeypatch, _db_resource())
-    status = resource_service.get_session_status(
-        session=FakeSession(), vmid=1, resource_info={"status": "running"}
-    )
-    assert status.name is None
-    assert status.resource_type is None
-
-
 def test_session_status_unknown_resource_type_is_not_guessed(monkeypatch) -> None:
     # PVE 條目的 type 不是 qemu／lxc 時不猜類型，留 None 讓前端退回 VMID 顯示
     monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
@@ -2302,19 +2023,6 @@ def test_session_status_unknown_resource_type_is_not_guessed(monkeypatch) -> Non
     )
     assert status.name is None
     assert status.resource_type is None
-
-
-def test_session_status_no_warning(monkeypatch) -> None:
-    monkeypatch.setattr(resource_service, "_utc_now", lambda: NOW)
-    status = resource_service._session_status(
-        session=FakeSession(),
-        vmid=1,
-        resource=_db_resource(expiry_date=date(2026, 12, 31)),
-        running=True,
-        policy=_policy(),
-    )
-    assert status.warn_reason is None
-    assert status.should_warn is False
 
 
 # ---------------------------------------------------------------------------

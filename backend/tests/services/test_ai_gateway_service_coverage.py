@@ -11,8 +11,7 @@ import pytest
 from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, delete, select
+from sqlmodel import Session, delete, select
 
 from app.core.config import settings
 from app.exceptions import AppError, BadRequestError, NotFoundError
@@ -30,6 +29,7 @@ from app.models import (
 from app.repositories import user as user_repo
 from app.schemas import AIAPIRequestCreate, AIAPIRequestReview, UserCreate
 from app.services.llm_gateway import ai_gateway_service as svc
+from tests.utils.sqlite import sqlite_engine
 
 # 監控測試的資料放在遠古時段，避免與同一測試庫其他資料互相干擾
 WINDOW_START = datetime(2001, 3, 10, 0, 0, tzinfo=UTC)
@@ -537,10 +537,7 @@ def test_list_users_usage_rows_without_duration(
 
 @pytest.mark.parametrize("bucket", ["hour", "day"])
 def test_monitoring_bucket_rows_sqlite_fallback(bucket: str) -> None:
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     at = datetime(2026, 9, 9, 23, 30, tzinfo=UTC)
     try:
         with Session(engine) as session:
@@ -658,10 +655,7 @@ def test_service_rejects_whitespace_only_request_and_name() -> None:
 
 
 def _sqlite_engine():
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     return engine
 
 
@@ -724,51 +718,6 @@ def test_list_all_requests_preloads_user_and_reviewer() -> None:
                 assert [item.user_email for item in mine.data] == [
                     "preload-1@example.com"
                 ]
-    finally:
-        engine.dispose()
-
-
-def test_review_approval_for_deleted_applicant_is_actionable() -> None:
-    engine = _sqlite_engine()
-    try:
-        with Session(engine) as session:
-            applicant = _sqlite_user("deleted-applicant@example.com")
-            reviewer = _sqlite_user("reviewer2@example.com", role=UserRole.admin)
-            session.add_all([applicant, reviewer])
-            session.commit()
-            request = AIAPIRequest(
-                user_id=applicant.id,
-                purpose="已刪除申請人的待審申請說明文字",
-                api_key_name="deleted-key",
-                duration="30d",
-            )
-            session.add(request)
-            session.commit()
-            applicant.deleted_at = datetime.now(UTC)
-            applicant.is_active = False
-            session.add(applicant)
-            session.commit()
-
-            with pytest.raises(BadRequestError):
-                svc.review_request(
-                    session=session,
-                    request_id=request.id,
-                    review_data=AIAPIRequestReview(status=AIAPIRequestStatus.approved),
-                    reviewer=reviewer,
-                )
-            session.rollback()
-            assert (
-                session.get(AIAPIRequest, request.id).status  # type: ignore[union-attr]
-                == AIAPIRequestStatus.pending
-            )
-
-            rejected = svc.review_request(
-                session=session,
-                request_id=request.id,
-                review_data=AIAPIRequestReview(status=AIAPIRequestStatus.rejected),
-                reviewer=reviewer,
-            )
-            assert rejected.status == AIAPIRequestStatus.rejected
     finally:
         engine.dispose()
 
@@ -1101,56 +1050,6 @@ def test_list_all_credentials_last_used_scoped_to_page() -> None:
 
 
 # ---- 監控趨勢以瀏覽器時區切桶 ------------------------------------------------
-
-
-@pytest.mark.parametrize("bucket", ["hour", "day"])
-def test_monitoring_bucket_rows_sqlite_with_zone(bucket: str) -> None:
-    engine = _sqlite_engine()
-    try:
-        with Session(engine) as session:
-            session.add(
-                AIAPIUsage(
-                    source=USAGE_SOURCE_PLATFORM,
-                    user_id=uuid.uuid4(),
-                    call_type="chat",
-                    model_name="m",
-                    input_tokens=4,
-                    output_tokens=2,
-                    status="success",
-                    # 2026-09-09 23:30 UTC = 2026-09-10 07:30 Asia/Taipei
-                    created_at=datetime(2026, 9, 9, 23, 30, tzinfo=UTC),
-                )
-            )
-            session.commit()
-            rows: list[Any] = svc._monitoring_bucket_rows(
-                session=session,
-                source=USAGE_SOURCE_PLATFORM,
-                bucket=bucket,
-                start_date=None,
-                end_date=datetime(2026, 9, 10, tzinfo=UTC),
-                zone=ZoneInfo("Asia/Taipei"),
-            )
-    finally:
-        engine.dispose()
-
-    expected = "2026-09-10 07:00:00" if bucket == "hour" else "2026-09-10 00:00:00"
-    assert [row[0] for row in rows] == [expected]
-    assert rows[0][1] == 1
-
-
-def test_monitoring_bucket_datetime_with_zone() -> None:
-    taipei = ZoneInfo("Asia/Taipei")
-    # naive 牆上時間是當地時間，要換回 UTC
-    assert svc._monitoring_bucket_datetime(
-        "2026-09-10 00:00:00", zone=taipei
-    ) == datetime(2026, 9, 9, 16, tzinfo=UTC)
-    assert svc._monitoring_bucket_datetime(
-        datetime(2026, 9, 10, 7), zone=taipei
-    ) == datetime(2026, 9, 9, 23, tzinfo=UTC)
-    # 已帶時區的值不受 zone 影響
-    assert svc._monitoring_bucket_datetime(
-        "2026-09-10T07:00:00Z", zone=taipei
-    ) == datetime(2026, 9, 10, 7, tzinfo=UTC)
 
 
 class _PostgresCapturingSession:

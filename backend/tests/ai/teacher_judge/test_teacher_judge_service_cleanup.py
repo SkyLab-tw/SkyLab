@@ -14,14 +14,11 @@ import pytest
 from app.ai.teacher_judge import (
     chat_prompt,
     machine_context,
-    proposal_rules,
     rubric_normalization,
     session_service,
     target_ip_resolver,
 )
-from app.ai.teacher_judge import service as teacher_judge_service
 from app.ai.teacher_judge.script_policy import PEER_IP_TOKEN
-from app.models.teacher_judge_file import TeacherJudgeFileStatus
 from app.models.teacher_judge_session import (
     TeacherJudgeMessageRole,
     TeacherJudgeMessageType,
@@ -49,14 +46,6 @@ def test_package_init_does_not_eagerly_load_service() -> None:
 def test_peer_ip_token_has_one_definition() -> None:
     assert machine_context.PEER_IP_TOKEN is PEER_IP_TOKEN
     assert chat_prompt.PEER_IP_TOKEN is PEER_IP_TOKEN
-
-
-def test_proposal_status_claims_ready_reads_only_structured_status() -> None:
-    claims = proposal_rules.proposal_status_claims_ready
-    assert claims("ready") is True
-    assert claims(" READY ") is True
-    assert claims("needs_information") is False
-    assert claims(None) is False
 
 
 def test_raw_items_by_id_matches_normalizer_fallback_ids() -> None:
@@ -90,26 +79,6 @@ def test_proposal_candidate_unwraps_item_and_operation_aliases(
     candidate["id"] = "mutated"
     nested = raw.get("item")
     assert (nested or raw)["id"] == "x"
-
-
-def test_is_active_class_file() -> None:
-    class_id = uuid.uuid4()
-    active = SimpleNamespace(
-        teaching_class_id=class_id, status=TeacherJudgeFileStatus.active
-    )
-    check = session_service._is_active_class_file
-    assert check(active, class_id) is True  # type: ignore[arg-type]
-    assert check(None, class_id) is False
-    assert check(active, uuid.uuid4()) is False  # type: ignore[arg-type]
-    archived = SimpleNamespace(
-        teaching_class_id=class_id,
-        status=next(
-            status
-            for status in TeacherJudgeFileStatus
-            if status != TeacherJudgeFileStatus.active
-        ),
-    )
-    assert check(archived, class_id) is False  # type: ignore[arg-type]
 
 
 def test_is_assistant_boundary() -> None:

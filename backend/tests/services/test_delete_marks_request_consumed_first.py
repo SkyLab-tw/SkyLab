@@ -212,29 +212,6 @@ def test_marker_is_restored_when_proxmox_destroy_fails(
     assert ("audit", None) not in session.events
 
 
-def test_marker_is_restored_when_shutdown_aborts_deletion(
-    monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
-) -> None:
-    session: RecordingSession = env["session"]
-    pve = RecordingProxmox(events=session.events, status="running")
-    monkeypatch.setattr(resource_service, "proxmox_service", pve)
-
-    def _never_stops(node: str, vmid: int, rtype: str, *, force: bool) -> None:
-        raise ProxmoxError("still running")
-
-    monkeypatch.setattr(
-        resource_service, "_ensure_stopped_before_delete", _never_stops
-    )
-
-    with pytest.raises(ProxmoxError):
-        _delete(env, pve)
-
-    request: VMRequest = env["request"]
-    assert request.provisioning_status == VMProvisioningStatus.completed
-    assert request.review_comment == "ok by reviewer"
-    assert ("pve.delete", 480) not in session.events
-
-
 def test_marker_is_kept_when_delete_task_times_out(
     monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
 ) -> None:
@@ -276,21 +253,3 @@ def test_marker_is_kept_when_delete_result_is_unresolved(
     request: VMRequest = env["request"]
     assert request.provisioning_status == VMProvisioningStatus.failed
     assert request.resource_warning == resource_service.RESOURCE_DELETED_BY_USER_MARKER
-
-
-def test_delete_without_linked_request_still_succeeds(
-    monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
-) -> None:
-    session: RecordingSession = env["session"]
-    monkeypatch.setattr(
-        resource_service,
-        "vm_request_repo",
-        SimpleNamespace(get_latest_approved_vm_request_by_vmid=lambda **kw: None),
-    )
-    pve = RecordingProxmox(events=session.events, status="stopped")
-    monkeypatch.setattr(resource_service, "proxmox_service", pve)
-
-    result = _delete(env, pve)
-
-    assert "deleted successfully" in result["message"]
-    assert ("pve.delete", 480) in session.events

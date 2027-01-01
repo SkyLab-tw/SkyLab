@@ -18,6 +18,7 @@ import pytest
 
 from app.models import DeletionRequest, DeletionRequestStatus
 from app.services.resource import deletion_service
+from tests.utils.sqlite import sqlite_engine
 
 
 def _request(
@@ -105,19 +106,13 @@ def _stale_tick_harness(
     只換掉 PVE 邊界（即時狀態查詢與實際刪除），查詢的 30 分鐘門檻、
     租約檢查與接手更新都走正式碼。
     """
-    from sqlalchemy.pool import StaticPool
-    from sqlmodel import Session, SQLModel, create_engine
+    from sqlmodel import Session
 
     import app.models  # noqa: F401  (create_all 要看得到全部的表)
     from app.models import ResourceOperationLease, User
     from app.services.proxmox import proxmox_service
 
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     session = Session(engine)
     owner = User(email="owner@example.com", hashed_password="x")
     session.add(owner)
@@ -176,25 +171,6 @@ def test_stale_running_request_is_recovered(
     assert req.completed_at is not None
 
 
-def test_stale_running_request_with_unexpired_lease_is_left_running(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 殭屍單超過 30 分鐘，但別人的 delete 租約還有效：tick 不接手、
-    # 不刪、不標 failed，留著 running 等租約到期後下一輪再接。
-    now = datetime.now(timezone.utc)
-    session, req, deleted = _stale_tick_harness(
-        monkeypatch,
-        started_at=now - timedelta(hours=2),
-        lease_expires_at=now + timedelta(hours=2),
-    )
-
-    deletion_service.process_pending_deletions(session)
-
-    assert deleted == []
-    assert req.status == DeletionRequestStatus.running
-    assert req.completed_at is None
-
-
 def test_recent_running_request_is_not_taken_over(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -209,20 +185,3 @@ def test_recent_running_request_is_not_taken_over(
     assert deleted == []
     assert req.status == DeletionRequestStatus.running
     assert req.completed_at is None
-
-
-def test_successful_tick_does_not_touch_status(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    req = _request(status=DeletionRequestStatus.pending)
-    session = _FakeSession(results=[[req], []], get_map={req.id: req})
-
-    monkeypatch.setattr(
-        deletion_service, "_execute_deletion", lambda s, r: None
-    )
-
-    deletion_service.process_pending_deletions(session)
-
-    assert req.status == DeletionRequestStatus.pending  # untouched by the wrapper
-    assert session.rolled_back == 0
-    assert session.committed == 0

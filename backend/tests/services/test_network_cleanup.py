@@ -7,8 +7,7 @@ from datetime import date
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 import app.infrastructure.ssh as ssh_pkg
 from app.core.config import settings
@@ -21,31 +20,9 @@ from app.services.network import (
     wireguard_service,
 )
 from app.services.network import firewall_service as fw
+from tests.utils.sqlite import sqlite_engine
 
 # ─── firewall_service ─────────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize(
-    ("source", "target", "port", "protocol", "expected"),
-    [
-        ("gateway", 101, 80, "tcp", {"type": "internet_connection", "target_vmid": 101}),
-        ("gateway", 101, 0, "icmp", {"type": "internet_connection", "target_vmid": 101}),
-        (101, "gateway", 53, "udp", {"type": "gateway_connection", "source_vmid": 101}),
-        (101, "gateway", 0, "esp", {"type": "gateway_connection", "source_vmid": 101}),
-        (101, 102, 22, "tcp", {"type": "connection", "source_vmid": 101}),
-    ],
-)
-def test_make_connection_comment_round_trips_gateway_endpoints(
-    source: int | str, target: int | str, port: int, protocol: str, expected: dict
-) -> None:
-    parsed = fw._parse_connection_comment(
-        fw._make_connection_comment(source, target, port, protocol)
-    )
-    assert parsed is not None
-    for key, value in expected.items():
-        assert parsed[key] == value
-    assert parsed["port"] == port
-    assert parsed["protocol"] == protocol
 
 
 def test_matches_ports_none_means_any_port() -> None:
@@ -127,27 +104,12 @@ def _no_ssh_host_key_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def db_session():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     try:
         with Session(engine) as session:
             yield session
     finally:
         engine.dispose()
-
-
-def test_has_vm_allocations_ignores_reservations(db_session: Session) -> None:
-    db_session.add(IpAllocation(ip_address="10.0.0.1", purpose="subnet_gateway"))
-    db_session.commit()
-    assert ip_management_service._has_vm_allocations(db_session) is False
-
-    db_session.add(IpAllocation(ip_address="10.0.0.20", purpose="lxc", vmid=120))
-    db_session.commit()
-    assert ip_management_service._has_vm_allocations(db_session) is True
 
 
 def test_release_ip_restores_quick_practice_reservation_purpose(

@@ -20,6 +20,7 @@ from app.infrastructure.proxmox import guest
 from app.models import Resource, VMTemplate, VMTemplateStatus
 from app.services.template import clone_service, template_service
 from app.utils.login_password import PASSWORD_ALPHABET, PASSWORD_LENGTH
+from tests.utils.sqlite import sqlite_engine
 
 # ---------------------------------------------------------------------------
 # generate_login_password
@@ -713,18 +714,14 @@ def test_run_convert_task_release_ip_db_error_still_finishes(
     """
     from datetime import datetime, timezone
 
-    from sqlalchemy.pool import StaticPool
-    from sqlmodel import Session, SQLModel, create_engine, select
+    from sqlmodel import Session, select
 
     from app.core.i18n import t
     from app.domain.resource_markers import RESOURCE_CONVERTED_TO_TEMPLATE_MARKER
     from app.models import IpAllocation, VMRequest, VMRequestStatus
     from app.models.vm_request import VMProvisioningStatus
 
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     monkeypatch.setattr(template_service, "engine", engine)
     monkeypatch.setattr(template_service, "report_progress", lambda *a: None)
     monkeypatch.setattr(template_service, "_recheck_held_machine", lambda *a: None)

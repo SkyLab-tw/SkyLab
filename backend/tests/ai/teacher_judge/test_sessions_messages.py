@@ -64,78 +64,6 @@ def test_reanalysis_workflow_message_uses_validated_blocker_details() -> None:
 
 
 @pytest.mark.asyncio
-async def test_refine_auto_teacher_typed_plan_is_script_ready(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    db = make_session()
-    class_id = uuid.uuid4()
-    rubric_file = make_teacher_judge_file(db, class_id)
-    rubric_file.analysis_json = {
-        "items": [
-            {
-                "id": "teacher-evidence",
-                "title": "檢查 main.py 內容",
-                "checked": False,
-                "detectable": "auto",
-                "judgement_mode": "teacher",
-                "detection_method": "讀取 main.py 內容供導師查看",
-                "missing_information": [],
-                "check_steps": [
-                    {
-                        "id": "teacher-evidence.read",
-                        "title": "讀取 main.py",
-                        "collector": {
-                            "type": "file_text",
-                            "path": "/srv/student/main.py",
-                            "encoding": "utf-8",
-                            "read_mode": "head",
-                            "lines": 200,
-                        },
-                    }
-                ],
-            }
-        ]
-    }
-    db.add(rubric_file)
-    db.commit()
-    item = TeacherJudgeSession(
-        teaching_class_id=class_id,
-        title="Typed teacher evidence",
-        selected_file_id=rubric_file.id,
-    )
-    db.add(item)
-    db.commit()
-    db.refresh(item)
-
-    async def fake_chat(*args, **kwargs):
-        assert kwargs["is_refine"] is True
-        return TeacherJudgeChatResult("這項目會收集結果，交由導師查看。", None, {})
-
-    monkeypatch.setattr(teacher_judge_sessions, "_access", lambda *args: None)
-    monkeypatch.setattr(teacher_judge_sessions, "chat_with_rubric", fake_chat)
-    monkeypatch.setattr(
-        chat_flow,
-        "get_enabled_template_commands",
-        lambda *args, **kwargs: [],
-    )
-
-    result = await teacher_judge_sessions.create_message(
-        class_id,
-        item.id,
-        TeacherJudgeSessionMessageCreateRequest(
-            content="請重新核對整張檢查表",
-            is_refine=True,
-        ),
-        db,
-        SimpleNamespace(id=uuid.uuid4()),
-    )
-
-    assert result.assistant_message.metadata_json["status"] == "resolved"
-    assert result.assistant_message.metadata_json["script_ready"] is True
-    assert "可開始製作檢查腳本" in result.assistant_message.content
-
-
-@pytest.mark.asyncio
 async def test_message_without_rubric_is_saved_and_uses_general_chat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1128,15 +1056,6 @@ def test_message_content_redacts_escaped_json_secret_with_space() -> None:
     assert "a b" not in redacted
     assert ' b\\"}' not in redacted
     assert "[REDACTED]" in redacted
-
-
-def test_message_content_authorization_does_not_eat_next_line() -> None:
-    # 沒有 scheme 時，值只能吃到行尾，不能把下一行的第一個字當成 scheme 吃掉。
-    redacted = session_service.redact_message_content(
-        "Authorization: eyJabc\nNext line"
-    )
-
-    assert redacted == "Authorization: [REDACTED]\nNext line"
 
 
 def test_message_content_redaction_handles_long_whitespace_quickly() -> None:

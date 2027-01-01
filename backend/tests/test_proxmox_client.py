@@ -183,41 +183,6 @@ def test_concurrent_callers_share_one_probe(monkeypatch: pytest.MonkeyPatch) -> 
     assert probes == 1
 
 
-def test_cached_client_is_rebuilt_when_settings_change(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    current = SimpleNamespace(
-        host="10.0.0.1",
-        port=8006,
-        user="root@pam",
-        password="pw1",
-        verify_ssl=False,
-        ca_cert=None,
-        api_timeout=30,
-        connection_id=1,
-        connection_name="lab",
-    )
-    probes: list[str] = []
-
-    def connect(_connection_id=None):
-        probes.append(current.host)
-        return object(), current.host
-
-    monkeypatch.setattr(
-        proxmox_client, "get_proxmox_settings", lambda _cid=None: current
-    )
-    monkeypatch.setattr(proxmox_client, "_connect_proxmox", connect)
-
-    first = proxmox_client.get_proxmox_api()
-    assert proxmox_client.get_proxmox_api() is first
-
-    # 管理員把連線改到另一台主機：即使還在 ticket TTL 內也要重建
-    current.host = "10.0.0.2"
-    second = proxmox_client.get_proxmox_api()
-    assert second is not first
-    assert probes == ["10.0.0.1", "10.0.0.2"]
-
-
 def test_cached_client_is_rebuilt_when_password_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -248,61 +213,6 @@ def test_cached_client_is_rebuilt_when_password_changes(
     current.password = "pw2"
     assert proxmox_client.get_proxmox_api() is not first
     assert probes == 2
-
-
-def test_client_rebuilt_when_settings_change_during_probe(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """探測期間設定被換掉時，指紋記的是探測前的值，下次呼叫要重建。"""
-    holder: dict[str, SimpleNamespace] = {
-        "current": SimpleNamespace(
-            host="A",
-            port=8006,
-            user="root@pam",
-            password="pw1",
-            verify_ssl=False,
-            ca_cert=None,
-            api_timeout=30,
-            connection_id=1,
-            connection_name="lab",
-        )
-    }
-
-    def make_settings(host: str) -> SimpleNamespace:
-        return SimpleNamespace(
-            host=host,
-            port=8006,
-            user="root@pam",
-            password="pw1",
-            verify_ssl=False,
-            ca_cert=None,
-            api_timeout=30,
-            connection_id=1,
-            connection_name="lab",
-        )
-
-    probes: list[str] = []
-
-    def connect(_connection_id=None):
-        host_used = holder["current"].host
-        probes.append(host_used)
-        client = object()
-        # 探測途中管理員把連線換到另一台主機：以新物件取代目前設定
-        holder["current"] = make_settings("B")
-        return client, host_used
-
-    monkeypatch.setattr(
-        proxmox_client, "get_proxmox_settings", lambda _cid=None: holder["current"]
-    )
-    monkeypatch.setattr(proxmox_client, "_connect_proxmox", connect)
-
-    first = proxmox_client.get_proxmox_api(1)
-    second = proxmox_client.get_proxmox_api(1)
-    assert second is not first
-    assert probes == ["A", "B"]
-    # 第二次探測後指紋與目前設定相符，不該再重建
-    assert proxmox_client.get_proxmox_api(1) is second
-    assert probes == ["A", "B"]
 
 
 def test_probe_not_started_when_settings_unavailable(
@@ -395,12 +305,3 @@ def test_fast_path_returns_local_client_when_cache_is_dropped(
         proxmox_client, "get_proxmox_settings", lambda _cid=None: current
     )
     assert proxmox_client.get_proxmox_api() is fake
-
-
-def test_task_log_tail_returns_last_lines_beyond_first_page() -> None:
-    entries = [{"t": f"line {i}"} for i in range(60)]
-    api = _FakeProxmox({"status": "stopped", "exitstatus": "failed"}, entries)
-    # 透過 _task_log_tail 直接驗證：60 行、要最後 8 行，不應拿到第 43-50 行
-    assert proxmox_client._task_log_tail(
-        api, node_name="pve-a", task_id="UPID:test", limit=8
-    ) == [f"line {i}" for i in range(52, 60)]

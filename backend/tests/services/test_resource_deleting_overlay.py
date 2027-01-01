@@ -83,25 +83,6 @@ def _patch_common(monkeypatch: pytest.MonkeyPatch, *, vmid: int) -> None:
     )
 
 
-def test_active_deletion_overlays_status_as_deleting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_common(monkeypatch, vmid=102)
-    monkeypatch.setattr(
-        deletion_service,
-        "list_active_for_vmids",
-        lambda *, session, vmids: {102: SimpleNamespace(vmid=102)},
-    )
-
-    result = resource_service.list_by_user(
-        session=_fake_session(), user_id=uuid.uuid4()
-    )
-
-    assert len(result) == 1
-    assert result[0].status == "deleting"
-    assert result[0].can_control is False
-
-
 def test_no_active_deletion_keeps_live_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

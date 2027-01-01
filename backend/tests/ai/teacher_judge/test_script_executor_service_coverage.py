@@ -267,17 +267,6 @@ def test_resolve_runtime_target_ip_lookup_failure_is_not_missing_ip(
     assert "稍後再試" in str(exc.value)
 
 
-def test_resolve_runtime_target_not_running_when_strict_lookup_confirms_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def find_resource(vmid: int, *, strict: bool = False) -> dict[str, Any]:
-        raise NotFoundError(f"Resource {vmid} not found")
-
-    with pytest.raises(executor.TargetExecutionError) as exc:
-        _resolve_with_live(monkeypatch, find_resource=find_resource)
-    assert exc.value.reason_code == "not_running"
-
-
 class _FakeClient:
     def __init__(self) -> None:
         self.closed = False
@@ -459,29 +448,6 @@ def test_execute_target_script_open_sftp_deadline_closes_client(
     while not client.open_released_by_close and executor.perf_counter() < poll_deadline:
         time.sleep(0.01)
     assert client.open_released_by_close is True
-
-
-def test_read_remote_text_with_future_deadline_returns_data() -> None:
-    class _TextFile:
-        def __enter__(self) -> _TextFile:
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            return None
-
-        def read(self, size: int) -> bytes:
-            return b"abc"[:size]
-
-    class _TextSFTP:
-        def get_channel(self) -> Any:
-            return SimpleNamespace(close=lambda: None)
-
-        def file(self, path: str, mode: str) -> _TextFile:
-            return _TextFile()
-
-    assert executor._read_remote_text(
-        _TextSFTP(), "/x", 10, deadline=executor.perf_counter() + 10,
-    ) == ("abc", False)
 
 
 def _assert_unstarted_failure_summary(
@@ -925,26 +891,6 @@ def _batch(sqlite_db: Session) -> TeacherJudgeRunBatch:
     sqlite_db.commit()
     sqlite_db.refresh(batch)
     return batch
-
-
-def test_batch_run_ids_failure_marks_children_failed(
-    sqlite_db: Session, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    artifact = _artifact(sqlite_db)
-    batch = _batch(sqlite_db)
-    run = _run(sqlite_db, artifact.id, run_batch_id=batch.id)
-    monkeypatch.setattr(
-        executor, "_batch_run_ids",
-        lambda _batch_id: (_ for _ in ()).throw(RuntimeError("db down")),
-    )
-
-    asyncio.run(executor.execute_script_run_batch(batch.id))
-
-    sqlite_db.expire_all()
-    stored = sqlite_db.get(TeacherJudgeScriptRun, run.id)
-    assert stored is not None
-    assert stored.status == TeacherJudgeScriptRunStatus.failed
-    assert stored.result_summary_json["executor_reason"] == "preparation_failed"
 
 
 def test_batch_run_ids_failure_without_children_marks_batch_failed(

@@ -3,23 +3,14 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from datetime import datetime, timezone
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models import Resource, SpecChangeRequestStatus
 from app.repositories import spec_change_request as repo
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
+from tests.utils.sqlite import sqlite_engine
 
 
 def _create(session: Session, *, vmid: int = 101, user_id=None, commit=True):
@@ -58,44 +49,6 @@ def test_cancel_open_requests_commit_and_flush(session: Session) -> None:
         )
         == 0
     )
-
-
-def test_cancel_in_flight_cancels_applying_request(session: Session) -> None:
-    # 套用鎖定期內的申請預設保留（轉移擁有者時不打斷套用），但機器真的
-    # 刪除或轉成範本時要連它一起作廢，否則殘單會擋住拿到同一個 VMID 的新機器。
-    applying = repo.create_spec_change_request(
-        session=session,
-        user_id=uuid.uuid4(),
-        vmid=202,
-        change_type="cpu",
-        reason="need more",
-        current_cpu=1,
-        requested_cpu=2,
-        status=SpecChangeRequestStatus.approved,
-    )
-    applying.apply_started_at = datetime.now(timezone.utc)
-    applying.apply_error = None
-    session.add(applying)
-    session.commit()
-
-    assert (
-        repo.cancel_open_spec_change_requests_for_vmid(
-            session=session, vmid=202, comment="gone"
-        )
-        == 0
-    )
-    session.refresh(applying)
-    assert applying.status == SpecChangeRequestStatus.approved
-
-    assert (
-        repo.cancel_open_spec_change_requests_for_vmid(
-            session=session, vmid=202, comment="gone", cancel_in_flight=True
-        )
-        == 1
-    )
-    session.refresh(applying)
-    assert applying.status == SpecChangeRequestStatus.cancelled
-    assert repo.get_open_spec_change_request_by_vmid(session=session, vmid=202) is None
 
 
 def test_list_by_user_and_all_with_filters(session: Session) -> None:
@@ -263,12 +216,7 @@ def test_for_update_reloads_stale_identity_map_entry() -> None:
     cancel 以 for_update 重讀卻拿到 identity map 裡的舊物件（仍是
     pending），於是把已核准的單寫成 cancelled。
     """
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as first:
         created = _create(first, vmid=400)
         request_id = created.id

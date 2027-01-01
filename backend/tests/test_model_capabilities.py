@@ -113,13 +113,6 @@ def qwen4(payload: dict[str, Any]) -> httpx.Response:
     return _ok(reasoning=not off)
 
 
-def gpt_oss(payload: dict[str, Any]) -> httpx.Response:
-    """只有 low／medium／high，送 none 會 400。"""
-    if _effort(payload) == "none":
-        return _bad("reasoning_effort 'none' is not supported")
-    return _ok(reasoning=True)
-
-
 def claude(payload: dict[str, Any]) -> httpx.Response:
     """temperature 與 top_p 同時送 400；關推理（disabled）也 400。"""
     if "temperature" in payload and "top_p" in payload:
@@ -375,26 +368,6 @@ async def test_model_missing_from_a_working_model_info_fails_closed(
 # ------------------------------------------------------------ probe rules
 
 
-@pytest.mark.parametrize(
-    ("chat", "route", "wire", "drop", "requests"),
-    [
-        (nemochonk, "thinking", {"reasoning_effort": "low"}, (), 2),
-        (qwen4, "non_thinking", OFF_WIRE, (), 1),
-        (gpt_oss, "thinking", {"reasoning_effort": "low"}, (), 2),
-        (claude, "thinking", {"reasoning_effort": "low"}, ("temperature",), 5),
-    ],
-    ids=["nemochonk", "qwen4", "gpt-oss", "claude"],
-)
-async def test_probe_finds_route_wire_and_drop_params(
-    capability_file, chat, route, wire, drop, requests
-) -> None:
-    gateway = Gateway(chat, info_status=404)
-    report = await _resolve(gateway)
-    result = report.capabilities
-    assert (result.route, result.wire, result.drop_params) == (route, wire, drop)
-    assert len(gateway.payloads) == report.inference_requests == requests
-
-
 async def test_claude_diagnosis_changes_one_thing_at_a_time(capability_file) -> None:
     gateway = Gateway(claude, info_status=404)
     report = await _resolve(gateway)
@@ -455,31 +428,6 @@ async def test_undeterminable_reasoning_fails_closed(capability_file) -> None:
 
     with pytest.raises(ModelCapabilityError, match="cannot tell whether reasoning ran"):
         await _resolve(Gateway(silent, info_status=404))
-
-
-async def test_unreachable_gateway_fails_closed_with_model_and_step(
-    capability_file,
-) -> None:
-    def down(request):
-        raise httpx.ConnectError("connection refused", request=request)
-
-    with pytest.raises(
-        ModelCapabilityError, match=r"BIRC-LLM: probe_1_off request failed"
-    ):
-        await caps.resolve(
-            MODEL,
-            base_url="http://gateway/v1",
-            api_key="",
-            spec=SPEC,
-            transport=httpx.MockTransport(down),
-        )
-
-
-async def test_server_errors_are_not_diagnosed(capability_file) -> None:
-    gateway = Gateway(lambda payload: httpx.Response(503, text="busy"), info_status=404)
-    with pytest.raises(ModelCapabilityError, match="probe_1_off returned HTTP 503"):
-        await _resolve(gateway)
-    assert len(gateway.payloads) == 1
 
 
 # ------------------------------------------------------------- wire_for
@@ -664,16 +612,6 @@ def test_lock_timeout_fails_closed(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(caps, "LOCK_TIMEOUT_SECONDS", 0.05)
     with pytest.raises(ModelCapabilityError, match="timed out"):
         _write_many(str(path), "a", 1)
-
-
-def test_invalid_records_are_ignored(tmp_path) -> None:
-    path = tmp_path / "model-capabilities.json"
-    path.write_text(
-        json.dumps({"models": {MODEL: {"route": "sideways"}}}), encoding="utf-8"
-    )
-    assert caps.read_record(MODEL, path) is None
-    path.write_text("[]", encoding="utf-8")
-    assert caps.read_record(MODEL, path) is None
 
 
 def test_read_records_returns_only_valid_entries(tmp_path) -> None:

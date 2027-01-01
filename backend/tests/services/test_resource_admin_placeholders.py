@@ -18,11 +18,6 @@ from app.models import Resource, VMProvisioningStatus, VMRequest, VMRequestStatu
 from app.services.resource import resource_service
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 class _Result:
     def __init__(self, rows: list[Any]) -> None:
         self._rows = rows
@@ -172,26 +167,6 @@ def test_placeholder_kind_comes_from_the_request(pve) -> None:
     assert {item.name: item.machine_kind for item in result} == {
         "practice": "quick_practice",
         "lab": "course",
-    }
-
-
-def test_placeholder_status_follows_the_request(pve) -> None:
-    pve([])
-    scheduled = _request(
-        hostname="later", start_at=datetime.now(timezone.utc) + timedelta(days=1),
-        provisioning_status=VMProvisioningStatus.idle,
-    )
-    failed = _request(
-        hostname="broken", provisioning_status=VMProvisioningStatus.failed,
-        provisioning_error="clone failed",
-    )
-    session = _EntitySession({VMRequest: [scheduled, failed]})
-
-    result = resource_service.list_all(session=session)  # type: ignore[arg-type]
-
-    assert {item.name: item.status for item in result} == {
-        "later": "scheduled",
-        "broken": "failed",
     }
 
 

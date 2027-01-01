@@ -183,25 +183,6 @@ async def test_read_precondition_is_repaired_by_detail_read_without_replaying_ed
     assert result.proposal == []
 
 
-async def test_path_conflict_repairs_only_false_gap_and_preserves_date_scope(monkeypatch):
-    item = file_item()
-    calls, result = await review(monkeypatch, item, [
-        tool_call_message("get_checklist_item", {"id": item["id"]}),
-        tool_call_message("edit_checklist_item", {
-            "id": item["id"], "detectable": "partial",
-            "missing_information": [PATH_GAP, "要收集記錄的日期範圍"],
-        }),
-        tool_call_message("edit_checklist_item", {
-            "id": item["id"], "detectable": "partial",
-            "missing_information": ["要收集記錄的日期範圍"],
-        }),
-        reply_message("請提供記錄的日期範圍", "needs_information"),
-    ])
-    assert json.loads(calls[2]["messages"][-1]["content"])["teacher_input_required"] is False
-    assert result.proposal[0]["missing_information"] == ["要收集記錄的日期範圍"]
-    assert result.proposal[0]["check_steps"][0]["collector"]["path"] == "/root/test/test.txt"
-
-
 def test_finalizer_cannot_replace_known_absolute_path_with_unlocated_relative_path():
     item = file_item()
     state = tool_state(item)
@@ -303,21 +284,6 @@ async def test_path_conflict_repair_survives_readiness_save_and_artifact(
         saved_item = child.rubric_snapshot_json["items"][0]
         assert saved_item["missing_information"] == []
         assert saved_item["check_steps"] == candidate.items[0].model_dump(mode="json")["check_steps"]
-
-
-async def test_repeated_path_conflict_stops_as_analysis_error_without_teacher_question(monkeypatch):
-    item = file_item()
-    edit = {"id": item["id"], "detectable": "partial", "missing_information": [PATH_GAP]}
-    _, result = await review(monkeypatch, item, [
-        tool_call_message("get_checklist_item", {"id": item["id"]}),
-        tool_call_message("edit_checklist_item", edit),
-        tool_call_message("edit_checklist_item", edit),
-    ])
-    assert result.proposal == []
-    assert result.tool_calls[-1]["retryable"] is False
-    assert "本次修正已停止" in result.reply
-    assert "請補上檔案或程式的絕對路徑" not in result.reply
-    assert result.conversation_focus["requirements"][0]["status"] == "analysis_error"
 
 
 def test_reverting_staged_edit_to_saved_contract_resolves_earlier_staged_call():

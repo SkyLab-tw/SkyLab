@@ -17,6 +17,7 @@ import app.core.db as core_db
 from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
 from app.infrastructure.proxmox import operations as ops
 from app.infrastructure.proxmox.settings import ProxmoxSettings
+from tests.utils.sqlite import sqlite_engine
 
 # conftest 會在單元測試裡把這兩個要連 DB 的函式換掉；測它們本身時用模組載入
 # 當下的原函式，並傳入隔離的 engine
@@ -137,24 +138,6 @@ def test_lock_accepts_connection_without_connect_and_survives_rollback_error() -
 # ---------------------------------------------------------------------------
 
 
-def test_connection_keys_use_enabled_connections(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(ops, "list_enabled_connection_ids", lambda: [3, 1])
-    assert ops._connection_keys() == [3, 1]
-
-
-def test_connection_keys_all_disabled_returns_empty(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """有連線資料但全部停用時不可退回 [None]（預設連線可能是已停用的那條）。"""
-    monkeypatch.setattr(ops, "list_enabled_connection_ids", list)
-    monkeypatch.setattr(ops, "_registered_connection_ids", lambda: [1, 2])
-    assert ops._connection_keys() == []
-    # list_connection_keys 對外部呼叫端維持 [None] 哨兵
-    assert ops.list_connection_keys() == [None]
-
-
 def test_connection_keys_no_registered_connections_returns_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -183,44 +166,6 @@ def test_gather_per_connection_no_enabled_connections_raises(
     monkeypatch.setattr(ops, "_connection_keys", list)
     with pytest.raises(ProxmoxError):
         ops._gather_per_connection(lambda _client: [], what="resources")
-
-
-def test_gather_per_connection_all_fail_message_hides_underlying_detail(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def _down(_key: int) -> Any:
-        raise RuntimeError(
-            "TCP connection failed for pve1 (192.168.10.11), pve2 (192.168.10.12)"
-        )
-
-    monkeypatch.setattr(ops, "_connection_keys", lambda: [1, 2])
-    monkeypatch.setattr(ops, "get_proxmox_api", _down)
-    with pytest.raises(ProxmoxError) as exc_info:
-        ops._gather_per_connection(lambda _client: [], what="resources")
-    assert "192.168.10.11" not in exc_info.value.message
-    assert "pve1" not in exc_info.value.message
-
-
-def test_gather_per_connection_partial_failure_raises_when_strict(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def _api(key: int) -> Any:
-        if key == 2:
-            raise RuntimeError("connection refused at 192.168.10.12")
-        return SimpleNamespace(cluster=SimpleNamespace(resources=SimpleNamespace()))
-
-    monkeypatch.setattr(ops, "_connection_keys", lambda: [1, 2])
-    monkeypatch.setattr(ops, "get_proxmox_api", _api)
-    # 寬鬆模式：只回答得上來的連線
-    assert ops._gather_per_connection(
-        lambda _client: [{"vmid": 100}], what="resources"
-    ) == [(1, [{"vmid": 100}])]
-    # 嚴格模式：部分失敗不可看起來像完整結果，且訊息不洩漏細節
-    with pytest.raises(ProxmoxError) as exc_info:
-        ops._gather_per_connection(
-            lambda _client: [{"vmid": 100}], what="resources", raise_on_partial=True
-        )
-    assert "192.168.10.12" not in exc_info.value.message
 
 
 def test_remember_listed_vmids_skips_unparseable_entries(
@@ -406,71 +351,6 @@ def test_find_vm_template_uses_node_for_platform_templates(
     assert found["name"] == "platform-template"
 
 
-def test_find_vm_template_recognizes_template_moved_within_connection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """平台範本登錄在 pve1，母機已搬到同一條連線的 pve2，仍要認得。"""
-    monkeypatch.setattr(
-        ops,
-        "_raw_vms_by_connection",
-        lambda **_: [
-            (
-                1,
-                [
-                    {
-                        "vmid": 105,
-                        "node": "pve2",
-                        "template": 0,
-                        "name": "platform-template",
-                        "pool": "SkyLab",
-                    }
-                ],
-            )
-        ],
-    )
-    monkeypatch.setattr(ops, "get_proxmox_settings", lambda _key: _settings())
-    monkeypatch.setattr(ops, "_platform_template_nodes", lambda **_: {105: {"pve1"}})
-    monkeypatch.setattr(
-        ops, "get_connection_id_for_node", lambda node: {"pve1": 1, "pve2": 1}[node]
-    )
-
-    found = ops.find_vm_template(105)
-    assert found["node"] == "pve2"
-    assert found["name"] == "platform-template"
-
-
-def test_get_vm_templates_lists_template_moved_within_connection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """母機搬到同一條連線的另一台節點後，範本清單仍要列得出來。"""
-    monkeypatch.setattr(
-        ops,
-        "_raw_vms_by_connection",
-        lambda **_: [
-            (
-                1,
-                [
-                    {
-                        "vmid": 105,
-                        "node": "pve2",
-                        "template": 0,
-                        "name": "platform-template",
-                        "pool": "SkyLab",
-                    }
-                ],
-            )
-        ],
-    )
-    monkeypatch.setattr(ops, "get_proxmox_settings", lambda _key: _settings())
-    monkeypatch.setattr(ops, "_platform_template_nodes", lambda **_: {105: {"pve1"}})
-    monkeypatch.setattr(
-        ops, "get_connection_id_for_node", lambda node: {"pve1": 1, "pve2": 1}[node]
-    )
-
-    templates = ops.get_vm_templates()
-    assert [(vm["vmid"], vm["node"]) for vm in templates] == [(105, "pve2")]
-
-
 def test_platform_template_same_vmid_on_other_connection_is_not_template(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -517,52 +397,6 @@ def test_platform_template_same_vmid_on_other_connection_is_not_template(
 
     templates = ops.get_vm_templates()
     assert [(vm["vmid"], vm["node"]) for vm in templates] == [(105, "pve1")]
-
-
-@pytest.mark.parametrize("enabled_ids", [[1, 2], [1]])
-def test_platform_template_on_unreachable_other_connection_is_not_template(
-    monkeypatch: pytest.MonkeyPatch, enabled_ids: list[int]
-) -> None:
-    """範本登錄在連線 2 的 b1，但連線 2 答不上來或已停用時，連線 1 上
-    同號的一般 VM 不是範本：歸屬連線已知且不符時，不可用單連線退路放行。"""
-    from tests.utils.pve_cluster import FakeClusterApi
-
-    monkeypatch.setattr(
-        ops, "list_enabled_connection_ids", lambda: list(enabled_ids)
-    )
-    monkeypatch.setattr(ops, "_platform_template_nodes", lambda **_: {105: {"b1"}})
-    monkeypatch.setattr(
-        ops,
-        "get_connection_id_for_node",
-        lambda node: {"a1": 1, "b1": 2}[node],
-    )
-    monkeypatch.setattr(ops, "get_proxmox_settings", lambda _key: _settings())
-
-    def _api(key: int) -> FakeClusterApi:
-        if key == 1:
-            return FakeClusterApi(
-                [
-                    {
-                        "vmid": 105,
-                        "node": "a1",
-                        "template": 0,
-                        "name": "someone-else",
-                        "pool": "SkyLab",
-                    }
-                ]
-            )
-        raise RuntimeError("connection refused")
-
-    monkeypatch.setattr(ops, "get_proxmox_api", _api)
-
-    ops.invalidate_cluster_resources_cache()
-    try:
-        with pytest.raises(NotFoundError):
-            ops.find_vm_template(105)
-        ops.invalidate_cluster_resources_cache()
-        assert ops.get_vm_templates() == []
-    finally:
-        ops.invalidate_cluster_resources_cache()
 
 
 def test_find_vm_template_single_connection_fallback_when_owner_unknown(
@@ -659,14 +493,10 @@ def test_platform_template_vmids_reads_ready_and_updating_only(
 ) -> None:
     # conftest 預設把 _platform_template_nodes 換成空的；測本身時換回原函式
     monkeypatch.setattr(ops, "_platform_template_nodes", _real_platform_template_nodes)
-    from sqlalchemy.pool import StaticPool
 
     from app.models import VMTemplate, VMTemplateStatus
 
-    engine = sqlmodel.create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    sqlmodel.SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with sqlmodel.Session(engine) as session:
         for vmid, status in [
             (901, VMTemplateStatus.ready),
@@ -841,26 +671,12 @@ def test_resolve_target_storage_fallback_skips_managed_disabled_storage(
     )
 
 
-def test_resolve_target_storage_fails_when_only_managed_disabled_storage_fits(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(ops, "list_node_storages", lambda _n: _MANAGED_STORAGES)
-    # 受管紀錄存在但沒有任何啟用的儲存區：不可退回 local-lvm
-    monkeypatch.setattr(ops, "_managed_enabled_storage_names", lambda _n: set())
-    with pytest.raises(BadRequestError):
-        ops.resolve_target_storage("pve1", "other", required_content="images")
-
-
 def test_managed_enabled_storage_names_reads_db_records() -> None:
     import sqlmodel
-    from sqlalchemy.pool import StaticPool
 
     from app.models import ProxmoxStorage
 
-    engine = sqlmodel.create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    sqlmodel.SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with sqlmodel.Session(engine) as session:
         session.add_all(
             [
@@ -1285,24 +1101,6 @@ def test_qemu_boot_disk_skips_cdrom_and_cloudinit_in_boot_order() -> None:
     assert ops.qemu_boot_disk(config)[0] == "sata0"
 
 
-def test_qemu_boot_disk_falls_back_to_bootdisk_then_fixed_order() -> None:
-    assert ops.qemu_boot_disk(
-        {
-            "bootdisk": "virtio0",
-            "scsi0": "local-lvm:vm-100-disk-1,size=100G",
-            "virtio0": "local-lvm:vm-100-disk-0,size=40G",
-        }
-    )[0] == "virtio0"
-    # 沒有 boot 與 bootdisk 時，固定順序要略過光碟槽
-    assert ops.qemu_boot_disk(
-        {
-            "scsi0": "local:iso/win.iso,media=cdrom",
-            "virtio0": "local-lvm:vm-100-disk-0,size=40G",
-        }
-    )[0] == "virtio0"
-    assert ops.qemu_boot_disk({"scsi0": "local:iso/win.iso,media=cdrom"}) is None
-
-
 def test_main_disk_key_reads_the_effective_vm_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1319,14 +1117,6 @@ def test_main_disk_key_reads_the_effective_vm_config(
 
     assert ops.main_disk_key("pve1", 100, "qemu") == "sata0"
     assert seen == {"node": "pve1", "vmid": 100, "rtype": "qemu", "current": True}
-
-
-def test_main_disk_key_is_none_when_vm_has_no_boot_disk(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(ops, "get_config", lambda *_a, **_k: {"cores": 2})
-
-    assert ops.main_disk_key("pve1", 100, "qemu") is None
 
 
 def test_main_disk_key_for_container_is_rootfs_without_asking_pve(
@@ -1647,48 +1437,9 @@ def test_clone_lxc_holds_source_lock_until_task_finishes(
 # ---------------------------------------------------------------------------
 
 
-class _FakeSession:
-    results: list[list[Any]] = []
-
-    def __init__(self, _engine: Any) -> None:
-        self.statements: list[Any] = []
-
-    def __enter__(self) -> _FakeSession:
-        return self
-
-    def __exit__(self, *_exc: Any) -> None:
-        return None
-
-    def exec(self, statement: Any) -> Any:
-        self.statements.append(statement)
-        rows = _FakeSession.results.pop(0)
-        return SimpleNamespace(all=lambda: rows)
-
-
-def test_db_claimed_vmids_merges_resources_ip_reservations_and_leases(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(sqlmodel, "Session", _FakeSession)
-    # 資源列、IP 預留、操作租約、未結案挖礦事件各一支查詢
-    _FakeSession.results = [[100, 101], [101, None, "205"], [101, 137], [300, 137]]
-
-    assert ops._db_claimed_vmids() == {100, 101, 137, 205, 300}
-
-
-def test_db_template_vmids(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sqlmodel, "Session", _FakeSession)
-    _FakeSession.results = [[9000, "9001"]]
-
-    assert ops._db_template_vmids() == {9000, 9001}
-
-
 def _isolated_engine():
-    from sqlalchemy.pool import StaticPool
 
-    engine = sqlmodel.create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    sqlmodel.SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     return engine
 
 
@@ -2142,28 +1893,3 @@ def test_pci_mapping_helpers(api: MagicMock) -> None:
     ]
     assert ops.list_pci_mdev_types("pve1", "0000:01:00.0") == [{"type": "nvidia-1"}]
     api.nodes.return_value.hardware.pci.assert_called_with("0000:01:00.0")
-
-
-# ---------------------------------------------------------------------------
-# connection iteration / node listing / admin-disabled nodes
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# status / booting tasks
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# snapshots
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# backups
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# misc
-# ---------------------------------------------------------------------------

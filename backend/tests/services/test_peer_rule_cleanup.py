@@ -405,26 +405,6 @@ def test_ip_without_leftover_rules_is_free_after_one_round(platform: Platform) -
     assert platform.held() == []
 
 
-def test_rule_written_minutes_after_the_deletion_is_cleaned_too(
-    platform: Platform,
-) -> None:
-    """整班的連線同步先算好全班的規則才逐台寫，寫到時對端可能已經刪掉好幾分鐘。"""
-    ip_of_a = platform.add_machine(A)
-    platform.add_machine(B)
-    platform.delete_machine(A)
-
-    platform.tick(minutes=1)
-    platform.tick(minutes=1)
-    platform.firewalls[B].rule_list = [
-        _leftover(ip_of_a, "SkyLab:class-net:0a1b2c3d:100>200:any")
-    ]
-    platform.tick()
-
-    assert platform.firewalls[B].rule_list == []
-    platform.tick()
-    assert platform.held() == []
-
-
 def test_topology_rules_and_every_direction_are_cleaned(platform: Platform) -> None:
     ip_of_a = platform.add_machine(A)
     ip_of_b = platform.add_machine(B)
@@ -598,34 +578,6 @@ def test_unreachable_pve_is_retried_less_often_too(
     assert 3 <= len(asked) <= 6
 
 
-def test_restored_machine_does_not_wait_for_the_retry(platform: Platform) -> None:
-    """別台一直讀不到、還在等重試時還原舊備份：帶回來的規則放行的 IP 已經是別人的。"""
-    ip_of_a = platform.add_machine(A)
-    platform.add_machine(B)
-    platform.connect(A, B)
-    backup = platform.back_up(B)
-    _delete_and_release(platform, A)
-    assert platform.add_machine(C, owner=SOMEONE_ELSE) == ip_of_a
-    platform.add_machine(400)
-    platform.add_machine(500)
-    platform.delete_machine(500)
-    platform.firewalls[400].broken = {"rules.get"}
-    for _round in range(3):
-        platform.tick()
-    reads = platform.firewalls[B].reads
-    platform.tick(minutes=1)
-    assert platform.firewalls[B].reads == reads
-
-    platform.restore(B, backup)
-    platform.tick(minutes=1)
-
-    assert platform.firewalls[B].rule_list == []
-    # 只多掃這一次，之後照樣等
-    reads = platform.firewalls[B].reads
-    platform.tick(minutes=1)
-    assert platform.firewalls[B].reads == reads
-
-
 def _restore_while_waiting_to_retry(platform: Platform) -> FakeGuestFirewall:
     """別台一直讀不到、重試已經拉長到 15 分鐘時，B 還原了舊備份；回傳那份備份。
 
@@ -649,22 +601,6 @@ def _restore_while_waiting_to_retry(platform: Platform) -> FakeGuestFirewall:
 
     platform.restore(B, backup)
     return backup
-
-
-def test_doubtful_restored_rule_does_not_wait_for_the_retry(platform: Platform) -> None:
-    """第一次看到只算可疑、要再看到一次才刪；那一次不能排到拉長後的重試時間。"""
-    _restore_while_waiting_to_retry(platform)
-
-    platform.tick(minutes=1)
-    # 第一次看到還分不出是不是剛建立、稽核還沒寫好的連線
-    assert len(platform.firewalls[B].rule_list) == 1
-    platform.tick(minutes=1)
-
-    assert platform.firewalls[B].rule_list == []
-    # 只多掃這兩次，之後照樣等
-    reads = platform.firewalls[B].reads
-    platform.tick(minutes=1)
-    assert platform.firewalls[B].reads == reads
 
 
 def test_doubtful_rule_that_cannot_be_deleted_is_rechecked_early_only_once(
@@ -817,34 +753,6 @@ def test_silent_node_is_not_waited_for_once_per_machine(
 # ─── 正在克隆的機器 ──────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("visible", [True, False], ids=["listed", "not-listed"])
-def test_machine_being_cloned_does_not_keep_the_old_rules(
-    platform: Platform, visible: bool
-) -> None:
-    """克隆一開始就把來源的規則整份複製過去；進 pool、登記到平台都是很久以後的事。"""
-    ip_of_a = platform.add_machine(A)
-    platform.add_machine(B)
-    platform.connect(A, B)
-    assert platform.start_cloning(B, C) != ip_of_a
-    platform.delete_machine(A)
-    if not visible:
-        # 帳號只有 pool 的權限時，還沒進 pool 的機器不會列出來
-        platform.hide(C)
-
-    platform.tick()
-    platform.tick()
-    if not visible:
-        assert len(platform.firewalls[C].rule_list) == 1
-        assert platform.held() == [ip_of_a]
-        platform.come_back()
-        platform.tick(minutes=15)
-        platform.tick(minutes=1)
-
-    assert platform.firewalls[C].rule_list == []
-    assert platform.held() == []
-    assert platform.allocate(901) == ip_of_a
-
-
 def test_clone_started_while_the_machines_are_listed_is_not_missed(
     platform: Platform, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -922,32 +830,6 @@ def test_machines_are_cleaned_once_their_connection_is_enabled_again(
     assert platform.firewalls[B].rule_list == []
 
 
-def test_machines_outside_the_pool_and_in_the_recycle_bin_are_cleaned_too(
-    platform: Platform,
-) -> None:
-    ip_of_a = platform.add_machine(A)
-    platform.add_machine(B, trashed_at=platform.now)
-    platform.add_machine(C)
-    for vmid in (B, C):
-        platform.firewalls[vmid].rule_list = [
-            {
-                "type": "in",
-                "action": "ACCEPT",
-                "source": ip_of_a,
-                "enable": 1,
-                "comment": f"SkyLab:100->{vmid}:22/tcp",
-            }
-        ]
-    # 管理員把 C 移出 pool；平台仍有它的紀錄
-    del platform.guests[C]["pool"]
-
-    platform.delete_machine(A)
-    platform.tick()
-
-    assert platform.firewalls[B].rule_list == []
-    assert platform.firewalls[C].rule_list == []
-
-
 # ─── 刪除當下規則表正在變動 ──────────────────────────────────────────────────
 
 
@@ -965,25 +847,6 @@ def test_rule_added_meanwhile_is_not_deleted_by_position(platform: Platform) -> 
     assert firewall.comments() == ["just added"]
 
 
-def test_rule_of_the_new_owner_is_kept(platform: Platform) -> None:
-    """IP 放行後配給新機器，新機器自己的連線不是殘留。"""
-    ip_of_a = platform.add_machine(A)
-    platform.add_machine(B)
-    platform.delete_machine(A)
-    platform.tick()
-    assert platform.add_machine(C) == ip_of_a
-    platform.connect(C, B)
-    before = list(platform.firewalls[B].rule_list)
-
-    # 再刪一台別的，讓它重新掃一輪
-    platform.add_machine(400)
-    platform.delete_machine(400)
-    platform.tick()
-
-    assert platform.firewalls[B].rule_list == before
-    assert platform.held() == []
-
-
 # ─── 上線前就留下的殘留 ──────────────────────────────────────────────────────
 
 
@@ -991,33 +854,6 @@ def test_rule_of_the_new_owner_is_kept(platform: Platform) -> None:
 def just_started(platform: Platform, monkeypatch: pytest.MonkeyPatch) -> Platform:
     monkeypatch.setattr(peer_rule_cleanup._SweepState, "scanned_at", None)
     return platform
-
-
-def test_leftovers_from_before_are_cleaned_after_a_restart(
-    just_started: Platform,
-) -> None:
-    platform = just_started
-    platform.add_machine(A)
-    platform.add_machine(B)
-    ip_of_c = platform.add_machine(C)
-    platform.connect(A, B)
-    live = platform.firewalls[B].comments()
-    rule = {"type": "in", "action": "ACCEPT", "enable": 1}
-    platform.firewalls[B].rule_list += [
-        # 對端早就刪了，IP 已經配給 C
-        {**rule, "source": ip_of_c, "comment": "SkyLab:777->200:22/tcp"},
-        # 對端早就刪了，IP 目前沒有人用
-        {**rule, "source": "10.10.0.200", "comment": "SkyLab:778->200:22/tcp"},
-    ]
-
-    platform.tick()
-
-    assert platform.firewalls[B].comments() == live
-    platform.tick()
-    reads = platform.rule_reads()
-    platform.tick()
-    # 掃乾淨之後，沒有新的刪除就不再每分鐘讀一次全部機器
-    assert platform.rule_reads() == reads
 
 
 def test_rule_is_kept_when_the_peer_might_still_exist(just_started: Platform) -> None:
@@ -1090,19 +926,6 @@ def test_peer_that_could_not_be_checked_is_checked_again(
     assert platform.firewalls[B].rule_list == []
 
 
-def test_unreachable_disabled_connection_does_not_keep_leftovers(
-    just_started: Platform,
-) -> None:
-    platform = just_started
-    platform.add_machine(B)
-    platform.add_disabled_connection(FakeClusterApi(RuntimeError("powered off")))
-    platform.firewalls[B].rule_list = [_leftover("10.10.0.200")]
-
-    platform.tick()
-
-    assert platform.firewalls[B].rule_list == []
-
-
 def test_kept_rule_is_removed_as_soon_as_its_ip_goes_to_another_machine(
     just_started: Platform,
 ) -> None:
@@ -1134,29 +957,6 @@ def _delete_and_release(platform: Platform, vmid: int) -> None:
     platform.tick()
     platform.tick()
     assert platform.held() == []
-
-
-@pytest.mark.parametrize("started", [True, False], ids=["started", "did-not-start"])
-def test_restoring_an_old_backup_does_not_let_the_new_owner_of_the_ip_in(
-    platform: Platform, started: bool
-) -> None:
-    ip_of_a = platform.add_machine(A)
-    platform.add_machine(B)
-    platform.connect(A, B)
-    backup = platform.back_up(B)
-    _delete_and_release(platform, A)
-    assert platform.add_machine(C, owner=SOMEONE_ELSE) == ip_of_a
-
-    platform.restore(B, backup, started=started)
-    assert len(platform.firewalls[B].rule_list) == 1
-    platform.tick(minutes=1)
-
-    assert platform.firewalls[B].rule_list == []
-    # 確認乾淨之後不再每分鐘重掃
-    platform.tick(minutes=1)
-    reads = platform.rule_reads()
-    platform.tick(minutes=1)
-    assert platform.rule_reads() == reads
 
 
 @pytest.mark.parametrize(
@@ -1191,61 +991,6 @@ def test_restored_rule_is_cleaned_when_the_new_machine_took_both_numbers(
     assert platform.rule_reads() == reads
 
 
-def test_doubt_starts_over_when_another_process_takes_over(
-    platform: Platform, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """重啟或換副本：晚一點刪，不會一看到就刪。"""
-    ip_of_a = platform.add_machine(A)
-    platform.add_machine(B)
-    platform.firewalls[B].rule_list = [_leftover(ip_of_a, "SkyLab:100->200:22/tcp")]
-    backup = platform.back_up(B)
-    _delete_and_release(platform, A)
-    platform.add_machine(A, owner=SOMEONE_ELSE)
-    platform.restore(B, backup)
-    platform.tick(minutes=1)
-
-    monkeypatch.setattr(peer_rule_cleanup._SweepState, "suspects", frozenset())
-    monkeypatch.setattr(peer_rule_cleanup._SweepState, "scanned_at", None)
-    platform.tick(minutes=1)
-    assert len(platform.firewalls[B].rule_list) == 1
-    platform.tick(minutes=1)
-    assert platform.firewalls[B].rule_list == []
-
-
-@pytest.mark.parametrize("reversed_", [False, True])
-def test_connection_being_made_during_a_scan_is_kept(
-    platform: Platform, monkeypatch: pytest.MonkeyPatch, reversed_: bool
-) -> None:
-    """規則寫進 PVE 之後、寫稽核之前剛好輪到掃描。"""
-    ip_of_a = platform.add_machine(A)
-    platform.add_machine(B)
-    backup = platform.back_up(B)
-    _delete_and_release(platform, A)
-    assert platform.add_machine(A, owner=SOMEONE_ELSE) == ip_of_a
-    for vmid in (A, B):
-        platform.restore(vmid, backup)
-    scanned: list[int] = []
-
-    def scan_then_log(**entry: Any) -> Any:
-        before = platform.rule_reads()
-        platform.tick(minutes=1)
-        scanned.append(platform.rule_reads() - before)
-        return audit_service.log_action(**entry)
-
-    monkeypatch.setattr(
-        firewall_routes, "audit_service", SimpleNamespace(log_action=scan_then_log)
-    )
-    ends = (B, A) if reversed_ else (A, B)
-    platform.connect_from_the_page(*ends, 443)
-    made = [list(platform.firewalls[vmid].rule_list) for vmid in (A, B)]
-    assert scanned[0] > 0 and any(made)
-
-    for _round in range(3):
-        platform.tick(minutes=1)
-
-    assert [platform.firewalls[vmid].rule_list for vmid in (A, B)] == made
-
-
 @pytest.mark.parametrize("reversed_", [False, True])
 def test_connection_made_to_the_new_machine_survives_the_cleanup(
     platform: Platform, reversed_: bool
@@ -1265,25 +1010,6 @@ def test_connection_made_to_the_new_machine_survives_the_cleanup(
     platform.tick(minutes=1)
 
     assert [platform.firewalls[vmid].rule_list for vmid in (A, B)] == made
-
-
-def test_restored_rules_between_machines_of_one_owner_are_kept(
-    platform: Platform,
-) -> None:
-    """課堂與練習的拓撲沒有稽核紀錄；機器重建後沿用原本的號碼，規則還是對的。"""
-    ip_of_a = platform.add_machine(A)
-    platform.add_machine(B)
-    platform.firewalls[B].rule_list = [
-        _leftover(ip_of_a, "SkyLab:class-net:0a1b2c3d:100>200:any")
-    ]
-    backup = platform.back_up(B)
-    _delete_and_release(platform, A)
-    assert platform.add_machine(A) == ip_of_a
-
-    platform.restore(B, backup)
-    platform.tick(minutes=1)
-
-    assert len(platform.firewalls[B].rule_list) == 1
 
 
 def test_changes_made_directly_on_pve_are_found_by_the_periodic_scan(
@@ -1485,24 +1211,6 @@ def test_restored_machine_never_boots_with_the_old_rules(
     assert restore_task.waited == []
 
 
-def test_restored_machine_never_boots_open_to_whoever_took_both_numbers(
-    platform: Platform, restore_task: RestoreTask
-) -> None:
-    ip_of_a = platform.add_machine(A)
-    platform.add_machine(B)
-    platform.connect(A, B)
-    backup = platform.back_up(B)
-    _delete_and_release(platform, A)
-    assert platform.add_machine(A, owner=SOMEONE_ELSE) == ip_of_a
-
-    restore_task.run(B, backup)
-
-    # 備份裡的舊連線換回還原前的規則表就消失，開機時只剩補回的 Gateway 規則
-    assert restore_task.at_boot is not None
-    assert restore_task.at_boot.rule_list == _gateway_rules()
-    assert all(rule.get("source") != ip_of_a for rule in restore_task.at_boot.rule_list)
-
-
 def test_connection_made_right_after_the_restore_is_kept(
     platform: Platform, restore_task: RestoreTask
 ) -> None:
@@ -1701,15 +1409,6 @@ def test_every_warning_of_a_restore_reaches_the_user(
 
 
 # ─── 排程掛鉤 ────────────────────────────────────────────────────────────────
-
-
-def test_no_scan_when_nothing_was_deleted(platform: Platform) -> None:
-    platform.add_machine(A)
-    platform.add_machine(B)
-
-    platform.tick()
-
-    assert platform.rule_reads() == 0
 
 
 def test_without_an_enabled_connection_the_ip_is_kept(

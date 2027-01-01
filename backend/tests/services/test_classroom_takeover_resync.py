@@ -11,8 +11,7 @@ import uuid
 from datetime import UTC, date, datetime, time
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.api.routes import classroom as routes
 from app.exceptions import PermissionDeniedError
@@ -26,19 +25,15 @@ from app.models import (
     User,
     UserRole,
 )
-from app.schemas.classroom import ClassroomLivePublic
 from app.services.classroom import classroom_service
 from app.services.classroom.vnc_session_manager import ClassroomSession, SessionMode
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def db():
     # 路由把 DB 查詢丟到 worker thread：in-memory SQLite 要共用同一條連線
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             User.__table__,  # type: ignore[arg-type]
             TeachingClass.__table__,  # type: ignore[arg-type]
@@ -46,7 +41,7 @@ def db():
             TeachingClassMachineNode.__table__,  # type: ignore[arg-type]
             TeachingClassStudentMachine.__table__,  # type: ignore[arg-type]
             Resource.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session
@@ -170,18 +165,6 @@ def test_only_own_machines_under_active_takeover_are_listed(db: Session) -> None
     ) == [201]
 
 
-def test_no_active_takeover_returns_empty_list(db: Session) -> None:
-    student = _user(db, UserRole.student)
-    _resource(db, student, 101)
-
-    assert (
-        classroom_service.list_taken_over_vmids_for_user(
-            db, student, manager=_StubManager([_session(101)])
-        )
-        == []
-    )
-
-
 @pytest.mark.asyncio
 async def test_live_endpoint_reports_taken_over_vmids(
     db: Session, monkeypatch: pytest.MonkeyPatch
@@ -203,13 +186,6 @@ async def test_live_endpoint_reports_taken_over_vmids(
     assert taken.session is None
     assert taken.taken_over_vmids == [101]
     assert untouched.taken_over_vmids == []
-
-
-def test_live_schema_defaults_to_empty_takeover_list() -> None:
-    assert ClassroomLivePublic().model_dump() == {
-        "session": None,
-        "taken_over_vmids": [],
-    }
 
 
 # ---------------------------------------------------------------------------

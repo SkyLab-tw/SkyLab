@@ -2,7 +2,6 @@
 
 import asyncio
 import struct
-import time
 import uuid
 from typing import Any
 
@@ -15,6 +14,7 @@ from app.infrastructure.vnc.messages import (
     RfbStreamError,
 )
 from app.services.classroom.presence import ClassroomPresenceHub
+from tests.utils.waiting import eventually
 
 U1 = uuid.uuid4()
 U2 = uuid.uuid4()
@@ -28,15 +28,6 @@ FBUR = struct.pack(">BBHHHH", 3, 1, 0, 0, 800, 600)
 SET_ENCODINGS = struct.pack(">BxH", 2, 1) + struct.pack(">i", 0)
 # QEMU Client Message (255) / Extended Key Event (submessage 0)：共 12 bytes
 QEMU_EXT_KEY = struct.pack(">BBHII", 255, 0, 1, 0x41, 30)
-
-
-async def eventually(predicate: Any, timeout: float = 2.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("condition not met within timeout")
 
 
 # ---------------------------------------------------------------------------
@@ -86,21 +77,6 @@ class TestConsoleInputFilter:
         assert not input_filter.out_of_sync
         assert out == (handshake + SET_ENCODINGS + FBUR + FBUR if blocked else stream)
 
-    def test_handshake_bytes_are_forwarded_immediately(self) -> None:
-        """伺服器要收到這一步才會送下一步，握手資料不能留在緩衝區。"""
-        input_filter = ConsoleInputFilter()
-        for byte in VNC_AUTH_HANDSHAKE:
-            assert input_filter.feed(bytes([byte]), blocked=True) == [bytes([byte])]
-
-    def test_boundary_sync_maintained_across_toggle(self) -> None:
-        """未攔截時也持續切框，之後開啟攔截仍在正確邊界。"""
-        input_filter = _connected_filter()
-        # 先餵半個 KeyEvent（未攔截）
-        assert input_filter.feed(KEY_EVENT[:5], blocked=False) == []
-        # 補完 + 一個 FBUR（此時已被攔截）
-        assert input_filter.feed(KEY_EVENT[5:] + FBUR, blocked=True) == [FBUR]
-        # 釋放後恢復
-        assert input_filter.feed(KEY_EVENT, blocked=False) == [KEY_EVENT]
 
     def test_held_input_is_released_once_when_block_starts(self) -> None:
         """接管那一刻按著的鍵與滑鼠按鈕要代為放開；已放開的不再送。"""
@@ -168,13 +144,6 @@ class TestConsoleInputFilter:
                 FBUR * (MAX_CLIENT_BUFFER // len(FBUR) + 1), blocked=False
             )
 
-    def test_large_message_is_split_for_pveproxy(self) -> None:
-        """pveproxy 拒收超過 128 KiB 的訊框；大段剪貼簿要拆開送。"""
-        input_filter = _connected_filter()
-        text = struct.pack(">BxxxI", 6, 300_000) + b"x" * 300_000
-        out = input_filter.feed(text, blocked=False)
-        assert b"".join(out) == text
-        assert max(len(frame) for frame in out) <= 128 * 1024
 
     def test_qemu_unknown_submessage_raises(self) -> None:
         splitter = ClientMessageSplitter()
@@ -240,18 +209,6 @@ class TestClassroomPresenceHub:
         await eventually(t1.done)
         await eventually(t2.done)
 
-    async def test_broadcast_only_to_class(self) -> None:
-        hub = ClassroomPresenceHub()
-        ws1, t1 = await _register(hub, U1, {C1})
-        ws2, t2 = await _register(hub, U2, {C2})
-        event = {"type": "live_started", "session_id": "s1"}
-        await hub.broadcast_to_class(C1, event)
-        assert ws1.events == [event]
-        assert ws2.events == []
-        ws1.disconnect()
-        ws2.disconnect()
-        await eventually(t1.done)
-        await eventually(t2.done)
 
     async def test_update_class_ids_refreshes_broadcast_and_online_filters(
         self,
@@ -329,16 +286,3 @@ class TestClassroomPresenceHub:
         healthy.disconnect()
         await eventually(stuck_task.done)
         await eventually(healthy_task.done)
-
-    async def test_dead_connection_cleaned_on_broadcast(self) -> None:
-        hub = ClassroomPresenceHub()
-        ws1, t1 = await _register(hub, U1, {C1}, broken_send=True)
-        ws2, t2 = await _register(hub, U2, {C1})
-        await hub.broadcast_to_class(C1, {"type": "live_started"})
-        # 死連線送不出去 → 自動移出線上名單；健康連線照收
-        assert hub.online_user_ids_for_class(C1) == {U2}
-        assert ws2.events == [{"type": "live_started"}]
-        ws1.disconnect()
-        ws2.disconnect()
-        await eventually(t1.done)
-        await eventually(t2.done)

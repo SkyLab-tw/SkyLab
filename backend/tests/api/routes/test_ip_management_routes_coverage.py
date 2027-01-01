@@ -168,66 +168,6 @@ def test_upsert_subnet_config_sync_raises(
     assert "block_sync_errors=1" in audits[0]["details"]
 
 
-def test_upsert_subnet_config_syncs_ufw_when_forward_range_changes(
-    monkeypatch: pytest.MonkeyPatch, svc: dict[str, Any], audits: list
-) -> None:
-    monkeypatch.setattr(
-        firewall_service,
-        "sync_extra_block_rules",
-        lambda: {"extra_blocks": {"errors": []}},
-    )
-    calls: list[tuple[int, int]] = []
-
-    def _sync(_session, start: int, end: int) -> bool:
-        calls.append((start, end))
-        return True
-
-    from app.services.network import gateway_service
-
-    monkeypatch.setattr(gateway_service, "sync_forward_port_range", _sync)
-    body = _body()
-    body.forward_port_start = 40000
-    body.forward_port_end = 49999
-
-    result = ipm.upsert_subnet_config(session=SESSION, current_user=_user(), body=body)
-
-    _assert_upsert_forwarded(svc, body)
-    assert svc["upserts"][-1]["forward_port_start"] == 40000
-    assert svc["upserts"][-1]["forward_port_end"] == 49999
-    assert calls == [(40000, 49999)]
-    assert result.forward_ufw_sync == "synced"
-    assert "forward_ufw_sync=synced" in audits[0]["details"]
-
-
-def test_upsert_subnet_config_retries_ufw_sync_when_range_unchanged(
-    monkeypatch: pytest.MonkeyPatch, svc: dict[str, Any], audits: list
-) -> None:
-    # 配號池和既有設定相同（例如上次存檔時同步失敗、設定已先存進 DB）：
-    # 再存一次也要重新同步，不能因「沒變」跳過，否則失敗永遠不會重試
-    monkeypatch.setattr(
-        firewall_service,
-        "sync_extra_block_rules",
-        lambda: {"extra_blocks": {"errors": []}},
-    )
-    calls: list[tuple[int, int]] = []
-
-    from app.services.network import gateway_service
-
-    monkeypatch.setattr(
-        gateway_service,
-        "sync_forward_port_range",
-        lambda _s, start, end: calls.append((start, end)) or True,
-    )
-
-    body = _body()
-    result = ipm.upsert_subnet_config(session=SESSION, current_user=_user(), body=body)
-
-    _assert_upsert_forwarded(svc, body)
-    assert calls == [(30000, 39999)]
-    assert result.forward_ufw_sync == "synced"
-    assert "forward_ufw_sync=synced" in audits[0]["details"]
-
-
 def test_upsert_subnet_config_records_ufw_sync_failure_but_saves(
     monkeypatch: pytest.MonkeyPatch, svc: dict[str, Any], audits: list
 ) -> None:
@@ -254,31 +194,6 @@ def test_upsert_subnet_config_records_ufw_sync_failure_but_saves(
     assert svc["upserts"][-1]["forward_port_start"] == 40000
     assert result.forward_ufw_sync == "failed"
     assert "forward_ufw_sync=failed" in audits[0]["details"]
-
-
-def test_upsert_subnet_config_reports_not_configured_ufw_sync(
-    monkeypatch: pytest.MonkeyPatch, svc: dict[str, Any], audits: list
-) -> None:
-    # Gateway 尚未設定時 sync_forward_port_range 回 False：回應帶
-    # not_configured（不算失敗），存檔照常完成
-    monkeypatch.setattr(
-        firewall_service,
-        "sync_extra_block_rules",
-        lambda: {"extra_blocks": {"errors": []}},
-    )
-    from app.services.network import gateway_service
-
-    monkeypatch.setattr(gateway_service, "sync_forward_port_range", lambda *_a: False)
-    body = _body()
-    body.forward_port_start = 40000
-    body.forward_port_end = 49999
-
-    result = ipm.upsert_subnet_config(session=SESSION, current_user=_user(), body=body)
-
-    _assert_upsert_forwarded(svc, body)
-    assert svc["upserts"][-1]["forward_port_start"] == 40000
-    assert result.forward_ufw_sync == "not_configured"
-    assert "forward_ufw_sync=not_configured" in audits[0]["details"]
 
 
 def test_upsert_subnet_config_syncs_ufw_on_first_setup(

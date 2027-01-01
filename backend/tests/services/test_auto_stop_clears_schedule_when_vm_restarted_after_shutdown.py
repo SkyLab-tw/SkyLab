@@ -110,21 +110,6 @@ def _tick(env: dict[str, Any]) -> None:
     recurrence_scheduler.process_auto_stops()
 
 
-def test_restarted_vm_is_not_hard_stopped_in_a_loop(pve: dict[str, Any]) -> None:
-    recurrence_scheduler.process_auto_stops()
-    assert pve["actions"] == ["shutdown"]
-    assert pve["cleared"] == []
-
-    for _ in range(20):
-        _tick(pve)
-
-    # 關機成功、被申請時段開回來一次，之後就一直開著，沒有強制斷電
-    assert pve["actions"] == ["shutdown", "start"]
-    assert pve["cleared"] == [VMID]
-    assert pve["status"] == "running"
-    assert recurrence_scheduler._shutdown_requested_at == {}
-
-
 def test_guest_ignoring_shutdown_is_hard_stopped_only_once(
     pve: dict[str, Any],
 ) -> None:

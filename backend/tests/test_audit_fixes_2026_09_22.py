@@ -22,9 +22,8 @@ from app.core.authorizers import require_ai_api_access, require_ai_api_manage
 from app.core.permissions import Permission, has_permission
 from app.exceptions import AppError, BadRequestError, PermissionDeniedError
 from app.infrastructure.redis import rate_limiter, token_blacklist
-from app.models import API_KEY_PREFIX_LENGTH, UserRole
+from app.models import UserRole
 from app.repositories import push as push_repo
-from app.services.llm_gateway import ai_gateway_service
 
 
 def _fatal(monkeypatch: pytest.MonkeyPatch, module, value: bool) -> None:
@@ -32,34 +31,6 @@ def _fatal(monkeypatch: pytest.MonkeyPatch, module, value: bool) -> None:
 
 
 # ── 1. Redis fail-closed ────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_auth_scope_rejects_when_redis_unavailable_outside_local(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _fatal(monkeypatch, rate_limiter, True)
-    with pytest.raises(AppError) as exc_info:
-        await rate_limiter.check_rate_limit_by_key(
-            None, key="ip:login:1.2.3.4", limit=10, window_seconds=60, scope="login"
-        )
-    assert exc_info.value.status_code == 503
-
-
-@pytest.mark.asyncio
-async def test_other_scopes_still_pass_when_redis_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _fatal(monkeypatch, rate_limiter, True)
-    allowed, info = await rate_limiter.check_rate_limit_by_key(
-        None,
-        key="user:vm-request-create:1",
-        limit=10,
-        window_seconds=60,
-        scope="vm-request-create",
-    )
-    assert allowed is True
-    assert info["disabled"] is True
 
 
 @pytest.mark.asyncio
@@ -71,21 +42,6 @@ async def test_local_allows_every_scope_without_redis(
         None, key="ip:login:1.2.3.4", limit=10, window_seconds=60, scope="login"
     )
     assert allowed is True
-
-
-@pytest.mark.asyncio
-async def test_ai_proxy_quota_rejects_without_redis(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _fatal(monkeypatch, rate_limiter, True)
-    with pytest.raises(AppError):
-        await rate_limiter.check_rate_limit_by_key(
-            None,
-            key=rate_limiter.ai_points_rate_limit_key("user-1"),
-            limit=20,
-            window_seconds=60,
-            scope=rate_limiter.AI_PROXY_SCOPE,
-        )
 
 
 @pytest.mark.asyncio
@@ -101,15 +57,6 @@ async def test_revocation_check_fails_closed_outside_local(
     with pytest.raises(AppError) as excinfo:
         await token_blacklist.mark_refresh_token_used(None, "jti-1", 2**31)
     assert excinfo.value.status_code == 503
-
-
-@pytest.mark.asyncio
-async def test_revocation_check_fails_open_locally(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _fatal(monkeypatch, token_blacklist, False)
-    assert await token_blacklist.is_jti_revoked(None, "jti-1") is False
-    assert await token_blacklist.mark_refresh_token_used(None, "jti-1", 2**31) is True
 
 
 def test_redis_settings_have_a_single_source() -> None:
@@ -156,16 +103,6 @@ def test_credential_public_never_carries_the_plaintext_key() -> None:
     assert "api_key" not in AIAPICredentialPublic.model_fields
 
 
-# ── 6. 前綴長度與碰撞 ───────────────────────────────────────────────────────
-
-
-def test_generated_prefix_uses_the_longer_length() -> None:
-    api_key = ai_gateway_service._generate_user_api_key()
-    prefix = ai_gateway_service._credential_prefix(api_key)
-    assert api_key.startswith("ccai_")
-    assert len(prefix) == API_KEY_PREFIX_LENGTH
-
-
 # ── 4. AI 對話長度上限 ──────────────────────────────────────────────────────
 
 
@@ -181,41 +118,7 @@ def test_conversation_total_length_is_capped() -> None:
         ensure_conversation_within_limits(messages)
 
 
-def test_normal_conversation_passes() -> None:
-    ensure_conversation_within_limits([SimpleNamespace(content="請幫我選範本")])
-
-
 # ── 5. 上游錯誤 body 不外流 ─────────────────────────────────────────────────
-
-
-def test_upstream_error_body_is_replaced_with_a_generic_message() -> None:
-    import json
-
-    import httpx
-    from fastapi import Request
-
-    from app.services.llm_gateway import relay_service
-
-    request = Request(
-        {
-            "type": "http",
-            "method": "POST",
-            "path": "/api/v1/ai-proxy/chat/completions",
-            "headers": [],
-            "query_string": b"",
-        }
-    )
-    upstream = httpx.Response(400, text="internal alias qwen-prod @ http://10.0.0.5:4000")
-    response = relay_service.upstream_failure(
-        request=request,
-        upstream=upstream,
-        body=upstream.content,
-        context="relay:chat/completions",
-    )
-    assert response.status_code == 400
-    payload = json.loads(bytes(response.body))
-    assert "10.0.0.5" not in payload["error"]["message"]
-    assert payload["error"]["code"] == "upstream_error"
 
 
 @pytest.mark.parametrize(

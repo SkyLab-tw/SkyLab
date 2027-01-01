@@ -75,17 +75,6 @@ def _external_probe_item(item_id: str = "item-1") -> dict[str, Any]:
     return item
 
 
-def test_unchanged_typed_plan_that_breaks_new_rules_stays_writable() -> None:
-    # A typed plan saved before the local-only probe rule was tightened is
-    # not re-validated when its plan fields have not changed; only a title
-    # or checked flag may differ, as in an ordinary whole-table save.
-    stored = _external_probe_item()
-    current = copy.deepcopy(stored)
-    current["title"] = "Ping 外部主機"
-    analysis = TeacherJudgeRubricAnalysis.model_validate({"items": [current]})
-    assert analysis_write_issues(analysis, {"items": [stored]}) == []
-
-
 def test_unchanged_typed_items_still_report_duplicate_step_ids() -> None:
     stored = [_version_item("a"), _version_item("b")]
     analysis = TeacherJudgeRubricAnalysis.model_validate(

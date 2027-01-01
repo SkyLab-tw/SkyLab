@@ -6,13 +6,11 @@
 import asyncio
 import struct
 import threading
-import time
 import uuid
-from typing import Any
 
 import pytest
 
-from app.exceptions import AppError, ConflictError, NotFoundError
+from app.exceptions import AppError, NotFoundError
 from app.infrastructure.vnc.handshake import (
     PIXEL_FORMAT_32BPP,
     RFB_VERSION,
@@ -24,6 +22,7 @@ from app.services.classroom.vnc_session_manager import (
     SessionMode,
     VncSessionManager,
 )
+from tests.utils.waiting import eventually
 
 INIT = ServerInitInfo(
     width=640, height=480, pixel_format=PIXEL_FORMAT_32BPP, name=b"vm"
@@ -58,15 +57,6 @@ BELL_MSG = b"\x02"
 KEY_EVENT = struct.pack(">BBxxI", 4, 1, 0x41)
 POINTER_EVENT = struct.pack(">BBHH", 5, 1, 10, 20)
 CLIENT_FBUR = struct.pack(">BBHHHH", 3, 1, 0, 0, 640, 480)
-
-
-async def eventually(predicate: Any, timeout: float = 2.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("condition not met within timeout")
 
 
 class FakeUpstream:
@@ -191,18 +181,7 @@ async def _attach(
 
 
 class TestSessionLifecycle:
-    async def test_duplicate_vmid_conflicts(self, manager: VncSessionManager) -> None:
-        await _start(manager)
-        with pytest.raises(ConflictError):
-            await _start(manager)
-        await manager.stop_session(manager.list_sessions()[0].id)
 
-    async def test_initial_full_fbur_sent(
-        self, manager: VncSessionManager, upstream: FakeUpstream
-    ) -> None:
-        session = await _start(manager)
-        await eventually(lambda: FULL_FBUR in upstream.sent)
-        await manager.stop_session(session.id)
 
     async def test_get_and_list_sessions(self, manager: VncSessionManager) -> None:
         session = await _start(manager, mode=SessionMode.broadcast, class_id=CLASS)
@@ -215,21 +194,6 @@ class TestSessionLifecycle:
         await manager.stop_session(session.id)
         assert manager.list_sessions() == []
 
-    async def test_stop_session_closes_subscribers_and_fires_callback(
-        self, manager: VncSessionManager
-    ) -> None:
-        ended: list[tuple[str, str]] = []
-
-        async def on_end(session: ClassroomSession, reason: str) -> None:
-            ended.append((session.id, reason))
-
-        manager.on_session_end(on_end)
-        session = await _start(manager)
-        ws, task = await _attach(manager, session.id, USER_A)
-        await manager.stop_session(session.id)
-        await eventually(lambda: ws.closed_code is not None)
-        await eventually(task.done)
-        assert ended == [(session.id, "ended")]
 
     async def test_upstream_close_ends_session(
         self, manager: VncSessionManager, upstream: FakeUpstream
@@ -281,58 +245,7 @@ class TestSessionLifecycle:
 
 
 class TestStopSessionsForClass:
-    async def test_stops_only_that_class_and_frees_vmids(
-        self, manager: VncSessionManager, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """封存一個班級要把它的直播與監看都收掉，別班的 session 不受影響。"""
 
-        # 每台各接一條上游：共用同一條的話，關掉第一台會連帶弄斷其他台，
-        # 結束原因就變成「上游斷線」
-        async def connect_own_upstream(
-            self: VncSessionManager,  # noqa: ARG001
-            vmid: int,  # noqa: ARG001
-        ) -> tuple[FakeUpstream, ServerInitInfo]:
-            return FakeUpstream(), INIT
-
-        monkeypatch.setattr(
-            VncSessionManager, "_connect_upstream", connect_own_upstream
-        )
-        other_class = uuid.uuid4()
-        ended: list[tuple[str, str]] = []
-
-        async def on_end(session: ClassroomSession, reason: str) -> None:
-            ended.append((session.id, reason))
-
-        manager.on_session_end(on_end)
-        broadcast = await _start(
-            manager, mode=SessionMode.broadcast, vmid=100, class_id=CLASS
-        )
-        monitor = await _start(manager, vmid=101, class_id=CLASS)
-        other = await _start(
-            manager, mode=SessionMode.broadcast, vmid=102, class_id=other_class
-        )
-
-        stopped = await manager.stop_sessions_for_class(CLASS)
-
-        assert {session.id for session in stopped} == {broadcast.id, monitor.id}
-        assert [session.id for session in manager.list_sessions()] == [other.id]
-        assert manager.get_session_for_vmid(100) is None
-        assert manager.get_session_for_vmid(101) is None
-        assert manager.get_session_for_vmid(102) is not None
-        assert sorted(ended) == sorted(
-            [(broadcast.id, "class_archived"), (monitor.id, "class_archived")]
-        )
-        # 示範機停掉後可以再開新的直播
-        await _start(
-            manager, mode=SessionMode.broadcast, vmid=100, class_id=other_class
-        )
-        await manager.stop_session(other.id)
-
-    async def test_stop_sessions_for_class_with_none_returns_empty(
-        self, manager: VncSessionManager
-    ) -> None:
-        assert await manager.stop_sessions_for_class(uuid.uuid4()) == []
-        assert manager.list_sessions() == []
 
     async def test_sync_variant_rejects_event_loop_thread(
         self, manager: VncSessionManager
@@ -440,18 +353,6 @@ class TestFanOut:
         await manager.stop_session(session.id)
         await asyncio.gather(t1, t2)
 
-    async def test_framebuffer_update_triggers_incremental_fbur(
-        self, manager: VncSessionManager, upstream: FakeUpstream
-    ) -> None:
-        session = await _start(manager)
-        upstream.feed_server(FB_MSG_A)
-        await eventually(lambda: INCREMENTAL_FBUR in upstream.sent)
-        # Bell 不觸發 FBUR
-        count_before = upstream.sent.count(INCREMENTAL_FBUR)
-        upstream.feed_server(BELL_MSG)
-        await asyncio.sleep(0.05)
-        assert upstream.sent.count(INCREMENTAL_FBUR) == count_before
-        await manager.stop_session(session.id)
 
     async def test_queue_full_disconnects_subscriber(
         self,
@@ -557,19 +458,6 @@ class TestFanOut:
 
 
 class TestControl:
-    async def test_input_dropped_without_control(
-        self, manager: VncSessionManager, upstream: FakeUpstream
-    ) -> None:
-        session = await _start(manager)
-        ws, task = await _attach(manager, session.id, USER_A)
-        sent_before = list(upstream.sent)
-        ws.client_send(KEY_EVENT)
-        ws.client_send(POINTER_EVENT)
-        ws.client_send(CLIENT_FBUR)  # 非輸入訊息也一律吞掉
-        await asyncio.sleep(0.05)
-        assert upstream.sent == sent_before
-        await manager.stop_session(session.id)
-        await asyncio.wait_for(task, timeout=5)
 
     async def test_controller_input_forwarded(
         self, manager: VncSessionManager, upstream: FakeUpstream

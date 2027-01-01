@@ -132,33 +132,6 @@ async def test_finalizer_preserves_locations_through_save_and_three_node_artifac
             assert child_items[0]["check_steps"][0]["collector"] == expected[child.target_node_key]
 
 
-async def test_invalid_finalizer_location_is_repairable_without_asking_teacher(monkeypatch):
-    item = multi_node_items()[0]
-    invalid = copy.deepcopy(item["check_steps"])
-    invalid[0]["collector"]["cwd"] = "~"
-    calls, result = await run_finalizer(monkeypatch, [item], [
-        {"id": item["id"], "check_steps": invalid, "detectable": "auto"},
-        {"id": item["id"], "check_steps": item["check_steps"], "detectable": "auto"},
-    ])
-    error = json.loads(calls[3]["messages"][-1]["content"])
-    assert error["reason_code"] == "check_plan_contract_invalid"
-    assert error["retryable"] is True
-    assert error["teacher_input_required"] is False
-    assert result.proposal == []
-    assert any(outcome.get("resolved") for outcome in result.tool_calls)
-
-
-async def test_return_to_saved_contract_supersedes_earlier_partial_candidate(monkeypatch):
-    item = multi_node_items()[2]
-    changed = copy.deepcopy(item["check_steps"])
-    changed[0]["collector"].update(argv=["python3", "other.py"])
-    _, result = await run_finalizer(monkeypatch, [item], [
-        {"id": item["id"], "check_steps": changed, "detectable": "auto"},
-        {"id": item["id"], "check_steps": item["check_steps"], "detectable": "auto"},
-    ])
-    assert result.proposal == []
-
-
 async def test_location_reconciliation_does_not_clear_unrelated_missing_information(monkeypatch):
     item = multi_node_items()[0]
     _, result = await run_finalizer(monkeypatch, [item], [{

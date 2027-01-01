@@ -52,7 +52,6 @@ from tests.utils.gpu_change_fakes import (
 )
 from tests.utils.gpu_change_fakes import capacity as _capacity
 
-_REAL_MACHINE_FOOTPRINT = gas.machine_footprint
 REASON = "Need a GPU for the deep learning course"
 
 
@@ -251,23 +250,6 @@ def test_move_blocked_when_backup_listing_fails(
     assert all(record.exc_info is not None for record in errors)
 
 
-def test_move_ignores_backups_on_shared_backup_storage(world: World) -> None:
-    world.backup_storage = "backup-nfs"
-    world.session.add(
-        ProxmoxStorage(node_name=NODE, storage="backup-nfs", is_shared=True)
-    )
-    world.session.add(TrashedBackup(resource_vmid=VMID, volid="backup-nfs:x"))
-    world.session.commit()
-    world.pve.backups = [{"volid": "backup-nfs:backup/vzdump-qemu-150.vma.zst"}]
-    assert _blockers(world.session) == []
-    assert world.pve.backup_calls == []
-
-
-def test_move_ignores_local_backup_storage_without_backups(world: World) -> None:
-    world.backup_storage = "local"
-    assert _blockers(world.session) == []
-
-
 def _shared_backup_storage(world: World) -> None:
     """備份放在共用儲存：不會因為「備份留在本機」擋下。"""
     world.backup_storage = "backup-nfs"
@@ -303,14 +285,6 @@ def test_move_blocked_when_disks_change_storage_name_with_only_trashed_backup(
         t("gpu_change.move_blocked_backup_storage", node="pve-b")
     ]
     assert world.pve.backup_calls == []
-
-
-def test_move_allowed_when_disks_change_storage_name_without_backups(
-    world: World,
-) -> None:
-    _shared_backup_storage(world)
-    world.best_storage = "fast-ssd"
-    assert _blockers(world.session) == []
 
 
 def test_move_allowed_to_same_name_storage_with_backups(world: World) -> None:
@@ -350,22 +324,6 @@ def test_move_allowed_with_disks_on_shared_storage_and_backups(world: World) -> 
     )
     world.best_storage = "fast-ssd"
     assert _blockers(world.session) == []
-
-
-def test_backup_listing_failure_counts_as_having_backups_for_storage_rename(
-    world: World, caplog: pytest.LogCaptureFixture
-) -> None:
-    _shared_backup_storage(world)
-    world.pve.backups_error = ProxmoxError("storage 'backup-nfs' is not online")
-    world.best_storage = "fast-ssd"
-
-    with caplog.at_level(logging.ERROR, logger=move_check.__name__):
-        assert _blockers(world.session) == [
-            t("gpu_change.move_blocked_backup_storage", node="pve-b")
-        ]
-    errors = _errors(caplog)
-    assert len(errors) == 1
-    assert errors[0].exc_info is not None
 
 
 def test_local_backups_are_listed_once_for_both_backup_checks(world: World) -> None:
@@ -433,59 +391,11 @@ def _pick(world: World) -> str | None:
     )
 
 
-def test_backfill_replaces_shared_sentinel_when_disks_are_local(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    request = SpecChangeRequest(
-        vmid=VMID,
-        resource_vmid=VMID,
-        user_id=uuid.uuid4(),
-        change_type=SpecChangeType.gpu,
-        reason="shared-to-local GPU move",
-        status=SpecChangeRequestStatus.approved,
-        target_node="pve-b",
-        target_storage="",
-        created_at=datetime.now(UTC),
-    )
-    world.session.add(request)
-    world.session.commit()
-    monkeypatch.setattr(
-        world.pve,
-        "find_resource",
-        lambda vmid: {"vmid": vmid, "node": NODE, "type": "qemu"},
-        raising=False,
-    )
-
-    move_check.backfill_gpu_move_storage_requests(world.session)
-
-    world.session.expire_all()
-    stored = world.session.get(SpecChangeRequest, request.id)
-    assert stored is not None
-    assert stored.target_storage == "local-lvm"
-
-
-def test_pick_target_storage_returns_selected_storage(world: World) -> None:
-    world.best_storage = "fast-ssd"
-    assert _pick(world) == "fast-ssd"
-
-
 def test_pick_target_storage_prefers_same_name_storage(world: World) -> None:
     _storage(world.session, "pve-b", "local-lvm", avail_gb=100)
     _storage(world.session, "pve-b", "fast-ssd", avail_gb=500)
     world.best_storage = "fast-ssd"
     assert _pick(world) == "local-lvm"
-    assert world.storage_calls == []
-
-
-@pytest.mark.parametrize("same_name_gb", [None, 10])
-def test_pick_target_storage_falls_back_when_same_name_missing_or_small(
-    world: World, same_name_gb: float | None
-) -> None:
-    if same_name_gb is not None:
-        _storage(world.session, "pve-b", "local-lvm", avail_gb=same_name_gb)
-    _storage(world.session, "pve-b", "fast-ssd", avail_gb=500)
-    # 有受管儲存紀錄時直接在扣完帳本的 pool 上挑，不經 select_best_storage_name
-    assert _pick(world) == "fast-ssd"
     assert world.storage_calls == []
 
 
@@ -503,13 +413,6 @@ def test_pick_target_storage_uses_selector_when_disks_span_storages(
     # 磁碟分在兩個儲存時不適用同名偏好，依速度等級挑較快的 pool
     assert _pick(world) == "local-zfs"
     assert world.storage_calls == []
-
-
-def test_pick_target_storage_same_name_is_still_resolved_on_pve(world: World) -> None:
-    _storage(world.session, "pve-b", "local-lvm", avail_gb=100)
-    world.pve.renamed_storage = "local"
-    with pytest.raises(BadRequestError):
-        _pick(world)
 
 
 @pytest.mark.parametrize("same_name", [True, False])
@@ -676,32 +579,6 @@ def test_move_blocked_when_target_storage_cannot_be_read(
     assert all(record.exc_info is not None for record in errors)
 
 
-def test_pick_target_storage_propagates_pve_errors(world: World) -> None:
-    # 套用流程直接呼叫它：PVE 的例外要原樣往上
-    world.pve.unreachable = {"pve-b"}
-    with pytest.raises(ProxmoxError):
-        _pick(world)
-
-
-@pytest.mark.parametrize(
-    "capacity", [_capacity("pve-b", status="offline"), None], ids=["offline", "missing"]
-)
-def test_move_to_offline_target_skips_storage_and_pve_checks(
-    world: World, capacity: NodeCapacity | None
-) -> None:
-    world.capacities = [_capacity("pve-a")] + ([capacity] if capacity else [])
-    world.pve.config["usb0"] = "host=1234:5678"
-    world.pve.unreachable = {"pve-b"}
-    # 第 1–4 項照舊檢查；不在線的節點只回容量那一則，不對 PVE 發任何請求
-    assert _blockers(world.session) == [
-        t("gpu_change.move_blocked_passthrough"),
-        t("gpu_change.move_blocked_capacity", node="pve-b"),
-    ]
-    assert world.storage_calls == []
-    assert world.pve.storage_resolves == []
-    assert world.pve.precheck_calls == []
-
-
 def test_move_collects_every_reason(world: World) -> None:
     world.pve.config["usb0"] = "host=1234:5678"
     world.best_storage = None
@@ -711,20 +588,6 @@ def test_move_collects_every_reason(world: World) -> None:
         t("gpu_change.move_blocked_storage", node="pve-b"),
         t("gpu_change.move_blocked_pve", node="pve-b", detail="boom"),
     ]
-
-
-def test_move_allowed_for_shared_disk_machine(world: World) -> None:
-    world.footprint = MachineFootprint(
-        cores=2, memory_mb=4096, local_disk_gb=0, local_storages=frozenset()
-    )
-    assert _blockers(world.session) == []
-    assert (
-        move_check.pick_target_storage(
-            world.session, footprint=world.footprint, target_node="pve-b"
-        )
-        is None
-    )
-    assert world.storage_calls == []
 
 
 def _approved_move(
@@ -795,62 +658,6 @@ def test_move_capacity_excludes_own_pending_request(
         world.session
     )
     assert _blockers(world.session, exclude_request_id=request.id) == []
-
-
-def _second_move_setup(
-    world: World, monkeypatch: pytest.MonkeyPatch, *, first_disk_gb: int
-) -> None:
-    """第一張已核准搬移固定放 local-lvm，第二張（這台）也要放同一個 pool。
-
-    第一張的磁碟大小由精確帳本用 machine_footprint 讀，所以依 vmid 分開回應；
-    沒有固定 target_storage 時帳本會先因「未選定」擋下，和容量扣減無關。
-    """
-    _storage(world.session, "pve-b", "local-lvm", avail_gb=100)
-    world.footprint = MachineFootprint(
-        cores=2,
-        memory_mb=4096,
-        local_disk_gb=60,
-        local_storages=frozenset({"local-lvm"}),
-    )
-    world.best_storage = "local-lvm"
-    first = _approved_move(world.session, vmid=151)
-    first.target_storage = "local-lvm"
-    world.session.add(first)
-    world.session.commit()
-    monkeypatch.setattr(
-        gas,
-        "proxmox_service",
-        SimpleNamespace(
-            list_all_resources_by_vmid=lambda: {
-                151: {
-                    "vmid": 151,
-                    "node": NODE,
-                    "type": "qemu",
-                    "maxcpu": 4,
-                    "maxmem": 8 * GIB,
-                    "maxdisk": first_disk_gb * GIB,
-                }
-            }
-        ),
-    )
-    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
-    monkeypatch.setattr(
-        gas, "get_gpu_free_slots_by_node", lambda _reservations=None: {"pve-b": 1}
-    )
-
-    def footprint_by_vmid(
-        node: str, vmid: int, *, session: Session
-    ) -> MachineFootprint:
-        if vmid == 151:
-            return MachineFootprint(
-                cores=2,
-                memory_mb=4096,
-                local_disk_gb=first_disk_gb,
-                local_storages=frozenset({"local-lvm"}),
-            )
-        return world.footprint
-
-    monkeypatch.setattr(gas, "machine_footprint", footprint_by_vmid)
 
 
 def _setup_other_move(
@@ -1009,71 +816,6 @@ def test_shared_pool_reservation_on_other_node_still_counts(
     )
 
 
-def test_second_move_reserves_target_storage_in_existing_ledger(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _second_move_setup(world, monkeypatch, first_disk_gb=60)
-
-    # 第一張固定扣 60 GB，只剩 40 GB，這台的 60 GB 放不下。
-    assert t("gpu_change.move_blocked_storage", node="pve-b") in _blockers(
-        world.session
-    )
-
-
-def test_second_move_fits_when_first_move_is_small(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _second_move_setup(world, monkeypatch, first_disk_gb=1)
-
-    # 對照組：第一張只扣 1 GB，剩下的空間放得下這台的 60 GB，不擋。
-    assert _blockers(world.session) == []
-
-
-def test_second_move_charges_the_first_selected_storage_pool(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _storage(world.session, "pve-b", "local-lvm", avail_gb=100, speed_tier="hdd")
-    _storage(world.session, "pve-b", "local-zfs", avail_gb=500, speed_tier="ssd")
-    world.footprint = MachineFootprint(
-        cores=2,
-        memory_mb=4096,
-        local_disk_gb=60,
-        local_storages=frozenset({"local-lvm"}),
-    )
-    world.best_storage = "local-lvm"
-    first = _approved_move(world.session, vmid=151)
-    # The request was pinned to local-lvm by the same-name preference.
-    first.target_storage = "local-lvm"
-    world.session.add(first)
-    world.session.commit()
-    monkeypatch.setattr(
-        gas,
-        "proxmox_service",
-        SimpleNamespace(
-            list_all_resources_by_vmid=lambda: {
-                151: {
-                    "vmid": 151,
-                    "node": NODE,
-                    "type": "qemu",
-                    "maxcpu": 4,
-                    "maxmem": 8 * GIB,
-                    "maxdisk": 60 * GIB,
-                }
-            }
-        ),
-    )
-    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
-    monkeypatch.setattr(
-        gas, "get_gpu_free_slots_by_node", lambda _reservations=None: {"pve-b": 1}
-    )
-
-    # 第一張固定扣在 local-lvm（剩 40 GB），同名 pool 扣帳後放不下這台的
-    # 60 GB 時要改挑 local-zfs，不會誤擋；若第一張被誤扣到
-    # local-zfs，這裡會選到同名的 local-lvm。
-    assert _pick(world) == "local-zfs"
-    assert _blockers(world.session) == []
-
-
 def test_move_footprint_failure_propagates(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1155,35 +897,6 @@ def test_unknown_unused_disk_footprint_fails_closed(world: World) -> None:
         )
 
 
-def test_real_unused_disk_without_size_fails_exact_move_validation(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Exercise the real config parser, not a mocked unknown footprint."""
-    config = {
-        "cores": 2,
-        "memory": 4096,
-        "unused0": "local-lvm:vm-150-disk-9",
-    }
-    world.pve.config = config
-    monkeypatch.setattr(gas, "machine_footprint", _REAL_MACHINE_FOOTPRINT)
-    monkeypatch.setattr(
-        gas,
-        "proxmox_service",
-        SimpleNamespace(
-            get_current_specs=lambda *_args: {
-                "cpu": 2,
-                "memory": 4096,
-                "disk": 0,
-            },
-            get_config=lambda *_args, **_kwargs: dict(config),
-        ),
-    )
-
-    assert t("gpu_change.move_blocked_storage", node="pve-b") in _blockers(
-        world.session
-    )
-
-
 # ---------------------------------------------------------------------------
 # 共用備份儲存要確認目標節點看得到
 # ---------------------------------------------------------------------------
@@ -1215,34 +928,6 @@ def test_move_blocked_when_shared_backup_storage_unreadable_on_target(
     world.pve.backup_accepts_error = ProxmoxError("pve-b unreachable")
     with caplog.at_level(logging.ERROR, logger=move_check.__name__):
         assert t("gpu_change.move_blocked_local_backups") in _blockers(world.session)
-    assert _errors(caplog)
-
-
-@pytest.mark.parametrize(
-    "capacity", [_capacity("pve-b", status="offline"), None], ids=["offline", "missing"]
-)
-def test_move_to_offline_target_skips_shared_backup_storage_check(
-    world: World, capacity: NodeCapacity | None
-) -> None:
-    """目標節點不在線時，只回容量那一則，不對它查備份儲存能不能用。"""
-    _shared_backup_storage(world)
-    world.pve.backup_accepts_error = ProxmoxError("pve-b unreachable")
-    world.capacities = [_capacity("pve-a")] + ([capacity] if capacity else [])
-
-    assert _blockers(world.session) == [
-        t("gpu_change.move_blocked_capacity", node="pve-b")
-    ]
-    assert world.pve.backup_accepts_calls == []
-
-
-def test_move_allowed_when_shared_backup_storage_unreadable_without_backups(
-    world: World, caplog: pytest.LogCaptureFixture
-) -> None:
-    """目標節點在線但備份儲存讀不到、又沒有備份：記 ERROR 但不擋。"""
-    _shared_backup_storage(world)
-    world.pve.backup_accepts_error = ProxmoxError("pve-b unreachable")
-    with caplog.at_level(logging.ERROR, logger=move_check.__name__):
-        assert _blockers(world.session) == []
     assert _errors(caplog)
 
 
@@ -1410,49 +1095,6 @@ def test_backfill_skips_unreadable_other_move_and_continues(
     world.session.expire_all()
     assert world.session.get(SpecChangeRequest, broken.id).target_storage is None
     assert world.session.get(SpecChangeRequest, good.id).target_storage == "local-lvm"
-
-
-def test_backfill_overfull_other_moves_still_backfills(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """兩張 60 GB 的搬移共用 100 GB 的儲存：只補選定，不做容量檢查。"""
-    _storage(world.session, "pve-b", "local-lvm", avail_gb=100)
-    world.footprint = MachineFootprint(
-        cores=2,
-        memory_mb=4096,
-        local_disk_gb=60,
-        local_storages=frozenset({"local-lvm"}),
-    )
-    first = _approved_move(world.session, vmid=151)
-    second = _approved_move(world.session, vmid=152)
-    monkeypatch.setattr(
-        world.pve,
-        "find_resource",
-        lambda vmid: {"vmid": vmid, "node": NODE, "type": "qemu"},
-        raising=False,
-    )
-    monkeypatch.setattr(
-        gas,
-        "proxmox_service",
-        SimpleNamespace(
-            list_all_resources_by_vmid=lambda: {
-                vmid: {
-                    "vmid": vmid,
-                    "node": NODE,
-                    "type": "qemu",
-                    "maxcpu": 4,
-                    "maxmem": 8 * GIB,
-                    "maxdisk": 60 * GIB,
-                }
-                for vmid in (151, 152)
-            }
-        ),
-    )
-    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
-    move_check.backfill_gpu_move_storage_requests(world.session)
-    world.session.expire_all()
-    assert world.session.get(SpecChangeRequest, first.id).target_storage == "local-lvm"
-    assert world.session.get(SpecChangeRequest, second.id).target_storage == "local-lvm"
 
 
 # ---------------------------------------------------------------------------

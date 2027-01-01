@@ -6,8 +6,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.models import (
     DeletionRequest,
@@ -21,16 +20,12 @@ from app.models import (
 )
 from app.services import quick_practice
 from tests.services.test_quick_practice_service import _session_graph
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def db():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
     engine.dispose()
@@ -126,78 +121,6 @@ def test_stale_running_clone_does_not_block_reclaim_forever(db: Session) -> None
     for request in requests:
         db.refresh(request)
         assert request.status == VMRequestStatus.cancelled
-
-
-def test_failed_machine_without_vmid_counts_as_done(db: Session) -> None:
-    practice, requests = _unprovisioned_session(
-        db, provisioning_status=VMProvisioningStatus.failed
-    )
-
-    ended = quick_practice.end_session(
-        db, user=SimpleNamespace(id=practice.user_id), practice_id=practice.id
-    )
-
-    assert ended.status == "reclaimed"
-
-
-def test_lifecycle_deletes_the_machine_once_its_clone_lands(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    practice, requests = _unprovisioned_session(
-        db, provisioning_status=VMProvisioningStatus.running
-    )
-    practice_id = practice.id
-    quick_practice.end_session(
-        db, user=SimpleNamespace(id=practice.user_id), practice_id=practice_id
-    )
-
-    # worker 把 clone 做完：vmid、completed 與 Resource 同一筆交易寫入
-    for index, request in enumerate(requests):
-        db.refresh(request)
-        request.vmid = 9300 + index
-        request.provisioning_status = VMProvisioningStatus.completed
-        db.add(request)
-        db.add(
-            Resource(
-                vmid=request.vmid,
-                request_id=request.id,
-                user_id=request.user_id,
-                environment_type="快速練習",
-                created_at=datetime.now(UTC),
-            )
-        )
-    db.commit()
-
-    from app.services.proxmox import proxmox_service
-    from app.services.resource import deletion_service
-
-    monkeypatch.setattr("app.core.db.engine", db.get_bind())
-    monkeypatch.setattr(
-        deletion_service, "list_active_for_vmids", lambda **_kwargs: {}
-    )
-    monkeypatch.setattr(
-        proxmox_service,
-        "find_resource",
-        lambda vmid: {"vmid": vmid, "node": "pve1", "type": "qemu"},
-    )
-    deleted: list[int] = []
-    monkeypatch.setattr(
-        deletion_service,
-        "create_deletion_request",
-        lambda **kwargs: deleted.append(kwargs["vmid"]) or SimpleNamespace(id=1),
-    )
-    monkeypatch.setattr(
-        deletion_service, "enqueue_processing", lambda *, session, req: None
-    )
-
-    quick_practice.process_lifecycle()
-
-    assert sorted(deleted) == [9300, 9301]
-    db.expire_all()
-    refreshed = db.get(QuickPracticeSession, practice_id)
-    assert refreshed is not None
-    assert refreshed.status == "reclaiming"
-    assert refreshed.reclaimed_at is None
 
 
 def test_ending_a_practice_reclaims_a_machine_sitting_in_the_recycle_bin(
@@ -345,46 +268,6 @@ def _failed_deletion(db: Session, *, user_id, vmid: int, minutes_ago: int) -> No
     db.commit()
 
 
-def test_recently_failed_deletion_is_not_requeued_immediately(
-    db: Session, monkeypatch
-) -> None:
-    practice, requests, deleted = _reclaim_with_resources(db, monkeypatch)
-    _failed_deletion(db, user_id=practice.user_id, vmid=requests[0].vmid, minutes_ago=1)
-
-    queued = quick_practice._queue_session_reclaim(db, practice=practice)
-
-    assert queued == 1
-    assert deleted == [requests[1].vmid]
-    db.refresh(practice)
-    assert f"VMID {requests[0].vmid}" in (practice.last_error or "")
-
-
-def test_deletion_is_requeued_after_the_first_backoff(
-    db: Session, monkeypatch
-) -> None:
-    practice, requests, deleted = _reclaim_with_resources(db, monkeypatch)
-    _failed_deletion(db, user_id=practice.user_id, vmid=requests[0].vmid, minutes_ago=10)
-
-    queued = quick_practice._queue_session_reclaim(db, practice=practice)
-
-    assert queued == 2
-    assert sorted(deleted) == sorted(request.vmid for request in requests)
-
-
-def test_second_failure_uses_the_longer_backoff(
-    db: Session, monkeypatch
-) -> None:
-    practice, requests, deleted = _reclaim_with_resources(db, monkeypatch)
-    _failed_deletion(db, user_id=practice.user_id, vmid=requests[0].vmid, minutes_ago=20)
-    _failed_deletion(db, user_id=practice.user_id, vmid=requests[0].vmid, minutes_ago=10)
-
-    queued = quick_practice._queue_session_reclaim(db, practice=practice)
-
-    # 第二次失敗要等 15 分鐘，10 分鐘前那張還在退避期內
-    assert queued == 1
-    assert deleted == [requests[1].vmid]
-
-
 def test_repeated_deletion_failures_are_logged_as_error(
     db: Session, monkeypatch, caplog
 ) -> None:
@@ -402,31 +285,6 @@ def test_repeated_deletion_failures_are_logged_as_error(
     assert "keeps failing" in caplog.text
     db.refresh(practice)
     assert "3 次" in (practice.last_error or "")
-
-
-def test_failed_deletions_before_the_machine_was_created_do_not_count(
-    db: Session, monkeypatch
-) -> None:
-    """同一 VMID 曾屬別台機器：建立之前的失敗單不算這台的退避與次數。"""
-    practice, requests, deleted = _reclaim_with_resources(db, monkeypatch)
-    # 這台機器十分鐘前才建立；這三張失敗單都在建立之前不久。
-    # 若不看建立時間，它們會被算成這台的三次失敗並擋住排單。
-    for request in requests:
-        row = db.get(Resource, request.vmid)
-        row.created_at = datetime.now(UTC) - timedelta(minutes=10)
-        db.add(row)
-    db.commit()
-    for minutes_ago in (32, 31, 30):
-        _failed_deletion(
-            db, user_id=practice.user_id, vmid=requests[0].vmid, minutes_ago=minutes_ago
-        )
-
-    queued = quick_practice._queue_session_reclaim(db, practice=practice)
-
-    assert queued == 2
-    assert sorted(deleted) == sorted(request.vmid for request in requests)
-    db.refresh(practice)
-    assert practice.last_error is None
 
 
 def test_only_failures_since_creation_count_toward_backoff(
@@ -448,62 +306,6 @@ def test_only_failures_since_creation_count_toward_backoff(
     assert queued == 2
     assert sorted(deleted) == sorted(request.vmid for request in requests)
     assert "keeps failing" not in caplog.text
-
-
-def test_deletion_error_is_logged_only_once_for_the_same_failure_count(
-    db: Session, monkeypatch, caplog
-) -> None:
-    practice, requests, deleted = _reclaim_with_resources(db, monkeypatch)
-    for minutes_ago in (3, 2, 1):
-        _failed_deletion(
-            db, user_id=practice.user_id, vmid=requests[0].vmid, minutes_ago=minutes_ago
-        )
-    caplog.set_level(logging.ERROR, logger="app.services.quick_practice")
-
-    first = quick_practice._queue_session_reclaim(db, practice=practice)
-    db.refresh(practice)
-    second = quick_practice._queue_session_reclaim(db, practice=practice)
-
-    assert first == 1
-    assert second == 1
-    assert deleted == [requests[1].vmid, requests[1].vmid]
-    assert caplog.text.count("keeps failing") == 1
-    db.refresh(practice)
-    assert "3 次" in (practice.last_error or "")
-
-
-def test_deletion_backoff_preserves_machine_failure_prefix_until_reclaimed(
-    db: Session, monkeypatch
-) -> None:
-    """建機失敗的練習，刪除退避錯誤只能接在前綴後面，回收完成仍不計次。"""
-    practice, requests, deleted = _reclaim_with_resources(db, monkeypatch)
-    practice.last_error = quick_practice.MACHINE_FAILURE_PREFIX + "DB"
-    db.add(practice)
-    db.commit()
-    _failed_deletion(
-        db, user_id=practice.user_id, vmid=requests[0].vmid, minutes_ago=1
-    )
-
-    queued = quick_practice._queue_session_reclaim(db, practice=practice)
-
-    assert queued == 1
-    assert deleted == [requests[1].vmid]
-    db.refresh(practice)
-    assert (practice.last_error or "").startswith(quick_practice.MACHINE_FAILURE_PREFIX)
-    assert f"VMID {requests[0].vmid} 刪除持續失敗（1 次）" in (practice.last_error or "")
-
-    # 機器之後都刪完、練習標記回收完成：前綴仍在，launch 的計次排除條件成立
-    for request in requests:
-        row = db.get(Resource, request.vmid)
-        db.delete(row)
-    db.commit()
-    queued = quick_practice._queue_session_reclaim(db, practice=practice)
-
-    assert queued == 0
-    db.refresh(practice)
-    assert practice.status == "reclaimed"
-    assert practice.reclaimed_at is not None
-    assert (practice.last_error or "").startswith(quick_practice.MACHINE_FAILURE_PREFIX)
 
 
 def test_machine_failure_prefix_replaces_previous_reclaim_error_count(

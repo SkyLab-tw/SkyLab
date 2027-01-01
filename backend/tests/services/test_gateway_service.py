@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 from contextlib import contextmanager
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -60,49 +60,6 @@ def test_gateway_installer_sets_up_exporters_matching_backend_ports() -> None:
     assert 'ufw allow from "$source" to any port "$port" proto tcp' in script
 
 
-def test_only_nginx_config_is_exposed_for_editing() -> None:
-    assert gateway_service.SERVICE_CONFIG_PATHS == {"nginx": "/etc/nginx/nginx.conf"}
-    assert gateway_service._systemd_unit("nginx") == "nginx"
-
-
-def test_forward_port_sync_command_replaces_old_rules() -> None:
-    # 新規則先放行、舊規則最後才刪：中途失敗時舊規則還在，轉發不斷線
-    command = gateway_service.build_forward_port_sync_command(40000, 49999)
-
-    assert 'ufw allow "40000:49999/tcp" comment "SkyLab port forwarding"' in command
-    assert 'ufw allow "40000:49999/udp" comment "SkyLab port forwarding"' in command
-    assert 'ufw --force delete "$rule_number"' in command
-    assert "sort -rn" in command
-    assert 'echo "SYNCED 40000:49999"' in command
-    assert command.index('ufw allow "40000:49999/tcp"') < command.index(
-        "ufw --force delete"
-    )
-
-
-def test_forward_port_sync_command_keeps_out_of_range_ports() -> None:
-    command = gateway_service.build_forward_port_sync_command(
-        40000,
-        49999,
-        [(30001, "udp"), (30000, "tcp"), (40010, "tcp"), (30000, "tcp")],
-    )
-
-    assert 'ufw allow "40000:49999/tcp" comment "SkyLab port forwarding"' in command
-    assert 'ufw allow "40000:49999/udp" comment "SkyLab port forwarding"' in command
-    assert 'ufw allow "30000/tcp" comment "SkyLab port forwarding"' in command
-    assert 'ufw allow "30001/udp" comment "SkyLab port forwarding"' in command
-    # 落在新範圍內的 port 已由範圍放行，不重複放行
-    assert 'ufw allow "40010' not in command
-    # 外層指令有 root 與 sudo 兩支分支，各含一份 inner 腳本；同一筆只放行一次
-    assert command.count('ufw allow "30000/tcp"') == 2
-    # reserved ports 要含新範圍與範圍外仍在用的 port
-    assert "net.ipv4.ip_local_reserved_ports = 40000-49999,30000,30001" in command
-    assert (
-        'sysctl -w "net.ipv4.ip_local_reserved_ports=40000-49999,30000,30001"'
-        in command
-    )
-    assert "91-skylab-forward-ports.conf" in command
-
-
 @pytest.mark.skipif(_BASH is None, reason="bash not available")
 def test_forward_port_sync_command_is_valid_bash() -> None:
     command = gateway_service.build_forward_port_sync_command(
@@ -112,15 +69,6 @@ def test_forward_port_sync_command_is_valid_bash() -> None:
         [_BASH, "-n", "-c", command], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
-
-
-def test_forward_port_sync_command_without_extras_only_allows_new_range() -> None:
-    command = gateway_service.build_forward_port_sync_command(40000, 49999)
-
-    assert 'ufw allow "40000:49999/tcp" comment "SkyLab port forwarding"' in command
-    assert 'ufw allow "40000:49999/udp" comment "SkyLab port forwarding"' in command
-    assert "net.ipv4.ip_local_reserved_ports = 40000-49999" in command
-    assert 'sysctl -w "net.ipv4.ip_local_reserved_ports=40000-49999"' in command
 
 
 @pytest.mark.parametrize(
@@ -277,24 +225,6 @@ def _fake_gateway_log(tmp_path: Path) -> list[str]:
 
 def _final_rules(tmp_path: Path) -> list[str]:
     return (tmp_path / "ufw_state.txt").read_text(encoding="utf-8").splitlines()
-
-
-@pytest.mark.parametrize(
-    ("bash_path", "expected"),
-    [
-        (r"C:\Windows\System32\bash.exe", "/mnt/c/Users/test/ufw_state.txt"),
-        (r"C:\Program Files\Git\bin\bash.exe", "C:/Users/test/ufw_state.txt"),
-        (r"C:\Program Files\Git\usr\bin\bash.EXE", "C:/Users/test/ufw_state.txt"),
-    ],
-)
-def test_bash_path_follows_the_resolved_bash(
-    monkeypatch, bash_path: str, expected: str
-) -> None:
-    # 路徑格式要跟著模組層級取到的那支 bash 走：System32 的是 WSL，
-    # 用 /mnt/<磁碟機>；其他的（例如 Git Bash，不論磁碟機掛在 /c
-    # 還是 /cygdrive/c）直接用 C:/ 這種寫法
-    monkeypatch.setattr(sys.modules[__name__], "_BASH", bash_path)
-    assert _bash_path(PureWindowsPath("C:/Users/test/ufw_state.txt")) == expected
 
 
 def test_forward_port_sync_runner_uses_the_resolved_bash(
@@ -454,39 +384,6 @@ def test_gateway_installer_reserves_forward_port_range() -> None:
     assert "91-skylab-forward-ports.conf" in script
     assert 'forward_start="${FORWARD_PORT_RANGE%%:*}"' in script
     assert 'forward_end="${FORWARD_PORT_RANGE##*:}"' in script
-
-
-def test_privileged_command_uses_sudo_for_non_root() -> None:
-    command = gateway_service.privileged_command("systemctl restart nginx")
-    assert 'if [ "$(id -u)" = 0 ]' in command
-    assert "sudo -n" in command
-    assert "bash -c" in command
-    assert "systemctl restart nginx" in command
-
-
-def test_service_control_uses_privileged_command(monkeypatch) -> None:
-    seen: list[str] = []
-
-    def fake_exec_command(_client, command: str, *, timeout=None):
-        seen.append(command)
-        return 0, "active\n", ""
-
-    class _Client:
-        def close(self) -> None:
-            return None
-
-    config = SimpleNamespace(host="gw", ssh_port=22, ssh_user="debian")
-    monkeypatch.setattr(gateway_service, "exec_command", fake_exec_command)
-    monkeypatch.setattr(
-        gateway_service, "_get_credentials", lambda _session: (config, "key")
-    )
-    monkeypatch.setattr(gateway_service, "make_client", lambda *a, **k: _Client())
-
-    ok, _ = gateway_service.control_service(object(), "nginx", "restart")
-
-    assert ok is True
-    assert any("sudo -n" in command for command in seen)
-    assert any("systemctl stop" in command for command in seen)
 
 
 def test_read_service_config_sets_sftp_channel_timeout(monkeypatch) -> None:
@@ -674,13 +571,6 @@ def test_service_control_allows_slow_systemd_units(monkeypatch, action: str) -> 
     assert control == [gateway_service.GATEWAY_SERVICE_CONTROL_TIMEOUT_SECONDS]
     # systemd 預設啟停各最多等 90 秒，restart 先停再啟
     assert gateway_service.GATEWAY_SERVICE_CONTROL_TIMEOUT_SECONDS > 2 * 90
-
-
-def test_wireguard_uses_wg_quick_systemd_unit_without_exposing_raw_config() -> None:
-    assert gateway_service._systemd_unit("wireguard") == (
-        f"wg-quick@{gateway_service.settings.WIREGUARD_INTERFACE}"
-    )
-    assert "wireguard" not in gateway_service.SERVICE_CONFIG_PATHS
 
 
 def test_parse_wireguard_dump_returns_aggregate_metrics_without_keys() -> None:

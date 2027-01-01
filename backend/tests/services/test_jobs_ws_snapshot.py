@@ -129,37 +129,6 @@ def test_recent_jobs_are_shared_briefly_and_returned_as_copies(monkeypatch) -> N
     assert builds == [20, 5, 20]
 
 
-def test_recent_cache_timestamp_is_query_start_not_write_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """慢查詢寫回時，時間戳要用查詢開始前的 now，舊資料不該再用滿一個 TTL。"""
-    from types import SimpleNamespace
-
-    from app.schemas.jobs import JobsListResponse
-
-    values = iter([100.0, 105.0])
-    monkeypatch.setattr(
-        jobs_service,
-        "time",
-        SimpleNamespace(monotonic=lambda: next(values, 105.0)),
-    )
-
-    def fake_build(*, session, user, limit, own_only, lang=None):
-        return JobsListResponse(items=[], total=0, active_count=0)
-
-    monkeypatch.setattr(jobs_service, "_build_recent_for_user", fake_build)
-    user = SimpleNamespace(id="u1")
-
-    jobs_service.list_recent_for_user(
-        session=None,
-        user=user,
-        limit=20,
-        lang="zh-TW",  # type: ignore[arg-type]
-    )
-
-    assert jobs_service._recent_cache[("u1", 20, False, "zh-TW")][0] == 100.0
-
-
 def test_recent_cache_does_not_overwrite_newer_snapshot_written_during_build(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

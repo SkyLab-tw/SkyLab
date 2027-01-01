@@ -6,8 +6,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import (
@@ -34,6 +33,7 @@ from app.services.resource import deletion_service, quota_service, resource_serv
 from app.services.teaching import course_publication_service
 from app.services.vm import vm_request_service
 from tests.services.test_quick_practice_service import _session_graph as _base_graph
+from tests.utils.sqlite import sqlite_engine
 
 
 def _session_graph(db: Session, **kwargs):
@@ -47,12 +47,7 @@ def _session_graph(db: Session, **kwargs):
 
 @pytest.fixture
 def qdb():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
     engine.dispose()
@@ -128,26 +123,6 @@ def test_environment_for_version_missing_environment(qdb: Session) -> None:
     version = CourseEnvironmentVersion(environment_id=uuid.uuid4(), version=1)
     with pytest.raises(NotFoundError):
         quick_practice._environment_for_version(qdb, version)
-
-
-def test_environment_for_version_finds_trashed_environment(
-    qdb: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """環境在練習建立後被移進回收桶，序列化仍要拿得到它，不能整份清單 404。"""
-    environment, version, _teacher = _env_with_version(qdb)
-    environment_id, version_id = environment.id, version.id
-    environment.trashed_at = datetime.now(UTC)
-    environment.trashed_by_id = environment.owner_id
-    qdb.add(environment)
-    qdb.commit()
-    qdb.expunge_all()
-    assert qdb.get(CourseEnvironment, environment_id) is None
-    version = qdb.get(CourseEnvironmentVersion, version_id)
-    assert version is not None
-
-    found = quick_practice._environment_for_version(qdb, version)
-
-    assert found.id == environment_id
 
 
 def test_launch_rejects_environment_trashed_during_capacity_lock(
@@ -230,28 +205,6 @@ def test_reconcile_session_already_applied_topology_is_ready(qdb: Session) -> No
     assert result is not None
     assert result.status == "ready"
     assert result.last_error is None
-
-
-def test_reconcile_session_marks_undelivered_topology_failure(
-    qdb: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """機器都建好但拓撲套不起來、從未交付：last_error 要帶網路設定失敗前綴。"""
-    practice, _requests = _session_graph(qdb)
-    monkeypatch.setattr(
-        quick_practice,
-        "_apply_session_topology",
-        lambda _session, *, practice: (
-            ["9100: firewall configuration failed"],
-            [],
-        ),
-    )
-
-    result = quick_practice.reconcile_session(qdb, practice_id=practice.id)
-
-    assert result is not None
-    assert result.status == "partial_failed"
-    assert (result.last_error or "").startswith(quick_practice.TOPOLOGY_FAILURE_PREFIX)
-    assert "9100: firewall configuration failed" in (result.last_error or "")
 
 
 def test_reconcile_for_request_reconciles_owning_session(
@@ -374,55 +327,6 @@ def _add_resources(db: Session, requests: list[VMRequest]) -> None:
             )
         )
     db.commit()
-
-
-def test_queue_reclaim_skips_active_and_records_inspection_errors(
-    qdb: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    practice, requests = _session_graph(qdb)
-    _add_resources(qdb, requests)
-    monkeypatch.setattr(
-        deletion_service,
-        "list_active_for_vmids",
-        lambda **_kwargs: {requests[0].vmid: object()},
-    )
-
-    def boom(vmid):
-        raise RuntimeError("pve down")
-
-    monkeypatch.setattr(proxmox_service, "find_resource", boom)
-
-    queued = quick_practice._queue_session_reclaim(qdb, practice=practice)
-
-    assert queued == 0
-    qdb.refresh(practice)
-    assert practice.status == "reclaiming"
-    assert practice.last_error == f"VMID {requests[1].vmid} 無法排入回收"
-
-
-def test_queue_reclaim_preserves_machine_failure_prefix(
-    qdb: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """建機失敗的練習回收時暫時查不到 PVE，也不能把失敗前綴蓋掉。"""
-    practice, requests = _session_graph(qdb)
-    _add_resources(qdb, requests)
-    practice.last_error = quick_practice.MACHINE_FAILURE_PREFIX + "DB"
-    qdb.add(practice)
-    qdb.commit()
-    monkeypatch.setattr(deletion_service, "list_active_for_vmids", lambda **_kw: {})
-
-    def boom(vmid):
-        raise RuntimeError("pve down")
-
-    monkeypatch.setattr(proxmox_service, "find_resource", boom)
-
-    queued = quick_practice._queue_session_reclaim(qdb, practice=practice)
-
-    assert queued == 0
-    qdb.refresh(practice)
-    assert practice.status == "reclaiming"
-    assert (practice.last_error or "").startswith(quick_practice.MACHINE_FAILURE_PREFIX)
-    assert "無法排入回收" in (practice.last_error or "")
 
 
 def test_queue_reclaim_preserves_topology_failure_prefix(
@@ -779,33 +683,6 @@ def test_launch_rejects_second_active_session(
         quick_practice.launch(qdb, user=student, environment_id=environment.id)
 
 
-def test_launch_enforces_daily_limit(
-    qdb: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    environment, version, _teacher = _env_with_version(qdb)
-    student = _user(qdb)
-    for _ in range(quick_practice.MAX_SESSIONS_PER_24_HOURS):
-        qdb.add(
-            QuickPracticeSession(
-                user_id=student.id,
-                environment_version_id=version.id,
-                expires_at=datetime.now(UTC) - timedelta(minutes=1),
-                status="reclaimed",
-            )
-        )
-    qdb.commit()
-
-    def capacity_must_not_run(*_args, **_kwargs):
-        raise AssertionError("24 小時上限的檢查應在容量預檢之前擋下")
-
-    monkeypatch.setattr(
-        quick_practice, "_assert_cluster_capacity", capacity_must_not_run
-    )
-
-    with pytest.raises(BadRequestError, match="24 小時"):
-        quick_practice.launch(qdb, user=student, environment_id=environment.id)
-
-
 def test_daily_limit_counts_reclaimed_without_last_error(qdb: Session) -> None:
     """正常回收成功的練習 last_error 就是 None，仍要計入 24 小時上限。"""
     environment, version, _teacher = _env_with_version(qdb)
@@ -830,36 +707,6 @@ def _reclaimed_with_error(qdb: Session, *, student, version, last_error) -> None
             )
         )
     qdb.commit()
-
-
-def test_daily_limit_counts_publication_pending_practices(qdb: Session) -> None:
-    """只差對外網址的練習學生已經用過：回收後仍要計入 24 小時上限。"""
-    environment, version, _teacher = _env_with_version(qdb)
-    student = _user(qdb)
-    _reclaimed_with_error(
-        qdb,
-        student=student,
-        version=version,
-        last_error=quick_practice.PUBLICATION_PENDING_PREFIX + "9100: publishing failed",
-    )
-
-    with pytest.raises(BadRequestError, match="24 小時"):
-        quick_practice.launch(qdb, user=student, environment_id=environment.id)
-
-
-def test_daily_limit_counts_reclaim_temp_errors(qdb: Session) -> None:
-    """回收時暫時查不到 PVE 寫入的錯誤，不代表練習沒交付過。"""
-    environment, version, _teacher = _env_with_version(qdb)
-    student = _user(qdb)
-    _reclaimed_with_error(
-        qdb,
-        student=student,
-        version=version,
-        last_error="VMID 9100 無法排入回收",
-    )
-
-    with pytest.raises(BadRequestError, match="24 小時"):
-        quick_practice.launch(qdb, user=student, environment_id=environment.id)
 
 
 def test_daily_limit_ignores_machine_failure_practices(

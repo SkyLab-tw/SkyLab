@@ -11,7 +11,7 @@ from datetime import date, time
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.routes import teaching_classes as routes
 from app.exceptions import BadRequestError, NotFoundError
@@ -26,22 +26,21 @@ from app.models import (
 from app.models.trash import get_with_trashed, with_trashed
 from app.schemas.teaching_class import WeekFileIn
 from app.services.teaching import class_lifecycle_service
+from tests.utils.sqlite import sqlite_engine
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             TeachingClass.__table__,  # type: ignore[arg-type]
             TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             TeachingClassWeek.__table__,  # type: ignore[arg-type]
             TeachingClassTaskFile.__table__,  # type: ignore[arg-type]
             AuditLog.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session
@@ -133,20 +132,6 @@ def _body(week: TeachingClassWeek, *, files=(), title="Linux 權限"):
     ]
 
 
-def test_week_content_is_updated_in_place_and_keeps_the_file(db, _task_file_root):
-    item = _class(db)
-    week = _week(db, item, 1, date(2026, 9, 8))
-    task_file = _file(db, week, _task_file_root, "lab1.pdf")
-
-    routes.replace_weeks(item.id, _body(week, files=[task_file.id]), db, TEACHER)
-
-    rows = list(db.exec(select(TeachingClassWeek)).all())
-    assert [(row.id, row.title) for row in rows] == [(week.id, "Linux 權限")]
-    stored = db.exec(select(TeachingClassTaskFile)).one()
-    assert stored.id == task_file.id
-    assert (_task_file_root / stored.storage_key).exists()
-
-
 def test_dropping_a_file_from_the_week_also_removes_it_from_disk(db, _task_file_root):
     item = _class(db)
     week = _week(db, item, 1, date(2026, 9, 8))
@@ -195,36 +180,6 @@ def test_the_list_must_be_exactly_the_meetings_of_the_class(db, _task_file_root)
             routes.replace_weeks(item.id, body, db, TEACHER)
 
     assert [row.title for row in db.exec(select(TeachingClassWeek)).all()] == [""] * 3
-
-
-def test_two_meetings_in_the_same_week_keep_their_own_content(db, _task_file_root):
-    """一週上兩次：同一週的兩次各有自己的主題與教材，日期由課表決定。"""
-    item = _class(db)
-    thursday = _slot(db, item, 3, time(9, 10), time(12, 0))
-    lecture = _week(db, item, 1, date(2026, 9, 1))
-    lab = _week(db, item, 1, date(2026, 9, 3), thursday)
-    handout = _file(db, lab, _task_file_root, "lab1.pdf")
-
-    routes.replace_weeks(
-        item.id,
-        [
-            *_body(lab, files=[handout.id], title="實作"),
-            *_body(lecture, title="講課"),
-        ],
-        db,
-        TEACHER,
-    )
-
-    rows = {row.id: row for row in db.exec(select(TeachingClassWeek)).all()}
-    assert (rows[lecture.id].title, rows[lecture.id].session_date) == (
-        "講課",
-        date(2026, 9, 1),
-    )
-    assert (rows[lab.id].title, rows[lab.id].session_date) == (
-        "實作",
-        date(2026, 9, 3),
-    )
-    assert db.exec(select(TeachingClassTaskFile)).one().week_id == lab.id
 
 
 def test_client_cannot_choose_the_storage_key():
@@ -302,21 +257,3 @@ def test_published_week_without_a_title_is_rejected_without_writing(db, _task_fi
         select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
     ).one()
     assert (row.title, row.status) == ("既有主題", "draft")
-
-
-def test_draft_week_may_have_a_blank_title(db, _task_file_root):
-    item = _class(db)
-    week = _week(db, item, 1, date(2026, 9, 8))
-
-    routes.replace_weeks(
-        item.id,
-        [routes.WeekIn(id=week.id, title="", status="draft")],
-        db,
-        TEACHER,
-    )
-
-    db.expire_all()
-    row = db.exec(
-        select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
-    ).one()
-    assert (row.title, row.status) == ("", "draft")

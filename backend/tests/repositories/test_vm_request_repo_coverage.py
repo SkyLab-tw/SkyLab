@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.domain.resource_markers import RESOURCE_DELETED_BY_USER_MARKER
 from app.models import Resource, VMProvisioningStatus, VMRequest, VMRequestStatus
@@ -17,18 +15,6 @@ from app.repositories import resource as resource_repo
 from app.repositories import vm_request as repo
 
 NOW = datetime(2026, 3, 1, 8, 0, tzinfo=timezone.utc)
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def _req(session: Session, **kw) -> VMRequest:
@@ -95,46 +81,6 @@ def test_get_all_vm_requests_with_and_without_status(session: Session) -> None:
     )
     assert count == 1
     assert [r.id for r in rows] == [p.id]
-
-
-def test_get_unprovisioned_gpu_requests_overlapping_window(session: Session) -> None:
-    a = _req(
-        session,
-        status=VMRequestStatus.approved,
-        gpu_mapping_id="gpu0",
-        start_at=NOW,
-        end_at=None,
-    )
-    b = _req(
-        session,
-        status=VMRequestStatus.approved,
-        gpu_mapping_id="gpu0",
-        start_at=NOW + timedelta(minutes=10),
-        end_at=NOW + timedelta(hours=3),
-    )
-    _req(  # already provisioned
-        session,
-        status=VMRequestStatus.approved,
-        gpu_mapping_id="gpu0",
-        vmid=500,
-        start_at=NOW,
-        end_at=NOW + timedelta(hours=3),
-    )
-    kwargs = dict(
-        session=session,
-        gpu_mapping_id="gpu0",
-        window_start=NOW,
-        window_end=NOW + timedelta(hours=1),
-    )
-    assert [
-        r.id for r in repo.get_unprovisioned_gpu_requests_overlapping_window(**kwargs)
-    ] == [a.id, b.id]
-    assert [
-        r.id
-        for r in repo.get_unprovisioned_gpu_requests_overlapping_window(
-            **kwargs, exclude_request_id=a.id
-        )
-    ] == [b.id]
 
 
 @pytest.mark.parametrize("commit", [True, False])

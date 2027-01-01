@@ -52,6 +52,7 @@ from app.models import (
     VMRequest,
 )
 from app.models.trash import with_trashed
+from tests.utils.sqlite import sqlite_engine
 from tests.utils.user import authentication_token_from_email
 from tests.utils.utils import get_superuser_token_headers
 
@@ -640,6 +641,13 @@ def _uses_application_db(item) -> bool:
         getattr(item, "_fixtureinfo", None), "name2fixturedefs", {}
     ).get("db", ())
     return bool(definitions and definitions[-1].func is db.__wrapped__)
+
+
+@pytest.fixture
+def session() -> Generator[Session, None, None]:
+    """全新的記憶體 SQLite，資料表都建好，每支測試各一份；要真的 PostgreSQL 用 ``db``。"""
+    with Session(sqlite_engine()) as sqlite:
+        yield sqlite
 
 
 @pytest.fixture(scope="session")

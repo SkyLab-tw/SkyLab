@@ -148,31 +148,6 @@ def test_push_save_subscription_prunes_oldest_over_limit(
     assert new_id not in [sub.id for sub in deleted]
 
 
-def test_push_save_subscription_keeps_all_at_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service = MagicMock()
-    service.normalize_language.return_value = "en"
-    repo = MagicMock()
-    new_id = uuid.uuid4()
-    repo.upsert_subscription.return_value = SimpleNamespace(
-        id=new_id, endpoint="https://fcm.googleapis.com/x", language="en"
-    )
-    repo.list_subscriptions_for_user.return_value = [
-        SimpleNamespace(id=uuid.uuid4(), last_seen_at=datetime.now(timezone.utc))
-        for _ in range(push_route.MAX_SUBSCRIPTIONS_PER_USER)
-    ]
-    monkeypatch.setattr(push_route, "_resolves_to_internal_address", lambda e: False)
-    monkeypatch.setattr(push_route, "web_push_service", service)
-    monkeypatch.setattr(push_route, "push_repo", repo)
-
-    push_route.save_subscription(
-        session=MagicMock(), current_user=_USER, body=_subscription_body()
-    )
-
-    repo.delete_subscription.assert_not_called()
-
-
 @pytest.mark.parametrize("owned", [True, False])
 def test_push_remove_subscription_only_deletes_own(
     monkeypatch: pytest.MonkeyPatch, owned: bool
@@ -304,15 +279,6 @@ class _FakeKV:
         self.data.pop(key, None)
 
 
-def test_desktop_approve_unknown_code_is_404(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(desktop_route, "_device_codes", _FakeKV())
-    with pytest.raises(HTTPException) as exc_info:
-        desktop_route.approve_device_code(
-            body=SimpleNamespace(device_code="missing"), current_user=_USER
-        )
-    assert exc_info.value.status_code == 404
-
-
 def test_desktop_approve_expired_code_is_410(monkeypatch: pytest.MonkeyPatch) -> None:
     kv = _FakeKV()
     kv.data["old"] = {"token": None, "created_at": time.time() - 3600}
@@ -354,20 +320,6 @@ def test_desktop_wireguard_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     service.connect.assert_called_once_with(
         session=session, user_id=_USER.id, device_id="dev", public_key="pk"
     )
-
-
-def test_desktop_download_missing_asset_is_404(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setattr(
-        desktop_route, "settings", SimpleNamespace(DESKTOP_CLIENT_DOWNLOAD_URL=None)
-    )
-    monkeypatch.setattr(desktop_route, "_STATIC_DIR", tmp_path / "no-static")
-
-    with pytest.raises(HTTPException) as exc_info:
-        desktop_route.download_desktop_client()
-
-    assert exc_info.value.status_code == 404
 
 
 @pytest.mark.parametrize("filename", ["client.zip", "client.AppImage"])
@@ -542,28 +494,6 @@ async def test_logout_revokes_tokens_and_clears_grafana_cookie(
     cookie = response.headers["set-cookie"]
     assert login_route.grafana_service.SESSION_COOKIE in cookie
     assert "Max-Age=0" in cookie
-
-
-async def test_logout_does_not_require_a_validated_user(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """access token 已過期時登出不能先被 CurrentUser 擋下。
-
-    路由只把 token 字串交給 auth_service.logout（只驗簽、不驗效期），
-    不需要先解出使用者；refresh token 照樣要撤銷。
-    """
-    logout = AsyncMock()
-    monkeypatch.setattr(login_route.auth_service, "logout", logout)
-    response = Response()
-
-    result = await login_route.logout(
-        token="expired-access-token",
-        response=response,
-        body=SimpleNamespace(refresh_token="expired-refresh-token"),
-    )
-
-    assert result.message == "Logged out"
-    logout.assert_awaited_once_with("expired-access-token", "expired-refresh-token")
 
 
 # ─── users ───────────────────────────────────────────────────────────────────

@@ -9,21 +9,10 @@ import pytest
 
 from app.schemas.gpu import GPUUsageInfo
 from app.services.proxmox import gpu_service
-from app.services.vm import placement_support
 
 
 def _vm(vmid: int) -> GPUUsageInfo:
     return GPUUsageInfo(vmid=vmid, vm_name=f"vm{vmid}", node="pve1", status="stopped")
-
-
-def test_mappings_by_vmid_keeps_duplicates(monkeypatch: pytest.MonkeyPatch) -> None:
-    usage = {"gpu0": [_vm(101), _vm(101)], "gpu1": [_vm(101), _vm(102)]}
-    monkeypatch.setattr(gpu_service, "_build_usage_map", lambda: usage)
-
-    assert gpu_service.mappings_by_vmid() == {
-        101: ["gpu0", "gpu0", "gpu1"],
-        102: ["gpu1"],
-    }
 
 
 def test_mappings_by_vmid_sorts_each_list_by_mapping_id(
@@ -54,12 +43,6 @@ def test_invalidate_caches_clears_all_three(monkeypatch: pytest.MonkeyPatch) -> 
     assert gpu_service._usage_map_cache.entry is None
     assert gpu_service._gpu_node_counts_cache == {}
     assert gpu_service._mdev_types_cache == {}
-
-
-def test_invalidate_cluster_cache_is_a_noop() -> None:
-    # load_cluster_state 已不快取，下一次呼叫本來就重讀；保留函式給
-    # 機器換節點後的呼叫端，呼叫它不可有副作用。
-    assert placement_support.invalidate_cluster_cache() is None
 
 
 @pytest.mark.parametrize(

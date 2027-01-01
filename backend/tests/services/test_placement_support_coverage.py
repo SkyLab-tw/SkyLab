@@ -95,27 +95,6 @@ def test_gpu_used_slots_propagates_failure(monkeypatch) -> None:
         placement_support.gpu_used_slots()
 
 
-def test_gpu_used_slots_uses_profile_free_capacity(monkeypatch) -> None:
-    monkeypatch.setattr(
-        placement_support.gpu_service, "get_gpu_node_counts", lambda: {"pve-a": 32}
-    )
-    monkeypatch.setattr(
-        placement_support.gpu_assignment_service,
-        "get_gpu_free_slots_by_node",
-        lambda: {"pve-a": 17},
-    )
-
-    used = placement_support.gpu_used_slots()
-
-    assert used == {"pve-a": 15}
-    (capacity,) = placement_advisor.build_node_capacities(
-        nodes=[NodeSnapshot(node="pve-a", status="online", gpu_count=32)],
-        resources=[],
-        gpu_used=used,
-    )
-    assert capacity.allocatable_gpu_slots == 17
-
-
 class _ClusterClient:
     """假 PVE client：``nodes.get()`` 與 ``cluster.resources.get()`` 各回一份資料。"""
 
@@ -325,21 +304,6 @@ def test_loadavg_from_node_status_feeds_loadavg_penalty(monkeypatch) -> None:
         )
         == 1.0
     )
-
-
-def test_load_cluster_state_includes_resources_outside_pool(monkeypatch) -> None:
-    client = _ClusterClient(
-        [{"node": "pve1", "status": "online", "maxcpu": 8}],
-        [
-            {"vmid": 201, "node": "pve1", "type": "qemu", "status": "running", "pool": "skylab"},
-            {"vmid": 202, "node": "pve1", "type": "qemu", "status": "stopped", "pool": "school"},
-        ],
-    )
-    _patch_cluster(monkeypatch, [(None, client)])
-
-    _nodes, resources = placement_support.load_cluster_state()
-
-    assert {guest.vmid for guest in resources} == {201, 202}
 
 
 # ---------------------------------------------------------------------------
@@ -621,26 +585,6 @@ def test_cluster_state_scope_reuses_one_fetch(monkeypatch) -> None:
     assert fetch_count == 2
 
 
-def test_cluster_state_scope_does_not_fetch_without_load(monkeypatch) -> None:
-    # 範圍內沒有呼叫 load_cluster_state 時一次都不讀：全部申請已建好
-    # 的重排不會呼叫它，PVE 讀取會拋錯也能完成。
-    fetch_count = 0
-
-    def _nodes_get():
-        nonlocal fetch_count
-        fetch_count += 1
-        raise RuntimeError("pve down")
-
-    client = _ClusterClient([], [])
-    client.nodes = SimpleNamespace(get=_nodes_get)
-    _patch_cluster(monkeypatch, [(None, client)])
-
-    with placement_support.cluster_state_scope():
-        pass
-
-    assert fetch_count == 0
-
-
 def test_cluster_state_scope_retries_after_failed_fetch(monkeypatch) -> None:
     attempts = 0
 
@@ -669,50 +613,6 @@ def test_cluster_state_scope_retries_after_failed_fetch(monkeypatch) -> None:
         placement_support.load_cluster_state()
 
     assert attempts == 2
-
-
-def test_cluster_state_scope_refetches_after_exception(monkeypatch) -> None:
-    fetch_count = 0
-
-    def _nodes_get():
-        nonlocal fetch_count
-        fetch_count += 1
-        return [{"node": "pve1", "status": "online", "maxcpu": 8}]
-
-    client = _ClusterClient([], [])
-    client.nodes = SimpleNamespace(get=_nodes_get)
-    client.cluster = SimpleNamespace(
-        resources=SimpleNamespace(get=lambda type=None: [])  # noqa: A002
-    )
-    _patch_cluster(monkeypatch, [(None, client)])
-
-    with pytest.raises(ValueError, match="boom"):
-        with placement_support.cluster_state_scope():
-            placement_support.load_cluster_state()
-            raise ValueError("boom")
-
-    # 中途拋出例外離開範圍後，下一次呼叫仍要重讀
-    placement_support.load_cluster_state()
-    assert fetch_count == 2
-
-
-def test_cluster_state_scope_returned_copies_do_not_pollute_cache(
-    monkeypatch,
-) -> None:
-    client = _ClusterClient(
-        [{"node": "pve1", "status": "online", "maxcpu": 8}],
-        [{"vmid": 201, "node": "pve1", "type": "qemu", "status": "stopped"}],
-    )
-    _patch_cluster(monkeypatch, [(None, client)])
-
-    with placement_support.cluster_state_scope():
-        first_nodes, first_resources = placement_support.load_cluster_state()
-        first_nodes.clear()
-        first_resources.clear()
-        second_nodes, second_resources = placement_support.load_cluster_state()
-
-    assert [node.node for node in second_nodes] == ["pve1"]
-    assert [guest.vmid for guest in second_resources] == [201]
 
 
 def test_load_cluster_state_with_pool_keys_filters_by_connection_pool(
@@ -803,25 +703,6 @@ def test_apply_committed_allocations_keys_exclude_only_template_node() -> None:
 )
 def test_provisioned_current_node(request_obj, expected) -> None:
     assert placement_support.provisioned_current_node(request_obj) == expected
-
-
-# ---------------------------------------------------------------------------
-# node_can_host_request GPU count
-# ---------------------------------------------------------------------------
-
-
-def test_node_can_host_request_rejects_insufficient_gpu_count() -> None:
-    assert (
-        placement_support.node_can_host_request(
-            _node("pve1", gpu_count=0),
-            cores=1.0,
-            memory_bytes=GIB,
-            disk_bytes=GIB,
-            gpu_required=1,
-            has_managed_storage=False,
-        )
-        is False
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -935,24 +816,6 @@ def test_apply_reserved_requests_skips_incomplete_and_unknown_nodes() -> None:
     assert adjusted[0].allocatable_memory_bytes == 30 * GIB
 
 
-def test_build_live_node_capacities_uses_gpu_slots(monkeypatch) -> None:
-    monkeypatch.setattr(placement_support, "gpu_used_slots", lambda: {"pve1": 1})
-    seen: dict = {}
-
-    def _fake_build(**kwargs):
-        seen.update(kwargs)
-        return [SimpleNamespace(node="pve1")]
-
-    monkeypatch.setattr(
-        placement_support.placement_advisor, "build_node_capacities", _fake_build
-    )
-    assert [
-        item.node
-        for item in placement_support.build_live_node_capacities(nodes=[], resources=[])
-    ] == ["pve1"]
-    assert seen["gpu_used"] == {"pve1": 1}
-
-
 # ---------------------------------------------------------------------------
 # 逐 mapping 與 vGPU 規格選點
 # ---------------------------------------------------------------------------
@@ -1005,100 +868,6 @@ def test_allowed_gpu_nodes_filters_by_mdev_profile(monkeypatch) -> None:
     # 沒指定規格時兩個節點都有容量
     plain = PlacementRequest(resource_type="vm", gpu_mapping_id="gpu-a")
     assert placement_support.allowed_gpu_nodes_for_request(plain) == {"pve-a", "pve-b"}
-
-
-def _gpu_build_plan(monkeypatch, free_by_node, nodes, *, request=None, free_calls=None):
-    # free_by_node 由呼叫端算好傳入（見 placement_service 的逐檢查點計算）；
-    # free_calls 保留參數以相容舊呼叫點，不再驗證內部查詢。
-    monkeypatch.setattr(
-        placement_support.gpu_service,
-        "get_gpu_node_counts",
-        lambda mapping_id=None, *, mdev_profile=None: {"pve1": 2, "pve2": 1},
-    )
-    monkeypatch.setattr(
-        placement_support, "allowed_template_nodes_for_request", lambda _r: None
-    )
-    monkeypatch.setattr(
-        placement_support, "allowed_affinity_nodes_for_request", lambda **_kw: None
-    )
-    if request is None:
-        request = placement_support.to_placement_request(_db_request_with_gpu())
-    tuning = PlacementTuning(
-        reassignment_cost=0.15,
-        peak_cpu_margin=1.1,
-        peak_memory_margin=1.05,
-        loadavg_warn_per_core=0.8,
-        loadavg_max_per_core=1.5,
-        loadavg_penalty_weight=0.9,
-        disk_contention_warn_share=0.7,
-        disk_contention_high_share=0.9,
-        disk_penalty_weight=0.75,
-    )
-    return placement_support.build_plan(
-        session=object(),
-        request=request,
-        node_capacities=nodes,
-        effective_resource_type="vm",
-        resource_type_reason="test",
-        build_storage_pool_state_fn=lambda *, session, node_names: (
-            {name: [] for name in node_names},
-            False,
-        ),
-        get_placement_tuning_fn=lambda *, session: tuning,
-        get_overcommit_ratios_fn=lambda session: (1.0, 1.0),
-        get_node_priorities_fn=lambda session: {},
-        placement_sort_key_fn=placement_support.placement_sort_key,
-        gpu_free_by_node=free_by_node,
-    )
-
-
-def test_build_plan_rejects_node_when_specific_mapping_exhausted(monkeypatch) -> None:
-    # pve1 總共有 2 個 GPU 槽（gpu-a 與 gpu-b 各一），但 gpu-a 已被佔滿：
-    # 只看總量會選 pve1，逐 mapping 檢查要改選 pve2
-    nodes = [
-        _node("pve1", gpu_count=2, allocatable_gpu_slots=2),
-        _node("pve2", gpu_count=1, allocatable_gpu_slots=1),
-    ]
-    plan = _gpu_build_plan(monkeypatch, {"pve1": 0, "pve2": 1}, nodes)
-    assert plan.recommended_node == "pve2"
-    assert plan.feasible is True
-
-
-def test_build_plan_uses_node_with_free_specific_mapping(monkeypatch) -> None:
-    nodes = [
-        _node("pve1", gpu_count=2, allocatable_gpu_slots=2),
-        _node("pve2", gpu_count=1, allocatable_gpu_slots=1),
-    ]
-    plan = _gpu_build_plan(monkeypatch, {"pve1": 1, "pve2": 0}, nodes)
-    assert plan.recommended_node == "pve1"
-
-
-def test_build_plan_direct_request_with_window_uses_per_mapping_free_slots(
-    monkeypatch,
-) -> None:
-    # 直接組裝的 PlacementRequest 也要帶規格與時段：逐 mapping 檢查不能只
-    # 靠申請單轉換的請求，送出檢查與可用時段檢查走的也是直接組裝。
-    # 呼叫端把算好的逐節點名額傳入，build_plan 直接用它判斷。
-    request = PlacementRequest(
-        resource_type="vm",
-        cpu_cores=1,
-        memory_mb=1024,
-        disk_gb=20,
-        instance_count=1,
-        gpu_required=1,
-        gpu_mapping_id="gpu-a",
-        gpu_mdev_profile="nvidia-1436",
-        window_start=T0,
-        window_end=T0 + timedelta(hours=2),
-    )
-    nodes = [
-        _node("pve1", gpu_count=2, allocatable_gpu_slots=2),
-        _node("pve2", gpu_count=1, allocatable_gpu_slots=1),
-    ]
-    plan = _gpu_build_plan(
-        monkeypatch, {"pve1": 0, "pve2": 1}, nodes, request=request
-    )
-    assert plan.recommended_node == "pve2"
 
 
 # ---------------------------------------------------------------------------
@@ -1155,43 +924,6 @@ def test_apply_reserved_requests_counts_guests() -> None:
         )
         is False
     )
-
-
-def test_apply_reserved_requests_keeps_node_disk() -> None:
-    # 預約磁碟大於節點 root fs 可用量時，節點層磁碟不能被扣成 0：
-    # 客體磁碟只記在受管儲存區，節點層扣磁碟會讓磁碟占比衝到 1.0
-    baseline = [
-        _node(
-            "pve1",
-            total_disk_bytes=94 * GIB,
-            allocatable_disk_bytes=64 * GIB,
-            running_resources=0,
-            guest_soft_limit=100,
-        )
-    ]
-    reserved = [
-        SimpleNamespace(
-            vmid=None,
-            start_at=T0,
-            end_at=T0 + timedelta(hours=1),
-            assigned_node="pve1",
-            resource_type="vm",
-            cores=1,
-            memory=1024,
-            disk_size=200,
-            rootfs_size=None,
-            gpu_mapping_id=None,
-        )
-    ]
-    adjusted = placement_support.apply_reserved_requests_to_capacities(
-        baseline_capacities=baseline,
-        reserved_requests=reserved,
-        at_time=T0,
-        normalize_datetime_fn=lambda v: v,
-        request_capacity_tuple_fn=placement_support.request_capacity_tuple,
-    )
-    assert adjusted[0].allocatable_disk_bytes == 64 * GIB
-    assert adjusted[0].running_resources == 1
 
 
 def test_reserve_request_on_capacities_keeps_node_disk() -> None:

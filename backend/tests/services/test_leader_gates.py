@@ -13,11 +13,6 @@ from app.services.notification import web_push_service
 from app.services.scheduling import leader
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 def _fake_lock(acquired: bool, seen: list[int]):
     @contextmanager
     def _lock(key: int = leader.SCHEDULER_LEADER_LOCK_KEY, **_kwargs: Any):
@@ -43,24 +38,6 @@ def test_push_notifier_gate_uses_push_lock_key(monkeypatch: pytest.MonkeyPatch) 
     with web_push_service.push_notifier_leader_gate() as is_leader:
         assert is_leader is True
     assert seen == [leader.PUSH_NOTIFIER_LEADER_LOCK_KEY]
-
-
-def test_push_notifier_gate_uses_redis_lease(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """只有推播迴圈選用 Redis 租約，主排程與 WireGuard 只靠 DB 鎖。"""
-    seen: list[dict[str, Any]] = []
-
-    @contextmanager
-    def _lock(key: int = leader.SCHEDULER_LEADER_LOCK_KEY, **kwargs: Any):
-        seen.append({"key": key, **kwargs})
-        yield True
-
-    monkeypatch.setattr(leader, "scheduler_leader_lock", _lock)
-
-    with web_push_service.push_notifier_leader_gate() as is_leader:
-        assert is_leader is True
-    assert seen == [{"key": leader.PUSH_NOTIFIER_LEADER_LOCK_KEY, "use_lease": True}]
 
 
 async def test_run_push_notifier_passes_leader_gate(

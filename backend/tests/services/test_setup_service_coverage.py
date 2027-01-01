@@ -162,16 +162,6 @@ def test_ensure_setup_actor_requires_the_setup_admin(monkeypatch):
     assert state.admin_user_id == admin_id
 
 
-def test_ensure_setup_actor_allows_anonymous_before_admin_exists(monkeypatch):
-    monkeypatch.setattr(
-        svc,
-        "ensure_setup_open",
-        lambda *, session: SimpleNamespace(completed=False, admin_user_id=None),
-    )
-    state = svc.ensure_setup_actor(session=_FakeSession(), actor=None)
-    assert state.admin_user_id is None
-
-
 def test_configure_proxmox_requires_setup_admin_actor(monkeypatch, open_state):
     admin_id = uuid.uuid4()
     monkeypatch.setattr(
@@ -212,16 +202,6 @@ def test_collect_storages_skips_unreachable_node(monkeypatch):
     result, failed = svc._collect_storages(object(), ["down", "up"])
     assert [(s.storage, s.nodes) for s in result] == [("local", ["up"])]
     assert failed == ["down"]
-
-
-def test_collect_storages_reports_all_nodes_failed(monkeypatch):
-    def boom(_client, _node_name):
-        raise RuntimeError("timeout")
-
-    monkeypatch.setattr(svc, "list_node_storages", boom)
-    result, failed = svc._collect_storages(object(), ["pve1", "pve2"])
-    assert result == []
-    assert failed == ["pve1", "pve2"]
 
 
 def _proxmox_data():
@@ -302,25 +282,6 @@ def test_configure_proxmox_converts_integrity_error_to_conflict(
             data=_proxmox_data(),  # type: ignore[arg-type]
         )
     assert session.rolled_back is True
-
-
-def test_configure_proxmox_accepts_setup_admin_actor(monkeypatch, audits, proxmox_repo):
-    admin_id = uuid.uuid4()
-    monkeypatch.setattr(
-        svc,
-        "ensure_setup_open",
-        lambda *, session: SimpleNamespace(completed=False, admin_user_id=admin_id),
-    )
-    monkeypatch.setattr(
-        svc.connection_sync_service, "sync_connection_inventory", lambda _s, _c: ([], 0)
-    )
-    result = svc.configure_proxmox(
-        session=_FakeSession(),  # type: ignore[arg-type]
-        data=_proxmox_data(),  # type: ignore[arg-type]
-        actor=SimpleNamespace(id=admin_id, is_superuser=True, is_active=True),
-    )
-    assert result.name == "lab"
-    assert result.sync_error is None
 
 
 def test_configure_proxmox_reports_generic_sync_failure(

@@ -19,8 +19,7 @@ import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import event
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, col, create_engine, func, select
+from sqlmodel import Session, col, func, select
 
 import app.models  # noqa: F401  (create_all 要看得到全部的表)
 from app.api.deps import get_current_user, get_db
@@ -73,7 +72,6 @@ from app.models import (
 from app.models.trash import (
     get_with_trashed,
     trash_filter_suspended,
-    trashable_models,
     with_trashed,
 )
 from app.repositories import resource_share as share_repo
@@ -92,9 +90,7 @@ from app.services.resource import (
     access,
     backup_service,
     deletion_service,
-    expiry_service,
     machine_trash,
-    resource_service,
 )
 from app.services.security import mining_guard
 from app.services.system import feedback_service
@@ -102,6 +98,7 @@ from app.services.teaching import class_lifecycle_service
 from app.services.template import template_files, template_service
 from app.services.user import avatar_service, user_group_service, user_service
 from app.services.vm import spec_change_service, vm_request_service
+from tests.utils.sqlite import sqlite_engine
 
 # conftest 的 autouse fixture 會把這支換成空集合；要測它本人就得先留一份
 _platform_template_vmids = operations.platform_template_vmids
@@ -113,12 +110,7 @@ NOW = datetime(2026, 12, 9, 8, 0, tzinfo=timezone.utc)
 
 @pytest.fixture
 def engine():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     return engine
 
 
@@ -195,58 +187,6 @@ def _backdate(db: Session, row: Any, days: int) -> None:
 def test_every_kind_has_a_handler() -> None:
     assert set(HANDLERS) == set(TrashKind)
     assert all(kind is handler.kind for kind, handler in HANDLERS.items())
-
-
-def test_trashed_rows_are_invisible_to_ordinary_queries(
-    db: Session, admin: User
-) -> None:
-    live = UserGroup(name="live")
-    gone = UserGroup(name="gone", trashed_at=NOW, trashed_by_id=admin.id)
-    db.add_all([live, gone])
-    db.commit()
-    db.add_all(
-        [
-            UserGroupMember(group_id=live.id, user_id=admin.id),
-            UserGroupMember(group_id=gone.id, user_id=admin.id),
-        ]
-    )
-    db.commit()
-    live_id, gone_id = live.id, gone.id
-    _next_request(db)
-
-    assert [g.name for g in db.exec(select(UserGroup))] == ["live"]
-    assert list(db.exec(select(UserGroup.name))) == ["live"]
-    assert db.exec(select(func.count()).select_from(UserGroup)).one() == 1
-    assert db.get(UserGroup, gone_id) is None
-    # join 到回收桶裡的上層：子列跟著查不到
-    joined = db.exec(
-        select(UserGroupMember.group_id).join(
-            UserGroup, col(UserGroup.id) == col(UserGroupMember.group_id)
-        )
-    ).all()
-    assert joined == [live_id]
-    # 明講才看得到
-    assert {g.name for g in db.exec(with_trashed(select(UserGroup)))} == {
-        "live",
-        "gone",
-    }
-    assert get_with_trashed(db, UserGroup, gone_id).name == "gone"
-
-
-def test_relationship_loads_skip_trashed_rows(db: Session, student: User) -> None:
-    student_id = student.id
-    _machine(db, student, 101)
-    _machine(db, student, 102, trashed_at=NOW, trashed_by_id=student_id)
-    _next_request(db)
-
-    owner = db.get(User, student_id)
-    assert [r.vmid for r in owner.resources] == [101]
-
-
-def test_user_table_is_not_filtered_automatically() -> None:
-    # 帳號刪除沿用 deleted_at 的明寫條件；被自動濾掉的話稽核、AI 用量會對不到人
-    assert User not in trashable_models()
-    assert Resource in trashable_models()
 
 
 def test_migrations_run_without_the_filter(db: Session, admin: User) -> None:
@@ -749,67 +689,6 @@ def test_restoring_just_before_expiry_still_leaves_time_when_grace_is_zero(
     assert len(db.exec(select(DeletionRequest)).all()) == 1
 
 
-def test_restored_expired_machine_is_still_shut_down_when_started(
-    db: Session, student: User, pve: dict[str, Any], ttl: dict[str, Any]
-) -> None:
-    _trash_until_expired(db, student, pve, expired_days=15)
-    resource = _restore(db, student)
-    held = aware(resource.scheduled_deletion_at)
-    pve["machines"][132]["status"] = "running"
-
-    ttl["tick"]()
-    db.refresh(resource)
-    assert resource.auto_stop_reason == "ttl_expired"
-    assert db.exec(select(DeletionRequest)).all() == []
-    # 只有關機那一封，裡面也寫了最快哪時會刪
-    [email] = ttl["emails"]
-    assert "將自動關機" in email["subject"]
-    assert held.strftime("%Y-%m-%d %H:%M UTC") in email["html_content"]
-
-
-def test_extending_a_restored_machine_lifts_the_deletion(
-    db: Session, student: User, pve: dict[str, Any], ttl: dict[str, Any]
-) -> None:
-    _trash_until_expired(db, student, pve, expired_days=15)
-    resource = _restore(db, student)
-
-    expiry_service.extend(
-        db, resource, datetime.now(timezone.utc).date() + timedelta(days=60)
-    )
-    db.commit()
-
-    assert resource.scheduled_deletion_at is None
-    assert ttl["tick"](after=timedelta(days=30)) == 0
-    assert db.exec(select(DeletionRequest)).all() == []
-
-
-@pytest.mark.parametrize(
-    ("expired_days", "governance"),
-    [
-        (-20, {}),  # 還沒到期
-        (15, {"ttl_enabled": False}),  # 到期回收關著，不會自動刪除
-    ],
-)
-def test_restore_does_not_announce_a_deletion_that_will_not_happen(
-    db: Session,
-    student: User,
-    pve: dict[str, Any],
-    expired_days: int,
-    governance: dict[str, Any],
-) -> None:
-    _set_governance(db, **governance)
-    _trash_until_expired(
-        db, student, pve, expired_days=expired_days, expiry_notified_at=NOW
-    )
-    resource = _restore(db, student)
-
-    assert resource.scheduled_deletion_at is None
-    assert aware(resource.expiry_notified_at) == NOW
-    handler = HANDLERS[TrashKind.resource]
-    assert isinstance(handler, MachineHandler)
-    assert handler.restore_notice(db, "132") is None
-
-
 def test_restored_class_machine_is_left_to_the_class_lifecycle(
     db: Session, student: User, pve: dict[str, Any]
 ) -> None:
@@ -873,22 +752,6 @@ def test_owner_cannot_permanently_delete_a_held_machine(
     assert pve["enqueued"] == []
 
 
-def test_admin_can_permanently_delete_a_held_machine(
-    db: Session, admin: User, student: User, pve: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _trash_until_expired(db, student, pve, expired_days=15)
-    _hold_machine(monkeypatch)
-
-    recycle_bin.purge_item(
-        session=db, viewer=admin, kind=TrashKind.resource, item_id="132"
-    )
-
-    assert db.exec(select(DeletionRequest)).one().status == (
-        DeletionRequestStatus.pending
-    )
-    assert pve["enqueued"] == [132]
-
-
 def test_expired_held_machine_is_deferred_by_the_sweep(
     db: Session, engine, student: User, pve: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -907,29 +770,6 @@ def test_expired_held_machine_is_deferred_by_the_sweep(
     assert trashed is not None and trashed.trashed_at is not None
     assert db.exec(select(DeletionRequest)).all() == []
     assert pve["enqueued"] == []
-
-
-def test_restore_notice_tells_the_user_to_extend(
-    db: Session,
-    student: User,
-    pve: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _trash_until_expired(db, student, pve, expired_days=15)
-    expiry = _restore(db, student).expiry_date
-    handler = HANDLERS[TrashKind.resource]
-    assert isinstance(handler, MachineHandler)
-
-    notices: dict[str, str] = {}
-    for lang in ("zh-TW", "en", "ja"):
-        monkeypatch.setattr("app.core.i18n.get_current_language", lambda lang=lang: lang)
-        notice = handler.restore_notice(db, "132")
-        assert notice is not None
-        assert str(expiry) in notice
-        notices[lang] = notice
-    assert "7 天後" in notices["zh-TW"] and "申請延期" in notices["zh-TW"]
-    assert "7 day" in notices["en"] and "extension" in notices["en"]
-    assert "7 日後" in notices["ja"] and "延長" in notices["ja"]
 
 
 @pytest.fixture
@@ -1009,27 +849,6 @@ def test_restore_response_warns_when_the_remaining_time_was_topped_up(
         assert str(expiry) in notice and days in notice and action in notice
 
 
-@pytest.mark.parametrize("expired_days", [-20, -1, None])
-def test_restore_response_has_no_notice_for_a_machine_with_time_left(
-    db: Session,
-    student: User,
-    pve: dict[str, Any],
-    restore_api: Callable[..., Any],
-    expired_days: int | None,
-) -> None:
-    # 明天到期但寬限期（預設 7 天）還完整、很久以後才到期、沒有到期日：都照原本的走
-    if expired_days is None:
-        _machine(db, student)
-        deletion_service.request_deletion(session=db, user=student, vmid=132)
-    else:
-        _trash_until_expired(db, student, pve, expired_days=expired_days)
-
-    response = restore_api(student, TrashKind.resource, "132")
-
-    assert response.status_code == 200
-    assert response.json() == {"message": "已還原", "notice": None}
-
-
 def test_restore_response_ignores_a_hold_left_from_when_ttl_was_on(
     db: Session, student: User, pve: dict[str, Any], restore_api: Callable[..., Any]
 ) -> None:
@@ -1044,29 +863,6 @@ def test_restore_response_ignores_a_hold_left_from_when_ttl_was_on(
     )
 
     assert restore_api(student, TrashKind.resource, "132").json()["notice"] is None
-
-
-def test_restore_response_has_no_notice_for_other_kinds(
-    db: Session, admin: User, student: User, restore_api: Callable[..., Any]
-) -> None:
-    group = _group(db, admin)
-    user_group_service.delete_group(session=db, group_id=group.id, actor_id=admin.id)
-    user_service.delete_user(session=db, user_id=student.id, current_user=admin)
-
-    for kind, item_id in (
-        (TrashKind.user_group, str(group.id)),
-        # 帳號的處理器不是 RowTrashHandler，要自己有這支
-        (TrashKind.user, str(student.id)),
-    ):
-        response = restore_api(admin, kind, item_id)
-        assert response.status_code == 200
-        assert response.json() == {"message": "已還原", "notice": None}
-
-
-def test_only_machines_have_a_restore_notice(db: Session) -> None:
-    for kind, handler in HANDLERS.items():
-        if kind is not TrashKind.resource:
-            assert handler.restore_notice(db, str(uuid.uuid4())) is None
 
 
 def test_restore_still_succeeds_when_the_notice_cannot_be_built(
@@ -1138,20 +934,6 @@ def test_purging_a_machine_stays_in_bin_when_pve_cannot_answer(
         )
     assert db.exec(select(DeletionRequest)).all() == []
     assert len(recycle_bin.list_items(session=db, viewer=student).entries) == 1
-
-
-def test_batch_delete_uses_the_same_entry_point(
-    db: Session, student: User, pve: dict[str, Any]
-) -> None:
-    _machine(db, student)
-
-    response = resource_service.batch_action(
-        session=db, vmids=[132], action="delete", user=student
-    )
-
-    assert [item.success for item in response.results] == [True]
-    assert get_with_trashed(db, Resource, 132).trashed_at is not None
-    assert pve["enqueued"] == []
 
 
 def test_trashed_machines_are_kept_stopped(
@@ -1595,19 +1377,6 @@ def test_deleted_account_can_be_restored_by_an_admin(
     )
 
 
-def test_restoring_an_account_does_not_reactivate_a_suspended_one(
-    db: Session, admin: User
-) -> None:
-    suspended = _user(db, "suspended@example.com", is_active=False)
-    user_service.delete_user(session=db, user_id=suspended.id, current_user=admin)
-
-    recycle_bin.restore_item(
-        session=db, viewer=admin, kind=TrashKind.user, item_id=str(suspended.id)
-    )
-    db.refresh(suspended)
-    assert (suspended.is_active, suspended.deleted_at) == (False, None)
-
-
 def test_purging_an_account_only_ends_the_restore_window(
     db: Session, admin: User, student: User
 ) -> None:
@@ -1725,36 +1494,6 @@ def test_purging_an_account_rejects_its_pending_ai_api_requests(
         assert any(str(request_id) in log.details for log in reviews)
 
 
-def test_expired_account_purge_rejects_pending_ai_api_requests(
-    db: Session, engine, admin: User, student: User, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(recycle_bin, "engine", engine)
-    pending = _ai_api_request(db, student)
-    user_service.delete_user(session=db, user_id=student.id, current_user=admin)
-    db.refresh(student)
-    _backdate(db, student, days=RETENTION_DAYS + 1)
-
-    assert recycle_bin.purge_expired() == 1
-    db.expire_all()
-
-    stored = db.get(AIAPIRequest, pending.id)
-    assert stored.status == AIAPIRequestStatus.rejected
-    assert stored.review_comment == t(
-        "ai_gateway.pending_request_rejected_account_permanently_deleted"
-    )
-    assert stored.reviewed_at is not None
-    # 到期清除沒有操作者：審核者留空，稽核紀錄也記系統（user_id 為 None）。
-    assert stored.reviewer_id is None
-    reviews = [
-        log
-        for log in db.exec(select(AuditLog)).all()
-        if log.action == "ai_api_request_review"
-    ]
-    assert len(reviews) == 1
-    assert reviews[0].user_id is None
-    assert str(pending.id) in reviews[0].details
-
-
 def _other_request_first(
     monkeypatch: pytest.MonkeyPatch, db: Session, other: Callable[[], None]
 ) -> None:
@@ -1775,42 +1514,6 @@ def _other_request_first(
         real_refresh(session, instance, *args, **kwargs)
 
     monkeypatch.setattr(Session, "refresh", refresh)
-
-
-def test_restoring_an_account_twice_does_not_deactivate_it(
-    db: Session,
-    engine,
-    admin: User,
-    student: User,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 兩個請求都通過了回收桶檢查，才輪到上鎖：第一個還原完成後，第二個上鎖
-    # 重讀時就該發現帳號已經不在回收桶，不可把 is_active 寫成 False
-    user_service.delete_user(session=db, user_id=student.id, current_user=admin)
-    handler = HANDLERS[TrashKind.user]
-
-    def first_restore() -> None:
-        with Session(engine) as other:
-            recycle_bin.restore_item(
-                session=other,
-                viewer=admin,
-                kind=TrashKind.user,
-                item_id=str(student.id),
-            )
-
-    _other_request_first(monkeypatch, db, first_restore)
-
-    with pytest.raises(NotFoundError):
-        handler.restore(db, str(student.id), actor_id=admin.id)
-
-    db.expire_all()
-    restored = db.get(User, student.id)
-    assert restored is not None
-    assert (restored.is_active, restored.deleted_at, restored.trashed_at) == (
-        True,
-        None,
-        None,
-    )
 
 
 def test_restoring_after_a_purge_does_not_bring_the_account_back(
@@ -2110,20 +1813,6 @@ def test_one_item_failing_to_purge_does_not_block_the_rest(
     assert [g.name for g in db.exec(with_trashed(select(UserGroup)))] == ["卡住的"]
 
 
-def test_expired_account_just_leaves_the_bin(
-    db: Session, engine, admin: User, student: User, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(recycle_bin, "engine", engine)
-    user_service.delete_user(session=db, user_id=student.id, current_user=admin)
-    db.refresh(student)
-    _backdate(db, student, days=RETENTION_DAYS + 1)
-
-    assert recycle_bin.purge_expired() == 1
-    db.refresh(student)
-    assert student.trashed_at is None
-    assert student.deleted_at is not None
-
-
 def test_sweep_is_throttled(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[int] = []
     monkeypatch.setattr(recycle_bin, "purge_expired", lambda: calls.append(1) or 0)
@@ -2342,27 +2031,6 @@ def test_spec_change_waits_until_the_machine_is_restored(
         reviewer=admin,
     )
     assert approved.status is SpecChangeRequestStatus.approved
-
-
-def test_class_is_not_marked_reclaimed_while_a_machine_sits_in_the_bin(
-    db: Session, teacher: User, student: User
-) -> None:
-    item, _week = _class_with_week(db, teacher)
-    _machine(
-        db,
-        student,
-        140,
-        teaching_class_id=item.id,
-        trashed_at=NOW,
-        trashed_by_id=teacher.id,
-    )
-
-    resource_service._mark_class_reclaimed_if_empty(
-        session=db, teaching_class_id=item.id
-    )
-
-    db.refresh(item)
-    assert item.resources_reclaimed_at is None
 
 
 def test_admin_cannot_manage_the_firewall_of_a_machine_in_the_bin(

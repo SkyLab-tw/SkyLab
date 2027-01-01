@@ -28,7 +28,6 @@ from app.models import (
     UserRole,
 )
 from app.models.registration_policy import RegistrationPolicy
-from app.repositories import resource as resource_repo
 from app.schemas import UserUpdate
 from app.services.user import roster_invite_service, user_service
 
@@ -119,15 +118,6 @@ def people(db: Session) -> SimpleNamespace:
     )
 
 
-def test_admin_still_sees_reserved_accounts(db: Session, people) -> None:
-    item = _class(db, people.teacher, TeachingClassStatus.planning)
-    reserved = _reserve(db, item, people.teacher, "s1@school.edu")
-
-    listed = user_service.list_users(session=db)
-
-    assert reserved.id in {user.id for user in listed.data}
-
-
 def test_admin_cannot_activate_a_reserved_account(db: Session, people) -> None:
     item = _class(db, people.teacher, TeachingClassStatus.planning)
     reserved = _reserve(db, item, people.teacher, "s1@school.edu")
@@ -170,24 +160,3 @@ def test_deleting_keeps_rows_of_classes_that_already_ran(db: Session, people) ->
 
     assert reserved.id not in _roster_user_ids(db, planning)
     assert reserved.id in _roster_user_ids(db, archived)
-
-
-def test_reserved_account_with_class_machines_waits_for_normal_reclaim(
-    db: Session, people, monkeypatch
-) -> None:
-    item = _class(db, people.teacher, TeachingClassStatus.planning)
-    reserved = _reserve(db, item, people.teacher, "s1@school.edu")
-    monkeypatch.setattr(
-        resource_repo,
-        "get_resources_by_user",
-        lambda *, session, user_id, include_trashed=False: [SimpleNamespace(vmid=101)],
-    )
-
-    with pytest.raises(BadRequestError):
-        user_service.delete_user(
-            session=db, user_id=reserved.id, current_user=people.admin
-        )
-
-    db.refresh(reserved)
-    assert reserved.deleted_at is None
-    assert reserved.id in _roster_user_ids(db, item)

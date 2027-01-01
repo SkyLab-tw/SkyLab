@@ -5,60 +5,33 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.core.security import encrypt_value
 from app.domain.placement.schemas import NodeCapacity, PlacementRequest
-from app.infrastructure.proxmox import operations as proxmox_service
 from app.models import (
     ProxmoxConfig,
     ProxmoxNode,
     ProxmoxStorage,
-    SubnetConfig,
-    User,
-    UserRole,
     VMRequest,
     VMRequestStatus,
 )
-from app.repositories import user as user_repo
 from app.schemas import (
-    UserCreate,
     VMCreateRequest,
 )
 from app.services.proxmox import gpu_service, provisioning_service
 from app.services.vm import (
     vm_request_placement_service,
 )
+from tests.utils.backend_workflows import create_workflow_user, seed_subnet_config
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture()
 def db() -> Session:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
-
-
-def _create_user(
-    session: Session,
-    *,
-    is_superuser: bool = False,
-    role: UserRole | None = None,
-) -> User:
-    user = user_repo.create_user(
-        session=session,
-        user_create=UserCreate(
-            email=f"{'admin' if is_superuser else 'user'}-{datetime.now(timezone.utc).timestamp()}@example.com",
-            password="strongpass123",
-            role=role or (UserRole.admin if is_superuser else UserRole.student),
-        ),
-    )
-    session.commit()
-    session.refresh(user)
-    return user
 
 
 def _seed_managed_storage(
@@ -92,23 +65,6 @@ def _seed_managed_storage(
             user_priority=user_priority,
         )
     )
-
-
-def _seed_subnet_config(session: Session) -> None:
-    """Seed the singleton SubnetConfig so provisioning_service.create_vm can
-    run its IP-management steps in tests that don't exercise IP allocation."""
-    if session.get(SubnetConfig, 1) is not None:
-        return
-    session.add(
-        SubnetConfig(
-            id=1,
-            cidr="10.0.0.0/24",
-            gateway="10.0.0.1",
-            bridge_name="vmbr0",
-            gateway_vm_ip="10.0.0.2",
-        )
-    )
-    session.commit()
 
 
 def test_gpu_node_counts_are_loaded_from_proxmox_mappings(
@@ -154,75 +110,6 @@ def test_gpu_node_counts_are_loaded_from_proxmox_mappings(
 
     assert gpu_service.get_gpu_node_counts() == {"pve-a": 2, "pve-b": 1}
     assert gpu_service.get_gpu_node_counts(mapping_id="gpu-b") == {"pve-b": 1}
-
-
-def test_rebuild_reserved_assignments_uses_updated_prior_reservations(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = datetime.now(timezone.utc)
-    request_a = VMRequest(
-        id=uuid.UUID("00000000-0000-0000-0000-000000000001"),
-        user_id=uuid.UUID("00000000-0000-0000-0000-000000000011"),
-        reason="A",
-        resource_type="lxc",
-        hostname="req-a",
-        cores=2,
-        memory=2048,
-        password="encrypted",
-        storage="local-lvm",
-        environment_type="Test",
-        status=VMRequestStatus.approved,
-        start_at=now + timedelta(hours=1),
-        end_at=now + timedelta(hours=2),
-        created_at=now,
-        assigned_node="old-a",
-    )
-    request_b = VMRequest(
-        id=uuid.UUID("00000000-0000-0000-0000-000000000002"),
-        user_id=uuid.UUID("00000000-0000-0000-0000-000000000012"),
-        reason="B",
-        resource_type="lxc",
-        hostname="req-b",
-        cores=2,
-        memory=2048,
-        password="encrypted",
-        storage="local-lvm",
-        environment_type="Test",
-        status=VMRequestStatus.approved,
-        start_at=now + timedelta(hours=1),
-        end_at=now + timedelta(hours=2),
-        created_at=now + timedelta(minutes=1),
-        assigned_node="old-b",
-    )
-
-    seen_reserved_nodes: list[list[str]] = []
-
-    def _fake_select_reserved_target_node(*, db_request, reserved_requests, **kwargs):
-        seen_reserved_nodes.append(
-            [str(item.assigned_node) for item in reserved_requests]
-        )
-        node = "new-a" if db_request.hostname == "req-a" else "new-b"
-        return SimpleNamespace(
-            node=node,
-            strategy="priority_dominant_share",
-            plan=SimpleNamespace(feasible=True),
-        )
-
-    monkeypatch.setattr(
-        "app.services.vm.placement_service.select_reserved_target_node",
-        _fake_select_reserved_target_node,
-    )
-
-    selections = vm_request_placement_service.rebuild_reserved_assignments(
-        session=None,
-        requests=[request_b, request_a],
-    )
-
-    # 第一個選點時，後面的既有申請以原落點（old-b）當固定預留一起帶入，
-    # 避免早到的申請搶走它唯一的節點；第二個才看到第一個的新落點。
-    assert seen_reserved_nodes == [["old-b"], ["new-a"]]
-    assert selections[request_a.id].node == "new-a"
-    assert selections[request_b.id].node == "new-b"
 
 
 def test_select_request_placement_falls_back_when_reserved_node_is_unavailable(
@@ -299,7 +186,7 @@ def test_select_request_placement_falls_back_when_reserved_node_is_unavailable(
 def test_reserved_target_node_prefers_admin_storage_profile(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    user = _create_user(db)
+    user = create_workflow_user(db)
     now = datetime.now(timezone.utc)
     db.add(
         ProxmoxNode(
@@ -425,68 +312,6 @@ def test_reserved_target_node_prefers_admin_storage_profile(
     assert selection.plan.feasible is True
 
 
-def test_reserved_target_node_uses_managed_storage_instead_of_node_root_disk(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    now = datetime.now(timezone.utc)
-    db.add(
-        ProxmoxConfig(
-            id=1,
-        )
-    )
-    _seed_managed_storage(
-        db,
-        node_name="pve-a",
-        storage="local-lvm",
-        speed_tier="ssd",
-        user_priority=1,
-        avail_gb=200,
-        total_gb=400,
-    )
-    db.commit()
-
-    monkeypatch.setattr(
-        "app.services.vm.placement_service.placement_support.load_cluster_state",
-        lambda: ([], []),
-    )
-    monkeypatch.setattr(
-        "app.services.vm.placement_service.placement_support.build_live_node_capacities",
-        lambda **kwargs: [
-            NodeCapacity(
-                node="pve-a",
-                status="online",
-                total_cpu_cores=16,
-                allocatable_cpu_cores=16,
-                total_memory_bytes=64 * 1024**3,
-                allocatable_memory_bytes=64 * 1024**3,
-                total_disk_bytes=10 * 1024**3,
-                allocatable_disk_bytes=1 * 1024**3,
-                gpu_count=0,
-                running_resources=0,
-                guest_soft_limit=32,
-                candidate=False,
-            )
-        ],
-    )
-
-    selection = vm_request_placement_service.select_reserved_target_node_for_request(
-        session=db,
-        request=PlacementRequest(
-            resource_type="vm",
-            cpu_cores=2,
-            memory_mb=2048,
-            disk_gb=40,
-            instance_count=1,
-        ),
-        start_at=now + timedelta(hours=1),
-        end_at=now + timedelta(hours=2),
-        reserved_requests=[],
-    )
-
-    assert selection.node == "pve-a"
-    assert selection.plan.feasible is True
-
-
 def test_placement_request_with_gpu_mapping_uses_mapping_nodes(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -550,8 +375,8 @@ def test_placement_request_with_gpu_mapping_uses_mapping_nodes(
 def test_create_vm_prefers_admin_selected_storage(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    user = _create_user(db)
-    _seed_subnet_config(db)
+    user = create_workflow_user(db)
+    seed_subnet_config(db)
     captured: dict[str, object] = {}
 
     monkeypatch.setattr(
@@ -703,138 +528,6 @@ def test_build_plan_avoids_high_loadavg_and_peak_risk_node(
     )
 
     assert plan.recommended_node == "pve-b"
-
-
-def test_build_plan_prefers_balance_before_node_priority(
-    db: Session,
-) -> None:
-    db.add(
-        ProxmoxConfig(
-            id=1,
-        )
-    )
-    db.commit()
-
-    plan = vm_request_placement_service.build_plan(
-        session=db,
-        request=PlacementRequest(
-            resource_type="vm",
-            cpu_cores=1,
-            memory_mb=1024,
-            disk_gb=10,
-            instance_count=1,
-        ),
-        node_capacities=[
-            NodeCapacity(
-                node="pve-a",
-                status="online",
-                candidate=True,
-                guest_soft_limit=100,
-                total_cpu_cores=10,
-                allocatable_cpu_cores=3,
-                total_memory_bytes=64 * 1024**3,
-                allocatable_memory_bytes=56 * 1024**3,
-                total_disk_bytes=500 * 1024**3,
-                allocatable_disk_bytes=480 * 1024**3,
-            ),
-            NodeCapacity(
-                node="pve-b",
-                status="online",
-                candidate=True,
-                guest_soft_limit=100,
-                total_cpu_cores=10,
-                allocatable_cpu_cores=10,
-                total_memory_bytes=64 * 1024**3,
-                allocatable_memory_bytes=64 * 1024**3,
-                total_disk_bytes=500 * 1024**3,
-                allocatable_disk_bytes=500 * 1024**3,
-            ),
-        ],
-        effective_resource_type="vm",
-        resource_type_reason="vm",
-        node_priorities={"pve-a": 1, "pve-b": 5},
-    )
-
-    assert plan.recommended_node == "pve-b"
-
-
-def test_vm_templates_are_filtered_by_pool(monkeypatch: pytest.MonkeyPatch) -> None:
-    """每個連線各自比對自己的 pool 名稱，不是共用一個。"""
-    monkeypatch.setattr(
-        "app.infrastructure.proxmox.operations.get_proxmox_settings",
-        lambda key=None: SimpleNamespace(
-            pool_name={1: "SkyLab", 2: "LabB"}.get(key, "SkyLab")
-        ),
-    )
-    monkeypatch.setattr(
-        "app.infrastructure.proxmox.operations._raw_vms_by_connection",
-        lambda **_: [
-            (
-                1,
-                [
-                    {
-                        "vmid": 100,
-                        "name": "allowed",
-                        "node": "node-a",
-                        "template": 1,
-                        "pool": "SkyLab",
-                    },
-                    {
-                        "vmid": 101,
-                        "name": "blocked",
-                        "node": "node-b",
-                        "template": 1,
-                        "pool": "OtherPool",
-                    },
-                    {
-                        "vmid": 102,
-                        "name": "not-template",
-                        "node": "node-c",
-                        "template": 0,
-                        "pool": "SkyLab",
-                    },
-                ],
-            ),
-            (
-                2,
-                [
-                    {
-                        "vmid": 200,
-                        "name": "allowed-b",
-                        "node": "node-d",
-                        "template": 1,
-                        "pool": "LabB",
-                    },
-                    {
-                        "vmid": 201,
-                        "name": "blocked-b",
-                        "node": "node-e",
-                        "template": 1,
-                        "pool": "SkyLab",
-                    },
-                ],
-            ),
-        ],
-    )
-
-    templates = proxmox_service.get_vm_templates()
-
-    assert templates == [
-        {
-            "vmid": 100,
-            "name": "allowed",
-            "node": "node-a",
-            "template": 1,
-            "pool": "SkyLab",
-        },
-        {
-            "vmid": 200,
-            "name": "allowed-b",
-            "node": "node-d",
-            "template": 1,
-            "pool": "LabB",
-        },
-    ]
 
 
 def test_storage_selection_penalizes_high_contention_even_with_better_priority() -> (

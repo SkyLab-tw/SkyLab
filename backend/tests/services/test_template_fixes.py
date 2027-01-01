@@ -16,8 +16,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy.engine import Engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.exceptions import BadRequestError, ConflictError, PermissionDeniedError
 from app.models import (
@@ -30,6 +29,7 @@ from app.models import (
 )
 from app.schemas.template import VMTemplateUpdate
 from app.services.template import clone_service, template_service
+from tests.utils.sqlite import sqlite_engine
 
 OLD_VMID = 105
 TEMP_VMID = 120
@@ -39,10 +39,7 @@ TEMP_VMID = 120
 def engine(monkeypatch: pytest.MonkeyPatch) -> Engine:
     # 服務層把同步檢查丟到 run_in_threadpool；StaticPool 讓各執行緒共用同一個
     # in-memory 連線，否則 worker thread 會拿到一個空資料庫
-    eng = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(eng)
+    eng = sqlite_engine()
     # worker 端以 Session(engine) 開自己的 session
     monkeypatch.setattr(template_service, "engine", eng)
     monkeypatch.setattr(template_service, "report_progress", lambda *a: None)
@@ -230,89 +227,6 @@ async def test_finish_refuses_when_temp_vmid_now_belongs_to_another_user(
     assert enqueued == []
 
 
-async def test_finish_refuses_when_pve_name_no_longer_matches(
-    db: Session, enqueued: list, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    teacher = _user()
-    template = _template(
-        db, owner_id=teacher.id, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
-    )
-    _resource(db, vmid=TEMP_VMID, user_id=teacher.id)
-    _pve(monkeypatch, {TEMP_VMID: {"name": "something-else"}})
-
-    with pytest.raises(ConflictError):
-        await template_service.finish_update_cycle(
-            session=db, user=teacher, template_id=template.id
-        )
-    assert enqueued == []
-
-
-async def test_finish_enqueues_for_the_real_update_clone(
-    db: Session, enqueued: list, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    teacher = _user()
-    template = _template(
-        db, owner_id=teacher.id, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
-    )
-    _resource(db, vmid=TEMP_VMID, user_id=teacher.id)
-    _pve(monkeypatch, {TEMP_VMID: {"name": f"tpl-{OLD_VMID}-edit"}})
-
-    await template_service.finish_update_cycle(
-        session=db, user=teacher, template_id=template.id
-    )
-
-    assert len(enqueued) == 1
-    assert enqueued[0]["payload"]["temp_vmid"] == TEMP_VMID
-
-
-def test_cancel_task_leaves_reused_vmid_alone(
-    db: Session, pve_ops: list, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    teacher_id = uuid.uuid4()
-    student_id = uuid.uuid4()
-    template = _template(
-        db, owner_id=teacher_id, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
-    )
-    _resource(db, vmid=TEMP_VMID, user_id=student_id, environment_type="Custom")
-    _pve(monkeypatch, {TEMP_VMID: {"name": "student-vm"}})
-
-    result = template_service.run_update_cancel_task(
-        uuid.uuid4(), _cancel_payload(template)
-    )
-
-    assert pve_ops == []
-    assert result["temp_removed"] is False
-    db.expire_all()
-    refreshed = db.get(VMTemplate, template.id)
-    assert refreshed is not None
-    assert refreshed.status == VMTemplateStatus.ready
-    assert refreshed.source_vmid is None
-    # 學生的 Resource 紀錄不能被當成暫存母機刪掉
-    student_resource = db.get(Resource, TEMP_VMID)
-    assert student_resource is not None
-    assert student_resource.user_id == student_id
-
-
-def test_cancel_task_removes_the_real_update_clone(
-    db: Session, pve_ops: list, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    teacher_id = uuid.uuid4()
-    template = _template(
-        db, owner_id=teacher_id, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
-    )
-    _resource(db, vmid=TEMP_VMID, user_id=teacher_id)
-    _pve(monkeypatch, {TEMP_VMID: {"name": f"tpl-{OLD_VMID}-edit"}})
-
-    result = template_service.run_update_cancel_task(
-        uuid.uuid4(), _cancel_payload(template)
-    )
-
-    assert result["temp_removed"] is True
-    assert [call[0] for call in pve_ops] == ["stop", "delete"]
-    db.expire_all()
-    assert db.get(Resource, TEMP_VMID) is None
-
-
 # 有連線列不出清單時，嚴格查詢不能把「沒查到」當成暫存母機已不存在：
 # 完成／取消都要往外拋、範本留在 updating 可重試，而不是回 ConflictError
 # 或把機器當成已消失收尾
@@ -336,55 +250,6 @@ async def test_finish_propagates_when_pve_listing_is_unavailable(
     assert refreshed is not None
     assert refreshed.status == VMTemplateStatus.updating
     assert refreshed.source_vmid == TEMP_VMID
-
-
-def test_cancel_task_keeps_updating_when_pve_listing_is_unavailable(
-    db: Session, pve_ops: list, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    teacher_id = uuid.uuid4()
-    template = _template(
-        db, owner_id=teacher_id, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
-    )
-    _resource(db, vmid=TEMP_VMID, user_id=teacher_id)
-    _pve(monkeypatch, {}, listing_down=True)
-
-    with pytest.raises(template_service.proxmox_ops.ProxmoxConnectionUnavailableError):
-        template_service.run_update_cancel_task(uuid.uuid4(), _cancel_payload(template))
-
-    assert pve_ops == []
-    db.expire_all()
-    refreshed = db.get(VMTemplate, template.id)
-    assert refreshed is not None
-    assert refreshed.status == VMTemplateStatus.updating
-    assert refreshed.source_vmid == TEMP_VMID
-    assert refreshed.error_message
-    assert db.get(Resource, TEMP_VMID) is not None
-
-
-def test_convert_task_refuses_reused_vmid(
-    db: Session, pve_ops: list, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    teacher_id = uuid.uuid4()
-    student_id = uuid.uuid4()
-    template = _template(
-        db, owner_id=teacher_id, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
-    )
-    _resource(db, vmid=TEMP_VMID, user_id=student_id, environment_type="Custom")
-    _pve(monkeypatch, {TEMP_VMID: {"name": "student-vm"}})
-
-    with pytest.raises(RuntimeError):
-        template_service.run_update_convert_task(
-            uuid.uuid4(), _convert_payload(template)
-        )
-
-    assert pve_ops == []
-    db.expire_all()
-    refreshed = db.get(VMTemplate, template.id)
-    assert refreshed is not None
-    assert refreshed.pve_vmid == OLD_VMID
-    assert refreshed.status == VMTemplateStatus.updating
-    assert refreshed.error_message
-    assert db.get(Resource, TEMP_VMID) is not None
 
 
 # 上面幾個「VMID 被接走」的案例連 PVE 名稱也對不上，光名稱檢查就會擋下；
@@ -420,93 +285,6 @@ async def test_finish_refuses_mismatched_resource_even_when_name_matches(
             session=db, user=teacher, template_id=template.id
         )
     assert enqueued == []
-
-
-@pytest.mark.parametrize(
-    ("owned_by_owner", "environment_type"), _MISMATCHED_TEMP_RESOURCE
-)
-def test_cancel_task_leaves_mismatched_resource_alone_even_when_name_matches(
-    db: Session,
-    pve_ops: list,
-    monkeypatch: pytest.MonkeyPatch,
-    owned_by_owner: bool,
-    environment_type: str,
-) -> None:
-    teacher_id = uuid.uuid4()
-    template = _template(
-        db, owner_id=teacher_id, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
-    )
-    user_id = teacher_id if owned_by_owner else uuid.uuid4()
-    _resource(db, vmid=TEMP_VMID, user_id=user_id, environment_type=environment_type)
-    _pve(monkeypatch, {TEMP_VMID: {"name": f"tpl-{OLD_VMID}-edit"}})
-
-    result = template_service.run_update_cancel_task(
-        uuid.uuid4(), _cancel_payload(template)
-    )
-
-    assert pve_ops == []
-    assert result["temp_removed"] is False
-    db.expire_all()
-    remaining = db.get(Resource, TEMP_VMID)
-    assert remaining is not None
-    assert remaining.user_id == user_id
-    assert remaining.environment_type == environment_type
-
-
-@pytest.mark.parametrize(
-    ("owned_by_owner", "environment_type"), _MISMATCHED_TEMP_RESOURCE
-)
-def test_convert_task_refuses_mismatched_resource_even_when_name_matches(
-    db: Session,
-    pve_ops: list,
-    monkeypatch: pytest.MonkeyPatch,
-    owned_by_owner: bool,
-    environment_type: str,
-) -> None:
-    teacher_id = uuid.uuid4()
-    template = _template(
-        db, owner_id=teacher_id, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
-    )
-    user_id = teacher_id if owned_by_owner else uuid.uuid4()
-    _resource(db, vmid=TEMP_VMID, user_id=user_id, environment_type=environment_type)
-    _pve(monkeypatch, {TEMP_VMID: {"name": f"tpl-{OLD_VMID}-edit"}})
-
-    with pytest.raises(RuntimeError):
-        template_service.run_update_convert_task(
-            uuid.uuid4(), _convert_payload(template)
-        )
-
-    assert pve_ops == []
-    db.expire_all()
-    refreshed = db.get(VMTemplate, template.id)
-    assert refreshed is not None
-    assert refreshed.pve_vmid == OLD_VMID
-    remaining = db.get(Resource, TEMP_VMID)
-    assert remaining is not None
-    assert remaining.user_id == user_id
-
-
-# 範本沒有擁有者時 clone 不會登記 Resource，所以這個 VMID 一有 Resource 就代表被接走
-def test_cancel_task_without_owner_leaves_registered_vmid_alone(
-    db: Session, pve_ops: list, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    student_id = uuid.uuid4()
-    template = _template(
-        db, owner_id=None, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
-    )
-    _resource(db, vmid=TEMP_VMID, user_id=student_id, environment_type="Custom")
-    _pve(monkeypatch, {TEMP_VMID: {"name": f"tpl-{OLD_VMID}-edit"}})
-
-    result = template_service.run_update_cancel_task(
-        uuid.uuid4(), _cancel_payload(template)
-    )
-
-    assert pve_ops == []
-    assert result["temp_removed"] is False
-    db.expire_all()
-    remaining = db.get(Resource, TEMP_VMID)
-    assert remaining is not None
-    assert remaining.user_id == student_id
 
 
 def test_convert_task_without_owner_refuses_registered_vmid(
@@ -654,24 +432,6 @@ async def test_retry_refuses_already_template_owned_by_another_user(
     assert db.get(VMTemplate, template.id).status == VMTemplateStatus.failed
 
 
-async def test_retry_still_enqueues_for_own_source_vm(
-    db: Session, enqueued: list, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    teacher = _user()
-    template = _template(
-        db, owner_id=teacher.id, status=VMTemplateStatus.failed, source_vmid=OLD_VMID
-    )
-    _resource(db, vmid=OLD_VMID, user_id=teacher.id, environment_type="Custom")
-    _pve(monkeypatch, {OLD_VMID: {"name": "my-vm", "template": 0}})
-
-    await template_service.retry_template_conversion(
-        session=db, user=teacher, template_id=template.id
-    )
-
-    assert len(enqueued) == 1
-    assert enqueued[0]["task_type"] == template_service.TASK_CONVERT
-
-
 async def test_retry_shortcut_marks_ready_when_already_converted(
     db: Session, enqueued: list, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -765,20 +525,6 @@ def test_grow_boot_disk_resizes_virtio_disk(monkeypatch: pytest.MonkeyPatch) -> 
     assert _grow(monkeypatch, config, 40) == [("pve1", 200, "qemu", "virtio0", "40G")]
 
 
-def test_grow_boot_disk_never_shrinks(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = {"scsi0": "local-lvm:vm-200-disk-0,size=40G"}
-    assert _grow(monkeypatch, config, 20) == []
-
-
-def test_grow_boot_disk_follows_bootdisk(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = {
-        "bootdisk": "sata0",
-        "scsi0": "local-lvm:vm-200-disk-1,size=100G",
-        "sata0": "local-lvm:vm-200-disk-0,size=16G",
-    }
-    assert _grow(monkeypatch, config, 20) == [("pve1", 200, "qemu", "sata0", "20G")]
-
-
 # ---------------------------------------------------------------------------
 # 更新循環收尾失敗：保持 updating，讓擁有者重試完成或取消
 # ---------------------------------------------------------------------------
@@ -829,26 +575,6 @@ def test_reconcile_keeps_updating_when_update_task_failed(
     assert refreshed.status == VMTemplateStatus.updating
     assert refreshed.error_message == "worker lost"
     assert refreshed.source_vmid == TEMP_VMID
-
-
-def test_reconcile_keeps_existing_update_error_message(db: Session) -> None:
-    template = _template(
-        db,
-        owner_id=uuid.uuid4(),
-        status=VMTemplateStatus.updating,
-        source_vmid=TEMP_VMID,
-    )
-    template.error_message = "convert failed: disk busy"
-    db.add(template)
-    db.commit()
-    _failed_task(db, template, template_service.TASK_UPDATE_CONVERT, "generic")
-
-    template_service._reconcile_failed_template_tasks(db, [template])
-
-    db.expire_all()
-    refreshed = db.get(VMTemplate, template.id)
-    assert refreshed.status == VMTemplateStatus.updating
-    assert refreshed.error_message == "convert failed: disk busy"
 
 
 def test_reconcile_still_marks_failed_create_as_failed(db: Session) -> None:

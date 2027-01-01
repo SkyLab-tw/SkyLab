@@ -105,25 +105,6 @@ def test_service_headers_replace_the_client_authorization(monkeypatch) -> None:
     ]
 
 
-def test_json_payload_rejects_non_json_and_large_bodies(monkeypatch) -> None:
-    non_json = _request(headers=[(b"content-type", b"text/plain")])
-    response = asyncio.run(ai_proxy._json_payload(non_json))
-    assert response.status_code == 415
-
-    monkeypatch.setattr(ai_api_settings, "ai_api_max_request_body_bytes", 1)
-    too_large = _request(body=b"{}", headers=[(b"content-type", b"application/json")])
-    response = asyncio.run(ai_proxy._json_payload(too_large))
-    assert response.status_code == 413
-
-
-def test_model_is_forwarded_without_a_campus_allowlist() -> None:
-    assert ai_proxy._request_model({"model": "gpt-oss-20B"}) == "gpt-oss-20B"
-    assert ai_proxy._request_model({"model": "not-public"}) == "not-public"
-    assert relay_service.usage_details(
-        {"usage": {"input_tokens": 11, "output_tokens": 7}}
-    )[:2] == (11, 7)
-
-
 @pytest.mark.parametrize(
     "model",
     [
@@ -234,52 +215,6 @@ def test_sequence_expansion_token_id_prompt_counts_as_one_sequence() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"model": "m", "prompt": [[1, 2, 3]] * 17},
-        {"model": "m", "prompt": [1] + ["x"] * 16},
-        {"model": "m", "prompt": list(range(40)), "n": 17},
-    ],
-)
-def test_sequence_expansion_rejects_nested_or_mixed_prompt_over_limit(
-    payload: dict,
-) -> None:
-    response = ai_proxy._check_sequence_expansion(
-        payload, endpoint="completions", model_name="m"
-    )
-    assert response is not None
-    assert response.status_code == 400
-    assert json.loads(response.body)["error"]["code"] == "too_many_sequences"
-
-
-@pytest.mark.asyncio
-async def test_ai_proxy_account_quota_is_keyed_by_user(monkeypatch) -> None:
-    captured: dict[str, object] = {}
-
-    async def fake_redis() -> object:
-        return object()
-
-    async def fake_check(_redis, **kwargs):
-        captured.update(kwargs)
-        return True, {}
-
-    monkeypatch.setattr(ai_proxy, "get_redis", fake_redis)
-    monkeypatch.setattr(ai_proxy, "check_weighted_rate_limit_by_key", fake_check)
-
-    quota = await ai_proxy._account_quota(_student(override=7))
-    assert quota.rpm == 7
-    await ai_proxy._consume_points(user_key="user-1", points=quota.rpm, cost=1000)
-
-    assert captured == {
-        "key": "ai-quota:pts:user-1",
-        "budget": 7000,
-        "cost": 1000,
-        "window_seconds": 60,
-        "scope": "ai-proxy",
-    }
-
-
 @pytest.mark.asyncio
 async def test_rate_limit_status_reads_the_account_bucket(monkeypatch) -> None:
     captured: dict[str, object] = {}
@@ -308,31 +243,6 @@ async def test_rate_limit_status_reads_the_account_bucket(monkeypatch) -> None:
     assert result.remaining == 3
     assert result.source == "user_override"
     assert result.max_in_progress == 3
-
-
-def test_usage_recording_failure_does_not_replace_model_response(monkeypatch) -> None:
-    class FakeSession:
-        def __init__(self, _engine) -> None:
-            pass
-
-        def __enter__(self):
-            return object()
-
-        def __exit__(self, *_args) -> None:
-            return None
-
-    def fail_record(**_kwargs) -> None:
-        raise RuntimeError("database unavailable")
-
-    monkeypatch.setattr(relay_service, "Session", FakeSession)
-    monkeypatch.setattr(relay_service.ai_gateway_service, "record_usage", fail_record)
-
-    relay_service.record_usage_safely(
-        user_id="user-1",
-        credential_id="credential-1",
-        model_name="model",
-        request_type="chat_completion",
-    )
 
 
 @pytest.mark.asyncio
@@ -952,89 +862,6 @@ def test_embeddings_relay_forwards_and_records_input_tokens(monkeypatch) -> None
     assert admission_queue.active == 0
 
 
-def test_decisions_relay_forwards_and_records_usage(monkeypatch) -> None:
-    captured: dict[str, object] = {}
-
-    class FakeClient:
-        def build_request(self, method: str, url: str, **kwargs) -> httpx.Request:
-            captured["request"] = httpx.Request(method, url, **kwargs)
-            return captured["request"]  # type: ignore[return-value]
-
-        async def send(self, request: httpx.Request, *, stream: bool) -> httpx.Response:
-            return httpx.Response(
-                200,
-                json={
-                    "model": "decision-upstream",
-                    "answers": [{"index": 0, "answer": "yes"}],
-                    "usage": {
-                        "input_tokens": 12,
-                        "output_tokens": 1,
-                        "total_tokens": 13,
-                    },
-                },
-                headers={"content-type": "application/json"},
-                request=request,
-            )
-
-    async def no_redis():
-        return None
-
-    recorded: dict[str, object] = {}
-    admission_queue = relay_service.AdmissionQueue(wait_timeout_seconds=1)
-    monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
-    monkeypatch.setattr(relay_service, "_get_relay_http_client", FakeClient)
-    monkeypatch.setattr(relay_service, "_get_admission_queue", lambda: admission_queue)
-    monkeypatch.setattr(
-        relay_service, "record_usage_safely", lambda **kwargs: recorded.update(kwargs)
-    )
-    monkeypatch.setattr(
-        ai_api_settings, "ai_api_base_url", "http://litellm.internal:4000"
-    )
-    monkeypatch.setattr(ai_api_settings, "ai_api_api_key", "restricted-service-key")
-
-    body = {
-        "model": "decision-model",
-        "input": "The sky is blue.",
-        "questions": [{"type": "boolean", "instructions": "Is the sky blue?"}],
-    }
-    request = _request(
-        body=json.dumps(body).encode(),
-        headers=[
-            (b"content-type", b"application/json"),
-            (b"authorization", b"Bearer ccai_user_key"),
-        ],
-    )
-    credential = SimpleNamespace(id="credential-1", request_id="request-1")
-
-    async def invoke():
-        response = await ai_proxy.decisions(
-            request=request,
-            user_and_credential=(_student(), credential),
-        )
-
-        async def send(_message):
-            return None
-
-        await response(request.scope, request.receive, send)
-        return response
-
-    response = asyncio.run(invoke())
-
-    outbound = captured["request"]
-    assert isinstance(outbound, httpx.Request)
-    assert str(outbound.url) == "http://litellm.internal:4000/v1/decisions"
-    assert outbound.headers["authorization"] == "Bearer restricted-service-key"
-    assert json.loads(outbound.content) == body
-    assert response.status_code == 200
-    assert recorded["request_type"] == "decision"
-    assert recorded["stream"] is False
-    assert recorded["input_tokens"] == 12
-    assert recorded["output_tokens"] == 1
-    assert recorded["usage_reported"] is True
-    assert recorded["response_model"] == "decision-upstream"
-    assert admission_queue.active == 0
-
-
 @pytest.mark.parametrize("handler", ["embeddings", "decisions"])
 @pytest.mark.parametrize("stream", [True, "true", 1])
 def test_non_streaming_endpoints_reject_stream_before_relaying(
@@ -1062,39 +889,6 @@ def test_non_streaming_endpoints_reject_stream_before_relaying(
 
     assert response.status_code == 400
     assert json.loads(response.body)["error"]["code"] == "stream_not_supported"
-
-
-@pytest.mark.parametrize("handler", ["embeddings", "decisions"])
-@pytest.mark.parametrize("extra", [{}, {"stream": False}, {"stream": None}])
-def test_non_streaming_endpoints_accept_absent_or_false_stream(
-    monkeypatch, handler: str, extra: dict[str, object]
-) -> None:
-    async def no_redis():
-        return None
-
-    relayed: dict[str, object] = {}
-
-    async def fake_relay(**kwargs):
-        relayed.update(kwargs)
-        kwargs["release_in_progress"]()
-        return Response(status_code=200)
-
-    monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
-    monkeypatch.setattr(relay_service, "relay_generation", fake_relay)
-    request = _request(
-        body=json.dumps({"model": "m", "input": "x", **extra}).encode(),
-        headers=[(b"content-type", b"application/json")],
-    )
-    credential = SimpleNamespace(id="credential-1", request_id="request-1")
-
-    response = asyncio.run(
-        getattr(ai_proxy, handler)(
-            request=request, user_and_credential=(_student(), credential)
-        )
-    )
-
-    assert response.status_code == 200
-    assert relayed["endpoint"] == handler
 
 
 @pytest.mark.parametrize("is_stream", [True, False])

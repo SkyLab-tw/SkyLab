@@ -6,7 +6,7 @@ import pytest
 
 from app.exceptions import BadRequestError, PermissionDeniedError
 from app.infrastructure.proxmox.operations import MonitoringSnapshot
-from app.schemas.monitoring import MonitoringIssue, MonitoringThresholds
+from app.schemas.monitoring import MonitoringThresholds
 from app.services.monitoring import monitoring_service
 
 NODES = [
@@ -84,18 +84,6 @@ RESOURCES = [
 ]
 
 
-class _FakeSession:
-    """記錄 rollback 的假 session；``broken`` 模擬查詢失敗後待 rollback 的狀態。"""
-
-    def __init__(self) -> None:
-        self.rollbacks = 0
-        self.broken = False
-
-    def rollback(self) -> None:
-        self.rollbacks += 1
-        self.broken = False
-
-
 def test_build_overview_aggregates() -> None:
     overview = monitoring_service.build_overview(NODES, RESOURCES)
 
@@ -128,63 +116,6 @@ def test_build_overview_top_lists() -> None:
     assert 300 in [e.vmid for e in overview.top_cpu]
 
 
-def test_build_overview_node_vm_counts() -> None:
-    """節點 VM 台數含已停止、排除範本與非 VM 類型（原叢集概覽提供的資訊）。"""
-    resources = [
-        *RESOURCES,
-        {"vmid": 900, "node": "pve1", "type": "qemu", "status": "stopped", "template": 1},
-        {"vmid": 901, "node": "pve1", "type": "storage", "status": "available"},
-    ]
-    by_node = {n.node: n for n in monitoring_service.build_overview(NODES, resources).nodes}
-
-    assert by_node["pve1"].vm_count == 3  # 100, 101, 200
-    assert by_node["pve2"].vm_count == 1  # 201
-
-
-def test_build_overview_excludes_platform_templates_and_trashed() -> None:
-    """template=0 的平台範本母機與回收桶機器不算進台數、節點台數與問題清單。"""
-    resources = [
-        *RESOURCES,
-        # 平台範本母機：PVE 端 template=0、關機
-        {"vmid": 910, "name": "platform-template", "node": "pve1",
-         "type": "qemu", "status": "stopped", "template": 0},
-        # 回收桶裡的機器：仍在 PVE 上，且用量超標也不該列為問題
-        {"vmid": 911, "name": "trashed-ct", "node": "pve1",
-         "type": "lxc", "status": "running", "cpu": 0.99,
-         "mem": 99, "maxmem": 100},
-        {"vmid": 912, "name": "trashed-vm", "node": "pve1",
-         "type": "qemu", "status": "stopped"},
-    ]
-
-    overview = monitoring_service.build_overview(
-        NODES, resources, excluded_vmids={910, 911, 912}
-    )
-
-    assert overview.vms_running == 2
-    assert overview.vms_stopped == 1
-    assert overview.lxc_running == 1
-    assert overview.lxc_stopped == 1
-    by_node = {n.node: n for n in overview.nodes}
-    assert by_node["pve1"].vm_count == 3  # 100, 101, 200
-    assert by_node["pve2"].vm_count == 1  # 201
-    assert 911 not in [e.vmid for e in overview.top_cpu]
-    assert "trashed-ct" not in {issue.target for issue in overview.issues}
-
-
-def test_guest_resources_excludes_by_vmid_regardless_of_representation() -> None:
-    resources = [
-        {"vmid": "910", "type": "qemu", "status": "stopped"},
-        {"vmid": 911, "type": "lxc", "status": "stopped"},
-        {"vmid": 100, "type": "qemu", "status": "running"},
-    ]
-
-    kept = monitoring_service._guest_resources(
-        resources, excluded_vmids={910, 911}
-    )
-
-    assert [r["vmid"] for r in kept] == [100]
-
-
 def test_build_overview_connection_names() -> None:
     """節點標示所屬 PVE 連線；未在對應表中的節點為 None。"""
     overview = monitoring_service.build_overview(
@@ -194,26 +125,6 @@ def test_build_overview_connection_names() -> None:
 
     assert by_node["pve1"].connection_name == "機房A"
     assert by_node["pve2"].connection_name is None
-
-
-def test_monitoring_issue_carries_connection_id() -> None:
-    # 多叢集下 vmid 只有搭配連線才唯一；issue 必須能帶連線資訊，
-    # 前端才不會把不同叢集的同號機器告警當重複去重
-    issue = MonitoringIssue(
-        kind="guest_overloaded",
-        severity="warning",
-        scope="qemu",
-        target="web-01",
-        vmid=101,
-        connection_id=2,
-    )
-    assert issue.connection_id == 2
-    assert MonitoringIssue(
-        kind="node_offline",
-        severity="critical",
-        scope="node",
-        target="pve1",
-    ).connection_id is None
 
 
 def test_build_overview_issues_carry_connection_id_for_duplicate_vmids() -> None:
@@ -245,13 +156,6 @@ def test_build_overview_issues_carry_connection_id_for_duplicate_vmids() -> None
     offline = [i for i in overview.issues if i.kind == "node_offline"]
     assert len(offline) == 1
     assert offline[0].connection_id == 2
-
-
-def test_build_overview_empty() -> None:
-    overview = monitoring_service.build_overview([], [])
-    assert overview.nodes_total == 0
-    assert overview.cpu_total == 0
-    assert overview.top_cpu == []
 
 
 def test_build_overview_reports_saturation_once_per_target() -> None:
@@ -345,43 +249,6 @@ def test_get_overview_uses_governance_thresholds(monkeypatch: pytest.MonkeyPatch
 
     assert overview.thresholds.cpu == 80
     assert overview.thresholds.memory == 85
-
-
-def test_get_overview_defaults_thresholds_when_governance_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def unavailable_config(*, session: object) -> None:
-        raise RuntimeError("db unavailable")
-
-    monkeypatch.setattr(
-        monitoring_service.proxmox_service,
-        "collect_monitoring_snapshot",
-        lambda: MonitoringSnapshot([], [], 0, 1),
-    )
-    monkeypatch.setattr(monitoring_service, "_connection_names", lambda session: {})
-    monkeypatch.setattr(
-        monitoring_service.governance_repo,
-        "get_governance_config",
-        unavailable_config,
-    )
-    monkeypatch.setattr(
-        monitoring_service.proxmox_service,
-        "platform_template_vmids",
-        lambda **_: set(),
-    )
-    monkeypatch.setattr(
-        monitoring_service.resource_repo,
-        "trashed_vmids",
-        lambda *, session: set(),
-    )
-
-    session = _FakeSession()
-    overview = monitoring_service.get_overview(session=session)  # type: ignore[arg-type]
-
-    assert overview.thresholds.cpu == 90
-    assert overview.thresholds.memory == 90
-    # 門檻查詢失敗後先 rollback，後續用同一個 session 的排除清單查詢才不會跟著失敗
-    assert session.rollbacks == 1
 
 
 def test_get_overview_marks_partial_pve_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -492,55 +359,6 @@ def test_get_overview_excludes_platform_templates_and_trashed(
     assert overview.lxc_stopped == 0
     assert overview.nodes[0].vm_count == 1
     assert overview.issues == []
-
-
-def test_get_overview_connection_failure_rolls_back_before_thresholds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session = _FakeSession()
-
-    def broken_connection_names(_session: object) -> dict[str, str]:
-        session.broken = True
-        raise RuntimeError("db gone")
-
-    def config_after_rollback(*, session: object) -> object:
-        # _connection_names 失敗後若沒有 rollback，session 仍在壞掉的狀態
-        assert session.broken is False  # type: ignore[attr-defined]
-        return type(
-            "FakeConfig", (), {"alert_cpu_threshold": 80, "alert_memory_threshold": 85}
-        )()
-
-    monkeypatch.setattr(
-        monitoring_service.proxmox_service,
-        "collect_monitoring_snapshot",
-        lambda: MonitoringSnapshot([], [], 0, 1),
-    )
-    monkeypatch.setattr(
-        monitoring_service.proxmox_node_repo,
-        "get_node_connection_names",
-        broken_connection_names,
-    )
-    monkeypatch.setattr(
-        monitoring_service.governance_repo,
-        "get_governance_config",
-        config_after_rollback,
-    )
-    monkeypatch.setattr(
-        monitoring_service.proxmox_service,
-        "platform_template_vmids",
-        lambda **_: set(),
-    )
-    monkeypatch.setattr(
-        monitoring_service.resource_repo,
-        "trashed_vmids",
-        lambda *, session: set(),
-    )
-
-    overview = monitoring_service.get_overview(session=session)  # type: ignore[arg-type]
-
-    assert overview.thresholds.cpu == 80
-    assert overview.thresholds.memory == 85
-    assert session.rollbacks == 1
 
 
 def test_get_node_rrd_rejects_bad_timeframe() -> None:

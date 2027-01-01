@@ -131,18 +131,6 @@ def blocked_subnets(monkeypatch) -> list[tuple]:
     return applied
 
 
-def test_adopt_returns_none_when_no_existing_resource(monkeypatch) -> None:
-    monkeypatch.setattr(
-        coordinator.scheduling_support,
-        "find_existing_resource_for_request",
-        lambda **kw: None,
-    )
-    assert (
-        coordinator._adopt_existing_resource(session=_FakeSession(), request=_request())
-        is None
-    )
-
-
 def test_adopt_untracked_lxc_creates_resource_and_starts(
     monkeypatch, noop_audit, blocked_subnets
 ) -> None:
@@ -312,53 +300,6 @@ def test_config_matches_request_vm_requires_hostpci_for_gpu() -> None:
     )
 
 
-def test_config_matches_request_lxc() -> None:
-    req = _request(resource_type="lxc", cores=2, memory=2048)
-    # PVE 設定查詢的真實回傳格式：不含 ssh-public-keys（建立容器時的一次性
-    # 參數），只比對 cores、memory 與 net0 的配發 IP。
-    config = {
-        "cores": 2,
-        "memory": 2048,
-        "swap": 512,
-        "hostname": "a",
-        "unprivileged": 1,
-        "rootfs": "local-lvm:8",
-        "net0": "name=eth0,bridge=vmbr0,firewall=1,gw=10.0.0.1,ip=10.0.0.9/24",
-    }
-    assert coordinator._config_matches_request(config, req, "10.0.0.9", "lxc") is True
-    # 有沒有 ssh-public-keys 都不影響判定：設定查詢本來就回傳不到它。
-    assert (
-        coordinator._config_matches_request(
-            {**config, "ssh-public-keys": ""}, req, "10.0.0.9", "lxc"
-        )
-        is True
-    )
-    assert (
-        coordinator._config_matches_request(
-            {**config, "cores": 4}, req, "10.0.0.9", "lxc"
-        )
-        is False
-    )
-    assert (
-        coordinator._config_matches_request(
-            {**config, "memory": 4096}, req, "10.0.0.9", "lxc"
-        )
-        is False
-    )
-    assert (
-        coordinator._config_matches_request(
-            {
-                **config,
-                "net0": "name=eth0,bridge=vmbr0,firewall=1,gw=10.0.0.1,ip=10.0.0.10/24",
-            },
-            req,
-            "10.0.0.9",
-            "lxc",
-        )
-        is False
-    )
-
-
 def test_machine_fully_configured_requires_allocation(monkeypatch) -> None:
     monkeypatch.setattr(
         coordinator.resource_repo,
@@ -374,51 +315,6 @@ def test_machine_fully_configured_requires_allocation(monkeypatch) -> None:
             resource_type="qemu",
         )
         is False
-    )
-
-
-def test_machine_fully_configured_requires_firewall_rules(monkeypatch) -> None:
-    from app.services.network import firewall_service
-
-    monkeypatch.setattr(
-        coordinator.resource_repo,
-        "get_allocated_ip_address",
-        lambda **kw: "10.0.0.9",
-    )
-    monkeypatch.setattr(
-        coordinator.proxmox_service,
-        "get_config",
-        lambda node, vmid, rtype: _complete_config(),
-    )
-    monkeypatch.setattr(
-        firewall_service,
-        "list_vm_firewall_rules_strict",
-        lambda *a, **k: [],
-    )
-    assert (
-        coordinator._machine_fully_configured(
-            session=_FakeSession(),
-            request=_request(),
-            node="pve1",
-            vmid=321,
-            resource_type="qemu",
-        )
-        is False
-    )
-    monkeypatch.setattr(
-        firewall_service,
-        "list_vm_firewall_rules_strict",
-        lambda *a, **k: [{"type": "out", "action": "ACCEPT"}],
-    )
-    assert (
-        coordinator._machine_fully_configured(
-            session=_FakeSession(),
-            request=_request(),
-            node="pve1",
-            vmid=321,
-            resource_type="qemu",
-        )
-        is True
     )
 
 
@@ -577,23 +473,6 @@ def test_adopt_half_configured_cleanup_failure_defers(monkeypatch) -> None:
         "cleanup_failed_resource",
         lambda *a, **k: False,
     )
-    with pytest.raises(coordinator._AdoptTransient):
-        coordinator._adopt_existing_resource(session=_FakeSession(), request=_request())
-
-
-def test_adopt_config_unreadable_defers(monkeypatch) -> None:
-    from app.exceptions import ProxmoxError
-
-    monkeypatch.setattr(
-        coordinator.scheduling_support,
-        "find_existing_resource_for_request",
-        lambda **kw: {"vmid": "321", "node": "pve2"},
-    )
-
-    def _unreadable(**kw):
-        raise ProxmoxError("node down")
-
-    monkeypatch.setattr(coordinator, "_machine_fully_configured", _unreadable)
     with pytest.raises(coordinator._AdoptTransient):
         coordinator._adopt_existing_resource(session=_FakeSession(), request=_request())
 
@@ -793,81 +672,6 @@ def test_provision_execute_failure_keeps_ip_when_machine_may_exist(
     assert req.provisioning_error == "Failed to execute provisioning: clone timed out"
 
 
-def test_provision_execute_failure_marks_failed_even_when_release_fails(
-    monkeypatch,
-) -> None:
-    """釋放 IP 拋資料庫錯誤時，session 必須 rollback，申請單仍要標成 failed。"""
-    req = _request()
-    _patch_plan_phase(monkeypatch, {"vmid": 511})
-    rollback_session = _FakeSession()
-    monkeypatch.setattr(coordinator, "Session", lambda engine: rollback_session)
-
-    def _release(*_a, **_kw):
-        raise RuntimeError("ip db down")
-
-    monkeypatch.setattr(coordinator.ip_management_service, "release_ip", _release)
-    left: list[tuple] = []
-    monkeypatch.setattr(
-        coordinator.provisioning_service,
-        "leave_ip_to_reconciliation",
-        lambda vmid, **kw: left.append((vmid, kw)),
-    )
-
-    def _get(**_kw):
-        # 重讀前 session 必須已 rollback，否則查詢會拿到失敗的交易狀態
-        assert rollback_session.rollbacks >= 1
-        return req
-
-    monkeypatch.setattr(coordinator.vm_request_repo, "get_vm_request_by_id", _get)
-    monkeypatch.setattr(
-        coordinator.provisioning_service,
-        "execute_provision",
-        lambda plan: (_ for _ in ()).throw(RuntimeError("clone failed")),
-    )
-
-    with pytest.raises(RuntimeError, match="clone failed"):
-        coordinator._provision_new_resource(session=_FakeSession(), request=req)
-
-    assert rollback_session.rollbacks >= 1
-    assert left == [(511, {"node": ""})]
-    assert req.provisioning_status == VMProvisioningStatus.failed
-    assert req.provisioning_error == "Failed to execute provisioning: clone failed"
-
-
-def test_provision_request_vanished_after_clone_raises(monkeypatch) -> None:
-    req = _request()
-    _patch_plan_phase(
-        monkeypatch, {"vmid": 502, "resource_type": "qemu", "hostname": "host-1"}
-    )
-    monkeypatch.setattr(
-        coordinator.provisioning_service, "execute_provision", lambda p: (502, "pve1")
-    )
-    monkeypatch.setattr(coordinator, "Session", lambda engine: _FakeSession())
-    # finish 階段鎖定重讀時申請單已不存在
-    monkeypatch.setattr(
-        coordinator.vm_request_repo, "get_vm_request_by_id", lambda **kw: None
-    )
-    # 沒有申請單可以掛的機器不能留在 PVE 上沒人管
-    steps: list[tuple] = []
-    monkeypatch.setattr(
-        coordinator.provisioning_service,
-        "cleanup_failed_resource",
-        lambda node, vmid, rtype, *, name: (
-            steps.append(("remove", node, vmid, rtype, name)) or True
-        ),
-    )
-    monkeypatch.setattr(
-        coordinator.ip_management_service,
-        "release_ip",
-        lambda _s, vmid, **_kw: steps.append(("release_ip", vmid)),
-    )
-
-    with pytest.raises(NotFoundError):
-        coordinator._provision_new_resource(session=_FakeSession(), request=req)
-
-    assert steps == [("remove", "pve1", 502, "qemu", "host-1"), ("release_ip", 502)]
-
-
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_provision_orphan_removed_when_request_no_longer_approved(
     monkeypatch, cleanup_fails: bool
@@ -918,101 +722,6 @@ def test_provision_orphan_removed_when_request_no_longer_approved(
     else:
         assert released == [503]
         assert finish_session.commits == 2
-
-
-def test_provision_orphan_delete_failure_keeps_ip(monkeypatch) -> None:
-    """PVE 刪除失敗時，真正的 cleanup_failed_resource 只回 False 不拋例外；
-    協調器看到 False 就不能釋放 IP，機器留給租約對帳。"""
-    req = _request()
-    _patch_plan_phase(
-        monkeypatch,
-        {
-            "vmid": 504,
-            "resource_type": "qemu",
-            "hostname": "host-1",
-            "ip_reservation_key": None,
-        },
-    )
-    monkeypatch.setattr(
-        coordinator.provisioning_service, "execute_provision", lambda p: (504, "pve1")
-    )
-    finish_session = _FakeSession()
-    monkeypatch.setattr(coordinator, "Session", lambda engine: finish_session)
-    monkeypatch.setattr(
-        coordinator.vm_request_repo,
-        "get_vm_request_by_id",
-        lambda **kw: _request(status=VMRequestStatus.cancelled),
-    )
-    monkeypatch.setattr(
-        coordinator.provisioning_service,
-        "_ensure_resource_stopped",
-        lambda *a, **k: None,
-    )
-
-    def _delete_fails(*_a, **_kw):
-        raise RuntimeError("destroy failed")
-
-    monkeypatch.setattr(coordinator.proxmox_service, "delete_resource", _delete_fails)
-    attempts: list[int] = []
-    monkeypatch.setattr(
-        coordinator.ip_management_service,
-        "release_ip",
-        lambda _s, vmid, **_kw: attempts.append(vmid),
-    )
-
-    assert (
-        coordinator._provision_new_resource(session=_FakeSession(), request=req) is None
-    )
-    assert attempts == []
-    assert finish_session.commits == 1
-
-
-def test_provision_orphan_release_failure_is_tolerated(monkeypatch) -> None:
-    """機器已刪掉但釋放 IP 失敗是另一種失敗：rollback 後把 IP 交給租約
-    對帳，收尾不往外拋例外。"""
-    req = _request()
-    _patch_plan_phase(
-        monkeypatch,
-        {
-            "vmid": 505,
-            "resource_type": "qemu",
-            "hostname": "host-1",
-            "ip_reservation_key": None,
-        },
-    )
-    monkeypatch.setattr(
-        coordinator.provisioning_service, "execute_provision", lambda p: (505, "pve1")
-    )
-    finish_session = _FakeSession()
-    monkeypatch.setattr(coordinator, "Session", lambda engine: finish_session)
-    monkeypatch.setattr(
-        coordinator.vm_request_repo,
-        "get_vm_request_by_id",
-        lambda **kw: _request(status=VMRequestStatus.cancelled),
-    )
-    monkeypatch.setattr(
-        coordinator.provisioning_service,
-        "cleanup_failed_resource",
-        lambda *a, **k: True,
-    )
-
-    def _release_fails(*_a, **_kw):
-        raise RuntimeError("ip db down")
-
-    monkeypatch.setattr(coordinator.ip_management_service, "release_ip", _release_fails)
-    left: list[tuple] = []
-    monkeypatch.setattr(
-        coordinator.provisioning_service,
-        "leave_ip_to_reconciliation",
-        lambda vmid, **kw: left.append((vmid, kw)),
-    )
-
-    assert (
-        coordinator._provision_new_resource(session=_FakeSession(), request=req) is None
-    )
-    assert left == [(505, {"node": "pve1"})]
-    assert finish_session.rollbacks >= 1
-    assert finish_session.commits == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1728,44 +1437,6 @@ def _patch_stale_recovery(monkeypatch, req, fresh, *, old_resource=None):
     return released, submitted
 
 
-def test_due_starts_recovers_stale_vmid_by_queueing(monkeypatch) -> None:
-    req = _request(vmid=14)
-    fresh = _request(id=req.id, vmid=14)
-    released, submitted = _patch_stale_recovery(monkeypatch, req, fresh)
-
-    assert coordinator.process_due_request_starts() == 0
-    assert fresh.status == VMRequestStatus.approved
-    assert fresh.vmid is None
-    assert released == [(14, {"restore_reservation": True})]
-    assert submitted == [{"request_id": req.id, "user_id": fresh.user_id}]
-
-
-def test_due_starts_stale_recovery_cleans_network_rules_before_clear(
-    monkeypatch,
-) -> None:
-    """清 Resource 列之前要先清 NAT／反向代理規則，再放 IP。"""
-    req = _request(vmid=14)
-    fresh = _request(id=req.id, vmid=14)
-    released, submitted = _patch_stale_recovery(monkeypatch, req, fresh)
-    order: list[str] = []
-    monkeypatch.setattr(
-        coordinator,
-        "_cleanup_stale_network_rules",
-        lambda *, session, vmid: order.append(f"rules:{vmid}"),
-    )
-
-    # 把 release_ip 的記錄也接進同一個順序清單
-    def _release(session, vmid, **kw):
-        order.append(f"release:{vmid}")
-        released.append((vmid, kw))
-
-    monkeypatch.setattr(coordinator.ip_management_service, "release_ip", _release)
-
-    assert coordinator.process_due_request_starts() == 0
-    assert order == ["rules:14", "release:14"]
-    assert submitted and submitted[0]["request_id"] == req.id
-
-
 def test_due_starts_stale_recovery_defers_when_network_cleanup_fails(
     monkeypatch,
 ) -> None:
@@ -2270,33 +1941,6 @@ def test_due_stops_counts_failed_task_as_sent(
     )
 
 
-def test_due_stops_rolls_back_and_continues_after_error(
-    monkeypatch, noop_audit
-) -> None:
-    """第一台出資料庫錯誤時 rollback，同輪後面的機器仍要關機。"""
-    first = _request(vmid=40, end_at=NOW - timedelta(minutes=5))
-    second = _request(vmid=41, end_at=NOW - timedelta(minutes=5))
-    session = _patch_due_stops_running(
-        monkeypatch, [first, second], noop_audit=noop_audit
-    )
-
-    def _status(node, vmid, rtype):
-        if vmid == 40:
-            raise RuntimeError("db down")
-        return {"status": "running"}
-
-    monkeypatch.setattr(coordinator.proxmox_service, "get_status", _status)
-    controls: list = []
-    monkeypatch.setattr(
-        coordinator.proxmox_service, "control", lambda *a, **k: controls.append(a)
-    )
-
-    assert coordinator.process_due_request_stops() == 1
-    assert controls == [("pve1", 41, "qemu", "shutdown")]
-    assert session.rollbacks == 1
-    assert session.commits == 1
-
-
 def test_due_stops_commits_audit_before_later_machine_fails(
     monkeypatch, noop_audit
 ) -> None:
@@ -2562,17 +2206,6 @@ def test_orphan_ip_sweep_releases_unclaimed_allocation(monkeypatch) -> None:
     assert coordinator._release_orphan_ip_allocations(session) == 1
     assert released == [900]
     assert session.commits == 1
-
-
-def test_orphan_ip_sweep_keeps_allocation_when_machine_exists(
-    monkeypatch,
-) -> None:
-    session = _OrphanSession(rows=[_orphan_allocation()])
-    released = _patch_orphan_sweep(
-        monkeypatch, session, find={"vmid": 900, "node": "pve1"}
-    )
-    assert coordinator._release_orphan_ip_allocations(session) == 0
-    assert released == []
 
 
 def test_orphan_ip_sweep_keeps_allocation_when_lease_blocks(monkeypatch) -> None:

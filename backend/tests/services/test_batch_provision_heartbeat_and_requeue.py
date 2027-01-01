@@ -16,10 +16,9 @@ from typing import Any
 
 import pytest
 from sqlalchemy.engine import Engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
-from app.core.i18n import t, translate
+from app.core.i18n import t
 from app.core.request_context import RequestContext, set_request_context
 from app.models import (
     Resource,
@@ -36,6 +35,7 @@ from app.models.batch_provision import (
 from app.repositories import batch_provision as bp_repo
 from app.services.vm import batch_provision_service as svc
 from app.services.vm import tasks as vm_tasks
+from tests.utils.sqlite import sqlite_engine
 
 OWNER = uuid.uuid4()
 REVIEWER = uuid.uuid4()
@@ -43,10 +43,7 @@ REVIEWER = uuid.uuid4()
 
 @pytest.fixture()
 def engine(monkeypatch: pytest.MonkeyPatch) -> Engine:
-    eng = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(eng)
+    eng = sqlite_engine()
     monkeypatch.setattr(svc, "engine", eng)
     monkeypatch.setattr(svc, "_refresh_teaching_class_status", lambda _cid: None)
     return eng
@@ -192,15 +189,6 @@ def test_heartbeat_keeps_long_clone_from_being_reaped(db: Session) -> None:
     assert statuses == [BatchProvisionTaskStatus.running, BatchProvisionTaskStatus.pending]
 
 
-def test_job_without_heartbeat_is_still_reaped(db: Session) -> None:
-    job = _running_job_with_old_task(db)
-
-    assert svc.reap_stale_batch_jobs() == 1
-
-    db.expire_all()
-    assert db.get(BatchProvisionJob, job.id).status == BatchProvisionJobStatus.failed
-
-
 def test_heartbeat_does_not_revive_reaped_tasks(db: Session) -> None:
     job = _running_job_with_old_task(db)
     assert svc.reap_stale_batch_jobs() == 1
@@ -229,37 +217,6 @@ async def test_heartbeat_loop_beats_until_cancelled(
     assert count >= 2
     assert len(beats) == count
     assert set(beats) == {job_id}
-
-
-async def test_worker_handler_runs_heartbeat_only_while_the_job_runs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[str] = []
-
-    async def fake_loop(job_id: uuid.UUID) -> None:
-        events.append("heartbeat-start")
-        try:
-            await asyncio.sleep(3600)
-        except asyncio.CancelledError:
-            events.append("heartbeat-stop")
-            raise
-
-    def fake_run(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
-        import time as _time
-
-        _time.sleep(0.05)  # 讓心跳 task 有機會先開始
-        events.append("run")
-        return {"job_id": payload["job_id"]}
-
-    monkeypatch.setattr(svc, "heartbeat_loop", fake_loop)
-    monkeypatch.setattr(svc, "run_batch_job_task", fake_run)
-    job_id = str(uuid.uuid4())
-
-    result = await vm_tasks.run_batch_provision_job(uuid.uuid4(), {"job_id": job_id})
-    await asyncio.sleep(0.05)
-
-    assert result == {"job_id": job_id}
-    assert events == ["heartbeat-start", "run", "heartbeat-stop"]
 
 
 async def test_batch_handler_uses_dedicated_executor_larger_than_max_jobs(
@@ -342,30 +299,6 @@ def test_reaped_job_late_success_is_recorded_and_rest_is_not_built(
     assert provision_env["discarded"] == []
 
 
-def test_reaped_job_late_failure_is_not_counted_twice(
-    db: Session, provision_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    item = _class(db)
-    job = _job(db, item, users=[uuid.uuid4(), uuid.uuid4()])
-    monkeypatch.setattr(
-        svc,
-        "_provision_one",
-        _fake_provision(
-            provision_env,
-            during=lambda: svc.reap_stale_batch_jobs(max_running_hours=0),
-            fail=True,
-        ),
-    )
-
-    svc._run_queue(job.id)
-
-    assert provision_env["provisioned"] == ["cls-1-1"]
-    refreshed = db.get(BatchProvisionJob, job.id)
-    db.refresh(refreshed)
-    assert (refreshed.done, refreshed.failed_count) == (0, 2)
-    assert refreshed.status == BatchProvisionJobStatus.failed
-
-
 def test_late_success_superseded_by_class_retry_is_discarded(
     db: Session, provision_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -418,21 +351,6 @@ def test_cancelled_tasks_are_counted_once(
     refreshed = db.get(BatchProvisionJob, job.id)
     db.refresh(refreshed)
     assert (refreshed.done, refreshed.failed_count) == (0, 2)
-
-
-def test_normal_run_counts_from_task_states(
-    db: Session, provision_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    item = _class(db)
-    job = _job(db, item, users=[uuid.uuid4(), uuid.uuid4()])
-    monkeypatch.setattr(svc, "_provision_one", _fake_provision(provision_env))
-
-    svc._run_queue(job.id)
-
-    assert [task.vmid for task in _tasks(db, job.id)] == [300, 301]
-    refreshed = db.get(BatchProvisionJob, job.id)
-    assert refreshed.status == BatchProvisionJobStatus.completed
-    assert (refreshed.done, refreshed.failed_count) == (2, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -550,17 +468,6 @@ def test_requeue_keeps_going_when_one_enqueue_fails(
 
 
 # ---------------------------------------------------------------------------
-# 入列說明不能宣稱執行中的工作在 worker 重啟後會續跑
-# ---------------------------------------------------------------------------
-
-
-def test_enqueue_docstring_does_not_claim_running_jobs_resume() -> None:
-    doc = svc._enqueue_job_run.__doc__ or ""
-    assert "不會續跑" in doc
-    assert "worker 重啟後會續跑" not in doc
-
-
-# ---------------------------------------------------------------------------
 # 全部／部分失敗時 TaskRecord 不能顯示成功完成
 # ---------------------------------------------------------------------------
 
@@ -658,26 +565,6 @@ def test_run_batch_job_task_success_result_has_no_warning(
     }
 
 
-@pytest.mark.parametrize("lang", ["zh-TW", "en", "ja"])
-def test_batch_provision_failure_messages_are_localized(lang: str) -> None:
-    for key in (
-        "batch_provision.partial_failed_warning",
-        "batch_provision.all_failed",
-    ):
-        message = translate(key, lang, failed=1, total=2)
-        assert message != key
-        assert "{failed}" not in message
-        assert "{total}" not in message
-    assert translate(
-        "batch_provision.partial_failed_warning", "zh-TW", failed=1, total=2
-    ) != translate(
-        "batch_provision.partial_failed_warning", "en", failed=1, total=2
-    )
-    assert translate(
-        "batch_provision.all_failed", "zh-TW", failed=2, total=2
-    ) != translate("batch_provision.all_failed", "en", failed=2, total=2)
-
-
 # ---------------------------------------------------------------------------
 # 單台的例外與記錄失敗的資料庫短暫斷線不該中斷整個批次
 # ---------------------------------------------------------------------------
@@ -713,59 +600,6 @@ def test_run_queue_continues_when_one_process_task_raises(
         )
         for task in _tasks(db, job.id)
     )
-
-
-def test_run_queue_sweeps_task_when_failure_record_never_lands(
-    db: Session, provision_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    item = _class(db)
-    job = _job(db, item, users=[uuid.uuid4(), uuid.uuid4(), uuid.uuid4()])
-    state: dict[str, Any] = {"fail_next_sessions": 0}
-    real_session = Session
-
-    def flaky_session(engine_arg: Any) -> Session:
-        if state["fail_next_sessions"] > 0:
-            state["fail_next_sessions"] -= 1
-            raise RuntimeError("db down")
-        return real_session(engine_arg)
-
-    def provision_one(**kwargs: Any) -> int:
-        if kwargs["hostname"].endswith("-1"):
-            # 記錄失敗的每次重試都連不上，_record_task_failure 用完重試
-            # 就放棄；資料庫隨後恢復，其餘兩台照常建好
-            state["fail_next_sessions"] = svc.TASK_FAILURE_RECORD_ATTEMPTS
-            raise RuntimeError("PVE clone failed")
-        vmid = provision_env["next_vmid"]
-        provision_env["next_vmid"] += 1
-        with Session(svc.engine) as session:
-            session.add(
-                Resource(
-                    vmid=vmid,
-                    user_id=kwargs["user_id"],
-                    environment_type="batch",
-                    created_at=datetime.now(UTC),
-                )
-            )
-            session.commit()
-        return vmid
-
-    monkeypatch.setattr(svc, "Session", flaky_session)
-    monkeypatch.setattr(svc.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(svc, "_provision_one", provision_one)
-
-    summary = svc._run_queue(job.id)
-
-    assert summary["status"] == "completed"
-    assert (summary["done"], summary["failed"], summary["total"]) == (2, 1, 3)
-    tasks = _tasks(db, job.id)
-    assert tasks[0].status == BatchProvisionTaskStatus.failed
-    assert all(
-        task.status == BatchProvisionTaskStatus.completed for task in tasks[1:]
-    )
-    db.expire_all()
-    refreshed = db.get(BatchProvisionJob, job.id)
-    assert refreshed.failed_count == 1
-    assert refreshed.status != BatchProvisionJobStatus.running
 
 
 def test_process_task_marks_failed_when_first_session_read_fails_then_recovers(

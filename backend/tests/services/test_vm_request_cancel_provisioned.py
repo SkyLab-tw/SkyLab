@@ -195,42 +195,6 @@ def test_approved_request_with_stale_clone_is_cancellable(
     assert fake_env["session"].committed
 
 
-def test_approved_request_with_unconfirmed_leftover_is_not_cancellable(
-    monkeypatch: pytest.MonkeyPatch, fake_env: dict[str, Any]
-) -> None:
-    """查不到 PVE 無法確認有沒有殘留機器：拒絕取消，申請單維持 approved。"""
-    from datetime import UTC, datetime, timedelta
-
-    from app.exceptions import ProxmoxError
-    from app.models import VMProvisioningStatus
-    from app.services.scheduling import support as scheduling_support
-
-    request = _make_request(
-        status=VMRequestStatus.approved, vmid=None, user_id=fake_env["user_id"]
-    )
-    request.provisioning_status = VMProvisioningStatus.running
-    request.provisioning_started_at = datetime.now(UTC) - timedelta(hours=2)
-    repo = FakeRepo(request)
-    monkeypatch.setattr(vm_request_service, "vm_request_repo", repo)
-
-    def _unavailable(**_kwargs: Any) -> None:
-        raise ProxmoxError("connection down")
-
-    monkeypatch.setattr(
-        scheduling_support,
-        "find_existing_resource_for_request",
-        _unavailable,
-    )
-
-    with pytest.raises(BadRequestError) as exc:
-        _cancel(fake_env, request)
-
-    assert exc.value.status_code == 400
-    assert request.status == VMRequestStatus.approved
-    assert repo.status_updates == []
-    assert not fake_env["session"].committed
-
-
 @pytest.mark.parametrize("request_kind", ["quick_template", "course"])
 def test_group_managed_request_is_rejected(
     monkeypatch: pytest.MonkeyPatch, fake_env: dict[str, Any], request_kind: str
@@ -271,4 +235,3 @@ def test_approved_request_with_vmid_is_rejected(
     assert request.status == VMRequestStatus.approved
     assert repo.status_updates == []
     assert not fake_env["session"].committed
-

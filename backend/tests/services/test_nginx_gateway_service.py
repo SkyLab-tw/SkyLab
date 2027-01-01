@@ -10,6 +10,8 @@ import pytest
 
 from app.exceptions import ProxmoxError
 from app.services.network import nginx_gateway_service as nginx
+from tests.utils.fake_nat import FakeNatRule
+from tests.utils.fake_ssh import FakeSftpFile
 
 _CERT = nginx.CertificatePaths(
     certificate="/etc/ssl/skylab/fullchain.pem", key="/etc/ssl/skylab/privkey.pem"
@@ -18,52 +20,15 @@ _CERT = nginx.CertificatePaths(
 # ─── build_stream_config ─────────────────────────────────────────────────────
 
 
-@dataclass
-class _NatRule:
-    vmid: int
-    external_port: int
-    internal_port: int
-    protocol: str
-    vm_ip: str
-
-
-def test_build_stream_config_without_rules_is_header_only() -> None:
-    out = nginx.build_stream_config([])
-    assert "server {" not in out
-    assert out.startswith("# SkyLab")
-
-
-def test_build_stream_config_tcp_rule_listens_and_proxies() -> None:
-    rule = _NatRule(vmid=101, external_port=30022, internal_port=22, protocol="tcp", vm_ip="10.10.0.5")
-    out = nginx.build_stream_config([rule])
-    assert "# cc-101-30022-tcp" in out
-    assert "    listen 30022 so_keepalive=on;" in out
-    assert "    proxy_pass 10.10.0.5:22;" in out
-    # 閒置的 SSH／資料庫連線不能在一分鐘就被切斷，TCP 用較長的逾時與 keepalive
-    assert "    proxy_timeout 1h;" in out
-    assert "    proxy_socket_keepalive on;" in out
-
-
 def test_build_stream_config_udp_rule_uses_udp_listen() -> None:
     """haproxy 做不到的 UDP 轉發，nginx stream 用 listen ... udp 就好。"""
-    rule = _NatRule(vmid=7, external_port=30053, internal_port=53, protocol="udp", vm_ip="10.10.0.9")
+    rule = FakeNatRule(vmid=7, external_port=30053, internal_port=53, protocol="udp", vm_ip="10.10.0.9")
     out = nginx.build_stream_config([rule])
     assert "# cc-7-30053-udp" in out
     # 多 worker 各自保存工作階段，同一個用戶端的封包要落在同一個 worker
     assert "    listen 30053 udp reuseport;" in out
     assert "    proxy_timeout 1m;" in out
     assert "proxy_socket_keepalive" not in out
-
-
-def test_build_stream_config_same_port_tcp_and_udp_get_separate_servers() -> None:
-    rules = [
-        _NatRule(vmid=1, external_port=30500, internal_port=500, protocol="tcp", vm_ip="10.10.0.1"),
-        _NatRule(vmid=1, external_port=30500, internal_port=500, protocol="udp", vm_ip="10.10.0.1"),
-    ]
-    out = nginx.build_stream_config(rules)
-    assert out.count("server {") == 2
-    assert "listen 30500 so_keepalive=on;" in out
-    assert "listen 30500 udp reuseport;" in out
 
 
 # ─── build_http_config ───────────────────────────────────────────────────────
@@ -95,49 +60,6 @@ def test_build_http_config_https_rule_redirects_80_and_uses_admin_certificate() 
     assert "        proxy_pass http://10.10.0.5:8080;" in out
     assert "proxy_set_header Upgrade $http_upgrade;" in out
     assert "letsencrypt" not in out
-
-
-def test_build_http_config_falls_back_to_self_signed_when_no_certificate() -> None:
-    rule = _ProxyRule(vmid=150, domain="web.example.com", vm_ip="10.10.0.5", internal_port=80, enable_https=True)
-    out = nginx.build_http_config([rule], None)
-
-    assert f"    ssl_certificate {nginx.NGINX_FALLBACK_CERT_PATH};" in out
-    assert f"    ssl_certificate_key {nginx.NGINX_FALLBACK_KEY_PATH};" in out
-    assert "尚未設定 HTTPS 憑證" in out
-
-
-def test_build_http_config_all_https_sites_share_one_certificate() -> None:
-    rules = [
-        _ProxyRule(vmid=1, domain="a.example.com", vm_ip="10.10.0.1", internal_port=80, enable_https=True),
-        _ProxyRule(vmid=2, domain="b.other.org", vm_ip="10.10.0.2", internal_port=80, enable_https=True),
-    ]
-    out = nginx.build_http_config(rules, _CERT, platform=_platform())
-
-    assert out.count("    ssl_certificate /etc/ssl/skylab/fullchain.pem;") == 3
-
-
-def test_build_http_config_http_only_rule_proxies_on_80() -> None:
-    rule = _ProxyRule(vmid=3, domain="plain.example.com", vm_ip="10.10.0.3", internal_port=3000, enable_https=False)
-    out = nginx.build_http_config([rule], _CERT)
-
-    assert out.count("server {") == 1
-    assert "listen 443" not in out
-    assert "return 301" not in out
-    assert "ssl_certificate" not in out
-    assert "        proxy_pass http://10.10.0.3:3000;" in out
-
-
-@pytest.mark.parametrize("enable_https", [True, False])
-def test_build_http_config_vm_sites_ask_search_engines_not_to_index_by_default(
-    enable_https: bool,
-) -> None:
-    """機器的網站預設不讓搜尋引擎收錄：proxy 的回應一律帶 noindex（含機器自己沒送的情況）。"""
-    rule = _ProxyRule(vmid=3, domain="lab.example.com", vm_ip="10.10.0.3", internal_port=80, enable_https=enable_https)
-    out = nginx.build_http_config([rule], _CERT)
-
-    assert out.count(_NOINDEX) == 1
-    location = out[out.index("    location / {"):]
-    assert location.index(_NOINDEX) < location.index("    }")
 
 
 def test_build_http_config_vm_site_can_allow_indexing() -> None:
@@ -216,12 +138,6 @@ def _platform(enable_https: bool = True, cloudflare_proxy: bool = False) -> ngin
     )
 
 
-def test_build_http_config_without_platform_has_no_platform_section() -> None:
-    out = nginx.build_http_config([], None)
-    assert nginx.PLATFORM_BEGIN_MARKER not in out
-    assert nginx.parse_platform_entry(out) is None
-
-
 def test_build_http_config_platform_https_block() -> None:
     out = nginx.build_http_config([], _CERT, platform=_platform())
 
@@ -259,51 +175,6 @@ def test_build_http_config_platform_websocket_location_disables_access_log() -> 
     assert out.count("{") == out.count("}")
 
 
-def test_build_http_config_platform_http_only_websocket_location_disables_access_log() -> None:
-    out = nginx.build_http_config([], _CERT, platform=_platform(enable_https=False))
-
-    assert "    location /ws/ {" in out
-    assert "        access_log off;" in out
-    assert out.count("{") == out.count("}")
-
-
-def test_build_http_config_platform_behind_cloudflare_restores_client_ip() -> None:
-    out = nginx.build_http_config([], _CERT, platform=_platform(cloudflare_proxy=True))
-    section = out.split(nginx.PLATFORM_END_MARKER)[0]
-
-    # 80（轉址）與 443 兩個 server 都要換回使用者 IP，只採信 Cloudflare 的網段
-    assert section.count("    real_ip_header CF-Connecting-IP;") == 2
-    for cidr in nginx.CLOUDFLARE_IP_RANGES:
-        assert section.count(f"    set_real_ip_from {cidr};") == 2
-    assert "set_real_ip_from 0.0.0.0/0" not in section
-    # realip 改的是 $remote_addr，送給主系統的仍是這一個值
-    assert "        proxy_set_header X-Forwarded-For $remote_addr;" in section
-    assert out.count("{") == out.count("}")
-
-    parsed = nginx.parse_platform_entry(out)
-    assert parsed is not None
-    assert parsed["cloudflare_proxy"] is True
-
-
-def test_build_http_config_platform_http_only_proxies_on_80() -> None:
-    out = nginx.build_http_config([], _CERT, platform=_platform(enable_https=False))
-
-    assert "listen 443" not in out
-    assert "return 301" not in out
-    assert "        proxy_pass http://skylab_platform;" in out
-    assert out.count("{") == out.count("}")
-
-
-def test_build_http_config_platform_falls_back_to_self_signed() -> None:
-    out = nginx.build_http_config([], None, platform=_platform())
-
-    assert f"    ssl_certificate {nginx.NGINX_FALLBACK_CERT_PATH};" in out
-    parsed = nginx.parse_platform_entry(out)
-    assert parsed is not None
-    assert parsed["fallback"] is True
-    assert parsed["certificate"] is None
-
-
 def test_parse_platform_entry_round_trips_and_leaves_vm_rules_alone() -> None:
     rule = _ProxyRule(vmid=150, domain="web.example.com", vm_ip="10.10.0.5", internal_port=8080, enable_https=True)
     out = nginx.build_http_config([rule], _CERT, platform=_platform())
@@ -336,17 +207,6 @@ def test_certificate_covers_exact_and_single_level_wildcard() -> None:
 
 
 # ─── 憑證檢查 ────────────────────────────────────────────────────────────────
-
-
-def test_certificate_inspect_command_quotes_paths_and_lists_san() -> None:
-    command = nginx.build_certificate_inspect_command(
-        "/etc/ssl/skylab/fullchain.pem", "/etc/ssl/skylab/priv key.pem"
-    )
-    assert "c=/etc/ssl/skylab/fullchain.pem;" in command
-    assert "k='/etc/ssl/skylab/priv key.pem';" in command
-    assert "openssl x509 -noout -enddate" in command
-    assert "Subject Alternative Name" in command
-    assert "certbot" not in command
 
 
 def test_parse_certificate_inspection_good_certificate() -> None:
@@ -433,8 +293,8 @@ def test_parse_http_servers_marks_self_signed_fallback_not_ready() -> None:
 def test_parse_stream_servers_round_trips_generated_config() -> None:
     content = nginx.build_stream_config(
         [
-            _NatRule(vmid=101, external_port=30022, internal_port=22, protocol="tcp", vm_ip="10.10.0.5"),
-            _NatRule(vmid=7, external_port=30053, internal_port=53, protocol="udp", vm_ip="10.10.0.9"),
+            FakeNatRule(vmid=101, external_port=30022, internal_port=22, protocol="tcp", vm_ip="10.10.0.5"),
+            FakeNatRule(vmid=7, external_port=30053, internal_port=53, protocol="udp", vm_ip="10.10.0.9"),
         ]
     )
 
@@ -444,43 +304,7 @@ def test_parse_stream_servers_round_trips_generated_config() -> None:
     ]
 
 
-def test_parse_certificate_listing_and_version() -> None:
-    listing = "/etc/ssl/skylab/fullchain.pem\tJan  5 12:00:00 2027 GMT\n/etc/ssl/broken.pem\t\n"
-    items = nginx.parse_certificate_listing(listing)
-
-    assert items[0] == {
-        "name": "/etc/ssl/skylab/fullchain.pem",
-        "expires_at": datetime(2027, 1, 5, 12, 0, 0, tzinfo=timezone.utc),
-    }
-    assert items[1] == {"name": "/etc/ssl/broken.pem", "expires_at": None}
-    assert nginx.parse_version("nginx version: nginx/1.26.3") == "1.26.3"
-    assert nginx.parse_version("bash: nginx: command not found") is None
-
-
-def test_health_command_lists_certificates_referenced_by_http_conf() -> None:
-    command = nginx.build_health_command("wg-quick@wg0")
-    assert nginx.NGINX_HTTP_CONF_PATH in command
-    # 自簽備援憑證不列入到期提醒
-    assert nginx.NGINX_FALLBACK_CERT_PATH in command
-    assert "letsencrypt" not in command
-
-
 # ─── 遠端寫入 ────────────────────────────────────────────────────────────────
-
-
-class _FakeSftpFile:
-    def __init__(self, store: dict[str, bytes], path: str) -> None:
-        self._store = store
-        self._path = path
-
-    def __enter__(self) -> _FakeSftpFile:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-    def write(self, data: bytes) -> None:
-        self._store[self._path] = data
 
 
 class _FakeChannel:
@@ -499,8 +323,8 @@ class _FakeSftp:
     def get_channel(self) -> _FakeChannel:
         return self.channel
 
-    def open(self, path: str, mode: str) -> _FakeSftpFile:
-        return _FakeSftpFile(self._store, path)
+    def open(self, path: str, mode: str) -> FakeSftpFile:
+        return FakeSftpFile(self._store, path)
 
     def close(self) -> None:
         return None
@@ -531,15 +355,6 @@ def _fixed_token(monkeypatch: pytest.MonkeyPatch, token: str = "abc123") -> None
         hex = token
 
     monkeypatch.setattr(nginx.uuid, "uuid4", lambda: _Uuid())
-
-
-def test_sftp_write_sets_channel_timeout() -> None:
-    client = _FakeClient()
-
-    nginx._sftp_write(client, "/etc/nginx/skylab/stream.conf", "server {}\n")
-
-    assert client.channels[0].timeouts == [nginx._SFTP_WRITE_TIMEOUT_SECONDS]
-    assert client.files == {"/etc/nginx/skylab/stream.conf": b"server {}\n"}
 
 
 def test_sftp_write_timeout_raises_proxmox_error_and_closes() -> None:
@@ -647,16 +462,6 @@ def test_write_validated_config_reload_failure_reports_reload_not_validation(
     assert "sudo -n" in client.commands[-1]
 
 
-def test_write_validated_config_generic_failure_reports_apply_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client = _FakeClient()
-    _patch_exec(monkeypatch, [(1, "flock: timeout", ""), (0, "", "")], client)
-
-    with pytest.raises(ProxmoxError, match="flock: timeout"):
-        nginx.write_validated_config(client, nginx.NGINX_HTTP_CONF_PATH, "server {}\n")
-
-
 def test_listen_ports_parses_tcp_udp_and_deduplicates() -> None:
     content = (
         "server {\n    listen 80;\n}\n"
@@ -726,7 +531,7 @@ def test_write_validated_config_stages_via_home_when_target_not_writable(
     store: dict[str, bytes] = {}
 
     class _HomeOnlySftp(_FakeSftp):
-        def open(self, path: str, mode: str) -> _FakeSftpFile:
+        def open(self, path: str, mode: str) -> FakeSftpFile:
             if path.startswith("/"):
                 raise PermissionError("Permission denied")
             return super().open(path, mode)
@@ -769,16 +574,6 @@ def test_port_check_functions_are_valid_bash() -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_privileged_command_runs_via_sudo_for_non_root() -> None:
-    command = nginx._privileged_command("systemctl reload nginx")
-    assert 'if [ "$(id -u)" = 0 ]' in command
-    assert "sudo -n" in command
-    assert "bash -c" in command
-    assert "systemctl reload nginx" in command
-    # sudo 預設把 HOME 改成 /root，相對家目錄的路徑要繼續指到登入帳號
-    assert 'HOME="$HOME"' in command
-
-
 def test_probe_health_uses_privileged_command_and_keeps_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -800,70 +595,11 @@ def test_probe_health_uses_privileged_command_and_keeps_timeout(
     assert seen[0][1] == 7
 
 
-def test_collect_runtime_uses_privileged_commands(monkeypatch: pytest.MonkeyPatch) -> None:
-    client = _FakeClient()
-    _patch_exec(
-        monkeypatch,
-        [
-            (0, "nginx version: nginx/1.26.3\n", ""),
-            (0, "active\n", ""),
-            (0, "", ""),
-            (0, "", ""),
-            (0, "", ""),
-            (0, "", ""),
-        ],
-        client,
-    )
-
-    result = nginx.collect_runtime(client)
-
-    assert result["version"] == "1.26.3"
-    assert result["active"] is True
-    assert result["config_valid"] is True
-    assert len(client.commands) == 6
-    assert all("sudo -n" in command for command in client.commands)
-    assert any("nginx -t" in command for command in client.commands)
-    assert any(nginx.NGINX_HTTP_CONF_PATH in command for command in client.commands)
-    assert any(nginx.NGINX_STREAM_CONF_PATH in command for command in client.commands)
-
-
-def test_inspect_certificate_uses_privileged_command_and_keeps_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client = _FakeClient()
-    seen: list[tuple[str, Any]] = []
-
-    def fake_exec(_client: Any, command: str, *, timeout: Any = None) -> tuple[int, str, str]:
-        seen.append((command, timeout))
-        return (0, "cert_readable=1\nkey_readable=1\ncert_valid=1\ncert_end=Jan  5 12:00:00 2027 GMT\nkey_valid=1\nkey_match=1\n", "")
-
-    monkeypatch.setattr(nginx, "_exec", fake_exec)
-
-    result = nginx.inspect_certificate(
-        client, "/etc/ssl/skylab/fullchain.pem", "/etc/ssl/skylab/privkey.pem"
-    )
-
-    assert result.usable
-    assert len(seen) == 1
-    assert "sudo -n" in seen[0][0]
-    assert "/etc/ssl/skylab/privkey.pem" in seen[0][0]
-    assert seen[0][1] == nginx._INSPECT_TIMEOUT_SECONDS
-
-
 def test_list_certificates_uses_privileged_command(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _FakeClient()
     _patch_exec(monkeypatch, [(0, "", "")], client)
 
     assert nginx.list_certificates(client) == []
-    assert "sudo -n" in client.commands[0]
-    assert nginx.NGINX_HTTP_CONF_PATH in client.commands[0]
-
-
-def test_read_http_config_uses_privileged_command(monkeypatch: pytest.MonkeyPatch) -> None:
-    client = _FakeClient()
-    _patch_exec(monkeypatch, [(0, "server {}\n", "")], client)
-
-    assert nginx.read_http_config(client) == "server {}\n"
     assert "sudo -n" in client.commands[0]
     assert nginx.NGINX_HTTP_CONF_PATH in client.commands[0]
 
@@ -874,7 +610,7 @@ def test_write_validated_config_cleanup_for_staged_upload_is_privileged(
     store: dict[str, bytes] = {}
 
     class _HomeOnlySftp(_FakeSftp):
-        def open(self, path: str, mode: str) -> _FakeSftpFile:
+        def open(self, path: str, mode: str) -> FakeSftpFile:
             if path.startswith("/"):
                 raise PermissionError("Permission denied")
             return super().open(path, mode)

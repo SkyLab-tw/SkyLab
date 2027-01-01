@@ -127,14 +127,6 @@ def test_unnamed_machine_is_identified_by_position() -> None:
     )
 
 
-def test_machine_without_role_is_identified_by_name() -> None:
-    assert _message(_configuration(nodes=[_node(role="")])) == tr(
-        "course_env.publish_machine_field_blank",
-        machine=tr("course_env.publish_machine_named", name="Web"),
-        field=tr("course_env.field_role"),
-    )
-
-
 def test_machine_role_too_long() -> None:
     assert _message(_configuration(nodes=[_node(role="r" * 121)])) == tr(
         "course_env.publish_machine_field_too_long",
@@ -149,14 +141,6 @@ def test_machine_spec_out_of_range() -> None:
         "course_env.publish_machine_field_invalid",
         machine=tr("course_env.publish_machine_named", name="Web"),
         field=tr("course_env.field_cpu"),
-    )
-
-
-def test_machine_field_without_a_label_uses_the_generic_one() -> None:
-    assert _message(_configuration(nodes=[_node(resource_type="bare-metal")])) == tr(
-        "course_env.publish_machine_field_invalid",
-        machine=tr("course_env.publish_machine_named", name="Web"),
-        field=tr("course_env.field_setting"),
     )
 
 

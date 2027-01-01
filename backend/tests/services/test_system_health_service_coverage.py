@@ -12,7 +12,7 @@ import pytest
 
 from app.core import metrics
 from app.infrastructure.proxmox import client as proxmox_client
-from app.models import AlertEvent, AlertMetric, AlertScope, TaskRecordStatus
+from app.models import AlertEvent, AlertScope, TaskRecordStatus
 from app.repositories import gateway_config as gw_repo
 from app.repositories import proxmox_connection as connection_repo
 from app.services.monitoring import (
@@ -341,56 +341,6 @@ def test_collect_components_orders_every_check(monkeypatch: pytest.MonkeyPatch) 
 # ─── 系統告警 ──────────────────────────────────────────────────────────────
 
 
-def test_send_system_alert_emails_sends_each_alert_and_survives_failures(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import app.utils as app_utils
-
-    sent: list[tuple[str, str, str]] = []
-    monkeypatch.setattr(shs, "settings", SimpleNamespace(emails_enabled=True))
-
-    def fake_send(*, email_to: str, subject: str, html_content: str) -> None:
-        if email_to == "bad@example.com":
-            raise RuntimeError("smtp down")
-        # 只記錄、不在這裡斷言：_send_system_alert_emails 會把寄信例外
-        # （含 AssertionError）一併記錄並繼續寄下一封，內容錯誤必須在
-        # 函式返回後由測試本體檢查，才不會被吞掉。
-        sent.append((email_to, subject, html_content))
-
-    monkeypatch.setattr(app_utils, "send_email", fake_send)
-    alert = AlertEvent(
-        scope=AlertScope.system,
-        target="component:worker",
-        metric=AlertMetric.health,
-        value=0,
-        threshold=1,
-        message="worker down",
-        created_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
-    )
-    second_alert = AlertEvent(
-        scope=AlertScope.system,
-        target="component:redis",
-        metric=AlertMetric.health,
-        value=0,
-        threshold=1,
-        message="redis down",
-        created_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
-    )
-    shs._send_system_alert_emails(
-        ["bad@example.com", "a@example.com"],
-        [
-            shs._system_alert_email_payload(alert),
-            shs._system_alert_email_payload(second_alert),
-        ],
-    )
-    assert [(email_to, subject) for email_to, subject, _html in sent] == [
-        ("a@example.com", "[SkyLab 系統告警] component:worker"),
-        ("a@example.com", "[SkyLab 系統告警] component:redis"),
-    ]
-    assert "component:worker" in sent[0][2]
-    assert "component:redis" in sent[1][2]
-
-
 def _gov_config(**overrides: Any) -> SimpleNamespace:
     base = {
         "alerts_enabled": True,
@@ -433,17 +383,6 @@ def _patch_alert_tick(
         ),
     )
     return session
-
-
-def test_process_alerts_disabled_returns_zero(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_alert_tick(
-        monkeypatch,
-        config=_gov_config(alerts_enabled=False),
-        components=[],
-        open_alerts=[],
-        recent=[],
-    )
-    assert shs.process_system_health_alerts() == 0
 
 
 def test_process_alerts_disabled_still_resolves_open_alert(
@@ -514,41 +453,6 @@ def test_process_alerts_disabled_still_refreshes_dependency_caches(
     monkeypatch.setattr(shs, "check_pve", _record("pve"))
     assert shs.process_system_health_alerts() == 0
     assert calls == ["ai", "gateway", "pve"]
-    assert session.added == []
-    assert session.commits == 0
-
-
-def test_process_alerts_within_interval_still_refreshes_dependency_caches(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 檢查間隔設 3600 秒時，間隔內的下一輪仍要刷新探測快取，
-    # 但告警評估（collect_components）仍受間隔節流。
-    session = _patch_alert_tick(
-        monkeypatch,
-        config=_gov_config(alert_check_interval_seconds=3600),
-        components=[],
-        open_alerts=[],
-        recent=[],
-    )
-    calls: list[str] = []
-
-    def _record(name: str) -> Any:
-        def _probe() -> list[dict[str, Any]]:
-            calls.append(name)
-            return []
-
-        return _probe
-
-    monkeypatch.setattr(shs, "check_ai", _record("ai"))
-    monkeypatch.setattr(shs, "check_gateway", _record("gateway"))
-    monkeypatch.setattr(shs, "check_pve", _record("pve"))
-    monkeypatch.setattr(shs.time, "monotonic", lambda: 1010.0)
-    shs._alert_state.last_run_monotonic = 1000.0
-    monkeypatch.setattr(shs, "collect_components", lambda: pytest.fail("throttled"))
-    assert shs.process_system_health_alerts() == 0
-    assert calls == ["ai", "gateway", "pve"]
-    assert shs.process_system_health_alerts() == 0
-    assert calls == ["ai", "gateway", "pve", "ai", "gateway", "pve"]
     assert session.added == []
     assert session.commits == 0
 

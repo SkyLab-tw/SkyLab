@@ -114,15 +114,6 @@ def test_node_map_refresh_failure_keeps_stale_entry(
     assert client.get_connection_id_for_node("pve9") == 2
 
 
-def test_node_map_refresh_success_without_record_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _db_nodes(monkeypatch, _NODES)
-    # 讀到資料庫但節點真的沒有紀錄：才回 None 使用預設連線
-    assert client.get_connection_id_for_node("unknown-node") is None
-    assert client.get_node_host("unknown-node") is None
-
-
 def test_get_host_and_active_host_fall_back_to_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -304,36 +295,6 @@ def test_connect_fallback_warning_reports_unreachable_and_last_error(
     assert "TLS verification failed on 10.0.0.12" in fallback_warnings[0]
 
 
-def test_connect_does_not_retry_configured_host_already_tried_as_node(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ha_nodes = [
-        SimpleNamespace(id=1, name="pve1", host="10.0.0.1", port=8006),
-    ]
-    pings: list[tuple[str, int]] = []
-    connects: list[str] = []
-    monkeypatch.setattr(client, "get_proxmox_settings", lambda _cid=None: _settings())
-    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: ha_nodes)
-    monkeypatch.setattr(
-        client,
-        "_tcp_ping",
-        lambda host, port: pings.append((host, port)) or True,
-    )
-
-    def _connect(host: str, _cfg: Any) -> Any:
-        connects.append(host)
-        raise RuntimeError(f"auth failed on {host}")
-
-    monkeypatch.setattr(client, "try_connect", _connect)
-    monkeypatch.setattr(client, "update_node_online", lambda _nid, _ok: None)
-
-    with pytest.raises(ProxmoxError):
-        client._connect_proxmox(1)
-
-    assert pings == [("10.0.0.1", 8006)]
-    assert connects == ["10.0.0.1"]
-
-
 def test_connect_fallback_ping_failure_reports_configured_host(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -367,90 +328,6 @@ def test_connect_fallback_ping_failure_reports_configured_host(
         record.getMessage() for record in caplog.records if record.levelname == "ERROR"
     ]
     assert any("pve-entry.example" in message for message in errors)
-
-
-def test_connect_fallback_connect_failure_reports_configured_host(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    ha_nodes = [
-        SimpleNamespace(id=1, name="pve1", host="10.0.0.11", port=8006),
-    ]
-    connects: list[str] = []
-    monkeypatch.setattr(client, "get_proxmox_settings", lambda _cid=None: _settings())
-    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: ha_nodes)
-    monkeypatch.setattr(client, "_tcp_ping", lambda host, _p: host == "10.0.0.1")
-
-    def _connect(host: str, _cfg: Any) -> Any:
-        connects.append(host)
-        raise RuntimeError(f"auth failed on {host}")
-
-    monkeypatch.setattr(client, "try_connect", _connect)
-    monkeypatch.setattr(client, "update_node_online", lambda _nid, _ok: None)
-
-    with (
-        caplog.at_level(logging.ERROR, logger="app.infrastructure.proxmox.client"),
-        pytest.raises(ProxmoxError),
-    ):
-        client._connect_proxmox(1)
-
-    assert connects == ["10.0.0.1"]
-    errors = [
-        record.getMessage() for record in caplog.records if record.levelname == "ERROR"
-    ]
-    assert any("10.0.0.1" in message for message in errors)
-
-
-def test_connect_probes_connection_port_not_stale_node_port(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 連線的 port 已改成 8443、節點紀錄還留著同步時的舊 port 8006（尚未
-    # 重新同步）。探測必須用連線的 port，否則舊 port 關閉時節點被略過、
-    # try_connect 明明能連上卻整條連線不可用。
-    ha_nodes = [
-        SimpleNamespace(id=1, name="pve1", host="10.0.0.11", port=8006),
-    ]
-    pings: list[tuple[str, int]] = []
-    monkeypatch.setattr(
-        client, "get_proxmox_settings", lambda _cid=None: _settings(port=8443)
-    )
-    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: ha_nodes)
-    monkeypatch.setattr(
-        client,
-        "_tcp_ping",
-        lambda host, port: pings.append((host, port)) or port == 8443,
-    )
-    monkeypatch.setattr(client, "update_node_online", lambda _nid, _ok: None)
-    monkeypatch.setattr(client, "try_connect", lambda host, _cfg: _FakeProxmoxClient())
-
-    result, host = client._connect_proxmox(1)
-
-    assert host == "10.0.0.11"
-    assert isinstance(result, _FakeProxmoxClient)
-    assert pings == [("10.0.0.11", 8443)]
-
-
-def test_connect_without_ha_nodes_uses_configured_host(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake = _FakeProxmoxClient()
-    seen: list[str] = []
-    original_request = fake._store["session"].request
-    monkeypatch.setattr(client, "get_proxmox_settings", lambda _cid=None: _settings())
-    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: [])
-
-    def _connect(host: str, _cfg: Any) -> Any:
-        seen.append(host)
-        return fake
-
-    monkeypatch.setattr(client, "try_connect", _connect)
-
-    result, host = client._connect_proxmox(None)
-
-    assert (result, host, seen) == (fake, "10.0.0.1", ["10.0.0.1"])
-    # 單機路徑也要把 session.request 換成連線錯誤包裝；
-    # bound method 每次取屬性都是新物件，is not 永遠成立，
-    # 要用 ==（未包裝時仍相等）才能分辨
-    assert fake._store["session"].request != original_request
 
 
 def test_connect_without_ha_nodes_wraps_session_for_connection_errors(

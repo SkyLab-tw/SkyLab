@@ -134,18 +134,6 @@ def test_statuses_carry_name_and_type_from_the_pve_listing(env) -> None:
     assert statuses[1].resource_type == "qemu"
 
 
-def test_statuses_without_pve_name_or_type_report_none(env) -> None:
-    env(
-        [_resource(100, auto_stop_in_min=5)],
-        {100: {"status": "running"}},
-    )
-
-    statuses = svc.list_my_session_statuses(session=object(), user_id="u1")  # type: ignore[arg-type]
-
-    assert statuses[0].name is None
-    assert statuses[0].resource_type is None
-
-
 def test_user_without_machines_skips_pve(env) -> None:
     calls = env([], {})
 

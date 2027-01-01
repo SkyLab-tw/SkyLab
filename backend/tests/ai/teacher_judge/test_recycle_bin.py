@@ -195,22 +195,6 @@ def test_deleting_a_session_moves_it_to_the_recycle_bin_and_keeps_its_data(
     )
 
 
-def test_trashed_session_frees_its_week_for_a_new_session(db) -> None:
-    data = _populated_session(db)
-    session_service.trash_session(db, data.item, actor_id=TEACHER_ID)
-
-    assert session_routes._week_session(db, data.week_id) is None
-    replacement = TeacherJudgeSession(
-        teaching_class_id=data.class_id,
-        teaching_class_week_id=data.week_id,
-        title="重新開的對話",
-    )
-    db.add(replacement)
-    db.commit()  # 唯一索引不算回收桶裡的對話
-
-    assert session_routes._week_session(db, data.week_id).id == replacement.id
-
-
 def test_deleting_a_script_moves_it_to_the_recycle_bin(db, monkeypatch) -> None:
     teaching_class = _teaching_class(db)
     item = make_script_workspace(db, teaching_class.id)

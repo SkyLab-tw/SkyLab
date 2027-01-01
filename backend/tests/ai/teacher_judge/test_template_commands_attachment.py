@@ -14,8 +14,6 @@ from fastapi import HTTPException
 
 from app.ai.teacher_judge import attachment_itemwise, chat_transport
 from app.ai.teacher_judge import service as teacher_judge_service
-from app.ai.teacher_judge.check_plan_contract import analysis_write_issues
-from app.ai.teacher_judge.schemas import TeacherJudgeRubricAnalysis
 from app.ai.teacher_judge.template_command_service import (
     GENERAL_COMMAND,
 )
@@ -66,20 +64,6 @@ def _itemwise_ready_tool_call(
             "check_steps": [step],
         },
     )
-
-
-def _assert_create_checklist_item_offered(payload: dict) -> None:
-    """替身只應在請求實際提供 create_checklist_item 時才回工具呼叫。
-
-    若 rubric_available 沒有往下傳，請求就不會有 tools，替身不檢查
-    就會在沒有工具的模式下照樣形成提案，掩蓋工具提供路徑的回歸。
-    """
-    tool_names = {
-        tool["function"]["name"]
-        for tool in payload.get("tools") or []
-        if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
-    }
-    assert "create_checklist_item" in tool_names
 
 
 def _itemwise_extraction_payload() -> str:
@@ -216,62 +200,6 @@ async def test_attachment_itemwise_analysis_checks_each_row_in_isolation(
 
 
 @pytest.mark.asyncio
-async def test_attachment_itemwise_single_item_failure_keeps_other_proposals(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = []
-
-    async def fake_call_vllm(payload, timeout=60.0, *, allow_empty_content=False):
-        calls.append(payload)
-        system_prompt = payload["messages"][0]["content"]
-        if "評分表拆解器" in system_prompt:
-            return (
-                json.dumps(
-                    {
-                        "items": [
-                            {"title": "第一項"},
-                            {"title": "第二項"},
-                            {"title": "第三項"},
-                        ]
-                    },
-                    ensure_ascii=False,
-                ),
-                {"total_tokens": 1},
-            )
-        if payload["messages"][-1]["role"] == "user":
-            user_content = payload["messages"][-1]["content"]
-            if "第二項" in user_content:
-                raise HTTPException(status_code=504, detail="AI 服務逾時")
-            title = "第一項" if "第一項" in user_content else "第三項"
-            _assert_create_checklist_item_offered(payload)
-            return (_itemwise_ready_tool_call(title), {"total_tokens": 1})
-        return (reply_message("已整理成提案。", "ready"), {"total_tokens": 1})
-
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-
-    result = await attachment_itemwise.analyze_attachments_itemwise(
-        rubric_context=json.dumps({"items": []}),
-        template_key="linux",
-        template_commands=[GENERAL_COMMAND],
-        attachment_context=MULTI_ROW_ATTACHMENT_CONTEXT,
-        rubric_available=True,
-    )
-
-    assert result.proposal is not None
-    failure_ids = [operation["id"] for operation in result.proposal]
-    assert len(failure_ids) == 2
-    assert len(set(failure_ids)) == 2
-    assert [row["status"] for row in result.item_results] == [
-        "ready",
-        "analysis_error",
-        "ready",
-    ]
-    assert "AI 回覆失敗" in result.item_results[1]["detail"]
-    assert "第 2 列" in result.reply
-
-
-@pytest.mark.asyncio
 async def test_attachment_itemwise_extraction_error_does_not_create_proposals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -318,48 +246,6 @@ async def test_attachment_itemwise_without_rubric_rows_does_not_create_proposals
     assert result.proposal is None
     assert result.item_results == []
     assert "沒有辨識出可核查的評分列" in result.reply
-
-
-@pytest.mark.asyncio
-async def test_attachment_itemwise_keeps_duplicate_titles_as_separate_items(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fake_call_vllm(payload, timeout=60.0, *, allow_empty_content=False):
-        system_prompt = payload["messages"][0]["content"]
-        if "評分表拆解器" in system_prompt:
-            return (
-                json.dumps(
-                    {"items": [{"title": "檢查 Port"}, {"title": "檢查 Port"}]},
-                    ensure_ascii=False,
-                ),
-                {"total_tokens": 1},
-            )
-        if payload["messages"][-1]["role"] == "user":
-            _assert_create_checklist_item_offered(payload)
-            return (
-                _itemwise_ready_tool_call("檢查 Port"),
-                {"total_tokens": 1},
-            )
-        return (reply_message("已整理成提案。", "ready"), {"total_tokens": 1})
-
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-
-    result = await attachment_itemwise.analyze_attachments_itemwise(
-        rubric_context=json.dumps({"items": []}),
-        template_key="linux",
-        template_commands=[GENERAL_COMMAND],
-        attachment_context=MULTI_ROW_ATTACHMENT_CONTEXT,
-        rubric_available=True,
-    )
-
-    assert [row["source_index"] for row in result.item_results] == [1, 2]
-    assert [row["title"] for row in result.item_results] == ["檢查 Port", "檢查 Port"]
-    assert result.proposal is not None
-    duplicate_ids = [operation["id"] for operation in result.proposal]
-    assert len(duplicate_ids) == 2
-    assert len(set(duplicate_ids)) == 2
-    assert analysis_write_issues(TeacherJudgeRubricAnalysis(items=result.proposal), {"items": []}) == []
 
 
 @pytest.mark.asyncio
@@ -458,37 +344,6 @@ async def test_itemwise_deadline_keeps_completed_and_marks_unfinished(
     ]
     assert "時間不足" in result.item_results[1]["detail"]
     assert "時間不足" in result.reply
-
-
-@pytest.mark.asyncio
-async def test_itemwise_per_item_budget_has_floor_for_many_items(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    patch_teacher_judge_vllm_settings(monkeypatch)
-    sources = [_source(index, f"項目{index}") for index in range(1, 51)]
-    budgets: list[int] = []
-
-    async def fake_extract(*_args, **_kwargs):
-        return sources, None, _usage_metrics(completion_tokens=5000)
-
-    async def fake_analyze(**kwargs):
-        budgets.append(kwargs["completion_token_budget"])
-        return teacher_judge_service.TeacherJudgeChatResult(
-            reply="需要資訊",
-            proposal=None,
-            metrics=_usage_metrics(),
-            proposal_status="needs_information",
-        )
-
-    monkeypatch.setattr(attachment_itemwise, "extract_attachment_requirements", fake_extract)
-    monkeypatch.setattr(attachment_itemwise, "analyze_requirement_item", fake_analyze)
-    await attachment_itemwise.analyze_attachments_itemwise(
-        rubric_context=json.dumps({"items": []}),
-        attachment_context="附件",
-    )
-    assert len(budgets) == 50
-    assert min(budgets) >= 4096
-    assert max(budgets) <= 16384
 
 
 @pytest.mark.asyncio

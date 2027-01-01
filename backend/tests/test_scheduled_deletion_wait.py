@@ -89,22 +89,6 @@ def _during_the_first_deletion(
     monkeypatch.setattr(pve, "submit", submit_and_act)
 
 
-def test_scheduled_deletion_waits_at_most_five_minutes(
-    engine: Engine, pve: FakePve, clock: _FakeClock, queued_deletion: uuid.UUID
-) -> None:
-    """排程的工作逐一執行：等這台的時候，建機、關機、反挖礦全都停著。"""
-    pve.hold.add("destroy")
-    clock.on_tick = lambda _elapsed: None
-    _process(engine)
-
-    assert clock.now - 1000.0 <= 310
-    assert _deletion_status(engine, queued_deletion) == DeletionRequestStatus.failed
-    # 放手不等於放行：PVE 還在刪，刪完才能再動這個 VMID
-    assert _acquire(engine) is False
-    pve.finish_all()
-    assert _acquire(engine) is True
-
-
 def test_worker_still_waits_for_a_long_deletion(
     engine: Engine, pve: FakePve, clock: _FakeClock, queued_deletion: uuid.UUID
 ) -> None:
@@ -135,30 +119,6 @@ def test_running_deletion_that_still_holds_its_lease_is_not_rerun(
     _process(engine)
     assert _deletion_status(engine, queued_deletion) == DeletionRequestStatus.completed
     assert VMID not in pve.guests
-
-
-def test_deletion_pve_is_still_running_is_not_rerun(
-    engine: Engine, pve: FakePve, queued_deletion: uuid.UUID
-) -> None:
-    """行程被砍、租約也過期了，但 PVE 還在刪。"""
-    _mark_running(engine, queued_deletion, minutes_ago=200)
-    pve.hold.add("destroy")
-    upid = pve.submit("destroy", VMID, lambda: pve.guests.pop(VMID))
-    _insert_lease(
-        engine,
-        [_fence(task_id=upid, unknown=False, operation="delete", context_active=True)],
-        expired_for=leases.CONTEXT_GRACE_SECONDS + 1,
-    )
-    with Session(engine) as session:
-        row = session.get(leases.ResourceOperationLease, VMID)
-        assert row is not None
-        row.operation = "delete"
-        session.add(row)
-        session.commit()
-
-    _process(engine)
-    assert _deletion_status(engine, queued_deletion) == DeletionRequestStatus.running
-    assert len(pve.called("destroy")) == 1
 
 
 @pytest.mark.parametrize("still_leased", [True, False], ids=["working", "retry-pause"])

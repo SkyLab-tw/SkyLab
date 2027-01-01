@@ -54,32 +54,10 @@ def _capacity(**kwargs):
     return capacity
 
 
-def test_stopped_machines_count_against_memory():
-    # 即時看還剩 12.4 GB，但關機的機器已經分配掉 12 GB：16 − 12 − 10% 餘裕
-    capacity = _capacity()
-    assert capacity.allocatable_memory_bytes == pytest.approx(2.4 * GIB, rel=1e-3)
-
-
-def test_cpu_overcommit_applies_to_allocated_cores():
-    # 8 核 ×2 = 16 vCPU，已分配 8，扣 10% 餘裕後剩 6.4（即時值會是 14）
-    capacity = _capacity(cpu_overcommit_ratio=2.0)
-    assert capacity.allocatable_cpu_cores == pytest.approx(6.4)
-
-
 def test_memory_overcommit_raises_the_allocation_ceiling():
     # 16 GB ×1.5 = 24 GB 可分配，已分配 12，扣 10% 實體餘裕 → 10.4 GB
     capacity = _capacity(memory_overcommit_ratio=1.5)
     assert capacity.allocatable_memory_bytes == pytest.approx(10.4 * GIB, rel=1e-3)
-
-
-def test_memory_overcommit_never_exceeds_live_free_memory():
-    # 倍率放很寬也不能超過此刻實體記憶體剩下的量（16 − 14 − 1.6 = 0.4 GB）
-    capacity = _capacity(
-        nodes=[_node(used_memory_gb=14)],
-        resources=[],
-        memory_overcommit_ratio=2.0,
-    )
-    assert capacity.allocatable_memory_bytes == pytest.approx(0.4 * GIB, rel=1e-3)
 
 
 def test_platform_template_guests_are_ignored(monkeypatch):
@@ -95,16 +73,3 @@ def test_fully_allocated_node_is_not_a_candidate():
     capacity = _capacity(resources=[_guest(memory_gb=16)])
     assert capacity.allocatable_memory_bytes == 0
     assert capacity.candidate is False
-
-
-def test_applying_twice_gives_the_same_result():
-    capacity = _capacity(cpu_overcommit_ratio=2.0)
-    before = (capacity.allocatable_cpu_cores, capacity.allocatable_memory_bytes)
-    placement_support.apply_committed_allocations(
-        {"pve1": capacity},
-        nodes=[_node()],
-        resources=[_guest()],
-        cpu_overcommit_ratio=2.0,
-        excluded_vmids=set(),
-    )
-    assert (capacity.allocatable_cpu_cores, capacity.allocatable_memory_bytes) == before

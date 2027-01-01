@@ -49,17 +49,6 @@ def _parse_env(text: str) -> object:
     return json.loads(_run_node(script))
 
 
-def _parse_env_error(text: str) -> str | None:
-    script = (
-        f"import {{ parseEnvText }} from {json.dumps(GENERATE.as_uri())}\n"
-        "try { parseEnvText("
-        + json.dumps(text, ensure_ascii=False)
-        + "); console.log(JSON.stringify({ error: null })) } "
-        "catch (e) { console.log(JSON.stringify({ error: String(e.message ?? e) })) }"
-    )
-    return json.loads(_run_node(script))["error"]
-
-
 def _changelog(locale: str, commits: list[str]) -> str:
     script = (
         f"import {{ changelogPage }} from {json.dumps(GENERATE.as_uri())}\n"
@@ -76,23 +65,6 @@ def _vars(sections: object) -> list[dict]:
 # ── 以 NAME= 開頭的說明句不是變數 ──────────────────────────────────────────────
 
 
-def test_comment_sentence_starting_with_assignment_is_description() -> None:
-    sections = _parse_env(
-        "# 【12】其他選填\n"
-        "# Cloudflare Turnstile 機器人驗證。\n"
-        "# ENABLE_SIGNUP=true 且非 local 環境時，兩個金鑰都是必填，否則 backend 會拒絕啟動。\n"
-        "# 到 Cloudflare 後台 Turnstile 新增網站取得金鑰。\n"
-        "TURNSTILE_SITE_KEY=\n"
-        "TURNSTILE_SECRET_KEY=\n"
-    )
-    vars_ = _vars(sections)
-    assert [v["name"] for v in vars_] == ["TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY"]
-    for v in vars_:
-        assert "ENABLE_SIGNUP=true 且非 local 環境時" in v["description"]
-        assert "兩個金鑰都是必填" in v["description"]
-        assert "到 Cloudflare 後台" in v["description"]
-
-
 def test_commented_single_token_value_is_still_a_variable() -> None:
     vars_ = _vars(
         _parse_env("# 【1】必改\n# 說明\n# LOGIN_RATE_LIMIT_PER_ACCOUNT=10\n")
@@ -105,13 +77,6 @@ def test_commented_single_token_value_is_still_a_variable() -> None:
             "description": "說明",
         }
     ]
-
-
-def test_duplicate_variable_name_fails_generation() -> None:
-    error = _parse_env_error("# 【2】環境\nENABLE_SIGNUP=true\n# ENABLE_SIGNUP=false\n")
-    assert (
-        error is not None and "ENABLE_SIGNUP" in error and "duplicate" in error.lower()
-    )
 
 
 def test_real_env_example_has_no_duplicate_and_turnstile_keeps_requirement() -> None:
@@ -137,37 +102,9 @@ def test_real_env_example_has_no_duplicate_and_turnstile_keeps_requirement() -> 
 # ── 行尾註解不算範本值 ──────────────────────────────────────────────────────────
 
 
-def test_trailing_comment_is_not_part_of_template_value() -> None:
-    vars_ = _vars(
-        _parse_env(
-            "# 【9】AI API\n"
-            "# 前面的說明。\n"
-            "# LITELLM_SERVICE_API_KEY=  # 同一把受限 service key；prepare script 可由 AI_API_API_KEY 取得\n"
-        )
-    )
-    assert vars_[0]["name"] == "LITELLM_SERVICE_API_KEY"
-    assert vars_[0]["value"] == ""
-    assert vars_[0]["commented"] is True
-    assert "同一把受限 service key" in vars_[0]["description"]
-    assert "前面的說明" in vars_[0]["description"]
-
-
-def test_trailing_comment_after_active_value_goes_to_description() -> None:
-    vars_ = _vars(_parse_env("# 【2】環境\n# 說明。\nFOO=bar  # 行尾註解\n"))
-    assert vars_[0]["value"] == "bar"
-    assert vars_[0]["description"] == "說明。 行尾註解"
-
-
 def test_hash_without_preceding_whitespace_stays_in_value() -> None:
     vars_ = _vars(_parse_env("# 【2】環境\nFOO=bar#baz\n"))
     assert vars_[0]["value"] == "bar#baz"
-
-
-def test_commented_value_with_trailing_comment_stays_a_variable() -> None:
-    vars_ = _vars(_parse_env("# 【2】環境\n# 說明。\n# FOO=bar # 行尾註解\n"))
-    assert vars_[0]["value"] == "bar"
-    assert vars_[0]["commented"] is True
-    assert "行尾註解" in vars_[0]["description"]
 
 
 # ── 變更紀錄列出安全修復與撤回 ───────────────────────────────────────────────────

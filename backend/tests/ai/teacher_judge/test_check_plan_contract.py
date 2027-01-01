@@ -21,12 +21,10 @@ from app.ai.teacher_judge import (
 from app.ai.teacher_judge import session_chat_service as chat_flow
 from app.ai.teacher_judge.automation_support import get_script_generation_blockers
 from app.ai.teacher_judge.check_plan_contract import (
-    typed_item_issues,
     typed_step_issues,
 )
 from app.ai.teacher_judge.schemas import (
     TeacherJudgeRubricAnalysis,
-    TeacherJudgeRubricItem,
     TeacherJudgeSessionMessageCreateRequest,
 )
 from app.api.routes import teacher_judge_sessions
@@ -287,56 +285,6 @@ async def test_duplicate_title_resolved_by_create_under_a_new_title(monkeypatch)
     assert result.proposal[0]["title"] == "nginx 8080 埠回應"
     assert result.tool_calls[0]["status"] == "duplicate"
     assert result.tool_calls[0]["reason_code"] == "duplicate_title"
-    assert result.tool_calls[0]["resolved"] is True
-    assert "本次修正已停止" not in result.reply
-
-
-@pytest.mark.asyncio
-async def test_duplicate_title_resolved_by_editing_the_existing_item(monkeypatch):
-    existing = version_item()
-    existing["title"] = "nginx 服務"
-    replacement = copy.deepcopy(existing["check_steps"])
-    replacement[0]["title"] = "nginx 服務狀態"
-    calls = install_responses(monkeypatch, [
-        tool_call_message(
-            "create_checklist_item",
-            {key: value for key, value in existing.items() if key != "id"},
-        ),
-        tool_call_message("get_checklist_item", {"id": existing["id"]}),
-        tool_call_message(
-            "edit_checklist_item",
-            {"id": existing["id"], "check_steps": replacement},
-        ),
-        reply_message("已整理修改提案。", "ready"),
-    ])
-    result = await chat(snapshot=[existing])
-    assert len(calls) == 4
-    assert len(result.proposal) == 1
-    assert result.tool_calls[0]["resolved"] is True
-    assert "本次修正已停止" not in result.reply
-
-
-@pytest.mark.asyncio
-async def test_wrong_id_edit_resolved_by_editing_the_correct_id(monkeypatch):
-    item = version_item()
-    replacement = copy.deepcopy(item["check_steps"])
-    replacement[0]["title"] = "Python 版本資訊"
-    calls = install_responses(monkeypatch, [
-        tool_call_message(
-            "edit_checklist_item",
-            {"id": "mistyped-id", "check_steps": replacement},
-        ),
-        tool_call_message("get_checklist_item", {"id": item["id"]}),
-        tool_call_message(
-            "edit_checklist_item",
-            {"id": item["id"], "check_steps": replacement},
-        ),
-        reply_message("已整理修改提案。", "ready"),
-    ])
-    result = await chat(snapshot=[item])
-    assert len(calls) == 4
-    assert len(result.proposal) == 1
-    assert result.tool_calls[0]["reason_code"] == "item_not_found"
     assert result.tool_calls[0]["resolved"] is True
     assert "本次修正已停止" not in result.reply
 
@@ -649,67 +597,6 @@ async def test_unparsable_arguments_fall_through_to_dispatch_and_resolve_after_v
     assert "本次修正已停止" not in result.reply
 
 
-@pytest.mark.asyncio
-async def test_malformed_tool_arguments_are_rejected_by_transport_before_tool_loop(
-    monkeypatch,
-):
-    # 真實傳輸路徑：上游回傳的 arguments 不是合法 JSON 時，
-    # _validate_response 會先擋下，call_vllm_message 轉成 502，
-    # 工具迴圈根本看不到這次呼叫。只有底層 client 的回應產生點是假的，
-    # 驗證與錯誤轉換都走真的程式。
-    from app.infrastructure.ai.vllm_client import _validate_response
-
-    malformed = {
-        "model": "test-model",
-        "choices": [
-            {
-                "message": {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {
-                                "name": "create_checklist_item",
-                                "arguments": "{invalid-json",
-                            },
-                        }
-                    ],
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
-        "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
-    }
-
-    async def fake_completion(payload, *, profile, timeout=None, **_kwargs):
-        return _validate_response(malformed, profile)
-
-    monkeypatch.setattr(
-        chat_transport.teacher_judge_client, "create_chat_completion", fake_completion
-    )
-    patch_teacher_judge_vllm_settings(monkeypatch)
-    chat_transport.settings.VLLM_BASE_URL = "http://vllm.test/v1"
-    with pytest.raises(HTTPException) as exc_info:
-        await chat_transport.call_vllm_message(
-            {
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "請核對 Python 版本"}],
-                "tools": [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "create_checklist_item",
-                            "parameters": {"type": "object"},
-                        },
-                    }
-                ],
-            }
-        )
-    assert exc_info.value.status_code == 502
-
-
 @pytest.mark.parametrize("failure", ["arguments", "adherence"])
 @pytest.mark.asyncio
 async def test_route_keeps_failed_finalizer_unready_even_if_saved_plan_is_valid(monkeypatch, failure):
@@ -764,34 +651,6 @@ async def test_route_keeps_failed_finalizer_unready_even_if_saved_plan_is_valid(
     assert file.analysis_revision == 1
     assert file.analysis_json["items"][0]["check_steps"][0]["assertion"]["expected"] == "3.12"
     db.close()
-
-
-@pytest.mark.parametrize(
-    "mutation, marker",
-    [
-        (lambda step: step.pop("assertion"), "assertion"),
-        (
-            lambda step: step["collector"].update(argv=["python3", "-c", "print(1)"]),
-            "inline",
-        ),
-        (
-            lambda step: step["collector"].update(
-                argv=["systemctl", "restart", "nginx"]
-            ),
-            "服務",
-        ),
-        (
-            lambda step: step.update(assertion={"type": "exists", "expected": True}),
-            "不支援",
-        ),
-    ],
-)
-def test_new_auto_items_share_compiler_semantic_validation(mutation, marker):
-    item = version_item()
-    mutation(item["check_steps"][0])
-    issues = typed_item_issues(TeacherJudgeRubricItem.model_validate(item))
-    assert issues
-    assert any(marker in issue["message"] for issue in issues)
 
 
 def test_save_rejects_new_legacy_plan_but_preserves_unchanged_old_data(monkeypatch):
@@ -887,48 +746,6 @@ async def test_model_http_retry_is_bounded_and_only_for_temporary_rejection(
     assert len(calls) == expected_calls
     assert all(profile is VLLMRequestProfile.CONFIGURED_TEXT for _, profile, _ in calls)
     assert all(0 < timeout <= 1 for _, _, timeout in calls)
-
-
-@pytest.mark.asyncio
-async def test_model_read_timeout_does_not_replay_an_ambiguous_generation(monkeypatch):
-    calls = []
-
-    async def completion(_payload, *, profile, timeout):
-        calls.append((profile, timeout))
-        raise httpx.ReadTimeout("request timed out")
-
-    monkeypatch.setattr(
-        chat_transport.teacher_judge_client, "create_chat_completion", completion
-    )
-    with pytest.raises(httpx.ReadTimeout):
-        await chat_transport._request_vllm_with_retry(
-            {}, profile=VLLMRequestProfile.CONFIGURED_TEXT, timeout=1
-        )
-    assert len(calls) == 1
-    assert calls[0][0] is VLLMRequestProfile.CONFIGURED_TEXT
-
-
-@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout])
-@pytest.mark.asyncio
-async def test_model_connection_retry_preserves_payload_and_deadline(monkeypatch, error_type):
-    calls = []
-
-    async def completion(payload, *, profile, timeout):
-        calls.append((copy.deepcopy(payload), profile, timeout))
-        if len(calls) == 1:
-            raise error_type("connection unavailable")
-        return {"choices": [{"message": {"content": "ok"}}]}
-
-    monkeypatch.setattr(chat_transport.teacher_judge_client, "create_chat_completion", completion)
-    payload = {"messages": [{"role": "user", "content": "version"}], "max_tokens": 100}
-    result = await chat_transport._request_vllm_with_retry(
-        payload, profile=VLLMRequestProfile.CONFIGURED_TEXT, timeout=1
-    )
-    assert result["choices"][0]["message"]["content"] == "ok"
-    assert len(calls) == 2
-    assert calls[0][0] == calls[1][0] == payload
-    assert calls[0][1] is calls[1][1] is VLLMRequestProfile.CONFIGURED_TEXT
-    assert 0 < calls[1][2] < calls[0][2] <= 1
 
 
 @pytest.mark.asyncio

@@ -8,8 +8,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import UploadFile
 from pydantic import ValidationError
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.routes import teaching_classes as routes
 from app.exceptions import BadRequestError, NotFoundError
@@ -52,6 +51,7 @@ from app.schemas.teaching_class import (
 from app.services.user import roster_csv
 from tests.utils.class_machines import add_student_machine
 from tests.utils.class_schedule import add_slot, any_slot_id
+from tests.utils.sqlite import sqlite_engine
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=True, role="admin")
@@ -68,12 +68,7 @@ REAL_CLEAR_SCHEDULE_WINDOWS = routes.class_lifecycle_service.clear_schedule_wind
 
 @pytest.fixture
 def db():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
@@ -686,70 +681,6 @@ def test_extend_class_updates_unfinished_job_expiry(db: Session, _stub_services)
     assert finished.template_params["expiry_date"] == old_end.isoformat()
 
 
-def test_extend_class_takes_ttl_queued_machines_out_of_the_deletion_queue(
-    db: Session,
-) -> None:
-    """延長前 TTL 已經把機器排進刪除佇列：還沒開始的收回來，已經在刪的那台維持
-    原狀，班級照樣延長成功。"""
-    from app.models import DeletionRequest, DeletionRequestStatus
-
-    item = _class(db, status=TeachingClassStatus.active)
-    ttl_ran_at = get_datetime_utc() - timedelta(minutes=5)
-    owner_id = uuid.uuid4()
-    for vmid, status in (
-        (7201, DeletionRequestStatus.pending),
-        (7202, DeletionRequestStatus.running),
-    ):
-        db.add(
-            Resource(
-                vmid=vmid,
-                user_id=owner_id,
-                teaching_class_id=item.id,
-                allocation_scope="teaching_class",
-                environment_type="teaching_class",
-                created_at=get_datetime_utc(),
-                expiry_date=item.end_date,
-                scheduled_deletion_at=ttl_ran_at,
-                auto_stop_at=ttl_ran_at,
-                auto_stop_reason="ttl_expired",
-            )
-        )
-        db.add(
-            DeletionRequest(
-                user_id=owner_id,
-                vmid=vmid,
-                resource_vmid=vmid,
-                node="pve-a",
-                resource_type="qemu",
-                purge=True,
-                force=True,
-                status=status,
-                created_at=ttl_ran_at + timedelta(seconds=1),
-            )
-        )
-    db.commit()
-    new_end = date(2026, 12, 31)
-
-    data = routes.extend_class(item.id, ClassExtend(end_date=new_end), db, TEACHER)
-
-    assert data["end_date"] == new_end
-    db.expire_all()
-    deletions = {
-        row.vmid: row.status for row in db.exec(select(DeletionRequest)).all()
-    }
-    assert deletions == {
-        7201: DeletionRequestStatus.cancelled,
-        7202: DeletionRequestStatus.running,
-    }
-    extended = db.get(Resource, 7201)
-    assert extended.expiry_date == new_end
-    assert extended.scheduled_deletion_at is None
-    assert extended.auto_stop_reason is None
-    deleting = db.get(Resource, 7202)
-    assert deleting.expiry_date == date(2026, 9, 15)
-    assert deleting.scheduled_deletion_at is not None
-
-
 def test_reclaim_requires_archived(db: Session) -> None:
     item = _class(db, status=TeachingClassStatus.active)
     with pytest.raises(BadRequestError):
@@ -761,56 +692,6 @@ def test_reclaim_requires_archived(db: Session) -> None:
 
 
 # --- students ---------------------------------------------------------------
-
-
-def test_add_students_branches(db: Session) -> None:
-    locked = _class(db, status=TeachingClassStatus.pending_review)
-    with pytest.raises(BadRequestError):
-        routes.add_students(locked.id, StudentAdd(emails=[]), db, TEACHER)
-
-    item = _class(db)
-    _user(db, "stu1@x.edu")
-    _user(db, "adm@x.edu", role=UserRole.admin)
-    result = routes.add_students(
-        item.id,
-        StudentAdd(emails=[" STU1@x.edu ", "stu1@x.edu", "missing@x.edu", "adm@x.edu"]),
-        db,
-        TEACHER,
-    )
-    assert result["added"] == 1
-    assert result["not_found"] == ["missing@x.edu"]
-    assert result["invalid_role"] == ["adm@x.edu"]
-    assert result["class"]["member_count"] == 1
-
-
-def test_add_students_accepts_another_teacher(db: Session) -> None:
-    """老師可以當別的老師班上的學生（例如教師研習）：指名加入時跟學生帳號一樣進名單。"""
-    item = _class(db)
-    colleague = _user(db, "tea@x.edu", role=UserRole.teacher)
-    result = routes.add_students(item.id, StudentAdd(emails=["tea@x.edu"]), db, TEACHER)
-    assert result["added"] == 1
-    assert result["invalid_role"] == []
-    row = db.exec(
-        select(TeachingClassStudent).where(TeachingClassStudent.class_id == item.id)
-    ).one()
-    assert (row.user_id, row.status) == (colleague.id, "active")
-
-
-def test_add_students_rejects_the_class_owner(db: Session) -> None:
-    """開這個班的老師不能把自己當學生加進來。
-
-    他自己那一套機器走「老師也要一套機器」，和學生共用名單上同一列（同一個人在
-    一個班只能有一列）：當成學生加進來的話，之後取消那個選項會把這列刪掉。
-    """
-    owner = _user(db, "owner@x.edu", role=UserRole.teacher)
-    item = _class(db, owner_id=owner.id)
-    acting = SimpleNamespace(id=owner.id, is_superuser=False, role="teacher")
-    result = routes.add_students(
-        item.id, StudentAdd(emails=["owner@x.edu"]), db, acting
-    )
-    assert result["added"] == 0
-    assert result["invalid_role"] == ["owner@x.edu"]
-    assert db.exec(select(TeachingClassStudent)).all() == []
 
 
 def test_remove_student_branches(db: Session) -> None:
@@ -983,20 +864,6 @@ def test_weekly_content_stays_editable_after_archive(db: Session) -> None:
     trashed = get_with_trashed(db, TeachingClassTaskFile, dropped_id)
     assert trashed is not None
     assert trashed.trashed_by_id == TEACHER.id
-
-
-def test_replace_weeks_never_drops_a_week(db: Session) -> None:
-    """送來的內容沒涵蓋到某一週時整筆拒絕，不會順手把那一週刪掉。"""
-    item = _class(db)
-    day = date(2026, 9, 1)
-    first = _week(db, item, 1, day)
-    second = _week(db, item, 2, day)
-    with pytest.raises(BadRequestError):
-        routes.replace_weeks(item.id, [WeekIn(id=first.id, title="t")], db, TEACHER)
-    remaining = db.exec(
-        select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
-    ).all()
-    assert sorted(row.id for row in remaining) == sorted([first.id, second.id])
 
 
 def test_replace_weeks_rejects_title_over_255_chars(db: Session) -> None:

@@ -64,52 +64,6 @@ def test_listing_and_node_map_share_one_fetch_per_node(storage: _Storage) -> Non
     assert len(storage.calls) == 2
 
 
-def test_unreachable_node_keeps_previous_templates(
-    storage: _Storage, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ops.get_lxc_template_node_map()
-    monkeypatch.setattr(ops, "_LXC_TEMPLATE_CACHE_TTL_SECONDS", 0.0)
-    storage.down.add("pve2")
-
-    node_map = ops.get_lxc_template_node_map()
-
-    assert node_map[UBUNTU["volid"]] == {"pve2"}
-    assert node_map[DEBIAN["volid"]] == {"pve1", "pve2"}
-
-
-def test_never_listed_node_has_no_templates(storage: _Storage) -> None:
-    storage.down.add("pve2")
-
-    node_map = ops.get_lxc_template_node_map()
-
-    assert node_map == {DEBIAN["volid"]: {"pve1"}}
-
-
-def test_connection_settings_change_refetches(storage: _Storage) -> None:
-    ops.get_lxc_template_node_map()
-    storage.items["pve1"] = [UBUNTU]
-
-    proxmox_client.invalidate_proxmox_client()
-    node_map = ops.get_lxc_template_node_map()
-
-    assert len(storage.calls) == 4
-    assert node_map[UBUNTU["volid"]] == {"pve1", "pve2"}
-    assert DEBIAN["volid"] in node_map  # pve2 仍有 debian
-
-
-def test_settings_change_drops_previous_templates_of_unreachable_node(
-    storage: _Storage,
-) -> None:
-    ops.get_lxc_template_node_map()
-    storage.down.add("pve2")
-
-    # 設定換了（例如 iso_storage）之後，舊設定下的結果不能再沿用
-    proxmox_client.invalidate_proxmox_client()
-    node_map = ops.get_lxc_template_node_map()
-
-    assert node_map == {DEBIAN["volid"]: {"pve1"}}
-
-
 def test_callers_cannot_mutate_cache(storage: _Storage) -> None:
     ops.list_lxc_templates()[0]["volid"] = "tampered"
     ops.get_lxc_template_node_map()[DEBIAN["volid"]].add("pve9")

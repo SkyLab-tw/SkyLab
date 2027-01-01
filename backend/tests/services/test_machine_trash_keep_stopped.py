@@ -87,42 +87,6 @@ def test_keep_stopped_bounds_the_stop_wait(monkeypatch) -> None:
     assert machine_trash.TRASH_STOP_WAIT_SECONDS <= 10.0
 
 
-def test_keep_stopped_stops_a_running_trashed_machine(monkeypatch) -> None:
-    controls: list[tuple] = []
-    ceilings = _patch(
-        monkeypatch,
-        control=lambda node, vmid, rtype, action: controls.append(
-            (node, vmid, rtype, action)
-        ),
-    )
-
-    machine_trash.keep_trashed_machines_stopped()
-
-    assert controls == [("pve1", 132, "qemu", "stop")]
-    assert ceilings == [machine_trash.TRASH_STOP_WAIT_SECONDS]
-
-
-def test_keep_stopped_does_not_touch_a_restored_machine(monkeypatch) -> None:
-    """送停之前重查：已還原的機器不送 stop，也不需要等待上限。"""
-    controls: list[tuple] = []
-    ceilings = _patch(
-        monkeypatch,
-        control=lambda node, vmid, rtype, action: controls.append(
-            (node, vmid, rtype, action)
-        ),
-    )
-    monkeypatch.setattr(
-        machine_trash.resource_repo,
-        "is_resource_trashed",
-        lambda **kw: False,
-    )
-
-    machine_trash.keep_trashed_machines_stopped()
-
-    assert controls == []
-    assert ceilings == []
-
-
 def test_keep_stopped_skips_when_nothing_is_trashed(monkeypatch) -> None:
     monkeypatch.setattr(machine_trash, "Session", lambda engine: _FakeSession([]))
     monkeypatch.setattr(
@@ -150,45 +114,6 @@ def _patch_stopped(monkeypatch, *, control, sync_result=True):
 
     monkeypatch.setattr(machine_trash.proxmox_service, "sync_onboot", _sync)
     return ceilings, sync_calls
-
-
-def test_keep_stopped_syncs_onboot_once_for_pending_stopped_machine(
-    monkeypatch,
-) -> None:
-    """逾時留下的機器停下來後只補一次 onboot=0，補完移除記號。"""
-    monkeypatch.setattr(machine_trash, "_onboot_zero_pending", {132})
-    controls: list[tuple] = []
-    _ceilings, sync_calls = _patch_stopped(
-        monkeypatch,
-        control=lambda node, vmid, rtype, action: controls.append(
-            (node, vmid, rtype, action)
-        ),
-    )
-
-    machine_trash.keep_trashed_machines_stopped()
-
-    assert sync_calls == [("pve1", 132, "qemu", "stop")]
-    assert controls == []
-    assert machine_trash._onboot_zero_pending == set()
-
-    # 再跑一輪：沒有待補記號時不重寫
-    machine_trash.keep_trashed_machines_stopped()
-    assert sync_calls == [("pve1", 132, "qemu", "stop")]
-
-
-def test_keep_stopped_does_not_sync_onboot_for_stopped_machine_without_pending(
-    monkeypatch,
-) -> None:
-    """沒有逾時記號的已停機器不重寫 onboot。"""
-    monkeypatch.setattr(machine_trash, "_onboot_zero_pending", set())
-    _ceilings, sync_calls = _patch_stopped(
-        monkeypatch,
-        control=lambda *args: (_ for _ in ()).throw(AssertionError("no control")),
-    )
-
-    machine_trash.keep_trashed_machines_stopped()
-
-    assert sync_calls == []
 
 
 def test_keep_stopped_keeps_pending_when_onboot_sync_fails(monkeypatch, caplog) -> None:

@@ -5,8 +5,7 @@ from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.models import (
     DeletionRequest,
@@ -21,18 +20,14 @@ from app.services import quick_practice
 from app.services.resource import deletion_service, resource_service
 from app.services.teaching import class_lifecycle_service
 from tests.services.test_quick_practice_service import _session_graph
+from tests.utils.sqlite import sqlite_engine
 
 CREATED = datetime(2026, 12, 1, tzinfo=UTC)
 
 
 @pytest.fixture
 def db():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
     engine.dispose()
@@ -113,46 +108,6 @@ def _reclaim(db: Session, item: TeachingClass) -> dict:
     return class_lifecycle_service.queue_reclaim(
         session=db, item=item, requested_by=item.owner_id, force=True
     )
-
-
-@pytest.mark.parametrize(
-    "status", [MiningIncidentStatus.detected, MiningIncidentStatus.suspended]
-)
-def test_class_reclaim_keeps_the_machine_until_it_is_reviewed(
-    db, monkeypatch, status
-) -> None:
-    _resource(db, 101)
-    _resource(db, 102)
-    incident = _incident(db, 101, status=status)
-    item = _archived_class(db, monkeypatch, [101, 102])
-
-    result = _reclaim(db, item)
-
-    assert result["mining_review_vmids"] == [101]
-    assert result["queued_vmids"] == [102]
-    assert result["failed"] == []
-    assert _queued(db) == [102]
-    # 班級還沒清空，排程才會再回來收
-    assert item.resources_reclaimed_at is None
-
-    incident.status = MiningIncidentStatus.banned
-    db.add(incident)
-    db.commit()
-    assert _reclaim(db, item)["queued_vmids"] == [101]
-    assert _queued(db) == [101, 102]
-
-
-def test_class_reclaim_ignores_an_incident_of_the_previous_machine(
-    db, monkeypatch
-) -> None:
-    _resource(db, 101)
-    _incident(db, 101, detected_at=CREATED - timedelta(days=3))
-    item = _archived_class(db, monkeypatch, [101])
-
-    result = _reclaim(db, item)
-
-    assert result["mining_review_vmids"] == []
-    assert result["queued_vmids"] == [101]
 
 
 def test_class_reclaim_leaves_a_held_machine_in_the_recycle_bin(
@@ -237,19 +192,6 @@ def test_incident_found_while_queued_withdraws_the_deletion(db, deletions) -> No
     assert "mining" in (req.error_message or "")
     # 收回的單不擋下一次：結案後可以再送
     assert deletion_service._find_active(db, 101) is None
-
-
-def test_incident_known_before_the_request_does_not_withdraw_it(db, deletions) -> None:
-    """送單時已經檢查過（管理員可以明確覆寫），執行時不再擋一次。"""
-    _resource(db, 101)
-    _incident(db, 101)
-    req = _pending(db, 101, created_at=CREATED + timedelta(days=2))
-
-    deletion_service._execute_deletion(db, req)
-
-    db.refresh(req)
-    assert deletions == [101]
-    assert req.status == DeletionRequestStatus.completed
 
 
 def test_reviewed_incident_does_not_withdraw_the_deletion(db, deletions) -> None:

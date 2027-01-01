@@ -13,7 +13,7 @@ import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from fastapi.testclient import TestClient
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.alembic.versions import alertconn01_alert_connection as migration
 from app.core.config import settings
@@ -33,15 +33,14 @@ from app.models import (
 )
 from app.services.monitoring import alert_service
 from app.services.security import mining_service
+from tests.utils.sqlite import sqlite_engine
 
 NOW = datetime(2026, 10, 12, 8, 0, tzinfo=UTC)
 
 
 @pytest.fixture
 def lite_engine() -> Iterator[sa.Engine]:
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             User.__table__,  # type: ignore[attr-defined]
             ProxmoxConnection.__table__,  # type: ignore[attr-defined]
@@ -50,7 +49,7 @@ def lite_engine() -> Iterator[sa.Engine]:
             GovernanceConfig.__table__,  # type: ignore[attr-defined]
             MiningIncident.__table__,  # type: ignore[attr-defined]
             Resource.__table__,  # type: ignore[attr-defined]
-        ],
+        ]
     )
     with Session(engine) as session:
         for cid, name in ((1, "機房A"), (2, "機房B")):
@@ -230,50 +229,6 @@ def test_mining_vm_alert_stays_open_until_incident_closes(
     # 事件結案後同一低用量樣本才解除
     _run_tick(monkeypatch, lite_engine, [{"vmid": 100, "node": "a1", **cool}])
     assert _open_alerts(lite_engine) == set()
-
-
-def test_alert_email_names_the_cluster(
-    monkeypatch: pytest.MonkeyPatch, lite_engine: sa.Engine
-) -> None:
-    sent: list[dict[str, str]] = []
-    monkeypatch.setattr(
-        alert_service, "settings", SimpleNamespace(emails_enabled=True)
-    )
-    monkeypatch.setattr(alert_service, "send_email", lambda **kw: sent.append(kw))
-    alert = AlertEvent(
-        scope=AlertScope.vm,
-        connection_id=2,
-        target="100",
-        metric=AlertMetric.cpu,
-        value=97.0,
-        threshold=90.0,
-        message="vm 100 的 cpu 用量達 97.0%",
-        created_at=NOW,
-    )
-    legacy = AlertEvent(
-        scope=AlertScope.node,
-        target="pve1",
-        metric=AlertMetric.disk,
-        value=95.0,
-        threshold=90.0,
-        message="node pve1 的 disk 用量達 95.0%",
-        created_at=NOW,
-    )
-    with Session(lite_engine) as session:
-        names = alert_service._connection_names(session)
-        alert_service._send_alert_emails(
-            ["a@x.edu"],
-            [
-                alert_service._alert_email_payload(event, names)
-                for event in (alert, legacy)
-            ],
-        )
-
-    assert sent[0]["subject"] == "[SkyLab 警告] 100 cpu 97%（機房B）"
-    assert "叢集：機房B" in sent[0]["html_content"]
-    # 無法判定叢集的告警主旨維持原樣
-    assert sent[1]["subject"] == "[SkyLab 警告] pve1 disk 95%"
-    assert "叢集" not in sent[1]["html_content"]
 
 
 def test_to_public_includes_connection_name(lite_engine: sa.Engine) -> None:

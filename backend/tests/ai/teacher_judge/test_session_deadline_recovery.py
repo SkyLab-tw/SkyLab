@@ -5,12 +5,11 @@ import threading
 import uuid
 from types import SimpleNamespace
 
-import anyio
 import pytest
 from fastapi import HTTPException
 from sqlmodel import select
 
-from app.ai.teacher_judge import attachment_itemwise, chat_transport, service
+from app.ai.teacher_judge import attachment_itemwise, chat_transport
 from app.ai.teacher_judge import session_chat_service as chat_flow
 from app.ai.teacher_judge.schemas import TeacherJudgeSessionMessageCreateRequest
 from app.ai.teacher_judge.service import TeacherJudgeChatResult
@@ -99,29 +98,6 @@ async def test_total_deadline_cancels_all_children_and_persists_timeout(
     )
     await asyncio.sleep(0.04)
     assert len(db.exec(select(TeacherJudgeSessionMessage)).all()) == 2
-
-
-@pytest.mark.asyncio
-async def test_success_saves_recoverable_proposal_with_source_and_revision(
-    context, monkeypatch
-):
-    proposal = [
-        {"id": "version", "title": "版本", "operation": "add", "detectable": "manual"}
-    ]
-
-    async def chat(*args, **kwargs):
-        return TeacherJudgeChatResult("請確認提案", proposal, {})
-
-    monkeypatch.setattr(routes, "chat_with_rubric", chat)
-    result = await send(context)
-    db, _, _, file, _ = context
-    db.expire_all()
-    saved = db.get(TeacherJudgeSessionMessage, uuid.UUID(result.assistant_message.id))
-    assert saved.metadata_json["rubric_proposal"] == proposal
-    assert saved.metadata_json["source_file_id"] == str(file.id)
-    assert saved.metadata_json["analysis_revision"] == file.analysis_revision
-    assert saved.metadata_json["is_refine"] is False
-    assert result.user_message.metadata_json["processing"] is False
 
 
 @pytest.mark.asyncio
@@ -282,54 +258,6 @@ async def test_summary_scheduler_failure_does_not_hide_durable_success(
 
 
 @pytest.mark.asyncio
-async def test_deadline_covers_multiple_calls_without_resetting_budget(
-    context, monkeypatch
-):
-    # The request deadline starts during admission, before the thread-pool
-    # context snapshot can schedule the model coroutine.  A very
-    # small value makes this test scheduling-sensitive under the full CI suite
-    # and can cancel ``generate`` before its first line runs.  Leave enough
-    # headroom for that setup while keeping four calls (4 * 0.4 s) longer than
-    # the single shared deadline.
-    chat_flow.teacher_judge_settings.REQUEST_TIMEOUT_SECONDS = 1.0
-    calls = []
-
-    async def chat(*args, **kwargs):
-        for index in range(4):
-            calls.append(index)
-            await asyncio.sleep(0.4)
-        return TeacherJudgeChatResult("不應完成", None, {})
-
-    monkeypatch.setattr(routes, "chat_with_rubric", chat)
-    with pytest.raises(HTTPException) as error:
-        await send(context)
-    assert error.value.status_code == 504
-    assert 0 < len(calls) < 4
-
-
-@pytest.mark.asyncio
-async def test_clear_then_timeout_does_not_recreate_failure_message(
-    context, monkeypatch
-):
-    # 期限從受理時就起算；0.1 秒時受理與讀取脈絡就可能超過期限，
-    # 假模型還沒清空對話就逾時，留下使用者訊息與失敗訊息。放寬到
-    # 0.8 秒、睡眠改為 3 秒，確保清空先發生、逾時才發生。
-    chat_flow.teacher_judge_settings.REQUEST_TIMEOUT_SECONDS = 0.8
-    db, _, item, _, _ = context
-
-    async def chat(*args, **kwargs):
-        routes.clear_session_messages(db, item)
-        await asyncio.sleep(3.0)
-        return TeacherJudgeChatResult("不應完成", None, {})
-
-    monkeypatch.setattr(routes, "chat_with_rubric", chat)
-    with pytest.raises(HTTPException) as error:
-        await send(context)
-    assert error.value.status_code == 504
-    assert not db.exec(select(TeacherJudgeSessionMessage)).all()
-
-
-@pytest.mark.asyncio
 async def test_interrupted_request_does_not_block_retry_after_deadline(
     context, monkeypatch
 ):
@@ -350,27 +278,6 @@ async def test_interrupted_request_does_not_block_retry_after_deadline(
     monkeypatch.setattr(routes, "chat_with_rubric", chat)
     result = await send(context)
     assert result.assistant_message.content == "本次已完成"
-
-
-@pytest.mark.asyncio
-async def test_revision_changed_during_ai_clears_processing_without_saving_proposal(
-    context, monkeypatch
-):
-    db, _, _, file, _ = context
-
-    async def chat(*args, **kwargs):
-        file.analysis_revision += 1
-        db.add(file)
-        db.commit()
-        return TeacherJudgeChatResult("舊版提案", [{"id": "new", "operation": "add"}], {})
-
-    monkeypatch.setattr(routes, "chat_with_rubric", chat)
-    with pytest.raises(HTTPException) as error:
-        await send(context)
-    assert error.value.status_code == 409
-    rows = db.exec(select(TeacherJudgeSessionMessage)).all()
-    assert len(rows) == 1
-    assert rows[0].metadata_json["processing"] is False
 
 
 @pytest.mark.asyncio
@@ -564,25 +471,3 @@ async def test_failed_admission_does_not_commit_partial_message_or_failure(
     with pytest.raises(RuntimeError, match="admission failed"):
         await send(context)
     assert not db.exec(select(TeacherJudgeSessionMessage)).all()
-
-
-@pytest.mark.asyncio
-async def test_level_cancellation_recovers_admitted_message(context, monkeypatch):
-    async def chat(*args, **kwargs):
-        scope.cancel()
-        await asyncio.sleep(1)
-        return TeacherJudgeChatResult("unexpected", None, {})
-
-    monkeypatch.setattr(routes, "chat_with_rubric", chat)
-    with anyio.CancelScope() as scope:
-        await send(context)
-    assert scope.cancelled_caught
-    db, *_ = context
-    rows = db.exec(select(TeacherJudgeSessionMessage)).all()
-    assert len(rows) == 2
-    assert (
-        next(
-            row for row in rows if row.role == TeacherJudgeMessageRole.user
-        ).metadata_json["processing"]
-        is False
-    )

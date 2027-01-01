@@ -15,6 +15,7 @@ from app.core.security import get_password_hash, verify_password
 from app.models import User
 from app.repositories import user as user_repo
 from app.schemas import UserCreate
+from tests.utils.sqlite import sqlite_engine
 from tests.utils.user import create_random_user, user_authentication_headers
 from tests.utils.utils import random_email, random_lower_string, random_password
 
@@ -369,7 +370,6 @@ def test_email_change_to_existing_email_conflict() -> None:
     """換到已被佔用的信箱要在 email-change 端點回 409（不是 PATCH /users/me
     的「需要驗證」400：那個端點不查重複）。用隔離 SQLite 直接呼叫路由函式，
     重複檢查真的對資料表執行。"""
-    from sqlmodel import SQLModel, create_engine
 
     from app.api.routes import users as users_route
     from app.exceptions import ConflictError
@@ -378,10 +378,7 @@ def test_email_change_to_existing_email_conflict() -> None:
     password = "Str0ng!Passw0rd"
     me = User(email=random_email(), hashed_password=get_password_hash(password))
     other = User(email=random_email(), hashed_password="x")
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}
-    )
-    SQLModel.metadata.create_all(engine, tables=[User.__table__])
+    engine = sqlite_engine(tables=[User.__table__])
     try:
         with Session(engine) as session:
             session.add_all([me, other])

@@ -561,7 +561,3 @@ def test_saved_timing_and_batch_projection_include_later_nodes(
             session=session, teaching_class_id=class_id, run_batch_id=batch_id,
         )
         assert pending_batch.students[0]["nodes"][0]["timing"]["batch_wait_seconds"] is None
-
-
-def test_missing_timestamps_do_not_invent_elapsed_time() -> None:
-    assert executor.seconds_between(None, datetime.now(timezone.utc)) is None

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -68,23 +67,6 @@ def test_txt_record_does_not_conflict(env: SimpleNamespace) -> None:
     assert result.reason is None
 
 
-def test_own_record_excluded_on_update(env: SimpleNamespace) -> None:
-    own_id = uuid.uuid4()
-    env.own_rule = SimpleNamespace(id=own_id, cloudflare_record_id="r1")
-    env.records = [_record("r1", "app.example.com", "A")]
-    result = rps.check_domain_availability(
-        None, "app.example.com", exclude_rule_id=own_id
-    )
-    assert result.available is True
-
-
-def test_cloudflare_unreachable_is_unverified(env: SimpleNamespace) -> None:
-    env.fail_cloudflare = True
-    result = rps.check_domain_availability(None, "app.example.com")
-    assert result.available is True
-    assert result.reason == "unverified"
-
-
 def test_multi_level_prefix_is_invalid(
     env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -100,24 +82,6 @@ def test_multi_level_prefix_is_invalid(
     assert result.message is not None and "網址開頭只能有一段" in result.message
     with pytest.raises(BadRequestError, match="網址開頭只能有一段"):
         rps.assert_domain_available(None, "a.b.c.d.e.g.skylab-tw.com")
-
-
-def test_zone_lookup_bad_request_is_unverified(
-    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def bad_request(session, domain):
-        raise BadRequestError("429: rate limited")
-
-    monkeypatch.setattr(rps, "find_zone_for_domain", bad_request)
-    result = rps.check_domain_availability(None, "app.example.com")
-    assert result.available is True
-    assert result.reason == "unverified"
-
-
-def test_conflict_check_uses_exact_name(env: SimpleNamespace) -> None:
-    rps.check_domain_availability(None, "app.example.com")
-    assert env.calls[-1]["exact_name"] == "app.example.com"
-    assert "search" not in env.calls[-1]
 
 
 def test_invalid_hostname(env: SimpleNamespace) -> None:

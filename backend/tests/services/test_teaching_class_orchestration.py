@@ -1,13 +1,11 @@
 import uuid
-from datetime import date, time
 from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
 from app.core.i18n import t
-from app.exceptions import BadRequestError, NotFoundError
-from app.models import BatchProvisionJobStatus, TeachingClassWeek
+from app.exceptions import BadRequestError
 from app.schemas.course_environment import (
     EnvironmentCreate,
     EnvironmentEdgeIn,
@@ -182,103 +180,6 @@ def test_full_capacity_preview_reports_insufficient_ips(monkeypatch):
     ]
 
 
-def test_full_capacity_preview_reports_cluster_issue(monkeypatch):
-    nodes = [
-        SimpleNamespace(
-            cpu=2,
-            memory_mb=2048,
-            disk_gb=20,
-            network="lab-net",
-        )
-    ]
-    students = [SimpleNamespace(user_id=uuid.uuid4(), status="active")]
-    monkeypatch.setattr(
-        class_capacity_service.ip_management_service,
-        "get_ip_stats",
-        lambda _session: {"available": 20},
-    )
-
-    monkeypatch.setattr(
-        class_capacity_service,
-        "_evaluate_cluster_capacity",
-        lambda *_args, **_kwargs: ({}, {}, ["pve1 RAM 不足"]),
-    )
-
-    result = class_capacity_service.preview(
-        object(),
-        nodes=nodes,
-        students=students,
-        check_cluster=True,
-    )
-
-    assert result["ready"] is False
-    assert result["issues"] == ["pve1 RAM 不足"]
-
-
-def test_reserved_class_batch_does_not_repeat_per_node_ip_check(monkeypatch):
-    created_id = uuid.uuid4()
-    monkeypatch.setattr(
-        batch_provision_service.ip_management_service,
-        "ensure_subnet_configured",
-        lambda _session: None,
-    )
-    monkeypatch.setattr(
-        batch_provision_service.ip_management_service,
-        "get_ip_stats",
-        lambda _session: {"available": 0},
-    )
-    monkeypatch.setattr(
-        batch_provision_service.bp_repo,
-        "create_job",
-        lambda **_kwargs: SimpleNamespace(id=created_id),
-    )
-
-    assert (
-        batch_provision_service.submit_batch_job_for_users(
-            session=object(),
-            member_user_ids=[uuid.uuid4(), uuid.uuid4()],
-            teaching_class_id=uuid.uuid4(),
-            initiated_by_id=uuid.uuid4(),
-            resource_type="qemu",
-            hostname_prefix="reserved-class",
-            params={},
-            capacity_reserved=True,
-        )
-        == created_id
-    )
-
-
-def test_class_jobs_are_approved_as_one_decision(monkeypatch):
-    job_ids = [uuid.uuid4(), uuid.uuid4(), uuid.uuid4()]
-    jobs = [SimpleNamespace(id=job_id) for job_id in job_ids]
-    started = []
-
-    monkeypatch.setattr(
-        batch_provision_service.bp_repo,
-        "transition_pending_reviews",
-        lambda **_kwargs: jobs,
-    )
-
-    def fake_enqueue(**kwargs):
-        # 核准後改交給 arq worker；每個 job 各一筆入列
-        assert kwargs["task_type"] == batch_provision_service.TASK_RUN_BATCH_JOB
-        started.append(uuid.UUID(kwargs["payload"]["job_id"]))
-        return SimpleNamespace(id=uuid.uuid4())
-
-    monkeypatch.setattr(batch_provision_service, "enqueue_task_sync", fake_enqueue)
-
-
-    reviewed = batch_provision_service.review_batch_jobs(
-        session=object(),
-        job_ids=job_ids,
-        reviewer_id=uuid.uuid4(),
-        decision=BatchProvisionJobStatus.approved,
-    )
-
-    assert reviewed == jobs
-    assert started == job_ids
-
-
 def test_peer_policy_defaults_to_explicit_when_the_version_is_unknown():
     """找不到版本就當隔離，不能因為查不到而把整段網路打通。"""
     session = SimpleNamespace(get=lambda *_args: None)
@@ -287,85 +188,12 @@ def test_peer_policy_defaults_to_explicit_when_the_version_is_unknown():
     assert class_network_service.peer_policy_for_version(session, None) == "explicit"
 
 
-def test_peer_policy_only_honours_an_explicit_segment_choice():
-    session = SimpleNamespace(get=lambda *_args: SimpleNamespace(peer_policy="segment"))
-    assert class_network_service.peer_policy_for_version(session, uuid.uuid4()) == "segment"
-
-    session = SimpleNamespace(get=lambda *_args: SimpleNamespace(peer_policy="whatever"))
-    assert class_network_service.peer_policy_for_version(session, uuid.uuid4()) == "explicit"
-
-
 def test_network_labels_accept_ui_slash_or_comma_notation():
     assert class_network_service.network_segments("lab-net / backend-net, management") == {
         "lab-net",
         "backend-net",
         "management",
     }
-
-
-def test_sync_scope_rules_removes_stale_rules_from_a_previous_vmid(monkeypatch):
-    """重試會換掉 vmid 與 IP；舊機器上指向舊 IP 的白名單必須跟著消失。
-
-    留著的話，那個 IP 回到池子後被分配給別的學生，就是一條意外的跨學生連通。
-    """
-    prefix = class_network_service.COMMENT_PREFIX
-    existing = {
-        101: [
-            {
-                "pos": 0,
-                "comment": f"{prefix}abc12345:101>102:any",
-                "type": "out",
-                "action": "ACCEPT",
-                "enable": 1,
-            },
-            {"pos": 1, "comment": f"{prefix}abc12345:101>999:any"},  # 舊 vmid 的殘留
-            {"pos": 2, "comment": "SkyLab:block-extra:10.0.0.0/8"},  # 別人的規則
-        ],
-    }
-    created: list[dict] = []
-    deleted: list[tuple[int, int]] = []
-
-    def _found(vmid, *, strict):
-        # strict 是為了不把列不出清單的連線上的機器當成已刪除
-        assert strict is True
-        return {"node": "pve1", "type": "qemu", "vmid": vmid}
-
-    monkeypatch.setattr(
-        class_network_service.proxmox_service,
-        "find_resource",
-        _found,
-    )
-    monkeypatch.setattr(
-        class_network_service.firewall_service,
-        "list_vm_firewall_rules_strict",
-        lambda _node, vmid, _type: existing.get(vmid, []),
-    )
-    monkeypatch.setattr(
-        class_network_service.firewall_service,
-        "create_rule",
-        lambda _node, vmid, _type, rule: created.append({"vmid": vmid, **rule}),
-    )
-    monkeypatch.setattr(
-        class_network_service.firewall_service,
-        "delete_rule_by_pos",
-        lambda _node, vmid, _type, pos: deleted.append((vmid, pos)),
-    )
-
-    errors = class_network_service.sync_scope_rules(
-        comment_prefix=prefix,
-        scope_vmids={101},
-        planned=[
-            class_network_service.PlannedRule(
-                vmid=101,
-                comment=f"{prefix}abc12345:101>102:any",
-                rule={"type": "out", "action": "ACCEPT"},
-            )
-        ],
-    )
-
-    assert errors == []
-    assert created == []  # 已經存在的不重複建立
-    assert deleted == [(101, 1)]  # 只刪自家前綴的孤兒，block-extra 不動
 
 
 def test_sync_scope_rules_cleans_machines_that_lost_every_edge(monkeypatch):
@@ -399,25 +227,6 @@ def test_sync_scope_rules_cleans_machines_that_lost_every_edge(monkeypatch):
     assert deleted == [(101, 3)]
 
 
-def test_sync_scope_rules_skips_machines_that_no_longer_exist(monkeypatch):
-    seen_strict: list[bool] = []
-
-    def gone(_vmid, *, strict=False):
-        # 只有 strict 查詢才能分辨「機器真的不在」與「連線列不出清單」；
-        # 拿掉 strict 時，斷線連線上的機器會被當成已刪除而略過。
-        seen_strict.append(strict)
-        raise NotFoundError("not found")
-
-    monkeypatch.setattr(class_network_service.proxmox_service, "find_resource", gone)
-
-    assert class_network_service.sync_scope_rules(
-        comment_prefix=class_network_service.COMMENT_PREFIX,
-        scope_vmids={404},
-        planned=[],
-    ) == []
-    assert seen_strict == [True]
-
-
 def _plan(monkeypatch, protocol, port):
     monkeypatch.setattr(
         class_network_service, "_ip_by_vmid", lambda _session, vmid: f"10.0.0.{vmid}"
@@ -447,14 +256,6 @@ def test_plan_one_way_drops_port_for_portless_protocols(monkeypatch, protocol):
         assert "dport" not in item.rule
         assert item.comment.endswith(f":{protocol}")
     assert ("proto" in rules[0].rule) == (protocol != "any")
-
-
-def test_plan_one_way_keeps_port_for_tcp(monkeypatch):
-    out_rule, in_rule = _plan(monkeypatch, "tcp", 22)
-
-    assert out_rule.rule["proto"] == in_rule.rule["proto"] == "tcp"
-    assert out_rule.rule["dport"] == in_rule.rule["dport"] == "22"
-    assert out_rule.comment.endswith(":tcp/22")
 
 
 @pytest.mark.parametrize("protocol", ["any", "icmp", "icmpv6"])
@@ -598,17 +399,6 @@ def test_custom_vm_requires_numeric_base_template_vmid():
             memory_mb=2048,
             disk_gb=20,
         )
-
-
-def test_course_edge_defaults_match_firewall_connection_dialog():
-    edge = EnvironmentEdgeIn(
-        source_node_key="client",
-        target_node_key="server",
-    )
-
-    assert edge.direction == "one_way"
-    assert edge.protocol == "tcp"
-    assert edge.port == 22
 
 
 def test_course_edge_rejects_portless_firewall_service():

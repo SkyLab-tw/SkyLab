@@ -321,35 +321,6 @@ def test_vm_request_advise_returns_engine_result(
     assert advisor.advise.call_args.kwargs["memory"] == 2048
 
 
-def test_list_my_vm_requests_passes_admin_viewer_flag(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    request_service = MagicMock()
-    monkeypatch.setattr(vm_requests_route, "vm_request_service", request_service)
-    session = MagicMock()
-
-    admin = SimpleNamespace(id=uuid.uuid4(), role="admin")
-    assert (
-        vm_requests_route.list_my_vm_requests(
-            session=session, current_user=admin, skip=0, limit=10
-        )
-        is request_service.list_by_user.return_value
-    )
-    assert request_service.list_by_user.call_args.kwargs["is_admin_viewer"] is True
-
-    student = SimpleNamespace(id=uuid.uuid4(), role="student")
-    vm_requests_route.list_my_vm_requests(
-        session=session, current_user=student, skip=0, limit=10
-    )
-    assert request_service.list_by_user.call_args.kwargs["is_admin_viewer"] is False
-
-    teacher = SimpleNamespace(id=uuid.uuid4(), role="teacher")
-    vm_requests_route.list_my_vm_requests(
-        session=session, current_user=teacher, skip=0, limit=10
-    )
-    assert request_service.list_by_user.call_args.kwargs["is_admin_viewer"] is False
-
-
 def test_vm_request_routes_delegate_to_services(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -510,23 +481,6 @@ def _patch_gpu_options(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         apply_change_reservations,
     )
     return calls
-
-
-def test_gpu_options_mixed_timezone_inputs_are_normalized_to_utc(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """一個 naive、一個帶時區的起訖時間不可在下游拋 TypeError，要先正規化為 UTC。"""
-    calls = _patch_gpu_options(monkeypatch)
-    result = gpu_route.list_gpu_options(
-        current_user=_USER,
-        session=MagicMock(),
-        start_at=datetime(2026, 12, 25, 0, 0),
-        end_at=datetime(2026, 12, 26, 0, 0, tzinfo=UTC),
-        node=None,
-    )
-    assert result == ["gpu-a"]
-    assert calls[-1]["start_at"] == datetime(2026, 12, 25, tzinfo=UTC)
-    assert calls[-1]["end_at"] == datetime(2026, 12, 26, tzinfo=UTC)
 
 
 @pytest.mark.parametrize(

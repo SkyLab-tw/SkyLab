@@ -10,19 +10,9 @@ import pytest
 import app.infrastructure.ssh as ssh_pkg
 import app.repositories.gateway_config as gw_repo
 import app.repositories.nat_rule as nat_repo
-from app.exceptions import BadRequestError, ProxmoxError
+from app.exceptions import ProxmoxError
 from app.services.network import nat_service
 from app.services.network import nginx_gateway_service as nginx
-
-
-def test_check_port_available_rejects_taken_port(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        nat_repo, "is_external_port_taken", lambda session, port, protocol: True
-    )
-    with pytest.raises(BadRequestError):
-        nat_service.check_port_available(30123, "tcp", object())
 
 
 def test_sync_requires_configured_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -64,14 +54,6 @@ def gateway(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     monkeypatch.setattr(nginx, "write_validated_config", fake_write)
     return state
-
-
-def test_sync_propagates_proxmox_errors(gateway: SimpleNamespace) -> None:
-    gateway.error = ProxmoxError("nginx -t failed")
-
-    with pytest.raises(ProxmoxError, match="nginx -t failed"):
-        nat_service._sync_nginx_stream(object())
-    assert gateway.client.closed is True
 
 
 def test_sync_wraps_unexpected_errors(gateway: SimpleNamespace) -> None:

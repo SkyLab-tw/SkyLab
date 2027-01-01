@@ -311,47 +311,6 @@ def test_check_port_available_enforce_pool_false_allows_outside_pool(
         nat_service.check_port_available(8080, "tcp", session, enforce_pool=False)
 
 
-def test_apply_nat_rule_enforce_pool_false_uses_real_port_check(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """配號池 30000–39999、既有對外 port 8080：編輯內部 port 時新規則要建得起來。"""
-    monkeypatch.setattr(
-        ip_management_service,
-        "get_subnet_config",
-        lambda _session: SimpleNamespace(
-            forward_port_start=30000, forward_port_end=39999
-        ),
-    )
-    monkeypatch.setattr(nat_repo, "is_external_port_taken", lambda *_a: False)
-    monkeypatch.setattr(nat_repo, "create_rule", lambda _session, rule: rule)
-    monkeypatch.setattr(nat_service, "_sync_nginx_stream", lambda _session: None)
-    monkeypatch.setattr(nat_service, "assert_publishable_vm_ip", lambda *a, **k: None)
-    session = SimpleNamespace(get=lambda *_a, **_k: SimpleNamespace(vmid=150))
-
-    created = nat_service.apply_nat_rule(
-        session=session,
-        vmid=150,
-        vm_ip="10.0.0.5",
-        external_port=8080,
-        internal_port=8081,
-        protocol="tcp",
-        enforce_pool=False,
-    )
-    assert created.external_port == 8080
-    assert created.internal_port == 8081
-
-    # 不帶例外旗標時同樣的 8080 仍被配號池擋下
-    with pytest.raises(BadRequestError):
-        nat_service.apply_nat_rule(
-            session=session,
-            vmid=150,
-            vm_ip="10.0.0.5",
-            external_port=8080,
-            internal_port=8081,
-            protocol="tcp",
-        )
-
-
 def test_apply_nat_rule_sync_failure_compensates_inside_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

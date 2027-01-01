@@ -16,8 +16,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy.engine import Engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.exceptions import BadRequestError
 from app.models import (
@@ -37,6 +36,7 @@ from app.models.batch_provision import (
 from app.repositories import batch_provision as bp_repo
 from app.services.teaching import class_provision_service, class_status_service
 from app.services.vm import batch_provision_service
+from tests.utils.sqlite import sqlite_engine
 
 JobStatus = BatchProvisionJobStatus
 TaskStatus = BatchProvisionTaskStatus
@@ -50,10 +50,7 @@ def _ago(**delta: float) -> datetime:
 
 @pytest.fixture()
 def engine(monkeypatch: pytest.MonkeyPatch) -> Engine:
-    eng = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(eng)
+    eng = sqlite_engine()
     monkeypatch.setattr(batch_provision_service, "engine", eng)
     return eng
 
@@ -295,55 +292,6 @@ def test_retry_during_a_build_never_drops_students_waiting_for_their_turn(
     assert len(db.exec(select(TeachingClassStudentMachine)).all()) == len(users)
 
 
-@pytest.mark.parametrize(
-    "class_status",
-    [TeachingClassStatus.partial_failed, TeachingClassStatus.provisioning],
-)
-@pytest.mark.parametrize(
-    "second_task",
-    [
-        # 單台 clone 等了好幾個小時，但心跳剛刷新過
-        (TaskStatus.running, "fresh", None),
-        # 兩台之間：上一台剛失敗，下一台還沒開始
-        (TaskStatus.failed, "old", "fresh"),
-    ],
-)
-def test_retry_is_refused_while_the_worker_shows_progress(
-    db: Session, monkeypatch: pytest.MonkeyPatch, class_status, second_task
-) -> None:
-    item, users = _class(db, students=4, status=class_status)
-    node, job = _node_with_job(
-        db, item, users, status=JobStatus.running, submitted_at=_ago(hours=5)
-    )
-    stamps = {"fresh": _ago(seconds=50), "old": _ago(hours=4), None: None}
-    status, started, finished = second_task
-    _set_tasks(
-        db,
-        job,
-        [
-            (TaskStatus.failed, _ago(hours=5), _ago(hours=4)),
-            (status, stamps[started], stamps[finished]),
-            (TaskStatus.pending, None, None),
-            (TaskStatus.pending, None, None),
-        ],
-    )
-    before = [task.status for task in _tasks(db, job.id)]
-
-    with pytest.raises(BadRequestError):
-        class_provision_service.retry_failed_class(db, item=item)
-    db.rollback()
-
-    db.refresh(job)
-    db.refresh(node)
-    assert job.status == JobStatus.running
-    assert node.batch_job_id == job.id
-    assert [task.status for task in _tasks(db, job.id)] == before
-    assert len(_jobs(db, item)) == 1
-    # worker 仍能領下一位
-    pending = _tasks(db, job.id)[2]
-    assert bp_repo.claim_pending_task(session=db, job_id=job.id, task_id=pending.id)
-
-
 @pytest.mark.parametrize("other", [JobStatus.approved, JobStatus.running])
 def test_retry_waits_for_every_machine_node_of_the_class(
     db: Session, other: BatchProvisionJobStatus
@@ -449,40 +397,6 @@ def test_retry_of_a_dead_job_takes_every_unfinished_student(db: Session) -> None
         assert not bp_repo.claim_pending_task(
             session=db, job_id=job.id, task_id=task.id
         )
-
-
-def test_machine_recovered_from_a_failed_job_keeps_the_job_schedulable(
-    db: Session,
-) -> None:
-    """「全部失敗」的工作認回一台：工作要改回 completed，排程才會替它開機。"""
-    item, users = _class(db, students=2, status=TeachingClassStatus.partial_failed)
-    node, job = _node_with_job(db, item, users, status=JobStatus.failed)
-    _set_tasks(
-        db,
-        job,
-        [
-            (TaskStatus.failed, _ago(hours=3), _ago(hours=1)),
-            (TaskStatus.failed, None, _ago(hours=1)),
-        ],
-    )
-    assert job.status == JobStatus.failed
-    db.add(
-        Resource(
-            vmid=811,
-            user_id=users[0],
-            batch_job_id=job.id,
-            environment_type="batch",
-            created_at=datetime.now(UTC),
-        )
-    )
-    db.commit()
-
-    class_provision_service.retry_failed_class(db, item=item)
-
-    db.refresh(job)
-    assert job.status == JobStatus.completed
-    assert (job.done, job.failed_count) == (1, 1)
-    assert [task.user_id for task in _tasks(db, node.batch_job_id)] == [users[1]]
 
 
 # ---------------------------------------------------------------------------

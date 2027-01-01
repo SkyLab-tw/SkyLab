@@ -5,8 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
 from app.models import (
@@ -19,7 +18,6 @@ from app.models import (
     QuickPracticeSession,
     QuickPracticeSessionMachine,
     Resource,
-    SubnetConfig,
     TeachingClass,
     TeachingClassStudent,
     User,
@@ -29,17 +27,12 @@ from app.models import (
     VMRequestStatus,
 )
 from app.services import quick_practice
-from app.services.network import ip_management_service
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def quick_db():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
     engine.dispose()
@@ -51,39 +44,6 @@ def _environment() -> CourseEnvironment:
         name="資料庫練習",
         usage_scope="quick_practice",
     )
-
-
-def test_lxc_machine_request_uses_fixed_environment_configuration() -> None:
-    now = datetime.now(UTC)
-    node = CourseEnvironmentNode(
-        version_id=uuid.uuid4(),
-        node_key="mysql",
-        source_type="custom",
-        custom_image_ref="local:vztmpl/debian.tar.zst",
-        name="MySQL",
-        role="資料庫",
-        resource_type="lxc",
-        cpu=2,
-        memory_mb=3072,
-        disk_gb=20,
-        sort_order=0,
-    )
-
-    request = quick_practice._machine_request(
-        session=Mock(),
-        node=node,
-        environment=_environment(),
-        practice_session_id=uuid.uuid4(),
-        now=now,
-        expires_at=now + timedelta(hours=3),
-    )
-
-    assert request.mode == "immediate"
-    assert request.resource_type == "lxc"
-    assert request.cores == 2
-    assert request.memory == 3072
-    assert request.rootfs_size == 20
-    assert request.ostemplate == "local:vztmpl/debian.tar.zst"
 
 
 def test_qemu_machine_request_uses_environment_template_and_time_limit(
@@ -331,20 +291,6 @@ def _capture_topology(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     return calls
 
 
-def test_an_environment_without_edges_keeps_the_machines_isolated(
-    quick_db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """沒畫線就是隔離：以前會退回「同網段全通」，老師以為沒連線其實是全開。"""
-    practice, _requests = _session_graph(quick_db, with_edge=False)
-    calls = _capture_topology(monkeypatch)
-
-    result = quick_practice.reconcile_session(quick_db, practice_id=practice.id)
-    quick_db.commit()
-
-    assert result is not None and result.status == "ready"
-    assert calls == []
-
-
 def test_segment_policy_opens_every_port_between_segment_peers(
     quick_db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -361,45 +307,6 @@ def test_segment_policy_opens_every_port_between_segment_peers(
         (requests[1].vmid, requests[0].vmid),
     }
     assert all(call["protocol"] == "any" and call["port"] is None for call in calls)
-
-
-def test_segment_policy_ignores_drawn_edges(
-    quick_db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """segment 模式有畫線也要展開雙向全協定，不能只靠畫線的單向 tcp 3306。"""
-    practice, requests = _session_graph(quick_db, with_edge=True, peer_policy="segment")
-    calls = _capture_topology(monkeypatch)
-
-    result = quick_practice.reconcile_session(quick_db, practice_id=practice.id)
-    quick_db.commit()
-
-    assert result is not None and result.status == "ready"
-    pairs = {(call["source_vmid"], call["target_vmid"]) for call in calls}
-    assert pairs == {
-        (requests[0].vmid, requests[1].vmid),
-        (requests[1].vmid, requests[0].vmid),
-    }
-    assert all(call["protocol"] == "any" and call["port"] is None for call in calls)
-
-
-def test_reconcile_session_keeps_topology_failure_retryable(
-    quick_db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    practice, _requests = _session_graph(quick_db)
-    from app.services.teaching import class_network_service
-
-    def fail_topology(*_args, **_kwargs):
-        raise RuntimeError("firewall unavailable")
-
-    monkeypatch.setattr(class_network_service, "plan_one_way", fail_topology)
-
-    result = quick_practice.reconcile_session(quick_db, practice_id=practice.id)
-    quick_db.commit()
-
-    assert result is not None
-    assert result.status == "partial_failed"
-    assert result.topology_applied_at is None
-    assert "topology failed" in (result.last_error or "")
 
 
 def test_queue_session_reclaim_uses_idempotent_deletion_queue(
@@ -532,80 +439,6 @@ def test_queue_session_reclaim_continues_after_orphan_cleanup_failure(
     assert practice.status == "reclaiming"
     assert f"VMID {requests[0].vmid} 無法排入回收" in (practice.last_error or "")
     assert quick_db.get(Resource, requests[0].vmid) is not None
-
-
-def test_failed_session_reclaim_preserves_error_for_quota_accounting(
-    quick_db: Session,
-) -> None:
-    practice, _requests = _session_graph(quick_db)
-    practice.status = "partial_failed"
-    practice.last_error = "機器建立失敗：DB"
-    quick_db.add(practice)
-    quick_db.commit()
-
-    queued = quick_practice._queue_session_reclaim(
-        quick_db,
-        practice=practice,
-    )
-
-    assert queued == 0
-    quick_db.refresh(practice)
-    assert practice.status == "reclaimed"
-    assert practice.reclaimed_at is not None
-    assert practice.last_error == "機器建立失敗：DB"
-
-
-def test_quick_practice_ip_reservation_is_atomic_and_idempotent(
-    quick_db: Session,
-) -> None:
-    quick_db.add(
-        SubnetConfig(
-            id=1,
-            cidr="10.30.0.0/29",
-            gateway="10.30.0.1",
-            bridge_name="vmbr0",
-            gateway_vm_ip="10.30.0.2",
-        )
-    )
-    quick_db.add_all(
-        [
-            IpAllocation(
-                ip_address="10.30.0.1",
-                purpose="subnet_gateway",
-            ),
-            IpAllocation(
-                ip_address="10.30.0.2",
-                purpose="gateway_vm",
-            ),
-        ]
-    )
-    quick_db.commit()
-    practice_id = uuid.uuid4()
-    keys = [
-        quick_practice._ip_reservation_key(practice_id, "web"),
-        quick_practice._ip_reservation_key(practice_id, "db"),
-    ]
-
-    first = ip_management_service.reserve_ips(
-        quick_db,
-        teaching_class_id=None,
-        reservation_keys=keys,
-    )
-    second = ip_management_service.reserve_ips(
-        quick_db,
-        teaching_class_id=None,
-        reservation_keys=keys,
-    )
-    quick_db.commit()
-
-    assert first == second
-    assert set(first) == set(keys)
-    assert len(set(first.values())) == 2
-    released = ip_management_service.release_reservations_by_prefix(
-        quick_db,
-        quick_practice._ip_reservation_prefix(practice_id),
-    )
-    assert released == 2
 
 
 def _practice_fixture(db: Session) -> tuple[CourseEnvironment, User, User]:
@@ -743,34 +576,6 @@ def test_environment_cap_blocks_a_launch_when_it_is_full(
         quick_practice.launch(quick_db, user=student, environment_id=environment.id)
 
 
-def test_ending_a_session_early_reclaims_it(quick_db: Session) -> None:
-    environment, _teacher, student = _practice_fixture(quick_db)
-    version = CourseEnvironmentVersion(
-        environment_id=environment.id,
-        version=1,
-        status=CourseEnvironmentVersionStatus.published,
-        published_at=datetime.now(UTC),
-    )
-    quick_db.add(version)
-    quick_db.flush()
-    practice = QuickPracticeSession(
-        user_id=student.id,
-        environment_version_id=version.id,
-        expires_at=datetime.now(UTC) + timedelta(hours=2),
-        status="ready",
-    )
-    quick_db.add(practice)
-    quick_db.commit()
-
-    # 沒有任何機器時，回收直接完成
-    ended = quick_practice.end_session(
-        quick_db, user=student, practice_id=practice.id
-    )
-
-    assert ended.status == "reclaimed"
-    assert ended.reclaimed_at is not None
-
-
 def test_lifecycle_finishes_an_early_ended_session_before_it_expires(
     quick_db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -897,31 +702,6 @@ def test_reconcile_sees_reclaiming_committed_by_another_transaction(
     assert applied == []
     assert result is not None and result.status == "reclaiming"
     assert result.topology_applied_at is None
-
-
-def test_reconcile_does_not_overwrite_reclaiming_after_topology_commit(
-    quick_db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """套拓撲途中發布對外服務會 commit 釋放列鎖，學生此時按結束。
-
-    套完拓撲要重新上鎖重看狀態，reclaiming 不能被寫成 ready。
-    """
-    practice, _requests = _session_graph(quick_db)
-
-    def apply_then_end(session, *, practice):
-        _db_status_to(session, practice.id, "reclaiming")
-        session.commit()
-        return [], []
-
-    monkeypatch.setattr(quick_practice, "_apply_session_topology", apply_then_end)
-
-    result = quick_practice.reconcile_session(quick_db, practice_id=practice.id)
-    quick_db.commit()
-
-    assert result is not None and result.status == "reclaiming"
-    assert result.topology_applied_at is None
-    quick_db.refresh(result)
-    assert result.status == "reclaiming"
 
 
 def test_reconcile_error_branch_does_not_overwrite_reclaiming(

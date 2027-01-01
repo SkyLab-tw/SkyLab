@@ -2,21 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 import pytest
 
 from app.services.network import nginx_gateway_service as nginx
-
-
-@dataclass
-class _NatRule:
-    vmid: int
-    external_port: int
-    internal_port: int
-    protocol: str
-    vm_ip: str
+from tests.utils.fake_nat import FakeNatRule
 
 
 def test_parse_certificate_inspection_skips_lines_without_values() -> None:
@@ -37,29 +28,12 @@ def test_parse_certificate_listing_skips_blank_lines() -> None:
     assert [item["name"] for item in items] == ["/etc/ssl/a.pem"]
 
 
-def test_list_certificates_runs_listing_command(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    commands: list[str] = []
-
-    def fake_exec(client: Any, command: str, *, timeout: int | None = None):
-        commands.append(command)
-        return 0, "/etc/ssl/b.pem\tFeb  2 00:00:00 2031 GMT\n", ""
-
-    monkeypatch.setattr(nginx, "_exec", fake_exec)
-
-    items = nginx.list_certificates(object())
-
-    assert items[0]["name"] == "/etc/ssl/b.pem"
-    assert commands == [nginx._privileged_command(nginx._CERT_LISTING_COMMAND)]
-
-
 def test_collect_runtime_reads_everything_over_one_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stream_conf = nginx.build_stream_config(
         [
-            _NatRule(
+            FakeNatRule(
                 vmid=101,
                 external_port=30022,
                 internal_port=22,

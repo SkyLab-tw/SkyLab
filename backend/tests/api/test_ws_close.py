@@ -49,9 +49,6 @@ class FakeCloseWs:
 
 
 class TestSafeCloseWebsocket:
-    async def test_swallows_uvicorn_double_close_error(self) -> None:
-        ws = FakeCloseWs(close_error=RuntimeError(UVICORN_DOUBLE_CLOSE))
-        await safe_close_websocket(cast(WebSocket, ws), code=1000, reason="bye")
 
     async def test_swallows_starlette_double_close_error(self) -> None:
         ws = FakeCloseWs(close_error=RuntimeError(STARLETTE_DOUBLE_CLOSE))

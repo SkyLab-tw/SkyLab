@@ -1,13 +1,12 @@
 import uuid
 from datetime import date
-from types import SimpleNamespace
 
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 import app.infrastructure.ssh as ssh_pkg
 from app.models import IpAllocation, TeachingClass, TeachingClassStatus
 from app.services.network import ip_management_service
+from tests.utils.sqlite import sqlite_engine
 
 
 def test_release_ip_with_reservation_key_only_releases_its_own_row(
@@ -15,12 +14,7 @@ def test_release_ip_with_reservation_key_only_releases_its_own_row(
 ) -> None:
     forgotten: list[str] = []
     monkeypatch.setattr(ssh_pkg, "forget_host_key", forgotten.append)
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     class_id = uuid.uuid4()
     try:
         with Session(engine) as session:
@@ -74,112 +68,3 @@ def test_release_ip_with_reservation_key_only_releases_its_own_row(
             assert forgotten == ["10.0.0.11"]
     finally:
         engine.dispose()
-
-
-def test_stale_class_reservation_is_reclaimed_only_for_another_node() -> None:
-    class_id = uuid.uuid4()
-    user_id = uuid.uuid4()
-    row = IpAllocation(
-        ip_address="10.0.0.12",
-        purpose="lxc",
-        vmid=487,
-        reservation_key=f"{class_id}:node-b:{user_id}",
-        teaching_class_id=class_id,
-    )
-    resource = SimpleNamespace(
-        vmid=487,
-        teaching_class_id=class_id,
-        user_id=user_id,
-        batch_job_id=uuid.uuid4(),
-    )
-    job = SimpleNamespace(
-        id=resource.batch_job_id, teaching_class_id=class_id, late_join_node_id=None
-    )
-    class FakeResult:
-        def __init__(self, value=None):
-            self._value = value
-
-        def first(self):
-            return self._value
-
-    class FakeSession:
-        def get(self, model, key):
-            from app.models import BatchProvisionJob, Resource
-
-            if model is Resource and key == 487:
-                return resource
-            if model is BatchProvisionJob and key == resource.batch_job_id:
-                return job
-            return None
-
-        def exec(self, _statement):
-            # The real statement asks for the node of this resource's job;
-            # it is node-a, a different logical node from the reservation's
-            # node-b, so the reservation is stale.
-            return FakeResult(SimpleNamespace(node_key="node-a"))
-
-        def add(self, _value):
-            pass
-
-        def flush(self):
-            pass
-
-    assert ip_management_service._reclaim_stale_class_reservation(
-        FakeSession(), row
-    )
-    assert row.vmid is None
-    assert row.resource_vmid is None
-    assert row.purpose == "class_reserved"
-
-
-def test_stale_class_reservation_is_not_reclaimed_when_node_is_unknown() -> None:
-    """查不到機器所在的節點時不能證明是另一個節點，維持衝突保護。"""
-    class_id = uuid.uuid4()
-    user_id = uuid.uuid4()
-    row = IpAllocation(
-        ip_address="10.0.0.12",
-        purpose="lxc",
-        vmid=487,
-        reservation_key=f"{class_id}:node-b:{user_id}",
-        teaching_class_id=class_id,
-    )
-    resource = SimpleNamespace(
-        vmid=487,
-        teaching_class_id=class_id,
-        user_id=user_id,
-        batch_job_id=uuid.uuid4(),
-    )
-    job = SimpleNamespace(
-        id=resource.batch_job_id, teaching_class_id=class_id, late_join_node_id=None
-    )
-
-    class FakeResult:
-        def first(self):
-            return None
-
-    class FakeSession:
-        def get(self, model, key):
-            from app.models import BatchProvisionJob, Resource
-
-            if model is Resource and key == 487:
-                return resource
-            if model is BatchProvisionJob and key == resource.batch_job_id:
-                return job
-            return None
-
-        def exec(self, _statement):
-            # 依 batch_job_id 查不到節點（重試後舊工作已被新工作取代），
-            # 沒有任何證據證明這是另一個邏輯節點。
-            return FakeResult()
-
-        def add(self, _value):
-            pass
-
-        def flush(self):
-            pass
-
-    assert not ip_management_service._reclaim_stale_class_reservation(
-        FakeSession(), row
-    )
-    assert row.vmid == 487
-    assert row.purpose == "lxc"

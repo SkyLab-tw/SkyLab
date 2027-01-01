@@ -4,7 +4,7 @@ import uuid
 from datetime import UTC, date, datetime, time
 from types import SimpleNamespace
 
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.api.routes.courses import list_practice_machines
 from app.models.teaching_class import (
@@ -13,12 +13,11 @@ from app.models.teaching_class import (
     TeachingClassStudent,
 )
 from tests.utils.class_machines import add_student_machine
+from tests.utils.sqlite import sqlite_session
 
 
 def _session() -> Session:
-    engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine)
-    return Session(engine)
+    return sqlite_session()
 
 
 def test_student_gets_every_assigned_course_machine_in_role_order(monkeypatch) -> None:

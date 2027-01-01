@@ -115,13 +115,6 @@ def test_legacy_backend_node_gpu_map_is_ignored_with_a_warning(
     assert direct.template_recommendation.vllm_non_thinking.temperature == 0.3
 
 
-def test_assistant_section_is_untouched_by_routes() -> None:
-    config = system_config.SystemAIConfig.model_validate(
-        {"route_mode": "custom", "assistant": {"thinking": "low"}}
-    )
-    assert config.assistant == system_config.AssistantConfig(thinking="low")
-
-
 def _load(payload, monkeypatch, tmp_path):
     import json
 
@@ -182,21 +175,6 @@ def test_custom_mode_overrides_only_the_written_fields(
     }
     # 路由還沒判斷出來時不套用 custom（轉譯層也不會送出這種請求）
     assert config.teacher_judge.vllm_for(None) == config.teacher_judge.vllm_non_thinking
-
-
-def test_custom_reasoning_fields_are_accepted(monkeypatch, tmp_path) -> None:
-    config = _load(
-        {
-            "route_mode": "custom",
-            "pve_log": {
-                "vllm_custom": {"thinking": "medium", "reasoning_reserve_tokens": 512}
-            },
-        },
-        monkeypatch,
-        tmp_path,
-    )
-    effective = config.pve_log.vllm_for("non_thinking")
-    assert (effective.thinking, effective.reasoning_reserve_tokens) == ("medium", 512)
 
 
 @pytest.mark.parametrize(

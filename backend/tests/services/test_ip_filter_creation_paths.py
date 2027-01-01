@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import logging
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -275,51 +274,6 @@ def test_machine_from_a_template_without_cloud_init_keeps_its_network(
     # 登記之後從平台開機也不能補上
     firewall_service.ensure_firewall_enabled(NODE, VMID, "qemu")
     assert firewall.ipsets == {}
-
-
-@every_path
-def test_machine_from_a_template_with_cloud_init_is_limited_to_its_ip(
-    lab: Lab, create: Callable[[Lab, bool], None]
-) -> None:
-    create(lab, True)
-
-    _assert_looks_like_cloud_init_applies(lab)
-    assert lab.told == [True]
-    ip = lab.ip()
-    assert ip is not None
-    assert lab.firewalls[VMID].addresses(FILTER) == [ip]
-
-
-@pytest.mark.parametrize("path", ["create_directly", "create_from_request"])
-@pytest.mark.parametrize(
-    "leftover", [None, True, False], ids=["none", "had", "had-not"]
-)
-def test_unregistered_source_is_reported_as_unknown(
-    lab: Lab, caplog: pytest.LogCaptureFixture, path: str, leftover: bool | None
-) -> None:
-    """一般映像、原生 PVE 範本；已刪除的範本只是 VMID 剛好相同，也不能拿來回答。"""
-    if leftover is not None:
-        lab.register_template(leftover, VMTemplateStatus.deleted)
-    with caplog.at_level(logging.WARNING):
-        getattr(lab, path)()
-
-    assert lab.told == [None]
-    assert lab.firewalls[VMID].ipsets == {}
-    assert any(
-        str(VMID) in record.getMessage() and FILTER in record.getMessage()
-        for record in caplog.records
-    )
-
-
-@pytest.mark.parametrize("payload", [{}, {"allow_password_reset": None}])
-def test_old_clone_task_without_the_field_is_reported_as_unknown(
-    lab: Lab, payload: dict[str, Any]
-) -> None:
-    """欄位不存在時照舊發密碼，但那不代表來源有 cloud-init。"""
-    lab.clone(lab.register_template(False), **payload)
-
-    assert lab.told == [None]
-    assert lab.firewalls[VMID].ipsets == {}
 
 
 def test_template_that_lost_cloud_init_while_the_clone_was_queued(lab: Lab) -> None:

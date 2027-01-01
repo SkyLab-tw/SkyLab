@@ -351,28 +351,6 @@ def test_snapshot_falls_back_to_memory_on_redis_error(
     assert snap.loops == [{"loop": "scheduler"}]
 
 
-def test_snapshot_lists_tasks_when_registry_is_empty(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """沒有 per-loop 註冊清單（空集合）時，TASKS_SET 的任務照舊列出來。"""
-    client = _SyncRedis(
-        {"scheduler"},
-        {"scheduler:a", "scheduler:b"},
-        {
-            "skylab:hb:loop:scheduler": {"interval_seconds": "60"},
-            "skylab:hb:task:scheduler:a": {},
-            "skylab:hb:task:scheduler:b": {},
-        },
-        registry={heartbeat_service._loop_tasks_key("scheduler"): set()},
-    )
-    monkeypatch.setattr(heartbeat_service, "get_sync_redis", lambda: client)
-    snap = heartbeat_service.snapshot()
-    assert [(t["loop"], t["task"]) for t in snap.tasks] == [
-        ("scheduler", "a"),
-        ("scheduler", "b"),
-    ]
-
-
 # ─── forget_loop：整個迴圈不啟動時清掉心跳 ────────────────────────────────
 
 

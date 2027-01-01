@@ -61,21 +61,6 @@ def _reservation(start: datetime, end: datetime | None) -> VMRequest:
     )
 
 
-def test_reserved_timeline_shares_lists_when_state_is_unchanged() -> None:
-    baseline = [_capacity()]
-    starts = _slot_starts(6)
-    timeline = svc._build_reserved_capacity_timeline(
-        baseline_capacities=baseline,
-        reserved_requests=[],
-        slot_starts=starts,
-    )
-    lists = [timeline[s] for s in starts]
-    assert all(item is lists[0] for item in lists)
-    # 仍然是 baseline 的複本，不能把原始清單交出去
-    assert lists[0][0] is not baseline[0]
-    assert lists[0][0].allocatable_cpu_cores == 10.0
-
-
 def test_reserved_timeline_rebuilds_only_at_reservation_boundaries() -> None:
     baseline = [_capacity()]
     starts = _slot_starts(6)

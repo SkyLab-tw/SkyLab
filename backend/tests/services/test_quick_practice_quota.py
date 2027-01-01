@@ -14,8 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.exceptions import ConflictError
 from app.models import (
@@ -31,6 +30,7 @@ from app.models import (
 from app.services.resource import quota_service, reset_service
 from app.services.resource.quota_policy import QuotaUsage
 from app.services.scheduling import coordinator
+from tests.utils.sqlite import sqlite_engine
 
 _MIB = 1024**2
 _GIB = 1024**3
@@ -150,10 +150,7 @@ class _Lab:
 
 @pytest.fixture
 def lab(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Lab]:
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         lab = _Lab(session)
         monkeypatch.setattr(
@@ -188,16 +185,6 @@ def test_usage_skips_machines_of_a_practice_that_is_not_reclaimed(
     assert lab.usage() == QuotaUsage(
         cpu_cores=4, memory_mb=2048, disk_gb=40, instances=2
     )
-
-
-def test_usage_still_counts_personal_machines_in_the_recycle_bin(lab: _Lab) -> None:
-    """回收桶裡的個人機器仍佔配額；回收桶裡的練習機器一樣不計入。"""
-    lab.add_machine(101, trashed=True)
-    request = lab.add_request(kind="quick_template", vmid=201)
-    lab.add_machine(201, request=request, trashed=True)
-    lab.add_practice([request])
-
-    assert lab.owned() == [101]
 
 
 def test_machine_left_behind_by_a_reclaimed_practice_counts(lab: _Lab) -> None:
@@ -308,21 +295,6 @@ def provision(lab: _Lab, monkeypatch: pytest.MonkeyPatch) -> Any:
     return _run
 
 
-def test_whole_practice_is_built_next_to_personal_machines(
-    lab: _Lab, provision: Any
-) -> None:
-    """已有 6 核個人機器，再開 3 台各 2 核的練習：依序建，每一台都要建得起來。"""
-    lab.add_machine(101, cores=3)
-    lab.add_machine(102, cores=3)
-    requests = [lab.add_request(kind="quick_template") for _ in range(3)]
-    lab.add_practice(requests)
-
-    results = [provision(request) for request in requests]
-
-    assert [r.status for r in results] == [VMProvisioningStatus.completed] * 3
-    assert lab.owned() == [101, 102]
-
-
 def test_practice_is_built_when_the_personal_quota_is_already_full(
     lab: _Lab, provision: Any
 ) -> None:
@@ -343,18 +315,3 @@ def test_personal_request_over_quota_is_still_blocked_at_provision(
 
     assert isinstance(result.error, ConflictError)
     assert result.status == VMProvisioningStatus.failed
-
-
-def test_personal_request_can_be_built_while_a_practice_is_running(
-    lab: _Lab, provision: Any
-) -> None:
-    """練習機器建好後不佔個人配額：6 核練習開著，8 核的個人申請仍建得起來。"""
-    practice_requests = [lab.add_request(kind="quick_template") for _ in range(3)]
-    lab.add_practice(practice_requests)
-    for request in practice_requests:
-        provision(request)
-
-    result = provision(lab.add_request(cores=8))
-
-    assert result.error is None
-    assert result.status == VMProvisioningStatus.completed

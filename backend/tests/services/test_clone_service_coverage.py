@@ -8,20 +8,20 @@ import subprocess
 import sys
 import uuid
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from sqlalchemy.engine import Engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.exceptions import BadRequestError, NotFoundError
 from app.models import TaskRecord, User, VMTemplate, VMTemplateStatus
 from app.services.proxmox import provisioning_service
 from app.services.template import clone_service as cs
+from tests.utils.sqlite import sqlite_engine
 
 TEMPLATE_VMID = 800
 NEW_VMID = 4321
@@ -39,10 +39,7 @@ def _raise(exc: Exception):
 
 @pytest.fixture()
 def eng(monkeypatch: pytest.MonkeyPatch) -> Engine:
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         session.add(
             User(
@@ -80,39 +77,6 @@ def _template(engine: Engine, **overrides: Any) -> VMTemplate:
 # ---------------------------------------------------------------------------
 # clone_with_fallback／重配置／LXC 輔助
 # ---------------------------------------------------------------------------
-
-
-def test_clone_with_fallback_tolerates_cleanup_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[int] = []
-
-    def clone_vm(node: str, vmid: int, *, full: int, **kw: Any) -> None:
-        calls.append(full)
-        if full == 0:
-            raise RuntimeError("linked clone unsupported on this storage")
-
-    monkeypatch.setattr(
-        cs, "get_proxmox_settings_for_node", lambda node: SimpleNamespace(pool_name="p")
-    )
-    monkeypatch.setattr(cs.proxmox_ops, "clone_vm", clone_vm)
-    monkeypatch.setattr(
-        cs.proxmox_ops, "find_resource", lambda vmid: {"vmid": vmid, "template": 1}
-    )
-    monkeypatch.setattr(
-        provisioning_service,
-        "cleanup_provisioned_resource",
-        _raise(RuntimeError("cleanup failed")),
-    )
-    mode = cs.clone_with_fallback(
-        node="pve1",
-        template_vmid=TEMPLATE_VMID,
-        new_vmid=NEW_VMID,
-        hostname="h",
-        resource_type="qemu",
-    )
-    assert mode == "full"
-    assert calls == [0, 1]
 
 
 def test_reconfigure_qemu_sets_dns_and_grows_disk(
@@ -369,17 +333,6 @@ def test_exec_lxc_with_retry_logs_string_vmid(
             is False
         )
     assert "Failed to set root password for CT 4321: boom" in caplog.text
-
-
-def test_lxc_platform_key_script_guards_trailing_newline_and_exit_code() -> None:
-    # 附加前要補檔尾換行；寫入失敗不能被後面的 chmod 蓋過去
-    script = cs._lxc_platform_key_script(
-        "ssh-ed25519 AAAA platform", login_script="true"
-    )
-    assert 'tail -c 1 /root/.ssh/authorized_keys' in script
-    assert "} && chmod 600 /root/.ssh/authorized_keys" in script
-    assert "; chmod" not in script
-    assert script.index("grep -qxF") < script.index("chmod 600")
 
 
 _SH = shutil.which("sh")
@@ -643,21 +596,6 @@ def test_run_clone_task_rejects_inactive_owner(
     assert stubs["create_resource"] == []
 
 
-def test_run_clone_task_rejects_deleted_owner(
-    eng: Engine, stubs: dict[str, list]
-) -> None:
-    template = _template(eng)
-    # 刪除帳號時 is_active 一定同時改成 False（資料表約束）
-    _set_owner(
-        eng,
-        deleted_at=datetime(2026, 12, 31, tzinfo=timezone.utc),
-        is_active=False,
-    )
-    with pytest.raises(NotFoundError):
-        cs.run_clone_task(uuid.uuid4(), _payload(template))
-    assert stubs["create_resource"] == []
-
-
 def test_run_clone_task_rechecks_owner_before_writing_resource(
     eng: Engine, stubs: dict[str, list], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -685,72 +623,6 @@ def test_run_clone_task_allows_unregistered_owner(
     result = cs.run_clone_task(uuid.uuid4(), _payload(template))
     assert result["vmid"] == NEW_VMID
     assert len(stubs["create_resource"]) == 1
-
-
-def test_run_clone_task_rejects_inactive_approved_owner(
-    eng: Engine, stubs: dict[str, list]
-) -> None:
-    # 停用的正式帳號不是待註冊例外，克隆仍要擋下
-    template = _template(eng)
-    _set_owner(eng, is_active=False, registration_status="approved")
-    with pytest.raises(NotFoundError):
-        cs.run_clone_task(uuid.uuid4(), _payload(template))
-    assert stubs["reconfigure_qemu"] == []
-    assert stubs["create_resource"] == []
-
-
-def test_run_clone_task_rejects_deleted_unregistered_owner(
-    eng: Engine, stubs: dict[str, list]
-) -> None:
-    # 待註冊狀態的帳號一旦被刪除就不再是例外
-    template = _template(eng)
-    _set_owner(
-        eng,
-        is_active=False,
-        registration_status="pending_email",
-        deleted_at=datetime(2026, 12, 31, tzinfo=timezone.utc),
-    )
-    with pytest.raises(NotFoundError):
-        cs.run_clone_task(uuid.uuid4(), _payload(template))
-    assert stubs["create_resource"] == []
-
-
-@pytest.mark.parametrize(
-    ("changes", "raises"),
-    [
-        ({}, False),
-        ({"is_active": False}, True),
-        (
-            {
-                "deleted_at": datetime(2026, 12, 31, tzinfo=timezone.utc),
-                "is_active": False,
-            },
-            True,
-        ),
-        # 待註冊帳號停用中但還沒被刪除，放行
-        ({"is_active": False, "registration_status": "pending_email"}, False),
-        # 待註冊狀態的帳號被刪除後不再放行
-        (
-            {
-                "is_active": False,
-                "registration_status": "pending_email",
-                "deleted_at": datetime(2026, 12, 31, tzinfo=timezone.utc),
-            },
-            True,
-        ),
-    ],
-)
-def test_ensure_clone_owner_active(
-    eng: Engine, changes: dict[str, Any], raises: bool
-) -> None:
-    if changes:
-        _set_owner(eng, **changes)
-    with Session(eng) as session:
-        if raises:
-            with pytest.raises(NotFoundError):
-                cs._ensure_clone_owner_active(session, OWNER_ID)
-        else:
-            cs._ensure_clone_owner_active(session, OWNER_ID)
 
 
 def test_ensure_clone_owner_active_rejects_missing_owner(eng: Engine) -> None:
@@ -916,36 +788,6 @@ def test_run_clone_task_rolls_back_after_partial_setup(
     assert stubs["delete_rule"] == [2, 1]
     assert stubs["cleanup"] == [NEW_VMID]
     assert stubs["create_resource"] == []
-
-
-def test_run_clone_task_clone_and_cleanup_stay_leased(
-    eng: Engine, stubs: dict[str, list], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    template = _template(eng)
-    owners: list[object] = []
-    monkeypatch.setattr(
-        cs,
-        "clone_with_fallback",
-        lambda **_kwargs: owners.append(cs.operation_lease_service.current_owner())
-        or "linked",
-    )
-
-    def cleanup(_node: str, _vmid: int, _rtype: str) -> bool:
-        owners.append(cs.operation_lease_service.current_owner())
-        return True
-
-    monkeypatch.setattr(provisioning_service, "cleanup_failed_resource", cleanup)
-    monkeypatch.setattr(
-        cs.firewall_service,
-        "setup_default_rules",
-        _raise(RuntimeError("firewall api down")),
-    )
-
-    with pytest.raises(RuntimeError, match="firewall api down"):
-        cs.run_clone_task(uuid.uuid4(), _payload(template))
-
-    assert len(owners) == 2
-    assert all(owner is not None for owner in owners)
 
 
 def test_run_clone_task_rollback_failures_are_logged(

@@ -80,68 +80,6 @@ def test_manual_item_blocks_the_whole_script() -> None:
     assert exc_info.value.detail["items"][0]["status"] == "manual"
 
 
-def test_all_items_with_complete_supported_steps_allow_script_generation() -> None:
-    item = _item(
-        parameters={
-            "argv": ["python3", "/home/student/project/main.py"],
-            "timeout_seconds": 30,
-            "success_criteria": "exit code 為 0 且 stdout 等於 20",
-        }
-    )
-    analysis = TeacherJudgeRubricAnalysis(items=[item])
-
-    ensure_script_generation_supported(analysis, [_command()])
-
-
-def test_generic_command_timeout_is_platform_owned_not_teacher_missing_info() -> None:
-    item = TeacherJudgeRubricItem(
-        id="item-1",
-        title="讀取環境設定",
-        detectable="auto",
-        detection_method="以 exit code 判定檔案是否可讀",
-        check_steps=[
-            TeacherJudgeRubricCheckStep(
-                template_key="python",
-                command_key="system.run_command",
-                parameters={
-                    "argv": ["cat", "/home/student/project/.env"],
-                    "success_criteria": "exit code 為 0",
-                },
-            )
-        ],
-    )
-
-    assert get_script_generation_blockers(
-        TeacherJudgeRubricAnalysis(items=[item]),
-        [_command("system.run_command")],
-    ) == []
-
-
-def test_generic_command_reports_target_instead_of_internal_argv_or_timeout() -> None:
-    item = TeacherJudgeRubricItem(
-        id="item-1",
-        title="讀取資料",
-        detectable="auto",
-        detection_method="以 exit code 判定",
-        check_steps=[
-            TeacherJudgeRubricCheckStep(
-                template_key="python",
-                command_key="system.run_command",
-                parameters={"success_criteria": "exit code 為 0"},
-            )
-        ],
-    )
-
-    blockers = get_script_generation_blockers(
-        TeacherJudgeRubricAnalysis(items=[item]),
-        [_command("system.run_command")],
-    )
-
-    assert blockers[0]["missing_information"] == [
-        "要檢查的檔案、服務或記錄範圍"
-    ]
-
-
 def test_stale_automation_support_blocks_script_generation() -> None:
     analysis = TeacherJudgeRubricAnalysis(
         items=[

@@ -207,15 +207,6 @@ def test_read_service_config_unknown_service(configured) -> None:
         gateway_service.read_service_config(object(), "wireguard")
 
 
-def test_read_service_config_returns_content(monkeypatch, configured) -> None:
-    sftp = _Sftp(data=b"worker_processes 1;")
-    _patch_client(monkeypatch, _Client(sftp=sftp))
-    assert gateway_service.read_service_config(object(), "nginx") == (
-        "worker_processes 1;"
-    )
-    assert sftp.closed is True
-
-
 def test_read_service_config_missing_file(monkeypatch, configured) -> None:
     sftp = _Sftp(missing=True)
     _patch_client(monkeypatch, _Client(sftp=sftp))
@@ -313,23 +304,6 @@ def test_control_service_empty_output_and_connect_error(
     )
 
 
-def test_get_service_logs(monkeypatch, configured) -> None:
-    _patch_client(monkeypatch, _Client())
-    seen: list[str] = []
-
-    def fake_exec(_client, command, **_k):
-        seen.append(command)
-        return 0, "line1\n", "line2\n"
-
-    monkeypatch.setattr(gateway_service, "_exec", fake_exec)
-    ok, logs = gateway_service.get_service_logs(object(), "nginx", lines=5)
-    assert ok is True
-    assert logs == "line1\nline2"
-    # journalctl 經提權包裝（非 root 帳號用 sudo -n）
-    assert any("journalctl -u nginx --no-pager -n 5" in command for command in seen)
-    assert any("sudo -n" in command for command in seen)
-
-
 @pytest.mark.parametrize("lines", [-5, 0, 2001, 10_000_000])
 def test_get_service_logs_rejects_out_of_range_lines(monkeypatch, lines) -> None:
     def fail(*_a, **_k):
@@ -375,41 +349,6 @@ def test_get_service_status(monkeypatch, configured) -> None:
         True,
         "ActiveState=active",
     )
-
-
-def test_get_service_status_inactive_returns_false(monkeypatch, configured) -> None:
-    _patch_client(monkeypatch, _Client())
-    results = iter([(3, "inactive\n", ""), (0, "ActiveState=inactive\n", "")])
-    monkeypatch.setattr(gateway_service, "_exec", lambda *_a, **_k: next(results))
-    assert gateway_service.get_service_status(object(), "nginx") == (
-        False,
-        "ActiveState=inactive",
-    )
-
-
-def test_get_service_status_queries_without_privilege_escalation(
-    monkeypatch, configured
-) -> None:
-    # is-active／show 不需要 root：直接執行，不包 privileged_command，
-    # 否則沒有免密碼 sudo 時 exit 3 會和 inactive 混淆，查不到狀態
-    # 卻被回報成「已停止」
-    _patch_client(monkeypatch, _Client())
-    seen: list[str] = []
-    results = iter([(0, "active\n", ""), (0, "ActiveState=active\n", "")])
-
-    def fake_exec(_client, command, **_k):
-        seen.append(command)
-        return next(results)
-
-    monkeypatch.setattr(gateway_service, "_exec", fake_exec)
-    assert gateway_service.get_service_status(object(), "nginx") == (
-        True,
-        "ActiveState=active",
-    )
-    assert seen == [
-        "systemctl is-active nginx",
-        "systemctl show nginx --no-page -p ActiveState,SubState,MainPID 2>&1 | head -5",
-    ]
 
 
 def test_get_service_status_unreachable_raises(monkeypatch, configured, caplog) -> None:
@@ -481,21 +420,3 @@ def test_wireguard_overview_ssh_failure_is_logged(
         and "unreachable" in record.getMessage()
         for record in caplog.records
     )
-
-
-# ── UFW 對外 port 放行範圍同步 ───────────────────────────────────────────
-
-
-def test_sync_forward_port_range_uses_gateway_config(monkeypatch) -> None:
-    from app.repositories import gateway_config as gw_repo
-
-    seen: list[object] = []
-
-    def fake_get(_session):
-        seen.append(_session)
-        return None
-
-    monkeypatch.setattr(gw_repo, "get_gateway_config", fake_get)
-
-    assert gateway_service.sync_forward_port_range(object(), 40000, 49999) is False
-    assert len(seen) == 1

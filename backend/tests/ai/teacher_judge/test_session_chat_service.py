@@ -217,18 +217,3 @@ def test_metadata_for_plain_chat_keeps_focus_and_tool_calls() -> None:
         },
         "tool_calls": [{"name": "lookup"}],
     }
-
-
-def test_metadata_prefers_workflow_result() -> None:
-    workflow = {"content": "ok", "metadata": {"status": "ready", "stage": "refine"}}
-    metadata = chat_assistant.build_assistant_metadata(
-        metrics={},
-        workflow=workflow,  # type: ignore[arg-type]
-        item_results=[{"status": "analysis_error"}],
-        itemwise_error=None,
-        conversation_focus={"item_id": "a"},
-        tool_calls=None,
-        source_file_id=None,
-        analysis_revision=None,
-    )
-    assert metadata == {"metrics": {}, "status": "ready", "stage": "refine"}

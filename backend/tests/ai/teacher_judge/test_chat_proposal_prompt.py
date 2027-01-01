@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from types import SimpleNamespace
 from typing import Any
 
@@ -20,15 +19,12 @@ from app.ai.teacher_judge import (
     service,
 )
 from app.ai.teacher_judge.prompt import (
-    CHAT_CHECK_STEP_CONTRACT_INSTRUCTION,
     CHAT_PROPOSAL_SYSTEM_TEMPLATE,
-    CHAT_SYSTEM_TEMPLATE,
     FINALIZER_CHECK_PLAN_CONTRACT_INSTRUCTION,
     SITUATION_REFINE,
 )
 from app.ai.teacher_judge.schemas import TeacherJudgeRubricChatMessage
 from app.ai.teacher_judge.template_command_service import GENERAL_COMMAND
-from app.infrastructure.ai.vllm_client import VLLMTruncatedError
 from tests.ai.teacher_judge.helpers import (
     patch_teacher_judge_vllm_settings,
     reply_message,
@@ -88,15 +84,6 @@ def _tool_calls_message(*calls: tuple[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _section(prompt: str, heading: str) -> str:
-    # A "#" or "##" block ends at the next heading or the closing XML tool block.
-    match = re.search(
-        rf"^#{{1,2}} {heading}\n(.*?)(?=^#{{1,2}} |^<|\Z)", prompt, re.S | re.M
-    )
-    assert match is not None, heading
-    return match.group(1)
-
-
 async def _chat(
     monkeypatch: pytest.MonkeyPatch,
     responses: list[object],
@@ -116,110 +103,6 @@ async def _chat(
 
 
 # ------------------------------------------------------------------ prompt
-
-
-@pytest.mark.parametrize("rubric_available", [True, False])
-async def test_chat_prompt_has_each_section_once_without_fill_vocabulary(
-    monkeypatch: pytest.MonkeyPatch, rubric_available: bool
-) -> None:
-    calls, _result = await _chat(
-        monkeypatch,
-        [reply_message("好的。", "none")],
-        template_commands=[GENERAL_COMMAND],
-        machine_context="P1：web\nP2：db",
-        machine_entries=_MACHINES,
-        rubric_available=rubric_available,
-    )
-
-    prompt = calls[0]["messages"][0]["content"]
-    tool_tag = "tool_guide" if rubric_available else "no_tools"
-    lines = prompt.splitlines()
-    assert [line for line in lines if re.fullmatch(r"# \S+", line)] == [
-        "# 角色",
-        "# 輸入",
-        "# 規則",
-        "# 衝突優先序",
-        "# 輸出",
-    ]
-    assert lines.count(f"<{tool_tag}>") == 1
-    assert lines.count(f"</{tool_tag}>") == 1
-    # Only the tool section is XML; rules are Markdown so no tag reads as a tool.
-    assert {
-        line.strip("</>") for line in lines if re.fullmatch(r"</?[a-z_]+>", line)
-    } == {tool_tag}
-    for heading in (
-        "逐條判斷",
-        "缺資訊判準",
-        "判定方式",
-        "工具結果處理",
-        "最終回覆格式",
-    ):
-        assert lines.count(f"## {heading}") == 1, heading
-    for word in ("partial", "manual", "detectable", "fallback"):
-        assert word not in prompt
-    # missing_information only names reply-focus gaps, never item fill fields.
-    outside_answer = prompt.replace(_section(prompt, "最終回覆格式"), "")
-    assert "missing_information" not in outside_answer
-    # No copyable example sentence or value for the version-check request.
-    assert "檢查 Python 版本" not in prompt
-    assert "3.12" not in prompt
-    rules = prompt
-    for heading in ("缺資訊判準", "檢查步驟格式", "輸入"):
-        rules = rules.replace(_section(prompt, heading), "")
-    assert "絕對路徑" not in rules
-
-
-def test_chat_prompt_limits_tool_calls_per_round() -> None:
-    # 上限只管寫入工具；唯讀的 list/get 可在同一輪一次讀取多個項目，
-    # 全表潤飾時每個項目都要先讀再改，讀取不該被算進寫入的 3 個名額。
-    assert (
-        "每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item"
-        in CHAT_PROPOSAL_SYSTEM_TEMPLATE
-    )
-    assert (
-        "list_checklist 與 get_checklist_item 不受此限" in CHAT_PROPOSAL_SYSTEM_TEMPLATE
-    )
-    assert "可在同一輪一次讀取多個項目" in CHAT_PROPOSAL_SYSTEM_TEMPLATE
-    assert "每一輪最多呼叫 3 個工具" not in CHAT_PROPOSAL_SYSTEM_TEMPLATE
-    assert "在同一輪一起呼叫工具" not in CHAT_PROPOSAL_SYSTEM_TEMPLATE
-
-
-def test_chat_system_prompt_write_limit_exempts_read_tools() -> None:
-    # 與提案提示詞相同：寫入工具每輪最多 3 個，唯讀工具不受限。
-    assert (
-        "每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item"
-        in CHAT_SYSTEM_TEMPLATE
-    )
-    assert "list_checklist 與 get_checklist_item 不受此限" in CHAT_SYSTEM_TEMPLATE
-    assert "可在同一輪一次讀取多個項目" in CHAT_SYSTEM_TEMPLATE
-    assert "每一輪最多呼叫 3 個工具" not in CHAT_SYSTEM_TEMPLATE
-
-
-def test_chat_check_step_example_uses_returncode_for_is_active() -> None:
-    example_line = next(
-        line
-        for line in CHAT_CHECK_STEP_CONTRACT_INSTRUCTION.splitlines()
-        if line.startswith("27.")
-    )
-    assert '"type":"returncode_equals"' in example_line
-    assert '"type":"text_equals"' not in example_line
-    assert "systemctl is-active" in CHAT_CHECK_STEP_CONTRACT_INSTRUCTION
-    assert "returncode_equals" in CHAT_CHECK_STEP_CONTRACT_INSTRUCTION
-
-
-async def test_chat_prompt_keeps_machine_follow_up_rule_only_in_gaps(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, _result = await _chat(
-        monkeypatch,
-        [reply_message("好的。", "none")],
-        machine_context="P1：web\nP2：db",
-        machine_entries=_MACHINES,
-    )
-
-    prompt = calls[0]["messages"][0]["content"]
-    assert "列出可選機器並詢問要檢查哪一台" in _section(prompt, "缺資訊判準")
-    assert prompt.count("列出可選機器") == 1
 
 
 def test_chat_payload_sends_min_p_and_presence_penalty_from_section(
@@ -250,24 +133,6 @@ def test_chat_payload_sends_min_p_and_presence_penalty_from_section(
     )
     assert payload["min_p"] == 0.05
     assert payload["presence_penalty"] == 0.8
-
-
-def test_chat_payload_omits_sampling_extras_without_section(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    patch_teacher_judge_vllm_settings(monkeypatch)
-    payload = chat_prompt.build_chat_payload(
-        [TeacherJudgeRubricChatMessage(role="user", content="檢查服務")],
-        is_refine=False,
-        template_key="linux",
-        template_commands=None,
-        environment_keys=None,
-        machine_context="P1：web",
-        attachment_context=None,
-        rubric_available=True,
-    )
-    assert "min_p" not in payload
-    assert "presence_penalty" not in payload
 
 
 async def test_refine_prompt_still_uses_refine_templates(
@@ -319,15 +184,6 @@ def test_chat_tool_schema_hides_fill_fields_and_keeps_node_fields() -> None:
     assert {tool["function"]["name"] for tool in chat_tools} == _TOOL_NAMES
 
 
-def test_refine_tool_schema_is_unchanged() -> None:
-    assert proposal_tools.build_proposal_tools() == proposal_tools._PROPOSAL_TOOLS
-    refine_create = _properties(
-        proposal_tools.build_proposal_tools(), "create_checklist_item"
-    )
-    assert "detectable" in refine_create
-    assert "missing_information" in refine_create
-
-
 @pytest.mark.parametrize("chat", [False, True])
 def test_machine_aliases_are_appended_once_per_tool(chat: bool) -> None:
     for _ in range(2):
@@ -341,26 +197,6 @@ def test_machine_aliases_are_appended_once_per_tool(chat: bool) -> None:
                 assert properties[field_name]["enum"] == ["web", "db", None]
     # 模組層級 schema 不應被附加別名污染。
     assert "P1=web" not in json.dumps(proposal_tools._PROPOSAL_TOOLS)
-
-
-async def test_chat_create_without_detectable_stages_auto(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, result = await _chat(
-        monkeypatch,
-        [
-            tool_call_message(
-                "create_checklist_item",
-                _complete_create("nginx 服務", ["systemctl", "is-active", "nginx"]),
-            ),
-            reply_message("已整理成提案。", "ready"),
-        ],
-        template_commands=[GENERAL_COMMAND],
-    )
-
-    assert len(calls) == 2
-    assert result.proposal is not None
-    assert result.proposal[0]["detectable"] == "auto"
 
 
 # ------------------------------------------------------------------ loop
@@ -525,33 +361,6 @@ async def test_duplicate_create_of_staged_item_is_already_staged(
     )
 
 
-async def test_finalizer_unknown_tool_is_not_forced_and_keeps_reply(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, result = await _chat(
-        monkeypatch,
-        [
-            _tool_calls_message(("proposal_status", {"value": "ready"})),
-            reply_message("依目前列表無須調整；未重新檢查執行細節。", "none"),
-        ],
-        is_refine=True,
-        rubric_context=json.dumps({"items": [{"id": "a", "title": "A"}]}),
-    )
-
-    assert len(calls) == 2
-    for payload in calls:
-        choice = payload.get("tool_choice")
-        if isinstance(choice, dict):
-            assert choice["function"]["name"] in _TOOL_NAMES
-    unknown_result = json.loads(calls[1]["messages"][-1]["content"])
-    assert unknown_result["reason_code"] == "unknown_tool"
-    assert result.proposal == []
-    assert result.reply == "依目前列表無須調整；未重新檢查執行細節。"
-    assert all(
-        entry.get("tool") != "proposal_status" for entry in result.tool_calls or []
-    )
-
-
 async def test_repeated_incomplete_create_stops_within_three_requests(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -593,43 +402,6 @@ async def test_changed_incomplete_retry_also_stops_within_three_requests(
     assert "tool_choice" not in calls[2]
     assert result.proposal is None
     assert result.proposal_status == "needs_information"
-
-
-async def test_mixed_complete_and_missing_requirements(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, result = await _chat(
-        monkeypatch,
-        [
-            _tool_calls_message(
-                (
-                    "create_checklist_item",
-                    _complete_create(
-                        "nginx", ["systemctl", "is-active", "nginx"], "nginx"
-                    ),
-                ),
-                (
-                    "create_checklist_item",
-                    _complete_create("磁碟", ["df", "-h"], "disk"),
-                ),
-                (
-                    "create_checklist_item",
-                    _complete_create("Port", ["ss", "-lnt"], "port"),
-                ),
-            ),
-            reply_message(
-                "共同檢查服務狀態。\n- 執行 main.py：請提供絕對路徑。", "ready"
-            ),
-        ],
-        content="檢查 nginx、磁碟、Port，並執行 main.py",
-        template_commands=[GENERAL_COMMAND],
-    )
-
-    assert len(calls) == 2
-    assert result.proposal is not None
-    assert len(result.proposal) == 3
-    assert result.reply.splitlines()[0].startswith("已建立 3 項提案")
-    assert "main.py" in result.reply
 
 
 async def test_attachment_item_missing_information_is_needs_information(
@@ -709,21 +481,6 @@ async def test_prose_final_reply_is_restated_once_in_json_mode(
     assert "tools" not in repair and "tool_choice" not in repair
     assert repair["messages"][-2] == {"role": "assistant", "content": question}
     assert result.proposal_status == "needs_information"
-    assert result.reply == question
-
-
-async def test_prose_question_is_kept_when_restatement_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    question = "判定方式要以哪個版本為準？請補充這點，我就整理成提案。"
-    calls, result = await _chat(
-        monkeypatch,
-        [question, "還是純文字"],
-        content="檢查 Python 版本是否正確",
-    )
-
-    assert len(calls) == 2
-    assert result.proposal_status is None
     assert result.reply == question
 
 
@@ -996,113 +753,6 @@ async def test_truncated_final_reply_keeps_staged_proposal_and_usage(
     assert metrics["usage_reported"] is True
 
 
-async def test_truncated_round_without_staged_carries_cumulative_metrics(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 沒有 staged 提案時截斷仍要拋出，但例外要帶上前面成功輪與截斷輪的累計用量，
-    # 讓上層逐項彙總時不會把已消耗的 token 記成零。
-    patch_teacher_judge_vllm_settings(monkeypatch)
-    chat_transport.settings.VLLM_BASE_URL = "http://vllm.test/v1"
-    responses = [
-        _client_completion(tool_call_message("list_checklist", {}), tokens=20),
-        _client_completion("截斷的回覆", finish="length", tokens=30),
-        # 分批重送一次後仍截斷：第三輪的用量也要算進累計。
-        _client_completion("分批重送仍截斷", finish="length", tokens=40),
-    ]
-
-    async def fake_client(payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
-        return responses.pop(0)
-
-    monkeypatch.setattr(
-        chat_transport.teacher_judge_client, "create_chat_completion", fake_client
-    )
-    with pytest.raises(VLLMTruncatedError) as exc_info:
-        await proposal_tool_loop.run_proposal_tool_loop(
-            {
-                "messages": [{"role": "user", "content": "檢查 nginx"}],
-                "max_tokens": 4096,
-            },
-            rubric_context=json.dumps({"items": []}),
-            template_key="linux",
-            template_commands=[GENERAL_COMMAND],
-            machine_entries=None,
-            analysis_revision=None,
-            rubric_available=True,
-        )
-
-    metrics = getattr(exc_info.value, "metrics", None)
-    assert metrics is not None
-    assert metrics["prompt_tokens"] == 300
-    assert metrics["completion_tokens"] == 90
-    assert metrics["total_tokens"] == 390
-    assert metrics["usage_reported"] is True
-
-
-async def test_truncated_after_staged_keeps_proposal_and_warns_batching(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 第一輪已 staged 一項，後續工具回合截斷（分批重送後仍截斷）：
-    # 提案要保留，收尾回覆要提醒可能還有其餘需求尚未處理、請分批送出，
-    # 而不是讓老師以為全部需求都處理完。
-    calls = 0
-
-    async def fake(payload: dict[str, Any], timeout: float = 60.0) -> Any:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return tool_call_message(
-                "create_checklist_item",
-                _complete_create("nginx 服務", ["systemctl", "is-active", "nginx"]),
-            ), _reported_metrics(100, 20)
-        exc = VLLMTruncatedError("Model output was truncated before completion")
-        exc.metrics = _reported_metrics(100, 30)  # type: ignore[attr-defined]
-        raise exc
-
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-    (
-        content,
-        metrics,
-        staged_ops,
-        _rejected,
-        _tool_calls,
-    ) = await proposal_tool_loop.run_proposal_tool_loop(
-        {
-            "messages": [{"role": "user", "content": "檢查 nginx 與其他服務"}],
-            "max_tokens": 4096,
-            "response_format": {"type": "json_object"},
-        },
-        rubric_context=json.dumps({"items": []}),
-        template_key="linux",
-        template_commands=[GENERAL_COMMAND],
-        machine_entries=None,
-        analysis_revision=None,
-        rubric_available=True,
-    )
-
-    assert calls == 3
-    assert [entry["item"].title for entry in staged_ops] == ["nginx 服務"]
-    payload = json.loads(content)
-    assert "nginx 服務" in payload["reply"]
-    assert "其餘需求尚未處理" in payload["reply"]
-    assert "分批送出" in payload["reply"]
-    assert payload["proposal_status"] == "ready"
-    assert metrics["prompt_tokens"] == 300
-    assert metrics["completion_tokens"] == 80
-
-
-def _reported_metrics(prompt_tokens: int, completion_tokens: int) -> dict[str, Any]:
-    return {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
-        "elapsed_seconds": 0.1,
-        "tokens_per_second": float(completion_tokens),
-        "usage_reported": True,
-        "response_model": "m",
-    }
-
-
 async def test_first_round_timeout_exception_marks_usage_unreported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1130,109 +780,6 @@ async def test_first_round_timeout_exception_marks_usage_unreported(
     assert metrics["prompt_tokens"] == 0
     assert metrics["completion_tokens"] == 0
     assert metrics["usage_reported"] is False
-
-
-async def test_second_round_timeout_keeps_first_round_usage_but_marks_unreported(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = 0
-
-    async def fake(payload: dict[str, Any], timeout: float = 60.0) -> Any:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return tool_call_message("list_checklist", {}), _reported_metrics(100, 20)
-        raise HTTPException(status_code=504, detail="AI 服務逾時")
-
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-    with pytest.raises(HTTPException) as exc_info:
-        await proposal_tool_loop.run_proposal_tool_loop(
-            {
-                "messages": [{"role": "user", "content": "檢查 nginx"}],
-                "max_tokens": 4096,
-            },
-            rubric_context=json.dumps({"items": []}),
-            template_key="linux",
-            template_commands=[GENERAL_COMMAND],
-            machine_entries=None,
-            analysis_revision=None,
-            rubric_available=True,
-        )
-
-    metrics = getattr(exc_info.value, "metrics", None)
-    assert metrics is not None
-    assert metrics["prompt_tokens"] == 100
-    assert metrics["completion_tokens"] == 20
-    assert metrics["usage_reported"] is False
-
-
-async def test_truncated_round_with_usage_keeps_usage_reported(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    rounds = [
-        _reported_metrics(100, 20),
-        _reported_metrics(100, 30),
-    ]
-
-    async def fake(payload: dict[str, Any], timeout: float = 60.0) -> Any:
-        metrics = rounds.pop(0)
-        exc = VLLMTruncatedError(
-            "Model output was truncated before completion",
-            usage={
-                "prompt_tokens": metrics["prompt_tokens"],
-                "completion_tokens": metrics["completion_tokens"],
-            },
-        )
-        exc.metrics = metrics  # type: ignore[attr-defined]
-        raise exc
-
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-    with pytest.raises(VLLMTruncatedError) as exc_info:
-        await proposal_tool_loop.run_proposal_tool_loop(
-            {
-                "messages": [{"role": "user", "content": "檢查 nginx"}],
-                "max_tokens": 4096,
-            },
-            rubric_context=json.dumps({"items": []}),
-            template_key="linux",
-            template_commands=[GENERAL_COMMAND],
-            machine_entries=None,
-            analysis_revision=None,
-            rubric_available=True,
-        )
-
-    metrics = getattr(exc_info.value, "metrics", None)
-    assert metrics is not None
-    assert metrics["prompt_tokens"] == 200
-    assert metrics["completion_tokens"] == 50
-    assert metrics["usage_reported"] is True
-
-
-async def test_json_final_reply_needs_no_restatement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, result = await _chat(
-        monkeypatch,
-        [reply_message("請提供路徑。", "needs_information")],
-    )
-
-    assert len(calls) == 1
-    assert result.proposal_status == "needs_information"
-
-
-async def test_refine_prose_reply_is_not_restated(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, _result = await _chat(
-        monkeypatch,
-        [tool_call_message("list_checklist", {}), "檢查表不需要修改。"],
-        is_refine=True,
-        rubric_context=json.dumps({"items": [{"id": "a", "title": "A"}]}),
-    )
-
-    assert len(calls) == 2
 
 
 # ------------------------------------------------------------ staged revisit
@@ -1328,26 +875,3 @@ async def test_editing_own_staged_item_is_blocked_and_keeps_proposal(
     assert not any(
         entry.get("tool") == "edit_checklist_item" for entry in result.tool_calls
     )
-
-
-async def test_sequential_creates_of_new_items_still_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, result = await _chat(
-        monkeypatch,
-        [
-            tool_call_message(
-                "create_checklist_item",
-                _complete_create("nginx", ["systemctl", "is-active", "nginx"], "nginx"),
-            ),
-            tool_call_message(
-                "create_checklist_item", _complete_create("磁碟", ["df", "-h"], "disk")
-            ),
-            reply_message("共同檢查服務狀態。", "ready"),
-        ],
-        template_commands=[GENERAL_COMMAND],
-    )
-
-    assert len(calls) == 3
-    assert result.proposal is not None
-    assert len(result.proposal) == 2

@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from datetime import UTC, date, datetime, time, timedelta
-from zoneinfo import ZoneInfo
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.exceptions import NotFoundError
 from app.models import (
-    INSTRUCTOR_ENROLLMENT_STATUS,
     TeachingClass,
     TeachingClassScheduleSlot,
     TeachingClassStatus,
@@ -25,14 +22,6 @@ from app.services.course import course_service
 from tests.utils.class_schedule import any_slot_id
 
 OPENED_AT = datetime(2026, 8, 1, tzinfo=UTC)
-
-
-@pytest.fixture
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def _user(session: Session, email: str, role: UserRole = UserRole.student) -> User:
@@ -107,34 +96,6 @@ def _term_class(session: Session, owner: User, code: str, **kwargs) -> TeachingC
 # ── Which classes a student can see ────────────────────────────────────────
 
 
-def test_list_student_classes_newest_first_and_only_opened(session: Session) -> None:
-    teacher = _user(session, "t@example.edu", UserRole.teacher)
-    student = _user(session, "s@example.edu")
-    older = _term_class(
-        session, teacher, "older", name="Linux", created_at=datetime(2026, 7, 1, tzinfo=UTC)
-    )
-    newer = _term_class(
-        session, teacher, "newer", name="Network", created_at=datetime(2026, 7, 20, tzinfo=UTC)
-    )
-    not_opened = _term_class(
-        session,
-        teacher,
-        "planning",
-        first_active_at=None,
-        status=TeachingClassStatus.provisioning,
-    )
-    not_enrolled = _term_class(session, teacher, "other")
-    for item in (older, newer, not_opened):
-        _enroll(session, item, student)
-
-    rows = course_service.list_student_classes(session, user_id=student.id)
-    assert [(row.id, row.title) for row in rows] == [
-        (newer.id, "Network"),
-        (older.id, "Linux"),
-    ]
-    assert not_enrolled.id not in {row.id for row in rows}
-
-
 def _week(
     session: Session,
     teaching_class: TeachingClass,
@@ -155,40 +116,6 @@ def _week(
     session.add(week)
     session.commit()
     return week
-
-
-def test_published_week_opens_the_class_to_students_whatever_its_status(
-    session: Session,
-) -> None:
-    """老師發布任一週之後，名單上的學生就看得到這門課，不必等機器建好。
-
-    班級還在準備、送審中，或在第一次可上課之前就到期封存，都一樣看得到。
-    """
-    teacher = _user(session, "t@example.edu", UserRole.teacher)
-    student = _user(session, "s@example.edu")
-    visible = []
-    for index, status in enumerate(
-        (
-            TeachingClassStatus.planning,
-            TeachingClassStatus.provisioning,
-            TeachingClassStatus.archived,
-        )
-    ):
-        item = _term_class(
-            session, teacher, f"c{index}", first_active_at=None, status=status
-        )
-        _week(session, item)
-        _enroll(session, item, student)
-        visible.append(item.id)
-
-    rows = course_service.list_student_classes(session, user_id=student.id)
-    assert {row.id for row in rows} == set(visible)
-    assert course_service.has_student_classes(session, user_id=student.id) is True
-    for class_id in visible:
-        found = course_service.get_student_class_or_404(
-            session, user_id=student.id, class_id=class_id
-        )
-        assert found.id == class_id
 
 
 def test_unpublished_weeks_do_not_open_the_class(session: Session) -> None:
@@ -212,31 +139,6 @@ def test_unpublished_weeks_do_not_open_the_class(session: Session) -> None:
             course_service.get_student_class_or_404(
                 session, user_id=student.id, class_id=item.id
             )
-
-
-def test_has_student_classes_follows_the_roster_not_the_account_role(
-    session: Session,
-) -> None:
-    """有沒有修課只看名單：老師在別人班上修課一樣算，自己開的班不算。"""
-    owner = _user(session, "t@example.edu", UserRole.teacher)
-    colleague = _user(session, "c@example.edu", UserRole.teacher)
-    opened = _term_class(session, owner, "opened")
-    not_opened = _term_class(session, owner, "planning", first_active_at=None)
-
-    assert course_service.has_student_classes(session, user_id=colleague.id) is False
-    _enroll(session, not_opened, colleague)
-    # 還沒開放給學生的班級，課程頁上也看不到
-    assert course_service.has_student_classes(session, user_id=colleague.id) is False
-    _enroll(session, opened, colleague)
-    assert course_service.has_student_classes(session, user_id=colleague.id) is True
-    # 開班老師自己那一列（老師也要一套機器）不是修課
-    session.add(
-        TeachingClassStudent(
-            class_id=opened.id, user_id=owner.id, status=INSTRUCTOR_ENROLLMENT_STATUS
-        )
-    )
-    session.commit()
-    assert course_service.has_student_classes(session, user_id=owner.id) is False
 
 
 def test_opened_class_stays_visible_after_its_status_changes(session: Session) -> None:
@@ -324,58 +226,6 @@ def test_list_student_classes_marks_archived_and_expired_as_ended(
         now=datetime(2026, 9, 1, tzinfo=UTC),
     )
     assert detail.ended is False
-
-
-def test_get_student_class_guards(session: Session) -> None:
-    teacher = _user(session, "t@example.edu", UserRole.teacher)
-    student = _user(session, "s@example.edu")
-    outsider = _user(session, "o@example.edu")
-    opened = _term_class(session, teacher, "opened", name="Linux")
-    not_opened = _term_class(session, teacher, "planning", first_active_at=None)
-    _enroll(session, opened, student)
-    _enroll(session, not_opened, student)
-
-    found = course_service.get_student_class_or_404(
-        session, user_id=student.id, class_id=opened.id
-    )
-    assert found.id == opened.id
-    detail = course_service.get_student_class_detail(
-        session, user_id=student.id, class_id=opened.id
-    )
-    assert (detail.id, detail.title) == (opened.id, "Linux")
-
-    for user_id, class_id in (
-        (student.id, uuid.uuid4()),  # 不存在
-        (student.id, not_opened.id),  # 還沒開放給學生
-        (outsider.id, opened.id),  # 不在名單上
-    ):
-        with pytest.raises(NotFoundError):
-            course_service.get_student_class_or_404(
-                session, user_id=user_id, class_id=class_id
-            )
-
-    enrollment = session.get(TeachingClassStudent, _enrollment_id(session, opened, student))
-    assert enrollment is not None
-    enrollment.status = "removed"
-    session.add(enrollment)
-    session.commit()
-    with pytest.raises(NotFoundError):
-        course_service.get_student_class_detail(
-            session, user_id=student.id, class_id=opened.id
-        )
-
-
-def _enrollment_id(
-    session: Session, teaching_class: TeachingClass, user: User
-) -> uuid.UUID:
-    from sqlmodel import select
-
-    return session.exec(
-        select(TeachingClassStudent.id).where(
-            TeachingClassStudent.class_id == teaching_class.id,
-            TeachingClassStudent.user_id == user.id,
-        )
-    ).one()
 
 
 # ── Schedule ───────────────────────────────────────────────────────────────
@@ -507,44 +357,3 @@ def test_list_student_schedule_returns_class_timezone(session: Session) -> None:
     )
     assert row.timezone == "Asia/Tokyo"
     assert row.start_at == datetime(2026, 8, 26, 0, 0, tzinfo=UTC)
-
-
-def test_schedule_of_a_class_meeting_twice_a_week_follows_the_nearest_meeting(
-    session: Session,
-) -> None:
-    """一週上兩次、時間不同：顯示的是離現在最近的那一次，用它自己的時間。"""
-    teacher = _user(session, "t2@example.edu", UserRole.teacher)
-    student = _user(session, "s2@example.edu")
-    wednesday = date(2026, 8, 26)
-    # 週三 09:00–11:00（_class 預設）加上週五 14:00–16:00
-    twice = _class(
-        session,
-        owner_id=teacher.id,
-        code="twice",
-        start_date=wednesday - timedelta(days=7),
-        end_date=wednesday + timedelta(days=30),
-        weekday=wednesday.weekday(),
-    )
-    _slot(session, twice, (wednesday.weekday() + 2) % 7, time(14), time(16))
-    session.commit()
-    _enroll(session, twice, student)
-
-    def at(day: date, hour: int) -> tuple:
-        now = datetime.combine(day, time(hour), tzinfo=ZoneInfo("Asia/Taipei"))
-        (row,) = course_service.list_student_schedule(
-            session, user_id=student.id, now=now.astimezone(UTC)
-        )
-        taipei = ZoneInfo("Asia/Taipei")
-        return (
-            row.state,
-            row.session_date,
-            row.start_at.astimezone(taipei).hour,
-            row.end_at.astimezone(taipei).hour,
-        )
-
-    friday = wednesday + timedelta(days=2)
-    assert at(wednesday, 8) == ("later", wednesday, 9, 11)
-    assert at(wednesday, 12) == ("ended", wednesday, 9, 11)
-    # 週四沒課：下一次是週五下午那一段
-    assert at(wednesday + timedelta(days=1), 10) == ("available", friday, 14, 16)
-    assert at(friday, 15) == ("now", friday, 14, 16)

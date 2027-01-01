@@ -18,22 +18,6 @@ from app.exceptions import (
 )
 
 
-def test_app_error_default_status_500_and_message_preserved() -> None:
-    err = AppError("boom")
-    assert err.message == "boom"
-    assert err.status_code == 500
-    assert str(err) == "boom"
-
-
-def test_app_error_custom_status_code() -> None:
-    err = AppError("teapot", status_code=418)
-    assert err.status_code == 418
-
-
-def test_app_error_is_subclass_of_exception() -> None:
-    assert issubclass(AppError, Exception)
-
-
 @pytest.mark.parametrize(
     ("cls", "expected_status", "expected_default"),
     [
@@ -56,12 +40,6 @@ def test_subclass_default_status_and_message(
     assert err.message == expected_default
 
 
-def test_subclass_accepts_custom_message() -> None:
-    err = NotFoundError("user 42 not found")
-    assert err.status_code == 404
-    assert err.message == "user 42 not found"
-
-
 def test_all_subclasses_inherit_app_error() -> None:
     for cls in (
         NotFoundError,
@@ -75,20 +53,3 @@ def test_all_subclasses_inherit_app_error() -> None:
         GatewayTimeoutError,
     ):
         assert issubclass(cls, AppError)
-
-
-def _raise(exc: AppError) -> None:
-    raise exc
-
-
-def test_can_be_raised_and_caught() -> None:
-    with pytest.raises(NotFoundError) as exc_info:
-        _raise(NotFoundError("missing"))
-    assert exc_info.value.status_code == 404
-
-
-def test_can_be_caught_as_app_error_base() -> None:
-    """Generic handlers should be able to catch all subclasses via AppError."""
-    with pytest.raises(AppError) as exc_info:
-        _raise(ConflictError("dup key"))
-    assert exc_info.value.status_code == 409

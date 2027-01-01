@@ -22,14 +22,6 @@ from app.schemas import UserUpdate
 
 
 @pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
-
-
-@pytest.fixture()
 def fk_session(tmp_path: Path) -> Iterator[Session]:
     """檔案 SQLite、外鍵開啟、commit 後不清空物件的 session。
 

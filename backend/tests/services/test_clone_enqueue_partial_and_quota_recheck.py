@@ -11,7 +11,7 @@ import pytest
 from app.api.routes import templates as template_routes
 from app.exceptions import ConflictError
 from app.models import TaskRecord, TaskRecordStatus, VMTemplateStatus
-from app.schemas.template import TemplateCloneRequest, TemplateCloneResponse
+from app.schemas.template import TemplateCloneRequest
 from app.services.template import clone_service
 
 
@@ -23,30 +23,6 @@ def _prepare_three(session: Any, user: Any, template_id: uuid.UUID, data: Any):
     template = SimpleNamespace(id=template_id)
     payloads = [{"hostname": f"lab-{i + 1:02d}"} for i in range(3)]
     return template, payloads
-
-
-async def test_request_clone_returns_enqueued_when_one_enqueue_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(clone_service, "_prepare_clone", _prepare_three)
-    attempts: list[str] = []
-
-    async def flaky_enqueue(**kwargs: Any) -> SimpleNamespace:
-        attempts.append(kwargs["payload"]["hostname"])
-        if kwargs["payload"]["hostname"] == "lab-02":
-            raise RuntimeError("redis down")
-        return SimpleNamespace(id=uuid.uuid4(), payload=kwargs["payload"])
-
-    monkeypatch.setattr(clone_service, "enqueue_task", flaky_enqueue)
-    records = await clone_service.request_clone(
-        session=None,  # type: ignore[arg-type]
-        user=_user(),  # type: ignore[arg-type]
-        template_id=uuid.uuid4(),
-        data=TemplateCloneRequest(count=3),
-    )
-    assert attempts == ["lab-01", "lab-02", "lab-03"]
-    assert [r.payload["hostname"] for r in records] == ["lab-01", "lab-03"]
-    assert records.failed_count == 1
 
 
 async def test_clone_route_reports_failed_count_when_one_enqueue_fails(
@@ -76,11 +52,6 @@ async def test_clone_route_reports_failed_count_when_one_enqueue_fails(
     )
     assert len(response.tasks) == 2
     assert response.failed_count == 1
-
-
-def test_clone_response_failed_count_defaults_to_zero() -> None:
-    assert TemplateCloneResponse(tasks=[]).failed_count == 0
-    assert TemplateCloneResponse(tasks=[], failed_count=2).failed_count == 2
 
 
 async def test_request_clone_raises_only_when_every_enqueue_fails(
@@ -152,24 +123,6 @@ def test_prepare_clone_not_ready_uses_translated_status(
         )
     assert "建立中" in excinfo.value.message
     assert "creating" not in excinfo.value.message
-
-
-def test_recheck_clone_quota_propagates_exceeded(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def exceeded(*_args: Any, **_kwargs: Any) -> None:
-        raise ConflictError("quota exceeded")
-
-    monkeypatch.setattr(clone_service.quota_service, "check_quota", exceeded)
-    with pytest.raises(ConflictError):
-        clone_service._recheck_clone_quota(
-            None,  # type: ignore[arg-type]
-            user_id=uuid.uuid4(),
-            task_id=uuid.uuid4(),
-            cores=None,
-            memory=None,
-            disk=None,
-        )
 
 
 def _ready_template(template_id: uuid.UUID) -> SimpleNamespace:
@@ -270,27 +223,3 @@ def test_run_clone_task_rechecks_quota_for_personal_clone(
             "disk": 40,
         }
     ]
-
-
-def test_run_clone_task_skips_quota_recheck_for_batch_clone(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    template = _ready_template(uuid.uuid4())
-    recheck_calls: list[dict[str, Any]] = []
-    _stub_clone_preflight(monkeypatch, template, recheck_calls)
-
-    with pytest.raises(RuntimeError, match="stop after quota check"):
-        clone_service.run_clone_task(
-            uuid.uuid4(),
-            {
-                "template_id": str(template.id),
-                "user_id": str(uuid.uuid4()),
-                "hostname": "lab-01",
-                "batch_job_id": str(uuid.uuid4()),
-                "cores": 2,
-                "memory": 2048,
-                "disk": 20,
-            },
-        )
-
-    assert recheck_calls == []

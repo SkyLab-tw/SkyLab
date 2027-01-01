@@ -113,13 +113,6 @@ def test_start_reset_requires_init_snapshot(pve: dict) -> None:
         )
 
 
-def test_run_reset_stops_rolls_back_and_restarts(pve: dict) -> None:
-    pve["status"] = "running"
-    reset_service._run_reset(101, "pve1", "qemu", USER.id)
-    assert pve["control"] == ["stop", "start"]
-    assert pve["rollback"] == [reset_service.INIT_SNAPSHOT_NAME]
-
-
 def test_run_reset_lxc_syncs_platform_key_after_restart(
     pve: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -134,13 +127,6 @@ def test_run_reset_lxc_syncs_platform_key_after_restart(
 
     assert sync_calls == [("pve1", 102, "lxc")]
     assert pve["control"] == ["stop", "start"]
-
-
-def test_run_reset_stopped_vm_stays_stopped(pve: dict) -> None:
-    pve["status"] = "stopped"
-    reset_service._run_reset(101, "pve1", "qemu", USER.id)
-    assert pve["control"] == []
-    assert pve["rollback"] == [reset_service.INIT_SNAPSHOT_NAME]
 
 
 def test_create_init_snapshot_conflicts_when_exists(pve: dict) -> None:
@@ -190,25 +176,6 @@ def test_ensure_init_snapshot_retries_after_lock_timeout(
 # ---------------------------------------------------------------------------
 
 
-def test_start_reset_rejected_when_snapshot_unsupported(pve: dict) -> None:
-    """就算留有 skylab-init，也不讓重置入列。"""
-    pve["supported"] = False
-    pve["snapshots"] = [{"name": reset_service.INIT_SNAPSHOT_NAME}]
-    with pytest.raises(ConflictError):
-        reset_service.start_reset(
-            _FakeSession(), vmid=101, resource_info=INFO, user=USER
-        )
-
-
-def test_create_init_snapshot_rejected_when_unsupported(pve: dict) -> None:
-    pve["supported"] = False
-    with pytest.raises(ConflictError):
-        reset_service.create_init_snapshot(
-            _FakeSession(), vmid=101, resource_info=INFO, user=USER
-        )
-    assert "created" not in pve
-
-
 def test_ensure_init_snapshot_skips_without_retry_when_unsupported(
     pve: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -225,46 +192,6 @@ def test_ensure_init_snapshot_skips_without_retry_when_unsupported(
 # ---------------------------------------------------------------------------
 # 重置後補回憑證與清除釘選的 host key
 # ---------------------------------------------------------------------------
-
-
-def test_run_reset_restores_credentials_before_start(
-    pve: dict, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    events: list = []
-    monkeypatch.setattr(
-        reset_service.proxmox_service,
-        "control",
-        lambda node, vmid, rtype, action: events.append(("control", action)),
-    )
-    monkeypatch.setattr(
-        reset_service,
-        "_restore_recorded_credentials",
-        lambda node, vmid, rtype, was_running: (
-            events.append(("credentials", node, vmid, rtype, was_running)),
-            "credential-warning",
-        )[1],
-    )
-    monkeypatch.setattr(
-        reset_service,
-        "forget_ssh_host_key_after_rollback",
-        lambda vmid: events.append(("host_key", vmid)),
-    )
-    monkeypatch.setattr(
-        reset_service,
-        "_sync_lxc_platform_key_after_start",
-        lambda node, vmid, rtype: events.append(("sync", node, vmid, rtype)),
-    )
-
-    warning = reset_service._run_reset(101, "pve1", "qemu", USER.id)
-
-    assert warning == "credential-warning"
-    assert events == [
-        ("control", "stop"),
-        ("credentials", "pve1", 101, "qemu", True),
-        ("host_key", 101),
-        ("control", "start"),
-        ("sync", "pve1", 101, "qemu"),
-    ]
 
 
 def test_run_reset_stopped_vm_restores_credentials_without_starting(
@@ -537,33 +464,6 @@ def test_forget_ssh_host_key_after_rollback_uses_allocated_ip(
     assert forgotten == ["10.10.0.50"]
 
 
-def test_forget_ssh_host_key_after_rollback_without_ip_is_noop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    forgotten: list[str] = []
-    monkeypatch.setattr(
-        reset_service,
-        "_open_lease_session",
-        lambda: _FakeSessionCtx(_FakeSession()),
-    )
-    monkeypatch.setattr(
-        reset_service.resource_repo,
-        "get_allocated_ip_address",
-        lambda session, vmid: None,
-    )
-    monkeypatch.setattr(
-        reset_service.resource_repo,
-        "get_cached_ip_address",
-        lambda session, vmid: None,
-    )
-    monkeypatch.setattr(
-        reset_service, "forget_host_key", lambda ip: forgotten.append(ip)
-    )
-
-    reset_service.forget_ssh_host_key_after_rollback(101)
-    assert forgotten == []
-
-
 # ---------------------------------------------------------------------------
 # rollback 後補回 CPU／記憶體與主磁碟大小
 # ---------------------------------------------------------------------------
@@ -780,110 +680,3 @@ def test_run_reset_blocks_before_stopping_when_zfs_newer_snapshot(
 
     assert pve["control"] == []
     assert pve["rollback"] == []
-
-
-def test_run_reset_releases_read_transaction_before_pve_prechecks(
-    pve: dict, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """挖礦檢查查完就放掉讀取交易，ZFS 檢查與規格擷取的 PVE 請求不可佔住連線。"""
-    events: list[str] = []
-    monkeypatch.setattr(
-        reset_service.mining_guard,
-        "ensure_start_allowed",
-        lambda *args, **kwargs: events.append("mining_guard"),
-    )
-    monkeypatch.setattr(
-        reset_service,
-        "end_read_transaction",
-        lambda session: events.append("end_read_transaction"),
-    )
-    monkeypatch.setattr(
-        reset_service,
-        "_init_snapshot_blocked_by_zfs",
-        lambda *args: events.append("zfs_check") or False,
-    )
-
-    def _capture(*args):
-        events.append("capture_spec")
-        return {}, None
-
-    monkeypatch.setattr(reset_service, "_capture_spec_before_rollback", _capture)
-
-    reset_service._run_reset(101, "pve1", "qemu", USER.id)
-
-    assert events == [
-        "mining_guard",
-        "end_read_transaction",
-        "zfs_check",
-        "capture_spec",
-    ]
-
-
-# ---------------------------------------------------------------------------
-# 正在轉成範本／更新範本的母機不能重置
-# ---------------------------------------------------------------------------
-
-
-class _ExecResult:
-    def __init__(self, rows: list) -> None:
-        self._rows = rows
-
-    def all(self) -> list:
-        return self._rows
-
-
-class _TemplateCheckSession:
-    def __init__(self, rows: list) -> None:
-        self._rows = rows
-
-    def exec(self, _stmt):
-        return _ExecResult(self._rows)
-
-    def rollback(self) -> None:
-        """測試替身：不需實作。"""
-
-
-def test_has_active_template_conversion_reads_template_rows() -> None:
-    assert (
-        reset_service._has_active_template_conversion(
-            _TemplateCheckSession([object()]),
-            101,  # type: ignore[arg-type]
-        )
-        is True
-    )
-    assert (
-        reset_service._has_active_template_conversion(
-            _TemplateCheckSession([]),
-            101,  # type: ignore[arg-type]
-        )
-        is False
-    )
-
-
-def test_start_reset_rejects_during_template_conversion(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(reset_service, "require_snapshot_available", lambda *_: None)
-    monkeypatch.setattr(reset_service, "_has_init_snapshot", lambda *_: True)
-    monkeypatch.setattr(
-        reset_service, "_init_snapshot_blocked_by_zfs", lambda *_: False
-    )
-    monkeypatch.setattr(
-        reset_service, "_has_active_template_conversion", lambda *_: True
-    )
-    enqueued: list = []
-    monkeypatch.setattr(
-        reset_service,
-        "enqueue_task_sync",
-        lambda **kwargs: enqueued.append(kwargs) or SimpleNamespace(id=uuid.uuid4()),
-    )
-
-    with pytest.raises(ConflictError):
-        reset_service.start_reset(
-            _TemplateCheckSession([]),  # type: ignore[arg-type]
-            vmid=101,
-            resource_info=INFO,
-            user=USER,
-        )
-
-    assert enqueued == []

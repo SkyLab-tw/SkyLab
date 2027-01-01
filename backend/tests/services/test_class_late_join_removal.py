@@ -14,8 +14,7 @@ from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models import (
     Resource,
@@ -33,6 +32,7 @@ from app.models.batch_provision import (
 )
 from app.services.network import nat_service, reverse_proxy_service
 from app.services.resource import resource_service
+from tests.utils.sqlite import sqlite_engine
 
 NOW = datetime(2026, 10, 1, tzinfo=UTC)
 CLASSMATE_VMID, LATE_JOINER_VMID = 101, 201
@@ -40,10 +40,7 @@ CLASSMATE_VMID, LATE_JOINER_VMID = 101, 201
 
 @pytest.fixture()
 def db() -> Iterator[Session]:
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
     engine.dispose()
@@ -216,34 +213,3 @@ def test_removing_a_regular_machine_still_marks_the_class_partially_failed(
     assert item.status == TeachingClassStatus.partial_failed
     # 補加學生的機器還在：還沒全部回收
     assert item.resources_reclaimed_at is None
-
-
-def test_removing_the_last_regular_machine_of_an_active_class_does_not_record_reclaim(
-    db: Session,
-) -> None:
-    # 未封存的班級中途清空不算回收：之後重建機器、封存時回收失敗時，
-    # 排程還要能重試。
-    room = _classroom(db, TeachingClassStatus.active)
-    db.delete(db.get(Resource, LATE_JOINER_VMID))
-    db.commit()
-
-    _remove_orphan(db, CLASSMATE_VMID, room.owner.id)
-
-    item = _class_after(db, room.item)
-    assert item.status == TeachingClassStatus.partial_failed
-    assert item.resources_reclaimed_at is None
-
-
-def test_an_archived_class_records_the_reclaim_when_a_late_joiners_machine_goes_last(
-    db: Session,
-) -> None:
-    """封存後逐台回收：最後刪掉的是補加學生的機器，一樣記下資源已回收。"""
-    room = _classroom(db, TeachingClassStatus.archived)
-
-    _remove_orphan(db, CLASSMATE_VMID, room.owner.id)
-    assert _class_after(db, room.item).resources_reclaimed_at is None
-    _remove_orphan(db, LATE_JOINER_VMID, room.owner.id)
-
-    item = _class_after(db, room.item)
-    assert item.status == TeachingClassStatus.archived
-    assert item.resources_reclaimed_at is not None

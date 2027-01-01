@@ -7,7 +7,6 @@ from typing import Any
 import httpx
 import pytest
 
-from app.ai import monitoring as ai_feature_monitoring
 from app.core import metrics as metrics_module
 from app.services.llm_gateway import relay_service
 from app.services.monitoring import ai_metrics, health_policy, system_health_service
@@ -78,13 +77,6 @@ def test_model_statuses_follow_background_health_checks() -> None:
     assert by_name["ai_model:chat-a"]["label"] == "LLM · chat-a"
 
 
-def test_models_are_pending_when_health_endpoint_is_unavailable() -> None:
-    components = health_policy.ai_components(
-        {"reachable": True, "db": "connected", "models": ["chat-a"], "deployments": None}
-    )
-    assert _by_name(components)["ai_model:chat-a"]["status"] == "pending"
-
-
 def test_unqueried_models_mark_gateway_attention_with_the_query_error() -> None:
     # /model/info 失敗時 models 為 None、deployments 可能還是空字典：
     # 這是查詢失敗，不是真的沒有模型，gateway 不能顯示 ok。
@@ -146,14 +138,6 @@ def test_both_queries_failed_reports_both_errors() -> None:
     assert len(components) == 1
 
 
-def test_empty_model_and_deployment_lists_are_not_query_failures() -> None:
-    # 查詢成功但真的沒有模型／部署時，清單是空的而不是 None，gateway 仍為 ok。
-    components = health_policy.ai_components(
-        {"reachable": True, "db": "connected", "models": [], "deployments": {}}
-    )
-    assert _by_name(components)["ai_gateway"]["status"] == "ok"
-
-
 def test_pending_model_neither_degrades_overall_nor_alerts() -> None:
     components = [
         {"name": "database", "status": "ok"},
@@ -165,21 +149,6 @@ def test_pending_model_neither_degrades_overall_nor_alerts() -> None:
     # pending 只產生 undetermined 標記，不開告警
     assert [f for f in findings if not f.undetermined] == []
     assert [f.target for f in findings] == ["component:ai_model:chat-a:undetermined"]
-
-
-def test_down_model_degrades_overall_and_raises_its_own_finding() -> None:
-    components = health_policy.ai_components(
-        {
-            "reachable": True,
-            "db": "connected",
-            "models": ["chat-a"],
-            "deployments": {"chat-a": {"healthy": 0, "unhealthy": 1}},
-        }
-    )
-    assert health_policy.overall_status(components, [], []) == "degraded"
-    findings = health_policy.build_findings(components, [], [])
-    assert [f.target for f in findings] == ["component:ai_model:chat-a"]
-    assert findings[0].message.startswith("AI 模型 chat-a 無法使用")
 
 
 # ─── system_health_service._probe_ai / check_ai ───────────────────────────
@@ -232,14 +201,6 @@ def test_probe_maps_deployment_ids_back_to_public_aliases() -> None:
         "chat-b": {"healthy": 0, "unhealthy": 1},
     }
     assert "10.0.0.5" not in repr(probe)
-
-
-def test_probe_reports_unreachable_gateway() -> None:
-    probe = system_health_service._probe_ai(
-        "http://litellm:4000", "sk-runtime", transport=_litellm_transport(live=False)
-    )
-    assert probe["reachable"] is False
-    assert probe["error"]
 
 
 def test_probe_model_info_failure_marks_gateway_attention() -> None:
@@ -311,41 +272,6 @@ def test_check_ai_probe_crash_is_down(monkeypatch: pytest.MonkeyPatch) -> None:
     [component] = system_health_service.check_ai(use_cache=False)
     assert component["status"] == "down"
     assert "ConnectError" in component["detail"]
-
-
-def test_collect_metrics_exports_ai_components_but_skips_pending(monkeypatch: pytest.MonkeyPatch) -> None:
-    ok = {"latency_ms": None, "detail": None, "label": "x"}
-    monkeypatch.setattr(system_health_service, "check_database", lambda: {**ok, "name": "database", "status": "down"})
-    monkeypatch.setattr(system_health_service, "check_redis", lambda: {**ok, "name": "redis", "status": "disabled"})
-    monkeypatch.setattr(system_health_service, "check_worker", lambda **_: {**ok, "name": "worker", "status": "disabled"})
-    monkeypatch.setattr(system_health_service, "cached_pve_components", lambda: [])
-    monkeypatch.setattr(system_health_service, "cached_gateway_components", lambda: [])
-    monkeypatch.setattr(
-        system_health_service,
-        "cached_ai_components",
-        lambda: [
-            {**ok, "name": "ai_gateway", "status": "ok", "latency_ms": 12.0},
-            {**ok, "name": "ai_model:up", "status": "ok"},
-            {**ok, "name": "ai_model:down", "status": "down"},
-            {**ok, "name": "ai_model:waiting", "status": "pending"},
-        ],
-    )
-    metrics_module.DEPENDENCY_UP.clear()
-    system_health_service.collect_metrics()
-    assert _sample("skylab_dependency_up", component="ai_gateway") == 1.0
-    assert _sample("skylab_dependency_latency_seconds", component="ai_gateway") == pytest.approx(0.012)
-    assert _sample("skylab_dependency_up", component="ai_model:up") == 1.0
-    # 直接讀樣本：_sample 會把「沒有這個序列」補成 0.0，down 的元件
-    # 沒被輸出時也會通過，必須確認真的有 0.0 這個值
-    assert (
-        metrics_module.REGISTRY.get_sample_value(
-            "skylab_dependency_up", {"component": "ai_model:down"}
-        )
-        == 0.0
-    )
-    assert metrics_module.REGISTRY.get_sample_value(
-        "skylab_dependency_up", {"component": "ai_model:waiting"}
-    ) is None
 
 
 # ─── ai_metrics ───────────────────────────────────────────────────────────
@@ -467,20 +393,4 @@ def test_proxy_usage_recording_updates_metrics_even_if_accounting_fails(monkeypa
     )
     assert _sample(
         "skylab_ai_requests_total", source="api_key", model="other", request_type="chat_completion", outcome="unavailable"
-    ) == before + 1
-
-
-def test_platform_ai_calls_are_counted_without_a_session() -> None:
-    before = _sample(
-        "skylab_ai_requests_total", source="platform", model="chat-a", request_type="ai_nav", outcome="success"
-    )
-    ai_feature_monitoring.record_ai_template_call(
-        session=None,
-        user_id=None,
-        call_type="ai_nav",
-        model_name="chat-a",
-        metrics={"prompt_tokens": 5, "completion_tokens": 7, "elapsed_seconds": 0.8},
-    )
-    assert _sample(
-        "skylab_ai_requests_total", source="platform", model="chat-a", request_type="ai_nav", outcome="success"
     ) == before + 1

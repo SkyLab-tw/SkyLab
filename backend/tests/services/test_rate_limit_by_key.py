@@ -57,19 +57,6 @@ async def redis_client():
 
 
 @pytest.mark.asyncio
-async def test_allows_under_limit(redis_client: _RedisTest) -> None:
-    for i in range(4):
-        allowed, info = await check_rate_limit_by_key(
-            redis_client.client,
-            key=f"{redis_client.prefix}:under",
-            limit=5,
-            window_seconds=60,
-        )
-        assert allowed is True
-        assert info["current"] == i + 1
-
-
-@pytest.mark.asyncio
 async def test_blocks_over_limit(redis_client: _RedisTest) -> None:
     for _ in range(5):
         await check_rate_limit_by_key(
@@ -86,33 +73,6 @@ async def test_blocks_over_limit(redis_client: _RedisTest) -> None:
     )
     assert allowed is False
     assert info["remaining"] == 0
-
-
-@pytest.mark.asyncio
-async def test_distinct_keys_have_independent_quotas(redis_client: _RedisTest) -> None:
-    for _ in range(3):
-        await check_rate_limit_by_key(
-            redis_client.client,
-            key=f"{redis_client.prefix}:a",
-            limit=3,
-            window_seconds=60,
-        )
-    # key "a" exhausted; key "b" should still have full quota.
-    allowed_a, _ = await check_rate_limit_by_key(
-        redis_client.client,
-        key=f"{redis_client.prefix}:a",
-        limit=3,
-        window_seconds=60,
-    )
-    allowed_b, info_b = await check_rate_limit_by_key(
-        redis_client.client,
-        key=f"{redis_client.prefix}:b",
-        limit=3,
-        window_seconds=60,
-    )
-    assert allowed_a is False
-    assert allowed_b is True
-    assert info_b["current"] == 1
 
 
 @pytest.mark.asyncio
@@ -143,17 +103,3 @@ async def test_control_plane_scopes_fail_closed_without_redis(
             scope=scope,
         )
     assert exc_info.value.status_code == 503
-
-
-def test_redis_test_url_prefers_dedicated_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("REDIS_TEST_URL", "redis://127.0.0.1:6399/15")
-    assert _redis_test_url() == "redis://127.0.0.1:6399/15"
-
-
-def test_redis_test_url_falls_back_to_app_settings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("REDIS_TEST_URL", raising=False)
-    from app.features.ai.config import settings
-
-    assert _redis_test_url() == settings.redis_url

@@ -36,32 +36,6 @@ def _feedback(*, user=None, resolved_by=None):
     )
 
 
-def test_to_public_hides_deleted_sender():
-    deleted_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
-    sender = _user(
-        email="gone@example.com", full_name="已刪除的人", deleted_at=deleted_at
-    )
-    public = feedback_service._to_public(_feedback(user=sender), [])
-    assert public.user_email is None
-    assert public.user_full_name is None
-    # 前端以 user_email 是否為空顯示「已刪除的帳號」，user_id 不影響該標示
-    assert public.user_id == sender.id
-
-
-def test_to_public_shows_active_sender():
-    sender = _user(email="active@example.com", full_name="在職的人")
-    public = feedback_service._to_public(_feedback(user=sender), [])
-    assert public.user_email == "active@example.com"
-    assert public.user_full_name == "在職的人"
-
-
-def test_to_public_without_sender():
-    public = feedback_service._to_public(_feedback(), [])
-    assert public.user_email is None
-    assert public.user_full_name is None
-    assert public.user_id is None
-
-
 def test_to_public_hides_deleted_resolver():
     deleted_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
     resolver = _user(

@@ -22,12 +22,12 @@ from app.exceptions import (
 from app.models import PushSubscription, User, UserRole
 from app.services.user import totp_service as svc
 from app.utils import totp as totp_util
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture()
 def db() -> Session:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 

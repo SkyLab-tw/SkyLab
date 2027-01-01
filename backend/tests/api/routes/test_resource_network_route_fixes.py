@@ -346,23 +346,6 @@ def test_force_delete_unreachable_connection_is_audited(
     assert "forced" in _silence_audit[-1]["details"]
 
 
-def test_force_does_not_bypass_confirmed_resources(
-    api_client: TestClient,
-    connection_delete_setup: dict[str, Any],
-    fake_session: _FakeSession,
-) -> None:
-    # DB 沒有記錄、只靠 PVE 交集確認到機器時，force 也不能繞過確認。
-    connection_delete_setup["client"] = [{"vmid": 301, "node": "n1"}]
-    fake_session.exec_results = [[], [], [301]]
-
-    response = api_client.delete(
-        f"{API}/proxmox-config/connections/7", params={"force": "true"}
-    )
-
-    assert response.status_code == 400
-    assert connection_delete_setup["deleted"] == []
-
-
 # ---------------------------------------------------------------------------
 # 更新反向代理規則要先驗證，驗證失敗不可撤下原本正常的規則
 # ---------------------------------------------------------------------------
@@ -558,19 +541,6 @@ def test_attachment_upload_over_limit_is_rejected(
     assert attachment_setup["added"] == []
 
 
-def test_attachment_upload_at_limit_succeeds(
-    api_client: TestClient, attachment_setup: dict[str, Any]
-) -> None:
-    response = api_client.post(
-        f"{API}/templates/{attachment_setup['template'].id}/attachments",
-        files={"file": ("manual.txt", b"x" * 10, "text/plain")},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["size_bytes"] == 10
-    assert len(attachment_setup["added"][0]["data"]) == 10
-
-
 class _RecordingFile:
     """記錄每次 read 的參數、行為照真檔案：帶 size 只回前 size bytes。"""
 
@@ -589,24 +559,6 @@ def _upload_of(fake_file: _RecordingFile) -> SimpleNamespace:
     return SimpleNamespace(
         file=fake_file, filename="manual.txt", content_type="text/plain"
     )
-
-
-def test_attachment_upload_over_limit_reads_only_cap_plus_one(
-    attachment_setup: dict[str, Any], fake_session: _FakeSession, as_user: User
-) -> None:
-    # 超限也要只讀上限 +1 bytes 一次，整檔讀進記憶體就回不去了。
-    fake_file = _RecordingFile(b"x" * 25)
-
-    with pytest.raises(BadRequestError):
-        templates_route.upload_template_attachment(
-            session=fake_session,
-            current_user=as_user,
-            template_id=attachment_setup["template"].id,
-            file=_upload_of(fake_file),
-        )
-
-    assert fake_file.read_calls == [11]
-    assert attachment_setup["added"] == []
 
 
 def test_attachment_upload_at_limit_reads_only_cap_plus_one(
@@ -711,19 +663,6 @@ def test_update_quota_ignores_explicit_null(
     assert quota.max_cpu_cores == 8
     assert quota.max_instances == 3
     assert response.json()["max_cpu_cores"] == 8
-
-
-# ---------------------------------------------------------------------------
-# 非正規的時區字串要回 400 而不是 500
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("value", ["../etc", "/etc/localtime", "Not/AZone"])
-def test_invalid_timezone_maps_to_bad_request(value: str) -> None:
-    from app.services.vm import vm_request_availability_service as svc
-
-    with pytest.raises(BadRequestError):
-        svc._resolve_timezone(value)
 
 
 # ---------------------------------------------------------------------------

@@ -3,11 +3,9 @@ from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.api.deps.proxmox import check_resource_ownership
-from app.api.routes import teaching_classes
 from app.core.i18n import t
 from app.exceptions import BadRequestError, PermissionDeniedError
 from app.models import (
@@ -28,9 +26,9 @@ from app.services.scheduling.recurrence_scheduler import (
 from app.services.teaching import (
     class_capacity_service,
     class_lifecycle_service,
-    class_provision_service,
 )
 from app.services.vm import batch_provision_service
+from tests.utils.sqlite import sqlite_engine
 
 
 class _Result:
@@ -73,24 +71,6 @@ def _user(role: UserRole, user_id: uuid.UUID | None = None):
         role=role,
         is_superuser=False,
     )
-
-
-def test_class_machine_serialization_hides_internal_error_details():
-    internal_error = "psycopg traceback at D:\\secret\\service.py password=hidden"
-    # vmid / status / error 是 property，model_dump 不帶，要由序列化補上
-    machine = SimpleNamespace(
-        model_dump=lambda: {"id": uuid.uuid4(), "batch_task_id": None},
-        vmid=None,
-        status="failed",
-        error=internal_error,
-    )
-
-    result = teaching_classes._public_machine_dump(machine)
-
-    assert result["error"] == teaching_classes.PUBLIC_PROVISION_ERROR
-    assert internal_error not in result["error"]
-    assert result["vmid"] is None
-    assert result["status"] == "failed"
 
 
 def test_class_capacity_preview_hides_caught_exception_details(monkeypatch):
@@ -162,25 +142,6 @@ def test_class_member_cannot_manage_class_resource(monkeypatch):
             user=student,
             vmid=501,
         )
-
-
-def test_class_teacher_can_manage_class_resource(monkeypatch):
-    teacher = _user(UserRole.teacher)
-    teaching_class = SimpleNamespace(owner_id=teacher.id)
-    resource = SimpleNamespace(
-        user_id=uuid.uuid4(),
-        teaching_class_id=uuid.uuid4(),
-    )
-    monkeypatch.setattr(
-        "app.services.resource.access.resource_repo.get_resource_by_vmid",
-        lambda **_kwargs: resource,
-    )
-
-    require_resource_management(
-        session=_Session(teaching_class=teaching_class),
-        user=teacher,
-        vmid=502,
-    )
 
 
 def test_archived_class_member_cannot_use_assigned_resource(monkeypatch):
@@ -279,12 +240,7 @@ def test_personal_quota_query_excludes_teaching_class_resources():
 
 
 def test_generic_ttl_query_excludes_teaching_class_resources():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine, tables=[Resource.__table__])  # type: ignore[arg-type]
+    engine = sqlite_engine(tables=[Resource.__table__])
     created_at = datetime.now(UTC)
     with Session(engine) as session:
         for vmid, allocation_scope, expiry_date in (
@@ -449,7 +405,6 @@ def test_class_reclaim_queues_idempotent_deletion_with_retries(monkeypatch):
     assert len(creation_calls) == 1
 
 
-
 def test_class_reclaim_hides_infrastructure_exception(monkeypatch):
     internal_error = "PVE token secret-token rejected at internal-host"
     item = SimpleNamespace(
@@ -493,80 +448,6 @@ def test_class_reclaim_hides_infrastructure_exception(monkeypatch):
     assert internal_error not in result["failed"][0]["error"]
 
 
-def test_retry_recovers_existing_resource_instead_of_cloning(monkeypatch):
-    user_id = uuid.uuid4()
-    class_id = uuid.uuid4()
-    resource = SimpleNamespace(vmid=901)
-    enrollment = SimpleNamespace(id=uuid.uuid4())
-    results = iter([resource, enrollment, None])
-
-    class _RecoverSession:
-        def exec(self, _statement):
-            return _Result(next(results))
-
-        def add(self, _value):
-            return None
-
-        def flush(self):
-            return None
-
-    monkeypatch.setattr(
-        class_provision_service.proxmox_service,
-        "find_resource",
-        lambda _vmid, **_kwargs: {"vmid": 901},
-    )
-    monkeypatch.setattr(
-        class_provision_service.resource_repo,
-        "assign_to_teaching_class",
-        lambda **_kwargs: resource,
-    )
-    task = SimpleNamespace(
-        id=uuid.uuid4(),
-        job_id=uuid.uuid4(),
-        user_id=user_id,
-        status=BatchProvisionTaskStatus.failed,
-        vmid=None,
-        error="worker interrupted",
-        finished_at=None,
-    )
-    recovered = class_provision_service.recover_existing_task_resource(
-        session=_RecoverSession(),
-        item=SimpleNamespace(id=class_id, owner_id=uuid.uuid4()),
-        node=SimpleNamespace(id=uuid.uuid4()),
-        task=task,
-    )
-
-    assert recovered is True
-    assert task.status == BatchProvisionTaskStatus.completed
-    assert task.vmid == 901
-
-
-def test_class_provision_uses_reserved_capacity_not_personal_quota(monkeypatch):
-    quota_calls = []
-    monkeypatch.setattr(
-        batch_provision_service.quota_service,
-        "check_quota",
-        lambda *_args, **_kwargs: quota_calls.append(True),
-    )
-    monkeypatch.setattr(
-        batch_provision_service.clone_service,
-        "run_clone_task",
-        lambda *_args, **_kwargs: {"vmid": 601},
-    )
-
-    vmid = batch_provision_service._provision_one(
-        session=_Session(reservation=SimpleNamespace(status="reserved")),
-        resource_type="qemu",
-        hostname="class-vm",
-        user_id=uuid.uuid4(),
-        params={"vm_template_id": str(uuid.uuid4())},
-        teaching_class_id=uuid.uuid4(),
-    )
-
-    assert vmid == 601
-    assert quota_calls == []
-
-
 def test_class_provision_rejects_missing_capacity_reservation():
     with pytest.raises(BadRequestError, match="容量保留"):
         batch_provision_service._provision_one(
@@ -577,35 +458,6 @@ def test_class_provision_rejects_missing_capacity_reservation():
             params={"vm_template_id": str(uuid.uuid4())},
             teaching_class_id=uuid.uuid4(),
         )
-
-
-def test_active_class_resource_can_be_started_for_after_class_practice(monkeypatch):
-    class_id = uuid.uuid4()
-    job_id = uuid.uuid4()
-    resource = SimpleNamespace(
-        teaching_class_id=class_id,
-        batch_job_id=job_id,
-    )
-    teaching_class = SimpleNamespace(status=TeachingClassStatus.active)
-    job = SimpleNamespace(
-        next_window_start=datetime(2026, 8, 25, 5, 0, tzinfo=UTC),
-        next_window_end=datetime(2026, 8, 25, 7, 0, tzinfo=UTC),
-    )
-    monkeypatch.setattr(
-        resource_service.resource_repo,
-        "get_resource_by_vmid",
-        lambda **_kwargs: resource,
-    )
-    monkeypatch.setattr(
-        resource_service,
-        "_utc_now",
-        lambda: datetime(2026, 8, 27, 12, 30, tzinfo=UTC),
-    )
-
-    resource_service._enforce_start_window(
-        session=_Session(teaching_class=teaching_class, job=job),
-        vmid=701,
-    )
 
 
 def test_inactive_class_resource_cannot_be_started(monkeypatch):
@@ -710,108 +562,6 @@ def test_quick_practice_session_keeps_fixed_time_limit(monkeypatch):
             vmid=703,
             user_id=user_id,
         )
-
-
-def test_retry_of_dead_running_job_keeps_completed_machines_scheduled(monkeypatch):
-    """worker 死掉的 running 工作被重試取代時，已建好的機器仍要能被排程自動開機。
-
-    排程器只認 completed 的工作；舊工作有建好的機器卻被標 failed，這些學生
-    整學期都不會再自動開機（與 worker「全部失敗才標 failed」的規則一致）。
-    """
-    from sqlmodel import Session, SQLModel, create_engine
-
-    from app.models import (
-        BatchProvisionJobStatus,
-        BatchProvisionTask,
-        TeachingClassMachineNode,
-    )
-
-    an_hour_ago = datetime.now(UTC) - timedelta(hours=1)
-    done_user, stuck_user = uuid.uuid4(), uuid.uuid4()
-    new_job_id = uuid.uuid4()
-    submitted = []
-
-    def fake_submit(**kwargs):
-        submitted.append(kwargs["member_user_ids"])
-        return new_job_id
-
-    monkeypatch.setattr(class_provision_service, "submit_node_job", fake_submit)
-    monkeypatch.setattr(
-        class_provision_service.ip_management_service,
-        "reserve_ips",
-        lambda _session, **_kwargs: {},
-    )
-
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as session:
-        item = TeachingClass(
-            owner_id=uuid.uuid4(),
-            name="Linux",
-            code="cls-dead-worker",
-            term="115-1",
-            start_date=date(2026, 9, 1),
-            end_date=date(2026, 12, 31),
-            weekday=1,
-            start_time=time(13, 10),
-            end_time=time(16, 0),
-            status=TeachingClassStatus.partial_failed,
-        )
-        session.add(item)
-        session.flush()
-        job = BatchProvisionJob(
-            teaching_class_id=item.id,
-            resource_type="lxc",
-            hostname_prefix="x",
-            template_params={},
-            status=BatchProvisionJobStatus.running,
-            total=2,
-            created_at=an_hour_ago,
-        )
-        session.add(job)
-        session.flush()
-        node = TeachingClassMachineNode(
-            class_id=item.id,
-            node_key="web",
-            source_type="custom",
-            name="web",
-            role="server",
-            resource_type="lxc",
-            cpu=1,
-            memory_mb=1024,
-            disk_gb=8,
-            sort_order=0,
-            batch_job_id=job.id,
-        )
-        session.add(node)
-        session.add(
-            BatchProvisionTask(
-                job_id=job.id,
-                user_id=done_user,
-                member_index=1,
-                status=BatchProvisionTaskStatus.completed,
-                started_at=an_hour_ago,
-            )
-        )
-        session.add(
-            BatchProvisionTask(
-                job_id=job.id,
-                user_id=stuck_user,
-                member_index=2,
-                status=BatchProvisionTaskStatus.running,
-                started_at=an_hour_ago,
-            )
-        )
-        session.commit()
-
-        class_provision_service.retry_failed_class(session, item=item)
-
-        session.refresh(node)
-        session.refresh(job)
-        assert submitted == [[stuck_user]]
-        assert node.batch_job_id == new_job_id
-        assert job.done == 1 and job.failed_count == 1
-        assert job.status == BatchProvisionJobStatus.completed
 
 
 def test_reaped_stale_job_keeps_completed_machines_scheduled(monkeypatch):

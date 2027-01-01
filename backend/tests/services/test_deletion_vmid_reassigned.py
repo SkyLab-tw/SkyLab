@@ -65,4 +65,3 @@ def test_refuses_when_vmid_now_belongs_to_newer_resource() -> None:
 
     assert req.status == DeletionRequestStatus.failed
     assert "different resource" in (req.error_message or "")
-

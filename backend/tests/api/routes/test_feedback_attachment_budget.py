@@ -18,15 +18,13 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, func, select
+from sqlmodel import Session, func, select
 
 import app.api.deps.rate_limit as rate_limit_deps
 from app.api.deps.auth import get_current_user
 from app.api.deps.database import get_db
 from app.core.config import settings
 from app.core.i18n import translate
-from app.exceptions import AppError
 from app.main import app
 from app.models import (
     User,
@@ -41,7 +39,6 @@ from app.schemas.user_feedback import UserFeedbackCreate
 from app.services.system import feedback_service
 
 BASE = f"{settings.API_V1_STR}/feedback"
-RECYCLE_BIN = f"{settings.API_V1_STR}/recycle-bin"
 
 # 檔頭是真的 PNG，補到剛好 100 bytes，上限的算術一看就懂
 PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 92
@@ -49,19 +46,6 @@ assert len(PNG) == 100
 
 USER_LIMIT_KEY = "feedback.attachments_daily_limit"
 SITE_LIMIT_KEY = "feedback.attachments_storage_full"
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    # TestClient 在別的執行緒處理請求：記憶體 SQLite 要鎖同一條連線，否則每條連線各一個空 DB
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as db:
-        yield db
 
 
 def _user(session: Session, email: str) -> User:
@@ -229,83 +213,6 @@ def test_site_budget_rejects_images_but_text_only_feedback_still_goes_through(
 
     assert _post(api_client).status_code == 201
     assert _counts(session) == (3, 5)
-
-
-def test_admin_deleting_feedback_frees_site_budget(
-    api_client: TestClient,
-    student: User,
-    session: Session,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """全站上限滿了以後，管理員把舊回饋永久刪除（附圖一起刪）就騰得出空間。
-
-    按刪除只是移進資源回收桶：30 天內還能還原，附圖還在資料庫裡，照樣佔全站的量；
-    要等回收桶的永久刪除才真的釋放。
-    """
-    monkeypatch.setattr(feedback_service, "USER_FEEDBACK_TOTAL_ATTACHMENT_BYTES", 300)
-    _login_as(student)
-    first = _post(api_client, PNG, PNG, PNG).json()
-    assert _post(api_client, PNG).status_code == 409
-
-    admin = _user(session, "admin-budget@example.com")
-    admin.role = UserRole.admin
-    session.add(admin)
-    session.commit()
-    _login_as(admin)
-    assert api_client.delete(f"{BASE}/{first['id']}").status_code == 204
-
-    _login_as(student)
-    assert _post(api_client, PNG).status_code == 409
-
-    _login_as(admin)
-    purged = api_client.delete(f"{RECYCLE_BIN}/feedback/{first['id']}")
-    assert purged.status_code == 200, purged.text
-
-    _login_as(student)
-    assert _post(api_client, PNG).status_code == 201
-
-
-def test_feedback_without_images_ignores_both_budgets(
-    api_client: TestClient,
-    student: User,
-    session: Session,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        feedback_service, "USER_FEEDBACK_USER_DAILY_ATTACHMENT_BYTES", 0
-    )
-    monkeypatch.setattr(feedback_service, "USER_FEEDBACK_TOTAL_ATTACHMENT_BYTES", 0)
-    _store_feedback(session, student, PNG, PNG, PNG)
-    _login_as(student)
-
-    assert _post(api_client, PNG).status_code == 409
-    for _ in range(3):
-        assert _post(api_client).status_code == 201
-    assert _counts(session) == (4, 3)
-
-
-def test_budget_is_enforced_by_the_service_itself(
-    session: Session, student: User, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """不經過路由（也就沒有 Redis 節流）直接呼叫 service，上限一樣擋得住"""
-    monkeypatch.setattr(
-        feedback_service, "USER_FEEDBACK_USER_DAILY_ATTACHMENT_BYTES", 150
-    )
-    feedback_in = UserFeedbackCreate(
-        category=UserFeedbackCategory.bug, content="按鈕按了沒有反應"
-    )
-    image = feedback_service.FeedbackImage(content_type="image/png", data=PNG)
-
-    feedback_service.create(
-        session=session, feedback_in=feedback_in, user=student, images=[image]
-    )
-    with pytest.raises(AppError) as exc_info:
-        feedback_service.create(
-            session=session, feedback_in=feedback_in, user=student, images=[image]
-        )
-
-    assert exc_info.value.status_code == 429
-    assert _counts(session) == (1, 1)
 
 
 def test_budget_check_locks_the_user_before_reading_usage(

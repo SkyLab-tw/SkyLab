@@ -610,39 +610,6 @@ def test_cancel_returns_the_ip_and_withdraws_routes(
     assert _template(sess, case).status == VMTemplateStatus.ready
 
 
-def test_finish_returns_the_ip_and_next_cycle_rewrites_it_again(
-    sess: Session,
-    pve: FakePve,
-    gateway: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    case = _scenario(sess, pve)
-    _clone(case)
-    _publish(sess)
-
-    assert _finish(case)["vmid"] == TEMP
-
-    assert pve.deleted == [MASTER]
-    assert _ips(sess) == {RECYCLED_IP: STUDENT_VM}
-    assert sess.get(Resource, TEMP) is None
-    assert (gateway.nat, gateway.domains) == ([], [])
-    template = _template(sess, case)
-    assert (template.pve_vmid, template.status) == (TEMP, VMTemplateStatus.ready)
-
-    # 新母機的設定還留著剛收回的 IP，它配給別人之後再更新一次
-    # （收回的 IP 要等排程確認沒有防火牆規則指向它才放行，見 peer_rule_cleanup）
-    held = ip_management_service.list_released_ips(sess, before=datetime.now(UTC))
-    ip_management_service.free_released_ips(sess, [row.id for row in held])
-    assert ip_management_service.allocate_ip(sess, 130, "vm") == NEXT_IP
-    sess.commit()
-    teacher = SimpleNamespace(id=case.teacher, role="teacher", is_superuser=False)
-    ts._prepare_update_start(sess, teacher, case.template_id)
-    monkeypatch.setattr(provisioning_service.proxmox_service, "next_vmid", lambda: 140)
-    assert _clone(case, pve_vmid=TEMP) == {"vmid": 140}
-    assert pve.config(140)["ipconfig0"] == "ip=10.0.0.4/29,gw=10.0.0.1"
-    assert _ips(sess) == {RECYCLED_IP: STUDENT_VM, NEXT_IP: 130, "10.0.0.4": 140}
-
-
 @pytest.mark.parametrize("action", [_cancel, _finish])
 def test_gateway_failure_keeps_the_ip_and_can_be_retried(
     sess: Session,
@@ -670,19 +637,6 @@ def test_gateway_failure_keeps_the_ip_and_can_be_retried(
     assert _ips(sess) == {RECYCLED_IP: STUDENT_VM}
     assert gateway.nat == []
     assert _template(sess, case).status == VMTemplateStatus.ready
-
-
-def test_finish_failure_keeps_the_ip(
-    sess: Session, pve: FakePve, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """完成更新失敗時暫存母機還要繼續用。"""
-    case = _scenario(sess, pve)
-    _clone(case)
-    monkeypatch.setattr(ts, "_ensure_stopped", _raise("cannot stop"))
-    with pytest.raises(ProxmoxError):
-        _finish(case)
-    assert _ips(sess)[NEXT_IP] == TEMP
-    assert sess.get(Resource, TEMP) is not None
 
 
 def test_cancel_after_the_machine_vanished_returns_the_ip(

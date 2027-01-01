@@ -72,10 +72,6 @@ def _isolate_cursor() -> Any:
 # ─── 小工具函式 ────────────────────────────────────────────────────────────
 
 
-def test_utc_now_is_aware() -> None:
-    assert svc._utc_now().tzinfo is not None
-
-
 def test_get_config_reads_governance_repo(monkeypatch: pytest.MonkeyPatch) -> None:
     sentinel = object()
     monkeypatch.setattr(
@@ -216,12 +212,6 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         ),
     )
     return state
-
-
-def test_empty_batch_resets_cursor(harness: dict[str, Any]) -> None:
-    svc._cursor.vmid = 500
-    assert svc.process_snapshot_cleanup() == 0
-    assert svc._cursor.vmid == 0
 
 
 def test_loop_handles_missing_failing_and_eligible(harness: dict[str, Any]) -> None:

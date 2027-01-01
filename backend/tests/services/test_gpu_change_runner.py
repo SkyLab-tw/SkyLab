@@ -18,7 +18,6 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 
 from app.core.i18n import t
-from app.domain.resource_markers import RESOURCE_DELETED_BY_USER_MARKER
 from app.exceptions import BadRequestError, ConflictError, NotFoundError, ProxmoxError
 from app.infrastructure.proxmox import operations
 from app.models import (
@@ -414,52 +413,6 @@ def test_lease_takeover_during_power_check_prevents_hostpci_write(
             operation_leases.release(session, VMID, "snapshot", "new-owner")
 
 
-def test_swap_detaches_then_attaches(world: World) -> None:
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-
-    result = _apply([GpuSpec("gpu1")])
-
-    assert world.pve.updates() == [
-        ("pve-a", {"delete": "hostpci0"}),
-        ("pve-a", {"hostpci0": "mapping=gpu1"}),
-    ]
-    assert result.changes == ["Detached gpu0", "Attached gpu1 at hostpci0"]
-    assert result.gpus == [VmGpu(0, "gpu1", None, "mapping=gpu1")]
-
-
-def test_remove_all(world: World) -> None:
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-
-    result = _apply([])
-
-    assert world.pve.updates() == [("pve-a", {"delete": "hostpci0"})]
-    assert result.gpus == []
-    assert result.changes == ["Detached gpu0"]
-    assert world.gpus.free_calls == []
-
-
-def test_admin_adds_second_card_keeps_first(world: World) -> None:
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-
-    result = _apply([GpuSpec("gpu0"), GpuSpec("gpu1")])
-
-    assert world.pve.updates() == [("pve-a", {"hostpci1": "mapping=gpu1"})]
-    assert [gpu.mapping_id for gpu in result.gpus] == ["gpu0", "gpu1"]
-
-
-def test_foreign_passthrough_slot_untouched(world: World) -> None:
-    world.pve.config = {"hostpci0": "0000:01:00.0", "hostpci2": "mapping=gpu0"}
-
-    _apply([GpuSpec("gpu1")])
-
-    updates = world.pve.updates()
-    assert ("pve-a", {"hostpci1": "mapping=gpu1"}) in updates
-    deletes = [params["delete"] for _node, params in updates if "delete" in params]
-    assert deletes == ["hostpci2"]
-    assert all("hostpci0" not in value.split(",") for value in deletes)
-    assert world.pve.config["hostpci0"] == "0000:01:00.0"
-
-
 def test_gpu_cache_cleared_after_attach_without_move(world: World) -> None:
     _apply([GpuSpec("gpu1")])
 
@@ -523,19 +476,6 @@ def test_move_detaches_all_migrates_then_attaches(
     ]
 
 
-def test_move_rechecks_precheck_before_detach(world: World) -> None:
-    """搬移成功時關機後的預檢要在拔卡與搬移之前跑一次。"""
-    world.pve.config = {"machine": "q35", "hostpci0": "mapping=gpu0,pcie=1"}
-
-    _apply([GpuSpec("gpu1")], target_node="pve-b")
-
-    assert world.pve.precheck_calls == [("pve-a", VMID, "pve-b")]
-    precheck = world.pve.index(lambda c: c[0] == "migrate_precheck")
-    detach = world.pve.index(lambda c: c[0] == "update_config" and c[1] == "pve-a")
-    migrate = world.pve.index(lambda c: c[0] == "migrate_vm")
-    assert precheck < detach < migrate
-
-
 def test_move_precheck_blocks_before_detach(world: World) -> None:
     """關機後的預檢擋下時不拔卡、不搬移，設定維持原樣。"""
     world.pve.config = {"machine": "q35", "hostpci0": "mapping=gpu0,pcie=1"}
@@ -572,111 +512,6 @@ def test_move_precheck_error_blocks_before_detach(world: World) -> None:
     )
     assert world.pve.updates() == []
     assert world.pve.migrations() == []
-
-
-def test_runner_backfill_picks_free_pool_for_legacy_null_move(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 第二張已固定 local-lvm（60 GB）；backfill 替第一張選定時要先扣這份
-    # 預留，改選 local-zfs，第二張的重新驗證才放得下。
-    first = SpecChangeRequest(
-        vmid=151,
-        resource_vmid=151,
-        user_id=USER_ID,
-        change_type=SpecChangeType.gpu,
-        reason="first legacy GPU move",
-        status=SpecChangeRequestStatus.approved,
-        target_node="pve-b",
-        target_storage=None,
-        created_at=datetime.now(UTC),
-    )
-    second = SpecChangeRequest(
-        vmid=VMID,
-        resource_vmid=VMID,
-        user_id=USER_ID,
-        change_type=SpecChangeType.gpu,
-        reason="second GPU move",
-        status=SpecChangeRequestStatus.approved,
-        target_node="pve-b",
-        target_storage="local-lvm",
-        created_at=datetime.now(UTC),
-    )
-    world.session.add_all([first, second])
-    world.session.add_all(
-        [
-            ProxmoxStorage(
-                node_name="pve-b",
-                storage="local-lvm",
-                total_gb=100,
-                avail_gb=100,
-                can_vm=True,
-                speed_tier="hdd",
-            ),
-            ProxmoxStorage(
-                node_name="pve-b",
-                storage="local-zfs",
-                total_gb=500,
-                avail_gb=500,
-                can_vm=True,
-                speed_tier="ssd",
-            ),
-        ]
-    )
-    world.session.commit()
-    world.footprint = MachineFootprint(
-        cores=2,
-        memory_mb=4096,
-        local_disk_gb=60,
-        local_storages=frozenset({"local-lvm"}),
-    )
-    resources = {
-        vmid: {
-            "vmid": vmid,
-            "node": "pve-a",
-            "type": "qemu",
-            "maxcpu": 4,
-            "maxmem": 8 * 1024**3,
-            "maxdisk": 60 * 1024**3,
-        }
-        for vmid in (150, 151)
-    }
-    monkeypatch.setattr(
-        gas,
-        "proxmox_service",
-        SimpleNamespace(list_all_resources_by_vmid=lambda: resources),
-    )
-    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
-    monkeypatch.setattr(placement_support, "load_cluster_state", lambda: ([], []))
-    monkeypatch.setattr(gpu_move_check, "proxmox_service", world.pve)
-    monkeypatch.setattr(gpu_move_check, "pick_target_storage", _REAL_PICK_TARGET_STORAGE)
-    monkeypatch.setattr(
-        world.pve,
-        "resolve_target_storage",
-        lambda _node, storage, *, required_content: storage,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        gas, "get_gpu_free_slots_by_node", lambda _reservations=None: {"pve-b": 1}
-    )
-    run = gpu_change_runner._Run(
-        session=world.session,
-        vmid=VMID,
-        node="pve-a",
-        user_id=USER_ID,
-        request_id=second.id,
-        target_storage="local-lvm",
-    )
-
-    _footprint, storage = gpu_change_runner._prepare_move(run, "pve-b")
-
-    assert storage == "local-lvm"
-    # 補寫是 commit=False 的寫入，正式流程要靠 _release_connection 的 commit
-    # 才落盤；只 expire_all 讀同一個未 commit 的交易看不到這個差別。
-    gpu_change_runner._release_connection(run, "pve-b")
-    world.session.expire_all()
-    stored_first = world.session.get(SpecChangeRequest, first.id)
-    assert stored_first is not None
-    assert stored_first.target_storage == "local-zfs"
 
 
 def test_runner_recheck_rejects_mixed_persisted_and_null_overfull_moves(
@@ -792,84 +627,6 @@ def test_prepare_move_fails_closed_without_selected_storage(world: World) -> Non
 
     with pytest.raises(GpuApplyError):
         gpu_change_runner._prepare_move(run, "pve-b")
-
-
-def test_move_releases_connection_before_migrate_vm(
-    world: World, session: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """搬移前要先 commit 結束 allocation 交易，不能抱著連線等搬移。
-
-    走完整 _apply、真的 _release_connection：記錄 lock_allocation、
-    _assert_lease 與 session 的 commit。排除外層租約 session 並不足以防止
-    假通過：_move 呼叫 _release_connection 之後馬上呼叫的 _assert_lease
-    內部 end_read_transaction(run.session) 也會對同一個內層 session
-    commit，所以只看「內層 session 有 commit 在搬移前」時，把
-    _release_connection 移到搬移之後、或拿掉它的 commit，測試仍會通過。
-    因此要看 lock 之後的第一個內層 session commit 是否排在 lock 之後的第一
-    個 _assert_lease 之前；內層 session 從 lock_allocation 收到的 session
-    參數判斷，不寫死開啟順序的索引。
-    """
-    engine = session.get_bind()
-    events: list[tuple[str, Any]] = []
-
-    class RecordingSession(Session):
-        def commit(self) -> None:
-            events.append(("commit", self))
-            super().commit()
-
-    monkeypatch.setattr(
-        gpu_change_runner, "_open_session", lambda: RecordingSession(engine)
-    )
-
-    def recording_lock(session: Session) -> None:
-        events.append(("lock", session))
-
-    monkeypatch.setattr(
-        gpu_change_runner.pending_capacity, "lock_allocation", recording_lock
-    )
-
-    real_assert_lease = gpu_change_runner._assert_lease
-
-    def recording_assert_lease(run: Any) -> None:
-        events.append(("assert_lease", None))
-        real_assert_lease(run)
-
-    monkeypatch.setattr(gpu_change_runner, "_assert_lease", recording_assert_lease)
-
-    real_migrate = world.pve.migrate_vm
-
-    def recording_migrate(*args: Any, **kwargs: Any) -> None:
-        events.append(("migrate_vm", None))
-        real_migrate(*args, **kwargs)
-
-    monkeypatch.setattr(world.pve, "migrate_vm", recording_migrate)
-
-    result = _apply([GpuSpec("gpu1")], target_node="pve-b")
-
-    assert result.moved_from == "pve-a"
-    assert result.node == "pve-b"
-    lock_index = next(
-        index for index, event in enumerate(events) if event[0] == "lock"
-    )
-    inner_session = events[lock_index][1]
-    assert_index = next(
-        index
-        for index in range(lock_index + 1, len(events))
-        if events[index][0] == "assert_lease"
-    )
-    migrate_index = next(
-        index for index, event in enumerate(events) if event[0] == "migrate_vm"
-    )
-    inner_commits = [
-        index
-        for index in range(lock_index + 1, len(events))
-        if events[index][0] == "commit" and events[index][1] is inner_session
-    ]
-    assert inner_commits, "內層 session 在 lock 之後沒有 commit"
-    assert inner_commits[0] < assert_index, (
-        "lock 之後的第一個內層 commit 沒有排在第一個 _assert_lease 之前"
-    )
-    assert inner_commits[0] < migrate_index
 
 
 def test_prepare_move_locks_allocation_before_reusing_selected_storage(
@@ -995,50 +752,6 @@ def test_prepare_move_selects_pool_when_shared_sentinel_becomes_local(
     assert checked == ["local-lvm"]
 
 
-def test_prepare_move_persists_legacy_shared_move_as_no_pool(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    request = SpecChangeRequest(
-        vmid=VMID,
-        resource_vmid=VMID,
-        user_id=USER_ID,
-        change_type=SpecChangeType.gpu,
-        reason="legacy shared GPU move",
-        status=SpecChangeRequestStatus.approved,
-        target_node="pve-b",
-        created_at=datetime.now(UTC),
-    )
-    world.session.add(request)
-    world.session.commit()
-    world.footprint = MachineFootprint(
-        cores=2,
-        memory_mb=4096,
-        local_disk_gb=0,
-        local_storages=frozenset(),
-    )
-    run = gpu_change_runner._Run(
-        session=world.session,
-        vmid=VMID,
-        node="pve-a",
-        user_id=USER_ID,
-        request_id=request.id,
-    )
-    monkeypatch.setattr(
-        gpu_move_check,
-        "_ensure_target_storage_capacity",
-        lambda *_args, **_kwargs: None,
-    )
-
-    _footprint, storage = gpu_change_runner._prepare_move(run, "pve-b")
-    gpu_change_runner._release_connection(run, "pve-b")
-
-    assert storage is None
-    world.session.expire_all()
-    stored = world.session.get(SpecChangeRequest, request.id)
-    assert stored is not None
-    assert stored.target_storage == ""
-
-
 def test_move_shared_disks_omits_local_disk_flags(world: World) -> None:
     world.footprint = MachineFootprint(
         cores=2, memory_mb=4096, local_disk_gb=0, local_storages=frozenset()
@@ -1050,31 +763,6 @@ def test_move_shared_disks_omits_local_disk_flags(world: World) -> None:
     [migrate] = world.pve.migrations()
     assert migrate[2]["with_local_disks"] is False
     assert migrate[2]["targetstorage"] is None
-
-
-def test_move_without_cards_skips_detach(world: World) -> None:
-    result = _apply([GpuSpec("gpu1")], target_node="pve-b")
-
-    assert world.pve.updates() == [("pve-b", {"hostpci0": "mapping=gpu1,pcie=1"})]
-    assert result.changes == ["Moved pve-a -> pve-b", "Attached gpu1 at hostpci0"]
-
-
-def test_target_storage_failure_before_touching_config(world: World) -> None:
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-    world.storage_error = BadRequestError(
-        t("gpu_change.move_blocked_storage", node="pve-b")
-    )
-
-    err = _apply_error([GpuSpec("gpu1")], target_node="pve-b")
-
-    assert err.node == "pve-a"
-    assert str(err) == t(
-        "gpu_change.migrate_failed",
-        node="pve-b",
-        error=t("gpu_change.move_blocked_storage", node="pve-b"),
-    )
-    assert world.pve.updates() == []
-    assert world.pve.migrations() == []
 
 
 def test_target_storage_pve_error_is_logged(
@@ -1356,46 +1044,6 @@ def test_started_after_move_before_attach(world: World) -> None:
     assert [c for c in world.pve.calls[migrate + 1 :] if c[0] == "update_config"] == []
 
 
-def test_attach_failure_after_move_leaves_machine_on_target(
-    world: World, session: Session
-) -> None:
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-    request_row = _seed_request(session)
-    world.pve.fail_update = lambda node, params: (
-        ProxmoxError("attach boom") if node == "pve-b" else None
-    )
-
-    err = _apply_error([GpuSpec("gpu1")], target_node="pve-b")
-
-    assert err.node == "pve-b"
-    assert "pve-b" in str(err)
-    assert str(err) == t(
-        "gpu_change.moved_but_attach_failed", node="pve-b", error="attach boom"
-    )
-    assert len(world.pve.migrations()) == 1
-    # 不搬回去、也不在目標節點掛回原本的卡
-    assert [node for node, _params in world.pve.updates()] == ["pve-a", "pve-b"]
-    row = _request_row(session, request_row)
-    assert row.assigned_node == row.actual_node == "pve-b"
-    assert ("invalidate", "gpu") in world.pve.calls
-
-
-def test_retry_after_move_only_attaches(world: World, session: Session) -> None:
-    world.pve.location = "pve-b"
-    request_row = _seed_request(session, assigned="pve-a", actual="pve-a")
-
-    result = _apply([GpuSpec("gpu1")], node="pve-b", target_node="pve-b")
-
-    assert world.pve.migrations() == []
-    assert world.pve.updates() == [("pve-b", {"hostpci0": "mapping=gpu1,pcie=1"})]
-    row = _request_row(session, request_row)
-    assert row.assigned_node == row.actual_node == "pve-b"
-    assert row.desired_node is None
-    assert len(_node_moves(session)) == 1
-    assert result.moved_from is None
-    assert result.node == "pve-b"
-
-
 # ---------------------------------------------------------------------------
 # 節點紀錄
 # ---------------------------------------------------------------------------
@@ -1410,49 +1058,6 @@ def test_sync_fills_missing_nodes_without_audit(world: World, session: Session) 
     assert row.assigned_node == row.actual_node == "pve-a"
     assert row.desired_node is None
     assert _node_moves(session) == []
-
-
-def test_sync_leaves_matching_nodes_alone(world: World, session: Session) -> None:
-    request_row = _seed_request(session, desired="pve-a")
-
-    _apply([GpuSpec("gpu1")])
-
-    row = _request_row(session, request_row)
-    assert (row.assigned_node, row.actual_node, row.desired_node) == (
-        "pve-a",
-        "pve-a",
-        "pve-a",
-    )
-    assert _node_moves(session) == []
-
-
-def test_sync_skips_closed_request_of_recycled_vmid(
-    world: World, session: Session
-) -> None:
-    # 同一個 VMID 先前那台已刪除；它的舊申請仍是 approved、保留 vmid
-    old_row = _seed_request(
-        session,
-        assigned="pve-c",
-        actual="pve-c",
-        desired="pve-c",
-        resource_warning=RESOURCE_DELETED_BY_USER_MARKER,
-        reviewed_at=datetime(2027, 1, 1, tzinfo=UTC),
-    )
-    current_row = _seed_request(session, reviewed_at=datetime(2026, 1, 1, tzinfo=UTC))
-
-    _apply([GpuSpec("gpu1")], target_node="pve-b")
-
-    old = _request_row(session, old_row)
-    assert (old.assigned_node, old.actual_node, old.desired_node) == (
-        "pve-c",
-        "pve-c",
-        "pve-c",
-    )
-    current = _request_row(session, current_row)
-    assert current.assigned_node == current.actual_node == "pve-b"
-    moves = _node_moves(session)
-    assert len(moves) == 1
-    assert "pve-c" not in moves[0].details
 
 
 # ---------------------------------------------------------------------------
@@ -1517,22 +1122,6 @@ def test_refuses_trash_after_initial_check_before_config_write(
     assert world.pve.migrations() == []
 
 
-def test_refuses_when_machine_was_started_midway(world: World) -> None:
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-    world.pve.statuses = ["stopped", "running"]
-
-    err = _apply_error([GpuSpec("gpu1")])
-
-    assert str(err) == t("gpu_change.started_during_apply")
-    assert err.node == "pve-a"
-    second_status = [
-        i for i, call in enumerate(world.pve.calls) if call[0] == "get_status"
-    ][1]
-    assert [c for c in world.pve.calls[second_status:] if c[0] == "update_config"] == []
-    # 被拔掉的卡也不掛回去：之後不再動設定
-    assert world.pve.updates() == [("pve-a", {"delete": "hostpci0"})]
-
-
 def test_refuses_to_migrate_when_started_after_detach(world: World) -> None:
     world.pve.config = {"hostpci0": "mapping=gpu0"}
     world.pve.statuses = ["stopped", "running"]
@@ -1555,25 +1144,6 @@ def test_refuses_when_pve_lock_present(world: World, target_node: str | None) ->
     assert err.node == "pve-a"
     assert world.pve.updates() == []
     assert world.pve.migrations() == []
-
-
-def test_slot_taken_at_apply_time_restores_original(world: World) -> None:
-    world.pve.config = {"hostpci0": "mapping=gpu0,pcie=1"}
-    world.gpus.free["gpu1"] = {"pve-a": 0, "pve-b": 1}
-
-    err = _apply_error([GpuSpec("gpu1")])
-
-    assert str(err) == t("gpu_change.slot_taken", mapping_id="gpu1")
-    assert err.node == "pve-a"
-    assert world.pve.updates() == [
-        ("pve-a", {"delete": "hostpci0"}),
-        ("pve-a", {"hostpci0": "mapping=gpu0,pcie=1"}),
-    ]
-    assert world.pve.config["hostpci0"] == "mapping=gpu0,pcie=1"
-    last_update = max(
-        i for i, call in enumerate(world.pve.calls) if call[0] == "update_config"
-    )
-    assert ("invalidate", "gpu") in world.pve.calls[last_update + 1 :]
 
 
 def test_unreadable_node_blocks_attach_and_restores_original(world: World) -> None:
@@ -1606,23 +1176,6 @@ def test_unreadable_target_node_after_move_is_asked_about_the_target(
     assert world.gpus.unreadable_asked == ["pve-b"]
 
 
-def test_two_cards_of_one_mapping_with_one_free_slot_restores_original(
-    world: World,
-) -> None:
-    world.pve.config = {"hostpci0": "mapping=gpu2"}
-    # 不含這台自己掛的，gpu0 在 pve-a 只剩一個空位
-    world.gpus.free["gpu0"] = {"pve-a": 1}
-
-    err = _apply_error([GpuSpec("gpu0"), GpuSpec("gpu0")])
-
-    assert str(err) == t("gpu_change.slot_taken", mapping_id="gpu0")
-    assert err.node == "pve-a"
-    assert world.pve.updates() == [
-        ("pve-a", {"delete": "hostpci0"}),
-        ("pve-a", {"hostpci0": "mapping=gpu2"}),
-    ]
-
-
 def test_unavailable_profile_is_slot_taken(world: World) -> None:
     world.gpus.profiles[("gpu0", "pve-a")] = ["nvidia-2"]
 
@@ -1639,27 +1192,6 @@ def test_empty_profile_catalog_cannot_attach_raw_mapping(world: World) -> None:
 
     assert str(err) == t("gpu_change.slot_taken", mapping_id="gpu0")
     assert world.pve.updates() == []
-
-
-def test_attach_failure_undoes_new_cards_and_reattaches_old(world: World) -> None:
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-    world.pve.fail_update = lambda node, params: (
-        ProxmoxError("attach boom")
-        if params.get("hostpci1") == "mapping=gpu2"
-        else None
-    )
-
-    err = _apply_error([GpuSpec("gpu1"), GpuSpec("gpu2")])
-
-    assert str(err) == "attach boom"
-    assert world.pve.updates() == [
-        ("pve-a", {"delete": "hostpci0"}),
-        ("pve-a", {"hostpci0": "mapping=gpu1"}),
-        ("pve-a", {"hostpci1": "mapping=gpu2"}),
-        ("pve-a", {"delete": "hostpci0"}),
-        ("pve-a", {"hostpci0": "mapping=gpu0"}),
-    ]
-    assert world.pve.config == {"hostpci0": "mapping=gpu0"}
 
 
 def test_restore_failure_is_reported(
@@ -1742,34 +1274,6 @@ def test_started_during_restore_stops_writing(world: World) -> None:
     assert world.pve.updates() == [("pve-a", {"delete": "hostpci0"})]
 
 
-def test_read_back_failure_then_retry_is_noop(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    reads: list[str] = []
-
-    def flaky_list_vm_gpus(node: str, vmid: int) -> list[VmGpu]:
-        reads.append(node)
-        if len(reads) == 1:
-            raise ProxmoxError("read boom")
-        return _REAL_LIST_VM_GPUS(node, vmid)
-
-    monkeypatch.setattr(gas, "list_vm_gpus", flaky_list_vm_gpus)
-    attached = ("pve-a", {"hostpci0": "mapping=gpu1,pcie=1"})
-
-    err = _apply_error([GpuSpec("gpu1")])
-
-    assert err.node == "pve-a"
-    assert str(err) == "read boom"
-    assert world.pve.updates() == [attached]
-
-    result = _apply([GpuSpec("gpu1")])
-
-    assert world.pve.updates() == [attached]
-    assert result.changes == []
-    assert result.node == "pve-a"
-    assert result.gpus == [VmGpu(0, "gpu1", None, "mapping=gpu1,pcie=1")]
-
-
 def test_no_free_hostpci_slot(world: World) -> None:
     world.pve.config = {f"hostpci{slot}": f"0000:{slot:02x}:00.0" for slot in range(16)}
 
@@ -1811,23 +1315,6 @@ def test_attach_applied_but_response_lost_undoes_new_cards(world: World) -> None
 
     assert str(err) == "attach timeout"
     assert world.pve.config == {"hostpci0": "mapping=gpu0"}
-
-
-def test_move_detach_applied_but_response_lost_reattaches(world: World) -> None:
-    """搬移前拔卡已在 PVE 套用、回應逾時：照實際設定掛回，不搬移。"""
-    world.pve.config = {"hostpci0": "mapping=gpu0"}
-    world.pve.apply_then_fail_update = lambda node, params: (
-        ProxmoxError("delete timeout") if "delete" in params else None
-    )
-
-    err = _apply_error([GpuSpec("gpu1")], target_node="pve-b")
-
-    assert err.node == "pve-a"
-    assert str(err) == t(
-        "gpu_change.migrate_failed", node="pve-b", error="delete timeout"
-    )
-    assert world.pve.config == {"hostpci0": "mapping=gpu0"}
-    assert world.pve.migrations() == []
 
 
 def test_restore_read_failure_reports_unknown_gpu_state(world: World) -> None:

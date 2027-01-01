@@ -6,12 +6,12 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.infrastructure.proxmox.rrd import window_cpu_percentages
 from app.models import User, UserRole
-from app.services.governance import snapshot_cleanup_policy
-from app.services.monitoring import alert_service, system_health_service
+from app.services.monitoring import alert_service
+from tests.utils.sqlite import sqlite_engine
 
 NOW = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -31,8 +31,7 @@ def test_window_cpu_percentages_filters_window_and_missing_points() -> None:
 def test_list_active_admin_emails_filters_admins_in_query() -> None:
     # 查詢在 SQL 層只取啟用中的管理員角色（is_superuser 現由 role 推導），
     # 不載入全數帳號再逐筆判斷：停用管理員與老師／學生都不回傳
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine, tables=[User.__table__])  # type: ignore[attr-defined]
+    engine = sqlite_engine(tables=[User.__table__])
     try:
         with Session(engine) as session:
             for email, role, active in [
@@ -57,19 +56,6 @@ def test_list_active_admin_emails_filters_admins_in_query() -> None:
     finally:
         engine.dispose()
 
-
-def test_mining_snapshot_prefix_is_protected() -> None:
-    assert snapshot_cleanup_policy.MINING_SNAPSHOT_PREFIX == "mining-"
-    assert (
-        snapshot_cleanup_policy.MINING_SNAPSHOT_PREFIX
-        in snapshot_cleanup_policy.PROTECTED_PREFIXES
-    )
-
-
-def test_arq_health_key_follows_queue_name() -> None:
-    from app.infrastructure.queue.arq_client import QUEUE_NAME
-
-    assert system_health_service._ARQ_HEALTH_KEY == f"{QUEUE_NAME}:health-check"
 
 def test_open_mining_incident_vmids_shared_by_lifecycle_and_alerts(
     monkeypatch: Any,

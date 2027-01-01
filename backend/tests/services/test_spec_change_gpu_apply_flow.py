@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import time
-import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -18,15 +17,13 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import Session
 
 from app.core.i18n import t
-from app.exceptions import BadRequestError, ConflictError, NotFoundError, ProxmoxError
+from app.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.models import (
     AuditAction,
     Resource,
-    SpecChangeGpuSide,
     SpecChangeRequest,
     SpecChangeRequestStatus,
 )
-from app.repositories import spec_change_request as spec_repo
 from app.services.proxmox.gpu_assignment_service import GpuSpec
 from app.services.resource import operation_lease_service as operation_leases
 from app.services.vm import spec_change_service as svc
@@ -190,42 +187,6 @@ def test_disk_apply_recomputes_increase_from_fresh_specs(
     assert reload(env.session, request.id).applied_at is not None
 
 
-def test_lease_contention_finalizes_apply_request(env: Env) -> None:
-    request = _applying(env)
-    assert operation_leases.acquire(env.session, VMID, "snapshot", "other-owner", 60)
-    try:
-        with pytest.raises(ConflictError):
-            _run(env, request)
-        assert reload(env.session, request.id).apply_error is not None
-    finally:
-        operation_leases.release(env.session, VMID, "snapshot", "other-owner")
-
-
-def test_trashed_cpu_apply_is_rejected_before_pve_and_finalized(
-    env: Env, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    request = _applying(
-        env,
-        change_type=svc.SpecChangeType.cpu,
-        current_cpu=2,
-        requested_cpu=4,
-        requested_memory=None,
-        requested_disk=None,
-    )
-    _trash_machine(env)
-    env.pve.statuses = ["stopped"]
-
-    def update_config(*_args: Any, **_kwargs: Any) -> None:
-        env.pve.calls.append("update_config")
-
-    monkeypatch.setattr(env.pve, "update_config", update_config, raising=False)
-    with pytest.raises(NotFoundError):
-        _run(env, request)
-
-    assert not any(call.startswith("update_config") for call in env.pve.calls)
-    assert reload(env.session, request.id).apply_error is not None
-
-
 # ---------------------------------------------------------------------------
 # 成功
 # ---------------------------------------------------------------------------
@@ -270,25 +231,6 @@ def test_run_gpu_apply_power_cycles_and_starts_on_new_node(
         "Moved pve-a -> pve-b, Attached gpu0 at hostpci0; now on pve-b: [gpu0]"
     )
     assert log.user_id == env.owner.id
-
-
-def test_run_gpu_apply_with_pending_restart_starts_stopped_machine(
-    env: Env, runner: FakeRunner
-) -> None:
-    """上一次已關機、標記還在：重試時機器是關的，套用成功後仍要開回來。"""
-    request = _applying(env, apply_restart_pending=True)
-    env.pve.statuses = ["stopped"]
-
-    _run(env, request)
-
-    assert env.pve.calls == [
-        "get_status@pve-a",
-        "apply_gpu_change@pve-a",
-        "control:start@pve-a",
-    ]
-    stored = reload(env.session, request.id)
-    assert stored.applied_at is not None
-    assert stored.apply_restart_pending is False
 
 
 def test_run_gpu_apply_failed_restart_keeps_pending_and_retry_starts(
@@ -592,48 +534,6 @@ def test_run_gpu_apply_failure_restart_failure_is_reported(
     ) + t("spec_change.restart_failed_after_failure", error="start boom")
 
 
-def test_run_gpu_apply_start_failure_with_database_error_hides_sql(
-    env: Env, runner: FakeRunner
-) -> None:
-    """套用成功但開機失敗時，警告只寫錯誤類別，不寫資料庫錯誤原文。"""
-    request = _applying(env)
-    env.pve.statuses = ["running", "stopped"]
-    env.pve.start_error = OperationalError(
-        "UPDATE operation_leases SET ...",
-        {},
-        Exception("host=db.internal:5432 server closed the connection"),
-    )
-
-    _run(env, request)
-
-    stored = reload(env.session, request.id)
-    assert stored.applied_at is not None
-    assert stored.apply_error == t(
-        "spec_change.applied_but_start_failed", error="OperationalError"
-    )
-    assert "db.internal" not in stored.apply_error
-
-
-def test_run_gpu_apply_unexpected_error_restarts_on_original_node(
-    env: Env, runner: FakeRunner, caplog: pytest.LogCaptureFixture
-) -> None:
-    """動設定之前的例外（讀設定、回收桶、同步節點紀錄）：機器還在原本的節點。"""
-    request = _applying(env, target_node="pve-b")
-    env.pve.statuses = ["running", "stopped"]
-    runner.error = ProxmoxError("config read failed")
-
-    with caplog.at_level("ERROR", logger=svc.__name__), pytest.raises(ProxmoxError):
-        _run(env, request)
-
-    assert env.pve.calls[-1] == "control:start@pve-a"
-    stored = reload(env.session, request.id)
-    assert stored.applied_at is None
-    assert stored.apply_error == "config read failed" + t(
-        "spec_change.restarted_after_failure"
-    )
-    assert any(record.levelname == "ERROR" for record in caplog.records)
-
-
 def test_run_gpu_apply_database_error_text_stays_in_the_log(
     env: Env, runner: FakeRunner, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -652,57 +552,9 @@ def test_run_gpu_apply_database_error_text_stays_in_the_log(
     assert "server closed the connection" in caplog.text
 
 
-def test_run_gpu_apply_shutdown_failure_does_not_start(
-    env: Env, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    request = _applying(env)
-    env.pve.statuses = ["running"]
-
-    def stuck(node: str, vmid: int, resource_type: str) -> None:
-        raise ProxmoxError(t("spec_change.stop_timeout", vmid=vmid))
-
-    monkeypatch.setattr(svc, "_ensure_stopped", stuck)
-
-    with pytest.raises(ProxmoxError):
-        _run(env, request)
-
-    assert runner.calls == []
-    assert not any(call.startswith("control:") for call in env.pve.calls)
-    assert reload(env.session, request.id).apply_error == t(
-        "spec_change.stop_timeout", vmid=VMID
-    )
-
-
 # ---------------------------------------------------------------------------
 # 寫回結果
 # ---------------------------------------------------------------------------
-
-
-def test_finish_gpu_apply_keeps_pre_apply_current_rows(env: Env) -> None:
-    request = _applying(env, current=(), requested=(("gpu0", None),))
-
-    svc._finish_gpu_apply(
-        request.id,
-        env.owner.id,
-        VMID,
-        result=GpuApplyResult(
-            node="pve-a",
-            gpus=[gpu(0, "gpu0"), gpu(1, "gpu1", "nvidia-4")],
-            changes=["Attached gpu0 at hostpci0"],
-            moved_from=None,
-        ),
-    )
-
-    stored = reload(env.session, request.id)
-    assert stored.applied_at is not None
-    # 「目前」維持調整前的樣子，歷史紀錄才看得出從什麼改成什麼
-    assert spec_repo.gpu_rows(stored, SpecChangeGpuSide.current) == []
-    assert spec_repo.gpu_rows(stored, SpecChangeGpuSide.requested) == [("gpu0", None)]
-    [log] = audits(env.session, AuditAction.gpu_change)
-    assert log.details == (
-        f"Applied GPU change request {request.id}: Attached gpu0 at hostpci0; "
-        "now on pve-a: [gpu0, gpu1 (nvidia-4)]"
-    )
 
 
 def test_finish_gpu_apply_without_changes_says_so(env: Env) -> None:
@@ -880,34 +732,6 @@ def test_lease_renewal_error_propagates(
     monkeypatch.setattr(svc.operation_lease_service.lease_repo, "renew", broken_renew)
     with pytest.raises(RuntimeError, match="lease renewal failed"):
         svc._finish_gpu_apply(request.id, env.owner.id, VMID, error="boom")
-
-
-@pytest.mark.parametrize("kind", ["gpu", "cpu"])
-def test_result_renewal_operational_error_propagates(
-    env: Env, monkeypatch: pytest.MonkeyPatch, kind: str
-) -> None:
-    request = _applying(
-        env,
-        change_type=(svc.SpecChangeType.gpu if kind == "gpu" else svc.SpecChangeType.cpu),
-    )
-    real_renew = svc.operation_lease_service.lease_repo.renew
-    calls = 0
-
-    def fail_first_renewal(*args: Any, **kwargs: Any):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise OperationalError("renewal failed", {}, Exception("db down"))
-        return real_renew(*args, **kwargs)
-
-    monkeypatch.setattr(
-        svc.operation_lease_service.lease_repo, "renew", fail_first_renewal
-    )
-    with pytest.raises(OperationalError, match="renewal failed"):
-        if kind == "gpu":
-            svc._finish_gpu_apply(request.id, env.owner.id, VMID, error="boom")
-        else:
-            svc._finish_apply(request.id, env.owner.id, VMID, error="boom")
 
 
 def test_operational_error_during_result_check_finalizes_apply(

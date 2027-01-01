@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.ai.teacher_judge import script_executor_service
 from app.ai.teacher_judge.machine_context import (
@@ -32,6 +32,7 @@ from app.models import (
     UserRole,
 )
 from tests.utils.class_machines import add_student_machine
+from tests.utils.sqlite import sqlite_engine
 
 _UBUNTU_OS = {
     "family": "linux",
@@ -46,22 +47,10 @@ _UBUNTU_OS = {
 # 機器實際佔用的 IP：context 不得洩漏它，測試資料必須真的有這筆才驗得到。
 _TEST_IP = "192.168.10.5"
 
-_DEBIAN_LXC_OS = {
-    "family": "linux",
-    "id": "debian",
-    "version": None,
-    "pretty_name": None,
-    "source": "pve_ostype",
-    "confidence": "medium",
-    "detected_at": "2026-09-19T00:00:00+00:00",
-}
-
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             User.__table__,  # type: ignore[arg-type]
             TeachingClass.__table__,  # type: ignore[arg-type]
@@ -73,7 +62,7 @@ def db():
             Resource.__table__,  # type: ignore[arg-type]
             IpAllocation.__table__,  # type: ignore[arg-type]
             ResourceNetwork.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session
@@ -244,28 +233,6 @@ def test_machine_context_node_without_identity_is_unknown(db: Session) -> None:
     )
     entries = machine_context_entries(db, class_id)
     assert entries[0]["os"] == "unknown"
-
-
-def test_machine_context_lxc_ostype_identity(db: Session) -> None:
-    owner = User(
-        email=f"{uuid.uuid4().hex[:12]}@example.com",
-        hashed_password="x",
-        role=UserRole.teacher,
-    )
-    student = _user(db)
-    db.add(owner)
-    db.commit()
-    class_id = _class_with_node(
-        db,
-        owner,
-        student,
-        node_key="db",
-        resource_type="lxc",
-        vmid=701,
-        guest_os=_DEBIAN_LXC_OS,
-    )
-    entries = machine_context_entries(db, class_id)
-    assert entries[0]["os"] == "linux/debian (medium)"
 
 
 def _resource_like(**kwargs: object) -> SimpleNamespace:

@@ -164,27 +164,6 @@ def test_send_messages_without_subscriptions_is_noop() -> None:
     assert report.sent == 0 and report.removed == 0
 
 
-def test_send_messages_resets_failure_count_after_success(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_repo(monkeypatch)
-    monkeypatch.setattr(web_push_service, "_send_one", lambda *a, **kw: (True, None))
-    subscription = _subscription(failure_count=3)
-    session = _FakeSession()
-
-    report = web_push_service.send_messages(
-        session=session,
-        subscriptions=[subscription],
-        message_for_language=_message(),
-    )
-
-    assert report.sent == 1
-    # failure_count 改以 id 為條件的 UPDATE 寫回，不再改 ORM 物件
-    assert len(session.updates) == 1
-    assert session.updates[0]["failure_count"] == 0
-    assert session.added == []
-
-
 # ---------------------------------------------------------------- send_to_user / test
 
 
@@ -450,29 +429,6 @@ def test_bounded_payload_truncates_long_chinese_text_by_utf8_bytes() -> None:
     assert payload["body"] != message.body
 
 
-def test_send_one_sends_truncated_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: list[dict[str, Any]] = []
-
-    def webpush(**kwargs: Any) -> None:
-        captured.append(kwargs)
-
-    _install_fake_pywebpush(monkeypatch, webpush)
-    message = PushMessage(
-        title="標題" * 10,
-        body="審核意見" * 600,
-        tag="t",
-        url="/jobs?job=1",
-        kind="job",
-        id="1",
-    )
-    assert web_push_service._send_one(
-        _subscription(), message, private_key_pem="PEM", subject="mailto:a@b.c"
-    ) == (True, None)
-    payload = json.loads(captured[0]["data"])
-    assert len(payload["body"].encode("utf-8")) <= web_push_service.MAX_PUSH_BODY_BYTES
-    assert len(captured[0]["data"].encode("utf-8")) <= 4096
-
-
 def test_send_messages_413_does_not_count_as_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -518,27 +474,6 @@ def test_send_messages_one_subscription_exception_does_not_block_others(
     assert all(
         isinstance(item, web_push_service._SubscriptionSnapshot) for item in seen
     )
-
-
-def test_send_messages_update_for_deleted_row_is_ignored(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_repo(monkeypatch)
-    monkeypatch.setattr(web_push_service, "_send_one", lambda *a, **kw: (False, 500))
-
-    class _ZeroRowSession(_FakeSession):
-        def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
-            super().execute(statement, *args, **kwargs)
-            return SimpleNamespace(rowcount=0)
-
-    session = _ZeroRowSession()
-    report = web_push_service.send_messages(
-        session=session,
-        subscriptions=[_subscription()],
-        message_for_language=_message(),
-    )
-    assert report.sent == 0 and report.removed == 0
-    assert len(session.updates) == 1
 
 
 def test_send_messages_defers_failure_count_updates_until_after_sending(

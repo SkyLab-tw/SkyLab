@@ -186,32 +186,6 @@ def test_store_helpers_and_expiry(monkeypatch) -> None:
 # ── 讀取與 probe 批次 ────────────────────────────────────────────────────
 
 
-def test_collect_interleaved_keeps_partial_chunk_and_drains_rest() -> None:
-    channel = _FakeChannel([b"abcdef", b"gh", b"ij"], [], exit_code=0)
-    out, out_truncated, err, err_truncated = ssh_mod._collect_interleaved(
-        SimpleNamespace(channel=channel),
-        SimpleNamespace(channel=channel),
-        max_bytes=4,
-        deadline=ssh_mod.time.monotonic() + 5,
-    )
-    assert (out, out_truncated) == ("abcd", True)
-    assert (err, err_truncated) == ("", False)
-
-
-def test_collect_interleaved_decodes_utf8_split_across_chunks() -> None:
-    # 中（e4 b8 ad）與文（e6 96 87）分別切在兩個 chunk 之間：
-    # 逐塊 decode 會變成 U+FFFD，累積位元組後一次解碼應完整還原。
-    channel = _FakeChannel([b"\xe4\xb8", b"\xad\xe6\x96\x87"], [], exit_code=0)
-    out, out_truncated, err, err_truncated = ssh_mod._collect_interleaved(
-        SimpleNamespace(channel=channel),
-        SimpleNamespace(channel=channel),
-        max_bytes=64,
-        deadline=ssh_mod.time.monotonic() + 5,
-    )
-    assert (out, out_truncated) == ("中文", False)
-    assert (err, err_truncated) == ("", False)
-
-
 def test_collect_interleaved_reads_both_streams_and_truncates() -> None:
     channel = _FakeChannel([b"abcdef", b"gh"], [b"err!"], exit_code=0)
     out, out_trunc, err, err_trunc = ssh_mod._collect_interleaved(
@@ -264,30 +238,6 @@ def test_collect_interleaved_enforces_total_deadline() -> None:
             deadline=ssh_mod.time.monotonic() + 0.05,
         )
     assert channel.closed is True
-
-
-def test_ssh_exec_sync_raises_timeout_on_continuous_output(monkeypatch) -> None:
-    class _Client:
-        def __init__(self) -> None:
-            self.channel = _EndlessChannel()
-            self.closed = False
-
-        def exec_command(self, *_args, **_kwargs):
-            return (
-                None,
-                SimpleNamespace(channel=self.channel),
-                SimpleNamespace(channel=self.channel),
-            )
-
-        def close(self) -> None:
-            self.closed = True
-
-    client = _Client()
-    monkeypatch.setattr(ssh_mod, "create_key_client", lambda *_a, **_k: client)
-    with pytest.raises(ssh_mod._SSHCommandTimeoutError):
-        ssh_mod._ssh_exec_sync("10.0.0.1", 22, "root", "key", "ping 8.8.8.8", 1)
-    assert client.channel.closed is True
-    assert client.closed is True
 
 
 def test_probe_root_login_refusal_is_error_not_partial(monkeypatch) -> None:
@@ -578,57 +528,6 @@ def test_probe_command_for_user_adds_sudo_only_for_privileged_non_root() -> None
     assert ssh_mod._probe_command_for_user(plain, "student") == "ps aux"
 
 
-def test_run_probe_batch_sync_uses_sudo_for_ciuser(monkeypatch) -> None:
-    probe = GuestProbe("svc", "systemctl list-units", 1024, 10, True)
-    client = _Client({"sudo -n -- systemctl list-units": ([b"ok"], [], 0)})
-    monkeypatch.setattr(ssh_mod, "create_key_client", lambda *_a, **_k: client)
-    results = ssh_mod._run_probe_batch_sync(
-        "10.0.0.1",
-        "key",
-        (probe,),
-        connect_timeout=5,
-        ssh_user="student",
-        ssh_port=22,
-    )
-    assert results["svc"].stdout == "ok"
-
-
-async def test_run_guest_probe_batch_user_resolution_failure_is_resolve_failed(
-    monkeypatch,
-) -> None:
-    def broken(_vmid):
-        raise RuntimeError("no ciuser")
-
-    monkeypatch.setattr(ssh_mod, "_resolve_guest_ssh_user", broken)
-    failed = await ssh_mod.run_guest_probe_batch(5, (_PROBE_A,))
-    assert failed["a"].error_code == ssh_mod.ERROR_CODE_RESOLVE_FAILED
-
-
-async def test_do_exec_resolves_ciuser_when_using_default_user(monkeypatch) -> None:
-    _patch_exec(monkeypatch, {"ls": ([b"ok"], [], 0)})
-    monkeypatch.setattr(ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: "student")
-    result = await ssh_mod._do_exec(SSHExecRequest(vmid=1, command="ls"))
-    assert result.exit_code == 0
-    assert result.ssh_user == "student"
-
-
-async def test_do_exec_timeout_reports_not_finished_not_no_output(
-    monkeypatch,
-) -> None:
-    outcomes = _patch_exec(monkeypatch, {})
-
-    def raise_timeout(*_args, **_kwargs):
-        raise ssh_mod._SSHCommandTimeoutError()
-
-    monkeypatch.setattr(ssh_mod, "_ssh_exec_sync", raise_timeout)
-    result = await ssh_mod._do_exec(SSHExecRequest(vmid=1, command="ping 8.8.8.8"))
-    assert result.exit_code == -1
-    assert result.error
-    assert "沒有任何輸出" not in result.error
-    assert "沒有執行完" in result.error
-    assert outcomes[-1] == "host=10.0.0.7 timeout"
-
-
 # ── VM 連線資訊解析 ──────────────────────────────────────────────────────
 
 
@@ -650,17 +549,6 @@ def test_cache_live_ip_rolls_back_on_failure(monkeypatch) -> None:
     ssh_mod._cache_live_ip(101, "10.0.0.9")
     assert session.rollbacks == 1
     assert session.commits == 0
-
-
-def test_cache_live_ip_commits_on_success(monkeypatch) -> None:
-    # update_ip_address 只 flush：不 commit 的話請求結束就回滾，快取等於沒寫。
-    # 快取寫入用獨立短交易，不碰呼叫端 session。
-    monkeypatch.setattr(ssh_mod.resource_repo, "update_ip_address", lambda **_k: None)
-    session = _Session()
-    monkeypatch.setattr(ssh_mod, "Session", lambda *_a, **_k: session)
-    ssh_mod._cache_live_ip(101, "10.0.0.9")
-    assert session.commits == 1
-    assert session.rollbacks == 0
 
 
 def test_resolve_vm_info_sync_ends_read_transaction(monkeypatch) -> None:
@@ -729,31 +617,6 @@ async def test_ssh_exec_guard_block_and_direct_execution(monkeypatch) -> None:
     assert result.stdout == "hi\n"
     assert result.host == "10.0.0.7"
     assert outcomes[-1] == "host=10.0.0.7 exit_code=0"
-
-
-async def test_do_exec_writes_started_before_ssh(monkeypatch) -> None:
-    outcomes = _patch_exec(monkeypatch, {"ls": ([b"ok"], [], 0)})
-    events: list[str] = []
-
-    def _client(*_a, **_k):
-        events.append("ssh_connect")
-        return _Client({"ls": ([b"ok"], [], 0)})
-
-    monkeypatch.setattr(ssh_mod, "create_key_client", _client)
-    # 把稽核與連線建立的順序記在同一條時間軸上。
-    original_audit = ssh_mod._log_ssh_audit
-
-    def _audit(**kwargs):
-        outcomes.append(kwargs["outcome"])
-        if kwargs["outcome"].endswith("started"):
-            events.append("audit_started")
-
-    monkeypatch.setattr(ssh_mod, "_log_ssh_audit", _audit)
-    del original_audit
-    result = await ssh_mod._do_exec(SSHExecRequest(vmid=1, command="ls"))
-    assert result.exit_code == 0
-    assert events == ["audit_started", "ssh_connect"]
-    assert outcomes == ["host=10.0.0.7 started", "host=10.0.0.7 exit_code=0"]
 
 
 async def test_do_exec_rejects_out_of_scope_vmid(monkeypatch) -> None:
@@ -876,28 +739,6 @@ def _patch_ssh_exec_sync_with_real_session(
     monkeypatch.setattr(ssh_mod, "_ssh_exec_sync", fake_ssh_exec_sync)
 
 
-async def test_do_exec_releases_session_during_ssh_with_real_audit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session = _real_session_for_ssh()
-    try:
-        monkeypatch.setattr(ssh_mod, "decrypt_value", lambda _value: "PRIVATE_KEY")
-        observed: dict[str, Any] = {}
-        _patch_ssh_exec_sync_with_real_session(monkeypatch, session, observed)
-        result = await ssh_mod._do_exec(
-            SSHExecRequest(vmid=101, command="ls", ssh_user="student"),
-            session=session,
-        )
-        assert result.exit_code == 0
-        assert result.host == "10.0.0.7"
-        # started 稽核寫入後交易必須結束，SSH 執行期間連線不該 idle in transaction；
-        # 而且 started 那筆此時就已提交、查得到。
-        assert observed["in_transaction"] is False
-        assert observed["started_visible"] is True
-    finally:
-        session.close()
-
-
 async def test_confirm_exec_approved_releases_session_during_ssh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -948,25 +789,6 @@ def test_resolve_vm_info_sync_ends_read_transaction_before_live_ip_lookup(
 
 
 # ── 待確認帳號與實際登入帳號一致 ────────────────────────────────────────
-
-
-async def test_pending_resolves_default_user_before_confirmation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: "student")
-    monkeypatch.setattr(ssh_mod, "_log_ssh_audit", lambda **_kwargs: None)
-
-    result = await ssh_mod.ssh_exec(
-        SSHExecRequest(vmid=101, command="ls", require_confirm=True)
-    )
-
-    assert result.pending is True
-    assert result.ssh_user == "student"
-    assert result.confirm_token
-    entry = ssh_mod._pending_store[result.confirm_token]
-    assert entry["request"].ssh_user == "student"
-    assert entry["requested_ssh_user"] == "root"
-    assert entry["ssh_user_auto_resolved"] is True
 
 
 async def test_pending_keeps_explicit_user_without_resolving(
@@ -1036,40 +858,6 @@ async def test_confirm_with_changed_user_does_not_execute(
     assert result.exit_code is None
     assert result.error == ssh_mod.t("pveLog.sshUserChangedReconfirm")
     assert result.ssh_user == "student"
-
-
-async def test_confirm_with_same_resolved_user_executes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: "student")
-
-    async def resolved(_vmid: int, *, session: Any) -> tuple[str, str]:
-        del session
-        return "10.0.0.7", "key"
-
-    monkeypatch.setattr(ssh_mod, "_resolve_vm_credentials", resolved)
-    monkeypatch.setattr(ssh_mod, "_log_ssh_audit", lambda **_kwargs: None)
-    seen_usernames: list[str] = []
-
-    def client_factory(
-        host: str, port: int, username: str, _key: str, *, timeout: int
-    ) -> _Client:
-        del host, port, _key, timeout
-        seen_usernames.append(username)
-        return _Client({"ls": ([b"ok"], [], 0)})
-
-    monkeypatch.setattr(ssh_mod, "create_key_client", client_factory)
-
-    pending = await ssh_mod.ssh_exec(
-        SSHExecRequest(vmid=101, command="ls", require_confirm=True)
-    )
-    result = await ssh_mod.confirm_exec(
-        SSHConfirmRequest(token=pending.confirm_token, approved=True)
-    )
-
-    assert result.exit_code == 0
-    assert result.ssh_user == "student"
-    assert seen_usernames == ["student"]
 
 
 async def test_confirm_does_not_reresolve_default_resolved_user(

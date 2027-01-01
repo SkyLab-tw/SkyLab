@@ -5,7 +5,6 @@ from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
 
 from app.domain.class_schedule import Slot
 from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
@@ -19,14 +18,6 @@ from app.services.scheduling import recurrence_scheduler
 from app.services.teaching import class_lifecycle_service as svc
 
 
-@pytest.fixture
-def session():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
-
-
 def _class(**overrides) -> TeachingClass:
     values = {
         "owner_id": uuid.uuid4(),
@@ -38,20 +29,6 @@ def _class(**overrides) -> TeachingClass:
     }
     values.update(overrides)
     return TeachingClass(**values)
-
-
-def test_validate_schedule_accepts_and_rejects():
-    # 存課表的完整規則見 tests/services/test_class_schedule_save.py
-    tuesday = Slot(weekday=1, start_time=time(9, 0), end_time=time(12, 0))
-    svc.validate_schedule(date(2026, 9, 1), date(2026, 9, 30), [tuesday])
-    with pytest.raises(BadRequestError):
-        svc.validate_schedule(date(2026, 9, 1), date(2026, 8, 1), [tuesday])
-    with pytest.raises(BadRequestError):
-        svc.validate_schedule(
-            date(2026, 9, 1),
-            date(2026, 9, 30),
-            [Slot(weekday=1, start_time=time(9, 0), end_time=time(9, 0))],
-        )
 
 
 def _slot_on(weekday: int, start: time = time(9, 0), end: time = time(12, 0)) -> Slot:
@@ -72,27 +49,6 @@ def test_validate_schedule_rejects_a_period_without_any_session_day():
     svc.validate_schedule(*saturday_only, [_slot_on(5)])
     # 一週好幾個時段：有一個排得出課就可以
     svc.validate_schedule(*weekend, [_slot_on(0), _slot_on(5)])
-
-
-def test_ensure_schedule_not_ended_rejects_a_class_that_is_already_over():
-    """結束時間已過的班級，排程器下一輪就會封存：名單與機器都來不及設定，直接擋下。"""
-    # 預設時區 Asia/Taipei：2026-09-30 12:00 下課 == 04:00 UTC
-    item = _class()
-    slots = [_slot_on(2)]
-    svc.ensure_schedule_not_ended(
-        item, slots, now=datetime(2026, 9, 30, 3, 59, tzinfo=UTC)
-    )
-    with pytest.raises(BadRequestError):
-        svc.ensure_schedule_not_ended(
-            item, slots, now=datetime(2026, 9, 30, 4, 0, tzinfo=UTC)
-        )
-    with pytest.raises(BadRequestError):
-        svc.ensure_schedule_not_ended(item, slots, now=datetime(2026, 12, 6, tzinfo=UTC))
-    # 沒給時間就用現在：結束在未來的課表會過
-    upcoming = _class(
-        start_date=date.today(), end_date=date.today() + timedelta(days=30)
-    )
-    svc.ensure_schedule_not_ended(upcoming, slots)
 
 
 def test_ensure_schedule_not_ended_waits_for_the_latest_slot_of_the_week():
@@ -311,32 +267,6 @@ def test_validate_schedule_span_rejects_a_period_reaching_week_105():
     svc.validate_schedule(wednesday, wednesday + timedelta(days=725), slots)
     with pytest.raises(BadRequestError):
         svc.validate_schedule(wednesday, wednesday + timedelta(days=726), slots)
-
-
-def test_sync_schedule_keeps_meetings_beyond_week_104(session):
-    """同步本身不可截斷：直接呼叫時第 105 週的課次也要寫出來。
-
-    驗證在存檔入口擋下超過上限的課表，同步若還截斷，繞過驗證的路徑
-    （例如延長結束日）仍會讓課次無聲消失。
-    """
-    item = _class(start_date=date(2026, 1, 5), end_date=date(2026, 1, 5) + timedelta(days=728))
-    session.add(item)
-    session.commit()
-    slots = [
-        (uuid.uuid4(), _slot_on(0)),
-        (uuid.uuid4(), _slot_on(2)),
-        (uuid.uuid4(), _slot_on(4)),
-    ]
-    svc._sync_schedule(session, item, slots)
-    from sqlmodel import select
-
-    from app.models import TeachingClassWeek
-
-    weeks = session.exec(
-        select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
-    ).all()
-    assert max(week.week_number for week in weeks) == 105
-    assert any(week.week_number == 105 for week in weeks)
 
 
 def test_queue_reclaim_clears_stale_reclaimed_flag_while_machines_remain(

@@ -1,7 +1,6 @@
 """Coverage tests for app.ai.utils coercion and guard helpers."""
 
 
-
 from app.ai import utils
 
 

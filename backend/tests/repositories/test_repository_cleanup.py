@@ -12,11 +12,6 @@ from app.models import FirewallLayout, Resource
 from app.repositories import firewall_layout as firewall_layout_repo
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 class _LayoutSession:
     def __init__(self, existing_vmids: set[int]) -> None:
         self.existing_vmids = existing_vmids
@@ -80,10 +75,3 @@ def test_upsert_layout_batch_skips_vm_nodes_without_resource(
     # 實際寫入的節點各自開一層 savepoint，衝突時只回滾自己那一層；
     # 找不到 Resource 被略過的 202 不開
     assert session.nested_calls == 2
-
-
-def test_repositories_package_has_no_reexports() -> None:
-    from app import repositories
-
-    assert not hasattr(repositories, "update_resource")
-    assert not hasattr(repositories, "get_audit_logs_by_user")

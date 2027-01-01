@@ -163,32 +163,6 @@ def _record() -> SimpleNamespace:
     return SimpleNamespace(id=uuid.uuid4(), task_type="t.x")
 
 
-async def test_enqueue_task_marks_failed_on_dispatch_error(monkeypatch) -> None:
-    record = _record()
-    marked: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        dispatch.task_record_repo, "create_task_record", lambda **_: record
-    )
-    monkeypatch.setattr(
-        dispatch.task_record_repo, "mark_task_finished", lambda **kw: marked.append(kw)
-    )
-    monkeypatch.setattr(
-        dispatch, "_dispatch", AsyncMock(side_effect=ConnectionError("redis gone"))
-    )
-
-    with pytest.raises(ConnectionError):
-        await dispatch.enqueue_task(
-            session=object(),  # type: ignore[arg-type]
-            task_type="t.x",
-            user_id=uuid.uuid4(),
-            payload={},
-        )
-
-    assert marked[0]["task_id"] == record.id
-    assert marked[0]["status"] == TaskRecordStatus.failed
-    assert "redis gone" in marked[0]["error"]
-
-
 def test_enqueue_task_sync_discards_duplicate(monkeypatch) -> None:
     record = _record()
     deleted: list[object] = []

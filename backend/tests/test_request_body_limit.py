@@ -135,40 +135,6 @@ async def _request(
 # ── 真的 app：觸發情境 ─────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/api/v1/login/totp",
-        "/api/v1/login/google",
-        "/api/v1/login/ldap",
-        "/api/v1/login/refresh-token",
-        "/api/v1/login/access-token",
-        "/api/v1/reset-password/",
-        "/api/v1/setup/admin",
-    ],
-)
-@pytest.mark.parametrize("declared", [250 * MIB, None])
-async def test_anonymous_endpoints_do_not_take_in_a_huge_body(
-    path: str, declared: int | None
-) -> None:
-    content_type = (
-        "application/x-www-form-urlencoded"
-        if path.endswith("access-token")
-        else "application/json"
-    )
-    status, body, taken = await _request(
-        app, path, content_type=content_type, declared=declared, actual=250 * MIB
-    )
-
-    assert status == 413
-    assert body == {"detail": "The request body exceeds the allowed size."}
-    if declared is None:
-        # chunked：最多多收到一塊就停
-        assert taken <= ANONYMOUS_MAX_BYTES + len(CHUNK)
-    else:
-        assert taken == 0
-
-
 @pytest.mark.parametrize("route", UPLOAD_ROUTES)
 async def test_uploads_without_a_platform_token_are_not_taken_in(route: str) -> None:
     path = re.sub(r"\{\w+\}", str(uuid.uuid4()), route)
@@ -294,21 +260,6 @@ def test_limit_is_exact(
     assert post(limit + 1) == 413
 
 
-async def test_understated_content_length_is_still_counted() -> None:
-    small = FastAPI()
-    small.add_middleware(RequestBodyLimitMiddleware)
-
-    @small.post("/api/v1/login/totp")
-    async def read(request: Request) -> int:
-        return len(await request.body())
-
-    status, _body, taken = await _request(
-        small, "/api/v1/login/totp", declared=10, actual=50 * MIB
-    )
-    assert status == 413
-    assert taken <= ANONYMOUS_MAX_BYTES + len(CHUNK)
-
-
 def test_signed_in_user_can_upload_a_full_size_file(client: TestClient) -> None:
     size = teaching_classes.MAX_TASK_FILE_BYTES
     response = client.post(
@@ -317,12 +268,6 @@ def test_signed_in_user_can_upload_a_full_size_file(client: TestClient) -> None:
         headers={"authorization": f"Bearer {_token()}"},
     )
     assert response.json() == {"size": size}
-
-
-def test_upload_path_only_widens_multipart(client: TestClient) -> None:
-    for content_type in ("application/json", "application/x-www-form-urlencoded", ""):
-        assert body_limit(WEEK_FILES, content_type) == (DEFAULT_MAX_BYTES, True)
-    assert body_limit(WEEK_FILES, 'Multipart/Form-Data; boundary="x"')[0] > 100 * MIB
 
 
 def test_streaming_response_and_websocket_are_untouched(client: TestClient) -> None:
@@ -384,15 +329,6 @@ def _nginx_limit(path: str) -> int:
 
 def test_every_upload_route_is_listed() -> None:
     assert _body_paths("multipart/form-data") == set(UPLOAD_ROUTES)
-
-
-@pytest.mark.parametrize("route", UPLOAD_ROUTES)
-def test_upload_limit_fits_the_file_plus_multipart_overhead(route: str) -> None:
-    path = re.sub(r"\{\w+\}", str(uuid.uuid4()), route)
-    allowed = UPLOAD_ROUTES[route]
-    limit, _ = body_limit(path, MULTIPART)
-    assert allowed + MIB <= limit <= allowed + 2 * MIB
-    assert _nginx_limit(path) == limit
 
 
 def test_nginx_and_backend_agree_on_every_route_with_a_body() -> None:

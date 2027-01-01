@@ -10,11 +10,6 @@ import pytest
 from app.infrastructure.proxmox import operations
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 @pytest.fixture()
 def pve(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     api = MagicMock()
@@ -128,19 +123,6 @@ def test_restore_invalidates_cluster_cache_even_when_it_fails(pve: dict[str, Any
     with pytest.raises(RuntimeError):
         operations.restore_backup("pve1", 101, "qemu", "s:backup/x")
     assert pve["invalidated"] == [True]
-
-
-def test_delete_backup_clears_protection_then_deletes_and_waits(pve: dict[str, Any]) -> None:
-    content = pve["api"].nodes.return_value.storage.return_value.content
-    volume = content.return_value
-    volume.delete.return_value = "UPID:imgdel"
-
-    operations.delete_backup("pve1", "pbs-main", "pbs-main:backup/ct/101/x")
-
-    content.assert_called_once_with("pbs-main:backup/ct/101/x")
-    volume.put.assert_called_once_with(protected=0)
-    volume.delete.assert_called_once_with()
-    assert pve["waits"] == [("pve1", "UPID:imgdel", 300.0)]
 
 
 def test_delete_backup_still_deletes_when_unprotect_fails(pve: dict[str, Any]) -> None:

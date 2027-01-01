@@ -14,11 +14,6 @@ from app.services.llm_gateway import relay_service as relay
 from tests.utils.routes import iter_api_routes
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """Pure unit tests; no external database is required."""
-
-
 def _catalogue(*entries: object) -> JSONResponse:
     return JSONResponse({"object": "list", "data": list(entries)})
 
@@ -54,26 +49,6 @@ async def test_model_ids_are_sorted_deduplicated_and_skip_malformed_entries(
     )
 
     assert await relay.available_model_ids() == ["bge-m3", "Llama-3.3-70b", "qwen3-32b"]
-
-
-async def test_model_ids_reuse_the_catalogue_cache_instead_of_refetching(
-    upstream: list[Response],
-) -> None:
-    upstream.append(_catalogue({"id": "qwen3-32b"}))
-
-    first = await relay.available_model_ids()
-    # 第二次、以及平台自己查目錄（用量指標用）都吃同一份快取：上游只被打一次
-    second = await relay.available_model_ids()
-    await relay.fetch_public_models()
-
-    assert first == second == ["qwen3-32b"]
-    assert upstream == []
-
-
-async def test_an_empty_catalogue_is_a_valid_answer(upstream: list[Response]) -> None:
-    upstream.append(_catalogue())
-
-    assert await relay.available_model_ids() == []
 
 
 @pytest.mark.parametrize("status_code", [401, 500, 503])

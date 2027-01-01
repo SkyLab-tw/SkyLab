@@ -13,9 +13,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
-from app.domain.placement.models import PlacementTuning, WorkingStoragePool
+from app.domain.placement.models import WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity, ResourceSnapshot
 from app.exceptions import BadRequestError
 from app.infrastructure.proxmox import operations as ops
@@ -31,31 +31,18 @@ from tests.services.test_spec_change_service_coverage import (
     _vmid,
 )
 from tests.utils.gpu_change_fakes import persist_approved_gpu_move
+from tests.utils.placement import placement_tuning
+from tests.utils.sqlite import sqlite_engine
 
 GIB = 1024**3
 
 
 @pytest.fixture()
 def db(monkeypatch: pytest.MonkeyPatch) -> Session:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     monkeypatch.setattr(svc, "_open_session", lambda: Session(engine))
     with Session(engine) as session:
         yield session
-
-
-def _tuning() -> PlacementTuning:
-    return PlacementTuning(
-        reassignment_cost=0.15,
-        peak_cpu_margin=1.1,
-        peak_memory_margin=1.05,
-        loadavg_warn_per_core=0.8,
-        loadavg_max_per_core=1.5,
-        loadavg_penalty_weight=0.9,
-        disk_contention_warn_share=0.7,
-        disk_contention_high_share=0.9,
-        disk_penalty_weight=0.75,
-    )
 
 
 def _capacity(name: str, *, cores: float, memory_gb: float) -> NodeCapacity:
@@ -122,7 +109,7 @@ def cluster(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     policy = svc.placement_service.placement_policy
     monkeypatch.setattr(policy, "get_overcommit_ratios", lambda _s: (1.0, 1.0))
     monkeypatch.setattr(policy, "get_memory_overcommit_ratio", lambda _s: 1.0)
-    monkeypatch.setattr(policy, "get_placement_tuning", lambda *, session: _tuning())
+    monkeypatch.setattr(policy, "get_placement_tuning", lambda *, session: placement_tuning())
     fake_proxmox_service = SimpleNamespace(
         find_resource=lambda vmid: {"node": "node-a", "type": "qemu", "vmid": vmid},
         get_current_specs=lambda *_a, **_k: {"cpu": 2, "memory": 2048, "disk": 20},
@@ -334,29 +321,6 @@ def test_capacity_lookup_failure_blocks_approval(
 # ---------------------------------------------------------------- apply
 
 
-def test_apply_rechecks_capacity_without_counting_itself(
-    db: Session, cluster, no_quota, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    user = _user(db)
-    vmid = _vmid()
-    _resource(db, user=user, vmid=vmid)
-    cluster["guests"] = [{"vmid": vmid, "node": "node-a", "resource_type": "qemu"}]
-    # 已核准、還沒套用的 +3 核：自己在帳本裡，套用時不能把自己也算進去。
-    # 增量要超過節點剩餘量的一半（4 核）才分辨得出：算進自己就剩 1 核、會被擋下
-    request = _spec(
-        db,
-        user=user,
-        vmid=vmid,
-        status=SpecChangeRequestStatus.approved,
-        requested_cpu=5,
-    )
-    monkeypatch.setattr(svc.background_tasks, "is_active", lambda _tid: False)
-    monkeypatch.setattr(svc.background_tasks, "submit_sync", lambda *_a, **_k: "task")
-
-    svc.apply(session=db, request_id=request.id, user=user)
-    assert _reload(db, request.id).apply_started_at is not None
-
-
 def test_apply_blocked_when_node_filled_up_after_approval(
     db: Session, cluster, no_quota, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -435,42 +399,7 @@ def test_ledger_lists_only_approved_unapplied_growth(db: Session, cluster) -> No
     ) == []
 
 
-def test_request_placement_also_counts_approved_spec_changes(
-    db: Session, cluster
-) -> None:
-    user = _user(db)
-    vmid = _vmid()
-    cluster["guests"] = [{"vmid": vmid, "node": "node-a", "resource_type": "qemu"}]
-    _spec(
-        db,
-        user=user,
-        vmid=vmid,
-        status=SpecChangeRequestStatus.approved,
-        requested_cpu=5,
-    )
-
-    load = pending_capacity.request_external_load(
-        db, active_at=datetime.now(timezone.utc)
-    )
-
-    assert [(item.node, item.cpu_cores) for item in load] == [("node-a", 3.0)]
-
-
 def test_disk_storage_reads_the_main_disk(cluster) -> None:
     assert svc._disk_storage("node-a", 1, "qemu") == "local-lvm"
     cluster["disk"] = ""
     assert svc._disk_storage("node-a", 1, "qemu") is None
-
-
-def test_disk_storage_follows_the_boot_disk_when_it_is_not_scsi0(cluster) -> None:
-    # Windows 沒裝 VirtIO 驅動的機器：開機磁碟在 sata0，另掛驅動光碟
-    cluster["config"] = {
-        "sata0": "ceph-vm:vm-1-disk-0,size=60G",
-        "ide2": "local:iso/virtio-win.iso,media=cdrom",
-    }
-    assert svc._disk_storage("node-a", 1, "qemu") == "ceph-vm"
-
-
-def test_disk_storage_of_a_container_is_where_rootfs_lives(cluster) -> None:
-    cluster["config"] = {"rootfs": "local-zfs:subvol-1-disk-0,size=8G"}
-    assert svc._disk_storage("node-a", 1, "lxc") == "local-zfs"

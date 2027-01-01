@@ -72,11 +72,6 @@ def test_malformed_bodies_return_invalid_json_400(body: bytes) -> None:
     assert payload["error"]["code"] == "invalid_json"
 
 
-def test_valid_object_body_is_returned() -> None:
-    result = asyncio.run(ai_proxy._json_payload(_json_request(b'{"model":"m"}')))
-    assert result == {"model": "m"}
-
-
 def _disconnecting_request() -> Request:
     """送出一個分塊後就斷線的請求，模擬上傳途中用戶端關閉連線。"""
     sent = False

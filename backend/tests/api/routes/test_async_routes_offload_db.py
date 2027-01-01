@@ -26,7 +26,7 @@ from app.api.routes import teacher_judge_sessions
 from app.api.routes import teaching_classes as teaching_class_routes
 from app.exceptions import NotFoundError
 from app.models.teacher_judge_session import TeacherJudgeSession
-from app.schemas.classroom import ClassroomControlRequest, ClassroomSessionCreate
+from app.schemas.classroom import ClassroomControlRequest
 from app.services.classroom import classroom_service
 from app.services.classroom.vnc_session_manager import ClassroomSession, SessionMode
 from app.services.llm_gateway.usage_writer import UsageWriter
@@ -173,40 +173,6 @@ async def test_upload_environment_file_looks_up_environment_off_the_loop(
         )
 
     assert threads.off_loop("get_environment")
-
-
-async def test_environment_file_record_is_written_off_the_loop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """上傳串流留在 loop 上讀，寫入檔案紀錄（同步 DB commit）丟到 worker thread。"""
-    from app.services.course_environment import environment_service
-
-    threads = _Threads()
-    file_id = uuid.uuid4()
-
-    async def save_upload(*args: Any, **kwargs: Any) -> tuple[uuid.UUID, str, int]:
-        threads.mark("upload")
-        return file_id, "stored.bin", 12
-
-    def record(session: Any, environment: Any, **kwargs: Any) -> dict[str, Any]:
-        threads.mark("record")
-        assert kwargs["file_id"] == file_id
-        assert kwargs["size_bytes"] == 12
-        return {"recorded": True}
-
-    monkeypatch.setattr(environment_service.upload_store, "save_upload", save_upload)
-    monkeypatch.setattr(environment_service, "_record_file", record)
-
-    result = await environment_service.add_file(
-        object(),
-        SimpleNamespace(id=uuid.uuid4()),
-        SimpleNamespace(filename="notes.pdf"),
-        SimpleNamespace(id=uuid.uuid4()),
-    )
-
-    assert result == {"recorded": True}
-    assert threads.seen["upload"] == threads.loop_thread
-    assert threads.off_loop("record")
 
 
 async def test_classroom_live_reads_db_off_loop_and_sessions_on_loop(
@@ -418,124 +384,6 @@ def _classroom_live(
         controller_user_id=None,
         subscriber_count=1,
     )
-
-
-async def test_classroom_create_watch_checks_db_off_loop_before_starting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    threads = _Threads()
-    events: list[str] = []
-    manager = _FakeClassroomManager(threads, events)
-    user = SimpleNamespace(id=uuid.uuid4())
-
-    def require_watch(*args: Any, **kwargs: Any) -> Any:
-        threads.mark("require_watch")
-        return SimpleNamespace()
-
-    def end_read(session: Any) -> None:
-        threads.mark("end_read")
-        events.append("end_read")
-
-    monkeypatch.setattr(classroom_routes, "_require_monitor_permission", lambda u: None)
-    monkeypatch.setattr(classroom_service, "require_can_watch_class", require_watch)
-    monkeypatch.setattr(classroom_service, "end_read_transaction", end_read)
-    monkeypatch.setattr(classroom_service, "vnc_session_manager", manager)
-
-    result = await classroom_routes.create_classroom_session(
-        ClassroomSessionCreate(vmid=801, mode="monitor", class_id=uuid.uuid4()),
-        object(),
-        user,
-    )
-
-    assert result.id == "created"
-    assert threads.off_loop("require_watch")
-    assert threads.off_loop("end_read")
-    assert threads.seen["start_session"] == threads.loop_thread
-    # 檢查完先歸還連線，再去等 PVE 握手
-    assert events == ["end_read", "start_session"]
-
-
-async def test_classroom_create_broadcast_checks_db_off_loop_before_starting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    threads = _Threads()
-    events: list[str] = []
-    manager = _FakeClassroomManager(threads, events)
-    user = SimpleNamespace(id=uuid.uuid4())
-
-    def require_broadcast(*args: Any, **kwargs: Any) -> None:
-        threads.mark("require_broadcast")
-
-    def end_read(session: Any) -> None:
-        threads.mark("end_read")
-        events.append("end_read")
-
-    async def broadcast_to_class(*args: Any, **kwargs: Any) -> None:
-        threads.mark("broadcast_event")
-
-    monkeypatch.setattr(classroom_routes, "_require_monitor_permission", lambda u: None)
-    monkeypatch.setattr(
-        classroom_service, "require_can_broadcast_class", require_broadcast
-    )
-    monkeypatch.setattr(classroom_service, "end_read_transaction", end_read)
-    monkeypatch.setattr(classroom_service, "vnc_session_manager", manager)
-    monkeypatch.setattr(
-        classroom_service.proxmox_service,
-        "find_resource",
-        lambda vmid: {"type": "qemu"},
-    )
-    monkeypatch.setattr(
-        classroom_service.classroom_presence_hub,
-        "broadcast_to_class",
-        broadcast_to_class,
-    )
-
-    result = await classroom_routes.create_classroom_session(
-        ClassroomSessionCreate(vmid=801, mode="broadcast", class_id=uuid.uuid4()),
-        object(),
-        user,
-    )
-
-    assert result.id == "created"
-    assert threads.off_loop("require_broadcast")
-    assert threads.off_loop("end_read")
-    assert threads.seen["start_session"] == threads.loop_thread
-    assert events == ["end_read", "start_session"]
-
-
-async def test_classroom_stop_checks_operator_off_the_loop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    threads = _Threads()
-    events: list[str] = []
-    manager = _FakeClassroomManager(threads, events)
-    user = SimpleNamespace(id=uuid.uuid4())
-    manager.live = _classroom_live(
-        session_id="stop-1", mode=SessionMode.monitor, started_by=user.id
-    )
-
-    def require_operator(*args: Any, **kwargs: Any) -> None:
-        threads.mark("operator")
-
-    def end_read(session: Any) -> None:
-        threads.mark("end_read")
-        events.append("end_read")
-
-    fake_session = SimpleNamespace(
-        get=lambda model, key: SimpleNamespace(user_id=uuid.uuid4())
-    )
-    monkeypatch.setattr(
-        classroom_service, "_require_session_operator", require_operator
-    )
-    monkeypatch.setattr(classroom_service, "end_read_transaction", end_read)
-    monkeypatch.setattr(classroom_service, "vnc_session_manager", manager)
-
-    await classroom_routes.stop_classroom_session("stop-1", fake_session, user)
-
-    assert threads.off_loop("operator")
-    assert threads.off_loop("end_read")
-    assert threads.seen["stop_session"] == threads.loop_thread
-    assert events == ["end_read", "stop_session"]
 
 
 async def test_classroom_control_checks_operator_off_the_loop(

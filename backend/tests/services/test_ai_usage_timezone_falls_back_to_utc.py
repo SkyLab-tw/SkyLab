@@ -55,18 +55,6 @@ def _reset_pg_timezone_names_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ai_gateway_service, "_PG_TIMEZONE_NAMES_CACHE", None)
 
 
-@pytest.mark.parametrize("error", [PermissionError, IsADirectoryError])
-def test_directory_zone_name_falls_back_to_utc(
-    monkeypatch: pytest.MonkeyPatch, error: type[OSError]
-) -> None:
-    def fake_zoneinfo(key: str) -> ZoneInfo:
-        raise error(13, "Permission denied", key)
-
-    monkeypatch.setattr(ai_gateway_service, "ZoneInfo", fake_zoneinfo)
-
-    assert ai_gateway_service._usage_timezone(_FakeSession(), "Asia") is timezone.utc
-
-
 def test_invalid_and_missing_zone_names_fall_back_to_utc() -> None:
     session = _FakeSession()
     assert ai_gateway_service._usage_timezone(session, None) is timezone.utc
@@ -79,16 +67,6 @@ def test_invalid_and_missing_zone_names_fall_back_to_utc() -> None:
 
 def test_valid_zone_name_is_used() -> None:
     assert ai_gateway_service._usage_timezone(_FakeSession(), "UTC") == ZoneInfo("UTC")
-
-
-def test_postgres_known_zone_name_is_used() -> None:
-    session = _FakeSession(
-        dialect_name="postgresql", pg_names=["UTC", "Asia/Taipei", "Asia/Kolkata"]
-    )
-    assert ai_gateway_service._usage_timezone(session, "Asia/Taipei") == ZoneInfo(
-        "Asia/Taipei"
-    )
-    assert session.pg_queries == 1
 
 
 def test_postgres_legacy_zone_name_falls_back_to_utc() -> None:

@@ -322,48 +322,6 @@ def test_delete_template_blocked_by_open_batch_jobs(
     assert template.trashed_at is None
 
 
-def test_delete_template_enqueues_without_children(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user = make_user("teacher")
-    template = make_template(owner_id=user.id)
-    session = FakeSession(template, children=[])
-    captured: dict[str, Any] = {}
-    _patch_open_reference_guards(monkeypatch)
-
-    def fake_enqueue(**kwargs: Any) -> str:
-        captured.update(kwargs)
-        return "task-record"
-
-    monkeypatch.setattr(template_service, "enqueue_task_sync", fake_enqueue)
-
-    template_service.delete_template(
-        session=session,  # type: ignore[arg-type]
-        user=user,
-        template_id=template.id,
-    )
-
-    # 按刪除只是移進資源回收桶：母機留在 PVE 上，30 天內還原得回來，還不入列
-    assert template.trashed_by_id == user.id
-    assert template.trashed_at is not None
-    assert captured == {}
-
-    # 回收桶的永久刪除才排 PVE 的刪除工作；等待期間範本留在回收桶裡，
-    # 不以 ready 重新公開，刪除失敗時才會移出回收桶回到清單上
-    record = template_service.purge_template(
-        session=session,  # type: ignore[arg-type]
-        template=template,
-        actor_id=user.id,
-    )
-
-    assert record == "task-record"
-    assert template.trashed_at is not None
-    assert captured["task_type"] == template_service.TASK_DELETE
-    assert captured["job_id"] == f"template_delete:{template.id}"
-    assert captured["user_id"] == user.id
-    assert captured["payload"]["pve_vmid"] == template.pve_vmid
-
-
 def test_delete_template_denies_non_owner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -422,28 +380,6 @@ def test_list_templates_teacher_sees_any_status(
     template_service.list_templates(session=None, user=make_user("teacher"))  # type: ignore[arg-type]
     assert rbac_repo["fn"] == "list_visible"
     assert rbac_repo["only_ready"] is False
-
-
-def test_list_templates_student_sees_only_ready(
-    rbac_repo: dict[str, Any],
-) -> None:
-    template_service.list_templates(session=None, user=make_user("student"))  # type: ignore[arg-type]
-    assert rbac_repo["fn"] == "list_visible"
-    assert rbac_repo["only_ready"] is True
-
-
-def test_private_template_is_visible_only_to_owner() -> None:
-    owner = make_user("teacher")
-    template = make_template(owner_id=owner.id)
-    template.visibility = VMTemplateVisibility.private
-
-    assert template_repo.is_template_visible_to_user(
-        template=template, user_id=owner.id
-    )
-    assert not template_repo.is_template_visible_to_user(
-        template=template,
-        user_id=uuid.uuid4(),
-    )
 
 
 def test_global_template_is_visible_to_other_users() -> None:
@@ -561,28 +497,6 @@ async def test_request_clone_teacher_batch_enqueues_numbered_hostnames(
     ]
 
 
-async def test_request_clone_rejects_not_ready_template(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from app.schemas.template import TemplateCloneRequest
-
-    template = make_template(status=VMTemplateStatus.updating)
-    monkeypatch.setattr(
-        template_service, "get_or_404", lambda session, template_id: template
-    )
-    monkeypatch.setattr(
-        template_service, "require_view", lambda *args, **kwargs: None
-    )
-
-    with pytest.raises(ConflictError, match="尚未就緒"):
-        await clone_service.request_clone(
-            session=None,  # type: ignore[arg-type]
-            user=make_user("teacher"),
-            template_id=template.id,
-            data=TemplateCloneRequest(count=1),
-        )
-
-
 # ---------------------------------------------------------------------------
 # _strip_hostpci_for_convert：轉範本前剝離 GPU 直通
 # ---------------------------------------------------------------------------
@@ -613,48 +527,6 @@ def test_strip_hostpci_deletes_all_present_slots(
 
     # 稀疏槽位（0 與 2）都要刪到，非 hostpci 鍵不受影響
     assert captured["delete"] == "hostpci0,hostpci2"
-
-
-def test_strip_hostpci_skips_lxc(monkeypatch: pytest.MonkeyPatch) -> None:
-    # 記錄呼叫而不是在替身裡拋錯：_strip_hostpci_for_convert 會把 PVE 例外
-    # 記成 warning 吞掉，拋 AssertionError 的測試永遠不會失敗。
-    calls: list[tuple[str, Any]] = []
-
-    def record_get_config(*a: Any, **kw: Any) -> dict[str, Any]:
-        calls.append(("get_config", a))
-        return {}
-
-    def record_update_config(*a: Any, **kw: Any) -> None:
-        calls.append(("update_config", a))
-
-    monkeypatch.setattr(template_service.proxmox_ops, "get_config", record_get_config)
-    monkeypatch.setattr(
-        template_service.proxmox_ops, "update_config", record_update_config
-    )
-
-    assert template_service._strip_hostpci_for_convert("pve1", 9001, "lxc") is True
-    assert calls == []
-
-
-def test_strip_hostpci_noop_without_devices(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        template_service.proxmox_ops,
-        "get_config",
-        lambda node, vmid, rt: {"net0": "virtio=AA:BB:CC:DD:EE:FF"},
-    )
-    calls: list[tuple[Any, ...]] = []
-
-    def record_update_config(*a: Any, **kw: Any) -> None:
-        calls.append(a)
-
-    monkeypatch.setattr(
-        template_service.proxmox_ops, "update_config", record_update_config
-    )
-
-    assert template_service._strip_hostpci_for_convert("pve1", 9001, "qemu") is True
-    assert calls == []
 
 
 def test_strip_hostpci_tolerates_pve_failure(

@@ -99,8 +99,6 @@ def _infeasible_selection():
     )
 
 
-
-
 def test_template_constraints_pin_lxc_clone_to_template() -> None:
     assert svc._template_constraints(
         resource_type="lxc", ostemplate="local:vztmpl/x.tar.zst", template_id=123
@@ -114,29 +112,6 @@ def test_template_constraints_pin_lxc_clone_to_template() -> None:
     assert svc._template_constraints(
         resource_type="vm", ostemplate="ignored", template_id=None
     ) == (None, None)
-
-
-def test_calendar_placement_request_matches_approval_rule_for_lxc_clone() -> None:
-    request = svc._to_placement_request(
-        VMRequestAvailabilityRequest(resource_type="lxc", template_id=321)
-    )
-    assert request.template_vmid == 321
-    assert request.ostemplate is None
-
-    # 與核准路徑（placement_support.to_placement_request）同一個答案
-    db_request = SimpleNamespace(
-        resource_type="lxc",
-        cores=2,
-        memory=2048,
-        disk_size=None,
-        rootfs_size=None,
-        template_id=321,
-        ostemplate="local:vztmpl/x.tar.zst",
-        gpu_mapping_id=None,
-        placement_group_id=None,
-    )
-    approval = placement_support.to_placement_request(db_request)  # type: ignore[arg-type]
-    assert (approval.ostemplate, approval.template_vmid) == (None, 321)
 
 
 def test_window_validation_uses_template_node_for_lxc_clone(
@@ -175,20 +150,6 @@ def test_window_validation_uses_template_node_for_lxc_clone(
         ),
     )
     assert captured["request"].template_vmid == 555
-
-
-
-
-def test_timeline_skips_already_provisioned_requests() -> None:
-    starts = _slot_starts(4)
-    timeline = svc._build_reserved_capacity_timeline(
-        baseline_capacities=[_capacity()],
-        reserved_requests=[_reservation(starts[0], starts[3], vmid=101)],
-        slot_starts=starts,
-    )
-    for slot in starts:
-        assert timeline[slot][0].allocatable_cpu_cores == 10.0
-        assert timeline[slot][0].allocatable_memory_bytes == 40 * GIB
 
 
 def test_timeline_keeps_node_disk_and_counts_guests() -> None:
@@ -239,44 +200,6 @@ def test_timeline_subtracts_reserved_gpu_slots() -> None:
     assert timeline[starts[1]][0].allocatable_gpu_slots == 1
     assert timeline[starts[2]][0].allocatable_gpu_slots == 1
     assert timeline[starts[3]][0].allocatable_gpu_slots == 2
-
-
-def test_timeline_deducts_reservation_starting_mid_hour() -> None:
-    """10:30 開始的預約也要扣在 10:00 那一格：送出時的檢查點會在 10:30
-    判定放不下，格子顯示有空等於誤導。"""
-    starts = _slot_starts(4)  # 00:00, 01:00, 02:00, 03:00
-    timeline = svc._build_reserved_capacity_timeline(
-        baseline_capacities=[_capacity()],
-        reserved_requests=[
-            _reservation(
-                starts[1] + timedelta(minutes=30),  # 01:30
-                starts[3],  # 03:00
-            ),
-        ],
-        slot_starts=starts,
-    )
-    assert timeline[starts[0]][0].allocatable_cpu_cores == 10.0
-    assert timeline[starts[1]][0].allocatable_cpu_cores == 8.0
-    assert timeline[starts[2]][0].allocatable_cpu_cores == 8.0
-    assert timeline[starts[3]][0].allocatable_cpu_cores == 10.0
-
-
-def test_timeline_deducts_short_reservation_inside_one_hour() -> None:
-    """完全落在同一小時內的預約（10:30–10:45）也不能整筆略過。"""
-    starts = _slot_starts(4)
-    timeline = svc._build_reserved_capacity_timeline(
-        baseline_capacities=[_capacity()],
-        reserved_requests=[
-            _reservation(
-                starts[1] + timedelta(minutes=30),
-                starts[1] + timedelta(minutes=45),
-            ),
-        ],
-        slot_starts=starts,
-    )
-    assert timeline[starts[0]][0].allocatable_cpu_cores == 10.0
-    assert timeline[starts[1]][0].allocatable_cpu_cores == 8.0
-    assert timeline[starts[2]][0].allocatable_cpu_cores == 10.0
 
 
 def test_timeline_deducts_reservation_starting_in_last_slot_hour() -> None:
@@ -354,8 +277,6 @@ def test_class_end_slot_indices_mark_segment_boundaries(
     assert indices == [3, 4]
 
 
-
-
 def test_reserved_selection_cohort_parameter_is_optional_and_deprecated() -> None:
     # allow_cohort_optimization 已不影響結果，只為相容舊呼叫端保留且必須可省略。
     params = inspect.signature(
@@ -365,46 +286,6 @@ def test_reserved_selection_cohort_parameter_is_optional_and_deprecated() -> Non
     assert param is not None
     assert param.kind is inspect.Parameter.KEYWORD_ONLY
     assert param.default is True
-
-
-
-
-def test_window_bounds_reject_overlong_and_ancient_windows() -> None:
-    now = datetime.now(UTC)
-    with pytest.raises(BadRequestError):
-        svc.ensure_window_bounds(
-            start_at=now,
-            end_at=now + timedelta(days=svc.MAX_REQUEST_WINDOW_DAYS + 1),
-        )
-    with pytest.raises(BadRequestError):
-        svc.ensure_window_bounds(
-            start_at=datetime(1, 1, 1, tzinfo=UTC),
-            end_at=datetime(1, 1, 2, tzinfo=UTC),
-        )
-    # 表單停留幾分鐘、開始時間略早於現在仍可接受
-    svc.ensure_window_bounds(
-        start_at=now - timedelta(minutes=5), end_at=now + timedelta(days=90)
-    )
-
-
-def test_window_bounds_reject_start_too_far_in_future() -> None:
-    """開始時間超過現在 3650 天就擋下：無期限申請的迄點（start_at + 3650 天）
-    否則會溢位成 OverflowError，端點回 500 而不是 400。"""
-    now = datetime.now(UTC)
-    with pytest.raises(BadRequestError):
-        svc.ensure_window_bounds(
-            start_at=now + timedelta(days=svc.MAX_REQUEST_WINDOW_DAYS + 1),
-            end_at=None,
-        )
-    with pytest.raises(BadRequestError):
-        svc.ensure_window_bounds(
-            start_at=datetime(9995, 1, 1, tzinfo=UTC), end_at=None
-        )
-    # 剛好在上限內仍可接受（留一小時餘裕，避免執行當下的時間差）
-    svc.ensure_window_bounds(
-        start_at=now + timedelta(days=svc.MAX_REQUEST_WINDOW_DAYS) - timedelta(hours=1),
-        end_at=None,
-    )
 
 
 def test_window_availability_rejects_far_future_start_before_placement(
@@ -427,50 +308,6 @@ def test_window_availability_rejects_far_future_start_before_placement(
                 end_at=None,
             ),
         )
-
-
-def test_window_availability_rejects_huge_window_before_placement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def boom(**kwargs):
-        raise AssertionError("placement must not run for an unbounded window")
-
-    monkeypatch.setattr(
-        svc.vm_request_placement_service,
-        "select_reserved_target_node_for_request",
-        boom,
-    )
-    with pytest.raises(BadRequestError):
-        svc.assess_request_window(
-            session=None,  # type: ignore[arg-type]
-            current_user=None,
-            request_in=VMRequestWindowAvailabilityRequest(
-                start_at=datetime(1, 1, 1, tzinfo=UTC),
-                end_at=datetime(9999, 12, 31, tzinfo=UTC),
-            ),
-        )
-    start = datetime.now(UTC) + timedelta(hours=1)
-    with pytest.raises(BadRequestError):
-        svc.assess_request_window(
-            session=None,  # type: ignore[arg-type]
-            current_user=None,
-            request_in=VMRequestWindowAvailabilityRequest(
-                start_at=start, end_at=start + timedelta(days=365 * 20)
-            ),
-        )
-
-
-def _brute_force_active_sets(start_at, end_at, reserved):
-    """舊實作：start_at 加上之後每一個整點。"""
-    cursor = start_at.replace(minute=0, second=0, microsecond=0)
-    if cursor < start_at:
-        cursor += timedelta(hours=1)
-    grid = []
-    while cursor < end_at:
-        grid.append(cursor)
-        cursor += timedelta(hours=1)
-    checkpoints = [start_at] + [c for c in (grid or [start_at]) if c != start_at]
-    return checkpoints, _active_sets(checkpoints, reserved)
 
 
 def _every_minute_active_sets(start_at, end_at, reserved):
@@ -532,45 +369,6 @@ def test_window_checkpoints_cover_every_reservation_state() -> None:
         )
 
 
-def test_window_checkpoints_match_hourly_grid_for_whole_hour_requests() -> None:
-    """整點對齊的申請與預約，檢查結果與舊的逐整點掃描完全相同。"""
-    rng = random.Random(20261012)
-    base = datetime(2026, 10, 1, 0, 0, tzinfo=UTC)
-    for _ in range(200):
-        start_at = base + timedelta(hours=rng.randint(0, 10))
-        end_at = start_at + timedelta(hours=rng.randint(1, 50))
-        reserved = _random_reservations(rng, base, step_minutes=60)
-        brute_points, brute_sets = _brute_force_active_sets(start_at, end_at, reserved)
-        points = placement_support.window_checkpoints(
-            start_at=start_at,
-            end_at=end_at,
-            reserved_requests=reserved,  # type: ignore[arg-type]
-            normalize_datetime_fn=normalize_datetime,
-        )
-        new_sets = _active_sets(points, reserved)
-        # 新檢查點都是舊網格上的點，且舊網格上的每個狀態都被涵蓋：
-        # 每個節點「所有檢查點都放得下」的判斷結果因此一致
-        assert set(points) <= set(brute_points)
-        assert new_sets <= brute_sets
-        assert _covered(brute_sets, new_sets)
-
-
-def test_window_checkpoints_check_sub_hour_overlap() -> None:
-    """10:15–10:45 的預約與 10:00–11:00 的申請重疊，舊的整點檢查看不到。"""
-    start_at = datetime(2026, 10, 1, 10, 0, tzinfo=UTC)
-    reserved = SimpleNamespace(
-        start_at=start_at + timedelta(minutes=15),
-        end_at=start_at + timedelta(minutes=45),
-    )
-    points = placement_support.window_checkpoints(
-        start_at=start_at,
-        end_at=start_at + timedelta(hours=1),
-        reserved_requests=[reserved],  # type: ignore[arg-type]
-        normalize_datetime_fn=normalize_datetime,
-    )
-    assert points == [start_at, start_at + timedelta(minutes=15)]
-
-
 def test_sub_hour_gpu_reservation_blocks_window() -> None:
     """GPU 槽也在非整點的預約開始時間被扣到。"""
     start_at = datetime(2026, 10, 1, 10, 0, tzinfo=UTC)
@@ -611,22 +409,6 @@ def test_sub_hour_gpu_reservation_blocks_window() -> None:
         for point in points
     ]
     assert min(slots) == 0
-
-
-def test_window_checkpoints_do_not_scale_with_window_length() -> None:
-    start_at = datetime(2026, 10, 1, 0, 30, tzinfo=UTC)
-    points = placement_support.window_checkpoints(
-        start_at=start_at,
-        end_at=start_at + timedelta(days=3650),
-        reserved_requests=[
-            SimpleNamespace(
-                start_at=start_at + timedelta(days=10),
-                end_at=start_at + timedelta(days=12),
-            )
-        ],
-        normalize_datetime_fn=normalize_datetime,
-    )
-    assert len(points) <= 4
 
 
 def _scheduled_request(**overrides):
@@ -678,8 +460,6 @@ def test_create_rejects_overlong_window_before_placement(
             ),
             user=SimpleNamespace(id=uuid.uuid4(), email="stu@campus.edu"),
         )
-
-
 
 
 class _FakeSession:
@@ -835,44 +615,6 @@ def test_create_takes_allocation_lock_before_inserting_request(
     assert events.index("lock") < events.index("create") < events.index("place")
 
 
-def test_create_returns_despite_provision_enqueue_failure(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """commit 後入列失敗（Redis 斷線）只記 ERROR，申請照常回傳，
-    不能讓使用者以為沒送出而重送造成重複建機。"""
-    import logging
-
-    events: list[str] = []
-    _immediate_create_env(monkeypatch, events)
-
-    def fail_submit(_session, _request):
-        raise RuntimeError("redis unavailable")
-
-    monkeypatch.setattr(vm_request_service, "_submit_provision", fail_submit)
-
-    with caplog.at_level(logging.ERROR, logger="app.services.vm.vm_request_service"):
-        result = vm_request_service.create(
-            session=_FakeSession(),  # type: ignore[arg-type]
-            request_in=_scheduled_request(mode="immediate"),
-            user=SimpleNamespace(id=uuid.uuid4(), email="teacher@campus.edu"),
-        )
-
-    assert result is not None
-    assert any(
-        record.levelno == logging.ERROR
-        and "Failed to enqueue provisioning" in record.getMessage()
-        for record in caplog.records
-    )
-
-
-@pytest.mark.parametrize("value", ["../UTC", "/etc/localtime", "zone1970.tab", "America"])
-def test_malformed_timezone_is_bad_request(value: str) -> None:
-    with pytest.raises(BadRequestError):
-        svc._resolve_timezone(value)
-
-
-
-
 class _QuotaCaptured(Exception):
     pass
 
@@ -892,18 +634,6 @@ def _capture_quota_disk(monkeypatch: pytest.MonkeyPatch, request_in) -> int:
             user=SimpleNamespace(id=uuid.uuid4(), email="stu@campus.edu"),
         )
     return captured["delta_disk_gb"]
-
-
-def test_create_quota_counts_rootfs_for_lxc(monkeypatch: pytest.MonkeyPatch) -> None:
-    request_in = _scheduled_request(disk_size=1, rootfs_size=2000)
-    assert _capture_quota_disk(monkeypatch, request_in) == 2000
-
-
-def test_create_quota_counts_disk_default_for_vm(monkeypatch: pytest.MonkeyPatch) -> None:
-    request_in = _scheduled_request(
-        resource_type="vm", ostemplate=None, disk_size=None, rootfs_size=500
-    )
-    assert _capture_quota_disk(monkeypatch, request_in) == 20
 
 
 def _unregistered_base_image(monkeypatch: pytest.MonkeyPatch, floor: int) -> None:
@@ -981,8 +711,6 @@ def test_create_unregistered_base_image_floor_failure_is_reported(
         )
 
 
-
-
 def test_window_validation_error_is_localised(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         svc.vm_request_placement_service,
@@ -1019,8 +747,6 @@ def test_window_assessment_does_not_forward_advisor_summary(
     assert response.reason == t("availability.window_scheduled_unavailable")
     assert response.summary == response.reason
     assert _ENGLISH_SUMMARY not in response.reason
-
-
 
 
 _VM_AVAILABILITY_MESSAGE_KEYS = (

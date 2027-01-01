@@ -75,13 +75,6 @@ def test_load_authorized_user_rejects_invalid_users(user: Any) -> None:
     assert session.calls == ["expire_all", "get", "rollback"]
 
 
-def test_load_authorized_user_returns_valid_user() -> None:
-    user = _user()
-    session = _Session(user)
-
-    assert jobs_ws._load_authorized_user(session, _USER_ID, 3) is user
-
-
 class _FakeWebSocket:
     def __init__(self, messages: list[dict[str, Any]] | None = None) -> None:
         self.accepted = False

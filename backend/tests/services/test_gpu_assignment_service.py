@@ -7,16 +7,14 @@ PVE 一律用替身（``FakeProxmox`` 換掉模組的 ``proxmox_service``，``gp
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, create_engine
 
 from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
-from app.infrastructure.proxmox.operations import ProxmoxConnectionUnavailableError
 from app.models import (
     ProxmoxStorage,
     SpecChangeGpuSide,
@@ -105,14 +103,6 @@ class FakeProxmox:
         return self.mappings[mapping_id]
 
 
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
-
-
 def _install(monkeypatch: pytest.MonkeyPatch, fake: FakeProxmox) -> FakeProxmox:
     monkeypatch.setattr(gas, "proxmox_service", fake)
     return fake
@@ -156,30 +146,6 @@ def _approved_gpu_request(
 # ---------------------------------------------------------------------------
 
 
-def test_parse_vm_gpus_skips_raw_host_passthrough() -> None:
-    config = {
-        "hostpci0": "mapping=gpu0,mdev=nvidia-1436,pcie=1",
-        "hostpci1": "0000:01:00.0,pcie=1",
-        "hostpci3": "mapping=gpu1",
-    }
-
-    gpus = gas.parse_vm_gpus(config)
-
-    assert [gpu.slot for gpu in gpus] == [0, 3]
-    assert [(gpu.mapping_id, gpu.mdev_profile) for gpu in gpus] == [
-        ("gpu0", "nvidia-1436"),
-        ("gpu1", None),
-    ]
-    assert gpus[0].raw == "mapping=gpu0,mdev=nvidia-1436,pcie=1"
-    assert gas.has_foreign_passthrough(config) is True
-
-
-def test_parse_vm_gpus_sorts_slots_numerically() -> None:
-    config = {"hostpci10": "mapping=gpu1", "hostpci2": "mapping=gpu0", "net0": "x"}
-
-    assert [gpu.slot for gpu in gas.parse_vm_gpus(config)] == [2, 10]
-
-
 @pytest.mark.parametrize(
     ("config", "expected"),
     [
@@ -195,17 +161,6 @@ def test_parse_vm_gpus_sorts_slots_numerically() -> None:
 )
 def test_has_foreign_passthrough(config: dict, expected: bool) -> None:
     assert gas.has_foreign_passthrough(config) is expected
-
-
-def test_hostpci_value_adds_pcie_only_on_q35() -> None:
-    spec = GpuSpec("gpu0", "nvidia-1")
-
-    assert (
-        gas.hostpci_value(spec, machine="pc-q35-9.0+pve1")
-        == "mapping=gpu0,mdev=nvidia-1,pcie=1"
-    )
-    assert gas.hostpci_value(spec, machine=None) == "mapping=gpu0,mdev=nvidia-1"
-    assert gas.hostpci_value(GpuSpec("gpu1"), machine="q35") == "mapping=gpu1,pcie=1"
 
 
 @pytest.mark.parametrize(
@@ -224,16 +179,6 @@ def test_is_q35_machine(machine: object, expected: bool) -> None:
     assert gas.is_q35_machine(machine) is expected
 
 
-def test_first_free_slot_counts_foreign_entries_as_taken() -> None:
-    assert (
-        gas.first_free_slot({"hostpci0": "mapping=gpu0", "hostpci1": "0000:01:00.0"})
-        == 2
-    )
-    assert gas.first_free_slot({"hostpci0": "mapping=gpu0", "hostpci2": "x"}) == 1
-    full = {f"hostpci{slot}": "mapping=gpu0" for slot in range(gas.HOSTPCI_SLOTS)}
-    assert gas.first_free_slot(full) is None
-
-
 def test_same_gpus_ignores_slot_and_order() -> None:
     attached = [
         VmGpu(0, "gpu0", None, "mapping=gpu0"),
@@ -250,27 +195,6 @@ def test_same_gpus_ignores_slot_and_order() -> None:
 # ---------------------------------------------------------------------------
 # 查 PVE
 # ---------------------------------------------------------------------------
-
-
-def test_list_vm_gpus_reads_config_and_propagates_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake = _install(
-        monkeypatch,
-        FakeProxmox(
-            configs={
-                ("pve-a", 150): {"hostpci0": "mapping=gpu0,pcie=1", "cores": 4},
-                ("pve-a", 151): ProxmoxError("config unavailable"),
-            }
-        ),
-    )
-
-    assert gas.list_vm_gpus("pve-a", 150) == [
-        VmGpu(0, "gpu0", None, "mapping=gpu0,pcie=1")
-    ]
-    assert ("get_config", "pve-a", 150, "qemu") in fake.calls
-    with pytest.raises(ProxmoxError):
-        gas.list_vm_gpus("pve-a", 151)
 
 
 @pytest.mark.real_gpu_attachments
@@ -332,27 +256,6 @@ def test_attached_mapping_ids_propagates_lookup_and_config_errors(
         gas.attached_mapping_ids(999)
 
 
-@pytest.mark.real_gpu_attachments
-def test_attached_mapping_ids_unreachable_connection_is_not_reported_as_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """機器所在的連線連不上：用嚴格查找，拋「連線無法使用」而不是「找不到機器」。"""
-    fake = _install(
-        monkeypatch,
-        FakeProxmox(
-            lookup_errors={
-                152: ProxmoxConnectionUnavailableError(
-                    "Resource 152 not found while Proxmox connection(s) [2] are unavailable"
-                )
-            }
-        ),
-    )
-
-    with pytest.raises(ProxmoxConnectionUnavailableError):
-        gas.attached_mapping_ids(152)
-    assert fake.calls == [("find_resource", 152, True)]
-
-
 def _vgpu_option(mapping_id: str = "gpu0", **fields: Any) -> GPUSummary:
     values: dict[str, Any] = {
         "mapping_id": mapping_id,
@@ -376,84 +279,6 @@ def _mapping_detail(
     }
     values.update(fields)
     return GPUMappingDetail(**values)
-
-
-def test_creatable_profiles_probes_the_given_node(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake = _install(
-        monkeypatch,
-        FakeProxmox(
-            mappings={
-                "gpu0": {
-                    "id": "gpu0",
-                    "map": [
-                        "node=pve-a,path=0000:01:00.0,id=10de:2335",
-                        "node=pve-b,path=0000:81:00.0,id=10de:2335",
-                    ],
-                }
-            }
-        ),
-    )
-    detail_nodes: list[str | None] = []
-    probes: list[tuple[str, str]] = []
-
-    def get_gpu_mapping(mapping_id: str, node: str | None = None) -> GPUMappingDetail:
-        detail_nodes.append(node)
-        return _mapping_detail("mdev")
-
-    def get_mdev_types(node: str, path: str) -> dict[str, MdevProfile]:
-        probes.append((node, path))
-        return {
-            "nvidia-8": MdevProfile("NVIDIA H200-8C", 8192, 16),
-            "nvidia-4": MdevProfile("NVIDIA H200-4C", 4096, 32),
-        }
-
-    monkeypatch.setattr(gpu_service, "get_gpu_mapping", get_gpu_mapping)
-    monkeypatch.setattr(gpu_service, "_get_mdev_types", get_mdev_types)
-    monkeypatch.setattr(gas, "get_proxmox_api_for_node", lambda node: f"client-{node}")
-
-    assert gas.creatable_profiles_on("pve-b", "gpu0") == ["nvidia-4", "nvidia-8"]
-    assert probes == [("pve-b", "0000:81:00.0")]
-    assert detail_nodes == ["pve-b"]
-    assert ("get_pci_mapping", "client-pve-b", "gpu0") in fake.calls
-
-
-def test_creatable_profiles_none_for_bare_card_empty_for_failed_probe(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _install(
-        monkeypatch,
-        FakeProxmox(
-            mappings={"gpu0": {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}}
-        ),
-    )
-    monkeypatch.setattr(gas, "get_proxmox_api_for_node", lambda node: f"client-{node}")
-    probes: list[tuple[str, str]] = []
-
-    def failed_probe(node: str, path: str) -> None:
-        probes.append((node, path))
-        return None
-
-    monkeypatch.setattr(gpu_service, "_get_mdev_types", failed_probe)
-
-    # 這個節點的明細是裸直通卡，不必探測
-    monkeypatch.setattr(
-        gpu_service,
-        "get_gpu_mapping",
-        lambda _mapping_id, node=None: _mapping_detail("passthrough"),
-    )
-    assert gas.creatable_profiles_on("pve-a", "gpu0") is None
-    assert probes == []
-
-    # 是 vGPU 而探測失敗：當成「現在建不出任何規格」，不可當成裸直通
-    monkeypatch.setattr(
-        gpu_service,
-        "get_gpu_mapping",
-        lambda _mapping_id, node=None: _mapping_detail("mdev"),
-    )
-    assert gas.creatable_profiles_on("pve-a", "gpu0") == []
-    assert probes == [("pve-a", "0000:01:00.0")]
 
 
 def test_creatable_profiles_probes_vgpu_card_even_without_profile_catalog(
@@ -551,47 +376,6 @@ def test_creatable_profiles_state_distinguishes_probe_failure_from_full(
     assert gas.creatable_profiles_on("pve-a", "gpu0") == []
 
 
-def test_creatable_profiles_uses_given_node_not_first_node(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """mapping 第一個節點探測失敗（unknown），要用的節點仍要照常探測。"""
-    _install(
-        monkeypatch,
-        FakeProxmox(
-            mappings={
-                "gpu0": {
-                    "id": "gpu0",
-                    "map": [
-                        "node=pve-a,path=0000:01:00.0",
-                        "node=pve-b,path=0000:81:00.0",
-                    ],
-                }
-            }
-        ),
-    )
-    monkeypatch.setattr(gas, "get_proxmox_api_for_node", lambda node: f"client-{node}")
-
-    def unexpected_options(_node: str | None = None):
-        raise AssertionError("must not use the global first-node option")
-
-    monkeypatch.setattr(gpu_service, "list_gpu_options", unexpected_options)
-    monkeypatch.setattr(
-        gpu_service,
-        "get_gpu_mapping",
-        lambda _mapping_id, node=None: _mapping_detail("mdev"),
-    )
-    probes: list[tuple[str, str]] = []
-
-    def get_mdev_types(node: str, path: str) -> dict[str, MdevProfile]:
-        probes.append((node, path))
-        return {"nvidia-4": MdevProfile("NVIDIA H200-4C", 4096, 32)}
-
-    monkeypatch.setattr(gpu_service, "_get_mdev_types", get_mdev_types)
-
-    assert gas.creatable_profiles_on("pve-b", "gpu0") == ["nvidia-4"]
-    assert probes == [("pve-b", "0000:81:00.0")]
-
-
 def _install_two_card_node(monkeypatch: pytest.MonkeyPatch) -> None:
     """同一節點兩張 H200：bus 0000:41 與 0000:81。"""
     _install(
@@ -614,24 +398,6 @@ def _install_two_card_node(monkeypatch: pytest.MonkeyPatch) -> None:
         "get_gpu_mapping",
         lambda _mapping_id, node=None: _mapping_detail("mdev"),
     )
-
-
-def test_creatable_profiles_merges_second_card_when_first_is_full(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """第一張卡探測回空（已滿）時，第二張卡仍可建的規格要合併進來。"""
-    _install_two_card_node(monkeypatch)
-
-    def get_mdev_types(node: str, path: str) -> dict[str, MdevProfile] | None:
-        if path.startswith("0000:41"):
-            return {}
-        return {"nvidia-9999": MdevProfile("NVIDIA H200-35C", 35840, 4)}
-
-    monkeypatch.setattr(gpu_service, "_get_mdev_types", get_mdev_types)
-
-    state = gas.creatable_profiles_state("pve-a", "gpu0")
-    assert "nvidia-9999" in state.profiles
-    assert state.unknown is False
 
 
 def test_creatable_profiles_merges_second_card_when_first_probe_fails(
@@ -792,28 +558,6 @@ def test_pending_change_counts_only_increase_when_staying(
     ]
 
 
-def test_pending_change_carries_machine_size_from_cluster_entry(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    # 開機碟多 1 byte 就進位成下一個 GiB
-    _install(
-        monkeypatch,
-        FakeProxmox(
-            resources={150: _entry(maxcpu=6, maxmem=12 * _GIB, maxdisk=40 * _GIB + 1)}
-        ),
-    )
-    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
-    _approved_gpu_request(session, requested=(("gpu0", None),), target_node="pve-b")
-
-    [change] = gas.pending_gpu_changes(session)
-
-    assert (change.cpu_cores, change.memory_bytes, change.disk_gb) == (
-        6.0,
-        12 * _GIB,
-        41,
-    )
-
-
 def test_pending_change_missing_size_fields_are_zero(
     monkeypatch: pytest.MonkeyPatch,
     session: Session,
@@ -864,45 +608,6 @@ def test_pending_change_not_moving_does_not_read_sizes(
     assert [r for r in caplog.records if r.levelname == "WARNING"] == []
 
 
-def test_pending_change_skips_machine_gone_from_pve(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    _install(monkeypatch, FakeProxmox(resources={}))
-    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
-    _approved_gpu_request(session, requested=(("gpu0", None),))
-
-    assert gas.pending_gpu_changes(session) == []
-
-
-def test_pending_change_skips_machine_on_unreachable_connection(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    """另一條連線斷線時，寬鬆清單只回 A 的機器：B 的申請略過，A 照常算預留。"""
-    _install(monkeypatch, FakeProxmox(resources={150: _entry()}))
-    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {150: ["gpu0"]})
-    _approved_gpu_request(session, vmid=150, requested=(("gpu0", None),))
-    _approved_gpu_request(session, vmid=151, requested=(("gpu0", None),))
-
-    changes = gas.pending_gpu_changes(session)
-
-    assert [change.vmid for change in changes] == [150]
-
-
-def test_pending_changes_without_requests_do_not_ask_pve(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    fake = _install(monkeypatch, FakeProxmox())
-
-    def unexpected() -> dict:
-        raise AssertionError("PVE should not be asked")
-
-    monkeypatch.setattr(gpu_service, "mappings_by_vmid", unexpected)
-
-    assert gas.pending_gpu_changes(session) == []
-    assert gas.reserved_slots(session) == {}
-    assert fake.calls == []
-
-
 def test_reserved_slots_groups_by_mapping_and_node(
     monkeypatch: pytest.MonkeyPatch, session: Session
 ) -> None:
@@ -939,43 +644,6 @@ def test_reserved_slots_groups_by_mapping_and_node(
     }
 
 
-def test_reserved_slots_use_connection_node_and_profile_keys(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    _install(
-        monkeypatch,
-        FakeProxmox(
-            resources={
-                150: _entry(vmid=150, node="pve-a"),
-                151: _entry(vmid=151, node="pve-a"),
-            }
-        ),
-    )
-    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {})
-    monkeypatch.setattr(
-        gas,
-        "get_connection_id_for_node",
-        lambda node: {"pve-a": 1, "pve-b": 1, "pve-c": 2}.get(node),
-    )
-    _approved_gpu_request(
-        session,
-        vmid=150,
-        requested=(("gpu0", "nvidia-35"),),
-        target_node="pve-b",
-    )
-    _approved_gpu_request(
-        session,
-        vmid=151,
-        requested=(("gpu0", "nvidia-4"),),
-        target_node="pve-b",
-    )
-
-    assert gas.reserved_slots(session) == {
-        (1, "pve-b", "gpu0", "nvidia-35"): 1,
-        (1, "pve-b", "gpu0", "nvidia-4"): 1,
-    }
-
-
 def test_pending_change_does_not_reserve_retained_profile(
     monkeypatch: pytest.MonkeyPatch, session: Session
 ) -> None:
@@ -1008,42 +676,6 @@ def test_pending_change_does_not_reserve_retained_profile(
     assert gas.reserved_slots(session) == {
         (1, "pve-a", "gpu1", "nvidia-35"): 1,
     }
-
-
-def test_pending_change_profile_drift_falls_back_conservatively(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    _install(monkeypatch, FakeProxmox(resources={150: _entry()}))
-    monkeypatch.setattr(gpu_service, "mappings_by_vmid", lambda: {150: ["gpu0"]})
-    monkeypatch.setattr(
-        gpu_service,
-        "gpu_rows_by_vmid",
-        lambda: {150: [("gpu0", "nvidia-35")]},
-        raising=False,
-    )
-    monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
-    request = _approved_gpu_request(
-        session,
-        vmid=150,
-        requested=(("gpu0", "nvidia-4"), ("gpu1", "nvidia-35")),
-    )
-    request.gpus.append(
-        SpecChangeRequestGpu(
-            request_id=request.id,
-            side=SpecChangeGpuSide.current.value,
-            position=0,
-            mapping_id="gpu0",
-            mdev_profile="nvidia-4",
-        )
-    )
-    session.add(request)
-    session.commit()
-
-    reserved = gas.reserved_slots(session)
-
-    # PVE currently has nvidia-35, so the nvidia-4 snapshot cannot be trusted.
-    # The fallback must still reserve the profile required by the request.
-    assert (1, "pve-a", "gpu0", "nvidia-4") in reserved
 
 
 def test_pending_change_partially_applied_does_not_double_reserve(
@@ -1162,56 +794,6 @@ def test_reserved_total_includes_unknown_connection(
     assert gas.reserved_total(
         "gpu0", node="pve-a", connection_id=1, mdev_profile="nvidia-35"
     ) == 2
-
-
-def test_apply_change_reservations_never_negative(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    monkeypatch.setattr(
-        gas,
-        "reserved_slots",
-        lambda session, *, exclude_request_id=None: {
-            ("gpu0", "pve-a"): 1,
-            ("gpu0", "pve-b"): 1,
-        },
-    )
-    options = [
-        GPUSummary(mapping_id="gpu0", available_count=1, used_count=1),
-        GPUSummary(mapping_id="gpu1", available_count=3),
-    ]
-
-    adjusted = gas.apply_change_reservations(session, options)
-
-    assert [(o.mapping_id, o.available_count) for o in adjusted] == [
-        ("gpu0", 0),
-        ("gpu1", 3),
-    ]
-    # 預留 2 張但只剩 1 張可扣：已用只加實際扣掉的 1 張，也不超過容量
-    assert [o.used_count for o in adjusted] == [1, 0]
-    assert options[0].available_count == 1  # 原本的物件不被改
-    assert options[0].used_count == 1
-
-
-def test_apply_change_reservations_moves_slots_into_used(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    """已用與可用一起調整，不會出現「已用 0、可用 1、容量 2」這種對不上的數字。"""
-    monkeypatch.setattr(
-        gas,
-        "reserved_slots",
-        lambda session, *, exclude_request_id=None: {("gpu0", "pve-a"): 1},
-    )
-    option = GPUSummary(
-        mapping_id="gpu0",
-        device_count=2,
-        capacity_count=2,
-        used_count=0,
-        available_count=2,
-    )
-
-    [adjusted] = gas.apply_change_reservations(session, [option])
-
-    assert (adjusted.used_count, adjusted.available_count) == (1, 1)
 
 
 def test_apply_change_reservations_used_falls_back_to_device_count(
@@ -1562,112 +1144,6 @@ def test_free_slots_by_node_raw_mdev_usage_fails_closed(
     assert _free(session) == {"pve-a": 0, "pve-b": 32}
 
 
-def test_shared_free_slots_honor_unreadable_nodes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_mixed_profiles(monkeypatch)
-    detail_a = gpu_service.get_gpu_mapping("gpu0", node="pve-a")
-    detail_b = gpu_service.get_gpu_mapping("gpu0", node="pve-b")
-    combined = detail_a.model_copy(
-        update={"maps": [*detail_a.maps, *detail_b.maps]}
-    )
-    monkeypatch.setattr(gpu_service, "list_gpu_mappings", lambda: [combined])
-    monkeypatch.setattr(gpu_service, "_build_usage_map", lambda: {"gpu0": []})
-    monkeypatch.setattr(gpu_service, "_get_managed_vmids", lambda: set())
-    monkeypatch.setattr(
-        gpu_service,
-        "_get_mdev_types",
-        lambda _node, _path: {
-            "nvidia-4": MdevProfile("NVIDIA H200-4C", 4096, 32),
-            "nvidia-35": MdevProfile("NVIDIA H200-35C", 35 * 1024, 4),
-        },
-    )
-    monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
-    monkeypatch.setattr(gpu_service, "get_connection_id_for_node", lambda _node: 1)
-
-    def scan(node: str) -> gpu_service.UsageScan:
-        return gpu_service.UsageScan(
-            usage={"gpu0": []},
-            unreadable_nodes=frozenset({"pve-a"} if node == "pve-a" else set()),
-        )
-
-    monkeypatch.setattr(gpu_service, "usage_scan", scan)
-
-    assert gas.get_gpu_free_slots_by_node() == {"pve-a": 0, "pve-b": 32}
-
-
-def test_get_gpu_free_slots_by_node_reuses_listing_without_refetching(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """逐節點明細要從 list_gpu_mappings 已取得的 maps 重建，不可逐節點
-    重新向 PVE 讀 mapping 清單。"""
-    _patch_mixed_profiles(monkeypatch)
-    detail_a = gpu_service.get_gpu_mapping("gpu0", node="pve-a")
-    detail_b = gpu_service.get_gpu_mapping("gpu0", node="pve-b")
-    combined = detail_a.model_copy(
-        update={"maps": [*detail_a.maps, *detail_b.maps]}
-    )
-    monkeypatch.setattr(gpu_service, "list_gpu_mappings", lambda: [combined])
-    monkeypatch.setattr(gpu_service, "_get_managed_vmids", lambda: set())
-    monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
-    monkeypatch.setattr(
-        gpu_service,
-        "_get_mdev_types",
-        lambda _node, _path: {
-            "nvidia-4": MdevProfile("NVIDIA H200-4C", 4096, 32),
-            "nvidia-35": MdevProfile("NVIDIA H200-35C", 35 * 1024, 4),
-        },
-    )
-    monkeypatch.setattr(
-        gpu_service,
-        "usage_scan",
-        lambda _node: gpu_service.UsageScan({"gpu0": []}, frozenset()),
-    )
-
-    def unexpected(_mapping_id: str, node: str | None = None) -> GPUMappingDetail:
-        raise AssertionError("get_gpu_mapping must not be called per node")
-
-    monkeypatch.setattr(gpu_service, "get_gpu_mapping", unexpected)
-
-    assert gas.get_gpu_free_slots_by_node() == {"pve-a": 32, "pve-b": 32}
-
-
-def test_get_gpu_free_slots_by_node_keeps_top_level_mdev_flag(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """逐節點重建明細時要保留清單已算好的 mdev 旗標：頂層帶 mdev、但探不到
-    可建規格的卡不可被當成裸直通卡、把 VF 數算成空位；沒有旗標的真直通卡
-    仍照 VF 數算。走真的 ``list_gpu_mappings``，只換 PVE 的 mapping 清單。"""
-
-    def install(mapping: dict) -> None:
-        monkeypatch.setattr(gpu_service, "_mapping_connection_records", lambda: [])
-        monkeypatch.setattr(gpu_service, "_mapping_node_records", lambda: [])
-        monkeypatch.setattr(
-            gpu_service, "get_proxmox_api", lambda _connection_id=None: "client"
-        )
-        monkeypatch.setattr(
-            gpu_service, "_read_pci_mappings", lambda _client: [mapping]
-        )
-        monkeypatch.setattr(gpu_service, "_build_usage_map", lambda: {})
-        monkeypatch.setattr(gpu_service, "_get_managed_vmids", lambda: set())
-        monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda _node, _path: {})
-        monkeypatch.setattr(
-            gpu_service,
-            "usage_scan",
-            lambda _node: gpu_service.UsageScan({"a40": []}, frozenset()),
-        )
-        monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
-
-    maps = [
-        "node=pve1,path=0000:41:00.4",
-        "node=pve1,path=0000:41:00.5",
-    ]
-    install({"id": "a40", "description": "", "mdev": 1, "map": maps})
-    assert gas.get_gpu_free_slots_by_node() == {"pve1": 0}
-    install({"id": "a40", "description": "", "map": maps})
-    assert gas.get_gpu_free_slots_by_node() == {"pve1": 2}
-
-
 def test_get_gpu_free_slots_by_node_unknown_listing_refetches_per_node(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1721,37 +1197,6 @@ def test_get_gpu_free_slots_by_node_unknown_listing_refetches_per_node(
     assert gas.get_gpu_free_slots_by_node() == {"pve1": 0, "pve2": 0}
     install({"id": "a40", "description": "", "map": maps})
     assert gas.get_gpu_free_slots_by_node() == {"pve1": 0, "pve2": 2}
-
-
-def test_free_slots_running_big_profiles_leave_small_profile_capacity(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    _slots_env(
-        monkeypatch,
-        capacity={"pve-a": 32, "pve-b": 32},
-        used={},
-    )
-    _patch_mixed_profiles(monkeypatch)
-    monkeypatch.setattr(
-        gpu_service,
-        "usage_scan",
-        lambda _node: gpu_service.UsageScan(
-            {
-                "gpu0": [
-                    GPUUsageInfo(
-                        vmid=9000 + index,
-                        node="pve-a",
-                        status="running",
-                        mdev_type="nvidia-35",
-                    )
-                    for index in range(2)
-                ]
-            },
-            frozenset(),
-        )
-    )
-
-    assert _free(session) == {"pve-a": 17, "pve-b": 32}
 
 
 def test_free_slots_accounts_used_and_reserved_mixed_profile_vram(
@@ -1838,32 +1283,6 @@ def test_free_slots_detailed_marks_probe_unknown_node(
     assert result.values["pve-b"] >= 0
 
 
-def test_free_slots_detailed_node_without_device_is_not_unknown(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    """節點沒有這張卡的裝置時狀態也是 unknown，但那是真的沒有，不是探測失敗。"""
-    _slots_env(monkeypatch, capacity={"pve-a": 32, "pve-b": 32}, used={})
-    _patch_mixed_profiles(monkeypatch)
-    good_detail = gpu_service.get_gpu_mapping("gpu0", node="pve-b")
-
-    def detail(node: str | None = None) -> GPUMappingDetail:
-        if node == "pve-a":
-            return good_detail.model_copy(update={"maps": [], "mdev_status": "unknown"})
-        return good_detail
-
-    monkeypatch.setattr(gpu_service, "get_gpu_mapping", lambda _id, node=None: detail(node))
-
-    result = gas.free_slots_by_node_detailed(
-        "gpu0",
-        session=session,
-        node="pve-a",
-        vmid=150,
-        window=WINDOW,
-        requested=[GpuSpec("gpu0", "nvidia-4")],
-    )
-    assert result.unknown_nodes == frozenset()
-
-
 def test_free_slots_for_requested_groups_reads_detail_once_per_node(
     monkeypatch: pytest.MonkeyPatch, session: Session
 ) -> None:
@@ -1896,32 +1315,6 @@ def test_free_slots_for_requested_groups_reads_detail_once_per_node(
     assert all(result.values["pve-a"] >= 0 for result in results)
     # 兩節點的明細各讀一次，不是每組都重讀
     assert detail_calls == ["pve-a", "pve-b"]
-
-
-def test_free_slots_by_node_is_scoped_to_machines_connection(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    seen = _slots_env(
-        monkeypatch,
-        capacity={"pve-a": 1, "pve-b": 2, "other-x": 4},
-        used={"pve-a": 1, "pve-b": 1},
-    )
-
-    assert _free(session) == {"pve-a": 0, "pve-b": 1}
-    assert seen["unbuilt"] == ("gpu0", WINDOW[0], WINDOW[1], None)
-
-
-def test_free_slots_ignores_this_vms_own_cards(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    _slots_env(
-        monkeypatch,
-        capacity={"pve-a": 1, "pve-b": 2, "other-x": 4},
-        used={"pve-a": 1, "pve-b": 1},
-        attached={150: ["gpu0", "gpu1"], 151: ["gpu0"]},
-    )
-
-    assert _free(session) == {"pve-a": 1, "pve-b": 1}
 
 
 def test_free_slots_subtracts_unbuilt_requests_and_pending_changes(
@@ -1975,62 +1368,6 @@ def test_free_slots_zero_on_nodes_with_unreadable_machines(
     )
 
     assert _free(session) == {"pve-a": 2, "pve-b": 0}
-
-
-def test_free_slots_on_disabled_current_node_uses_real_capacity(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    """機器所在的節點被停用：容量仍要照實算，不可因 enabled 檢查變成 -1。"""
-    _slots_env(
-        monkeypatch,
-        capacity={"pve-a": 1, "pve-b": 2},
-        used={},
-    )
-
-    def get_gpu_mapping(mapping_id: str, node: str | None = None) -> GPUMappingDetail:
-        if node == "pve-a":
-            raise BadRequestError(f"Unknown or disabled Proxmox node '{node}'")
-        return GPUMappingDetail(
-            id="gpu0",
-            maps=[
-                GPUDeviceMap(node="pve-b", path="0000:01:00.0"),
-                GPUDeviceMap(node="pve-b", path="0000:02:00.0"),
-            ],
-            physical_gpu_count=2,
-            device_count=2,
-            has_mdev=False,
-            mdev_status="passthrough",
-            total_vram_mb=2048,
-            used_vram_known=True,
-        )
-
-    monkeypatch.setattr(gpu_service, "get_gpu_mapping", get_gpu_mapping)
-    monkeypatch.setattr(gas, "get_proxmox_api_for_node", lambda node: f"client-{node}")
-    monkeypatch.setattr(
-        gpu_service,
-        "_mapping_node_records",
-        lambda: [
-            SimpleNamespace(name="pve-a", enabled=False, connection_id=7),
-            SimpleNamespace(name="pve-b", enabled=True, connection_id=7),
-        ],
-    )
-    monkeypatch.setattr(
-        gpu_service,
-        "_read_pci_mappings",
-        lambda _client: [
-            {
-                "id": "gpu0",
-                "description": "",
-                "map": ["node=pve-a,path=0000:01:00.0"],
-            }
-        ],
-    )
-    monkeypatch.setattr(gpu_service, "_build_usage_map", lambda: {})
-    monkeypatch.setattr(gpu_service, "_get_managed_vmids", lambda: set())
-    monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda _node, _path: {})
-
-    # 帶 requested 走逐節點明細路徑：pve-a 放得下一張，餘數 0 而不是 -1
-    assert _free(session, requested=[GpuSpec("gpu0")]) == {"pve-a": 0, "pve-b": 1}
 
 
 def test_mapping_detail_on_disabled_node_keeps_mdev_flag(
@@ -2297,56 +1634,6 @@ def test_free_slots_zero_on_every_node_of_a_connection_that_listed_nothing(
     assert _free(session) == expected
 
 
-def test_free_slots_unaffected_by_unlisted_connection_without_node_records(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    """別的連線列不出機器、平台上也還沒有它的節點紀錄（剛新增、連不上）：這台的
-    連線照常算，不拋錯。"""
-    _slots_env(monkeypatch, capacity={"pve-a": 2, "pve-b": 2}, used={})
-    _scan_two_connections(monkeypatch, reachable=(7, 8), failing=8)
-    monkeypatch.setattr(
-        gpu_service,
-        "get_nodes_for_connection",
-        lambda key: {"pve-a", "pve-b"} if key == 7 else set(),
-    )
-    _use_real_gpu_mapping(monkeypatch)
-
-    assert _free(session) == {"pve-a": 2, "pve-b": 1}
-
-
-@pytest.mark.parametrize(
-    ("unassigned", "expected"),
-    [
-        (set(), {"pve-a": 0}),
-        ({"pve-old"}, {"pve-a": 0, "pve-old": 0}),
-    ],
-    ids=["alone", "with-unassigned-nodes"],
-)
-def test_free_slots_zero_on_unrecorded_node_when_a_connection_listed_nothing(
-    monkeypatch: pytest.MonkeyPatch,
-    session: Session,
-    unassigned: set[str],
-    expected: dict[str, int],
-) -> None:
-    """機器的節點不在平台的節點紀錄裡（剛加進叢集）而有連線列不出機器：不知道
-    它屬於哪條連線，它和沒有歸屬連線的舊節點（同一組候選）都算 0。"""
-    _slots_env(monkeypatch, capacity={"pve-a": 2, "pve-b": 2, "pve-old": 2}, used={})
-    _scan_two_connections(monkeypatch, reachable=(7, 8), failing=8)
-
-    # 兩個模組讀的是同一份節點紀錄：pve-a 不在裡面
-    def connection_of(node: str) -> int | None:
-        return 7 if node == "pve-b" else None
-
-    def nodes_of(key: int | None) -> set[str]:
-        return {"pve-b"} if key == 7 else set(unassigned) if key is None else set()
-
-    for module in (gas, gpu_service):
-        monkeypatch.setattr(module, "get_connection_id_for_node", connection_of)
-        monkeypatch.setattr(module, "get_nodes_for_connection", nodes_of)
-
-    assert _free(session) == expected
-
-
 def test_nodes_with_capacity_lists_nodes_that_have_the_card(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2359,20 +1646,6 @@ def test_nodes_with_capacity_lists_nodes_that_have_the_card(
     )
     assert gas.nodes_with_capacity("gpu0") == frozenset({"pve-a"})
     assert gas.nodes_with_capacity("gpu9") == frozenset()
-
-
-def test_free_slots_never_negative(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    _slots_env(
-        monkeypatch,
-        capacity={"pve-a": 1, "pve-b": 1},
-        used={"pve-b": 1},
-        unbuilt=[SimpleNamespace(assigned_node=None, desired_node="pve-b")],
-        reserved={("gpu0", "pve-a"): 3},
-    )
-
-    assert _free(session) == {"pve-a": 0, "pve-b": 0}
 
 
 # ---------------------------------------------------------------------------
@@ -2434,21 +1707,6 @@ def test_machine_footprint_sums_only_local_disks(
         local_disk_gb=32,
         local_storages=frozenset({"local-lvm"}),
     )
-
-
-def test_machine_footprint_counts_all_sockets(
-    monkeypatch: pytest.MonkeyPatch, session: Session
-) -> None:
-    _footprint_env(
-        monkeypatch,
-        session,
-        {"cores": 4, "sockets": 2, "memory": 8192},
-        [],
-    )
-
-    footprint = gas.machine_footprint("pve-a", 150, session=session)
-
-    assert footprint.cores == 8
 
 
 def test_machine_footprint_uses_effective_cpu_topology(

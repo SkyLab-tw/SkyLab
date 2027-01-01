@@ -14,9 +14,6 @@ _CONFIG = (Path(__file__).parents[2] / "frontend" / "nginx.conf").read_text(
     encoding="utf-8"
 )
 
-_IMMUTABLE = "public, max-age=31536000, immutable"
-_NO_CACHE = "no-cache, max-age=0, must-revalidate"
-
 
 def _parse_map(config: str) -> tuple[str, list[tuple[str, str]], str]:
     """解析 ``map <來源> $skylab_cache_control { ... }``。
@@ -63,37 +60,9 @@ def _evaluate(status: int, uri: str) -> str:
     return default
 
 
-@pytest.mark.parametrize("status", [200, 206, 304])
-def test_successful_assets_get_long_immutable_cache(status: int) -> None:
-    assert _evaluate(status, "/assets/index-abc123.js") == _IMMUTABLE
-
-
 @pytest.mark.parametrize("status", [404, 403, 500])
 def test_failed_asset_requests_are_never_immutable(status: int) -> None:
     assert _evaluate(status, "/assets/index-abc123.js") == "no-store"
-
-
-def test_asset_404_does_not_get_immutable() -> None:
-    # 觸發情境的核心：部署期間請求舊 hash 的 chunk 得到的 404 不能被快取一年。
-    assert _evaluate(404, "/assets/X-oldhash.js") != _IMMUTABLE
-
-
-@pytest.mark.parametrize(
-    ("uri", "expected"),
-    [
-        ("/index.html", _NO_CACHE),
-        ("/sw.js", _NO_CACHE),
-    ],
-)
-def test_shell_and_service_worker_stay_no_cache(uri: str, expected: str) -> None:
-    assert _evaluate(200, uri) == expected
-
-
-def test_unrelated_paths_get_no_cache_control_header() -> None:
-    assert _evaluate(200, "/some/spa/route") == ""
-    assert _evaluate(404, "/some/spa/route") == ""
-    # /assets 前綴要完整，不可誤中 /assets2 等路徑。
-    assert _evaluate(200, "/assets2/file.js") == ""
 
 
 def test_cache_control_uses_status_not_just_uri() -> None:

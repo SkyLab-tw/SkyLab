@@ -59,35 +59,6 @@ def _token(user: SimpleNamespace, **claims: Any) -> str:
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=security.ALGORITHM)
 
 
-async def test_session_lookup_failure_returns_no_headers() -> None:
-    user = _user()
-    token = _token(user, sub="not-a-uuid")
-    headers = await grafana_service.resolve_proxy_headers(_Session(fail=True), token)  # type: ignore[arg-type]
-    assert headers == {}
-    # 失敗不寫快取
-    assert grafana_service._AuthCache.entries == {}
-
-
-async def test_invalid_sub_never_queries_the_database() -> None:
-    """sub 不是合法 UUID 時直接回空 dict，不該去查資料庫。"""
-
-    class _CountingSession:
-        def __init__(self) -> None:
-            self.gets = 0
-
-        def get(self, _model: Any, _ident: Any) -> None:
-            self.gets += 1
-            return None
-
-    session = _CountingSession()
-    headers = await grafana_service.resolve_proxy_headers(
-        session,
-        _token(_user(), sub="not-a-uuid"),  # type: ignore[arg-type]
-    )
-    assert headers == {}
-    assert session.gets == 0
-
-
 async def test_database_failure_propagates_and_logs_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

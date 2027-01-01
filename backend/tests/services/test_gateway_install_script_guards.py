@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import os
 import shlex
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 import pytest
+
+from tests.utils.shell import find_bash
 
 INSTALLER = Path(__file__).resolve().parents[3] / "gateway/install.sh"
 
@@ -21,20 +22,6 @@ info()  { echo "INFO: $*"; }
 warn()  { echo "WARN: $*"; }
 error() { echo "ERROR: $*"; exit 1; }
 """
-
-
-def _bash() -> str:
-    if os.name == "nt":
-        candidate = (
-            Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/bash.exe"
-        )
-        if candidate.exists():
-            return str(candidate)
-        pytest.skip("Git Bash required on Windows")
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash required")
-    return bash
 
 
 def _installer() -> str:
@@ -49,7 +36,7 @@ def _between(start: str, end: str) -> str:
 
 def _run(script: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [_bash(), "-c", _HELPERS + script],
+        [find_bash(), "-c", _HELPERS + script],
         capture_output=True,
         text=True,
         encoding="utf-8",

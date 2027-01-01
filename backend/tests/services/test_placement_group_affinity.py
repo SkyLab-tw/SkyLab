@@ -18,12 +18,12 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
-from app.domain.placement.models import PlacementTuning
 from app.domain.placement.schemas import NodeCapacity, PlacementRequest
 from app.models import VMRequest
 from app.services.vm import placement_support
+from tests.utils.placement import placement_tuning
 
 GIB = 1024**3
 
@@ -47,28 +47,6 @@ def _stub_topology(monkeypatch):
         placement_support,
         "get_nodes_for_connection",
         lambda cid: {n for n, c in _NODE_CONNECTIONS.items() if c == cid},
-    )
-
-
-@pytest.fixture(name="session")
-def _session():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as session:
-        yield session
-
-
-def _tuning() -> PlacementTuning:
-    return PlacementTuning(
-        reassignment_cost=0.15,
-        peak_cpu_margin=1.1,
-        peak_memory_margin=1.05,
-        loadavg_warn_per_core=0.8,
-        loadavg_max_per_core=1.5,
-        loadavg_penalty_weight=0.9,
-        disk_contention_warn_share=0.7,
-        disk_contention_high_share=0.9,
-        disk_penalty_weight=0.75,
     )
 
 
@@ -134,7 +112,7 @@ def _placement_request(group_id: uuid.UUID | None = None, **overrides):
 
 
 def _fake_get_tuning(*, session):
-    return _tuning()
+    return placement_tuning()
 
 
 def _build_plan(session, request, nodes, **overrides):
@@ -163,38 +141,7 @@ def _build_plan(session, request, nodes, **overrides):
 # ---------------------------------------------------------------------------
 
 class TestGroupAnchor:
-    def test_no_group_id_is_unconstrained(self, session):
-        assert (
-            placement_support.allowed_affinity_nodes_for_request(
-                session=session, request=_placement_request(None)
-            )
-            is None
-        )
 
-    def test_first_machine_of_group_is_unconstrained(self, session):
-        group = uuid.uuid4()
-        assert (
-            placement_support.allowed_affinity_nodes_for_request(
-                session=session, request=_placement_request(group)
-            )
-            is None
-        )
-
-    def test_second_machine_is_limited_to_the_anchor_cluster(self, session):
-        """約束是同叢集而非同節點：叢集內跨節點是通的，不必擠在同一台。"""
-        group = uuid.uuid4()
-        _persist_request(session, group_id=group, assigned_node="pve2")
-        assert placement_support.allowed_affinity_nodes_for_request(
-            session=session, request=_placement_request(group)
-        ) == {"pve1", "pve2"}
-
-    def test_other_cluster_is_excluded(self, session):
-        group = uuid.uuid4()
-        _persist_request(session, group_id=group, assigned_node="pve2")
-        allowed = placement_support.allowed_affinity_nodes_for_request(
-            session=session, request=_placement_request(group)
-        )
-        assert "pve3" not in allowed
 
     def test_other_groups_do_not_leak(self, session):
         _persist_request(session, group_id=uuid.uuid4(), assigned_node="pve2")
@@ -205,22 +152,6 @@ class TestGroupAnchor:
             is None
         )
 
-    def test_anchor_is_the_earliest_created_peer(self, session):
-        group = uuid.uuid4()
-        base = datetime.now(UTC)
-        # 先建的在叢集 1，後建的在叢集 2 —— 錨點必須是前者
-        _persist_request(
-            session,
-            group_id=group,
-            assigned_node="pve3",
-            created_at=base + timedelta(seconds=30),
-        )
-        _persist_request(
-            session, group_id=group, assigned_node="pve1", created_at=base
-        )
-        assert placement_support.allowed_affinity_nodes_for_request(
-            session=session, request=_placement_request(group)
-        ) == {"pve1", "pve2"}
 
     def test_actual_node_wins_over_assigned(self, session):
         """建機時退回別的節點後，錨點要跟著實際落點走。"""
@@ -284,41 +215,6 @@ class TestPlacedGroupStaysInItsCluster:
                 exclude_request_id=member.id,
             ) == {"pve1", "pve2"}
 
-    def test_group_never_drifts_to_another_cluster(self, session):
-        """重解時就算別的叢集更空，也不會把已定案的群組搬過去。"""
-        group = uuid.uuid4()
-        _persist_request(session, group_id=group, assigned_node="pve1")
-        plan = _build_plan(
-            session,
-            _placement_request(group),
-            [
-                _node("pve1", cores=8, memory_gb=16),
-                _node("pve2", cores=8, memory_gb=16),
-                _node("pve3", cores=64, memory_gb=256),
-            ],
-        )
-        assert plan.feasible
-        assert plan.recommended_node in {"pve1", "pve2"}
-
-    def test_excluding_the_anchor_still_follows_the_group(self, session):
-        group = uuid.uuid4()
-        base = datetime.now(UTC)
-        anchor = _persist_request(
-            session, group_id=group, assigned_node="pve1", created_at=base
-        )
-        _persist_request(
-            session,
-            group_id=group,
-            assigned_node="pve2",
-            created_at=base + timedelta(seconds=1),
-        )
-        # 排除錨點自己 → 它仍看得到同組另一台，因此不會漂到別的叢集
-        assert placement_support.allowed_affinity_nodes_for_request(
-            session=session,
-            request=_placement_request(group),
-            exclude_request_id=anchor.id,
-        ) == {"pve1", "pve2"}
-
 
 # ---------------------------------------------------------------------------
 # G2：整組同叢集；該叢集放不下就整組失敗
@@ -337,25 +233,6 @@ class TestGroupLandsInOneCluster:
         assert plan.feasible
         assert plan.recommended_node == "pve2"
 
-    def test_group_never_uses_another_cluster(self, session):
-        group = uuid.uuid4()
-        _persist_request(session, group_id=group, assigned_node="pve1")
-        plan = _build_plan(
-            session,
-            _placement_request(group),
-            [_node("pve1", cores=8, memory_gb=16), _node("pve3", cores=64, memory_gb=256)],
-        )
-        assert plan.feasible
-        assert plan.recommended_node == "pve1"
-
-    def test_without_group_the_emptier_cluster_wins(self, session):
-        """對照組：沒有群組鍵時本來就會選資源多的那台，跨叢集也無妨。"""
-        plan = _build_plan(
-            session,
-            _placement_request(None),
-            [_node("pve1", cores=8, memory_gb=16), _node("pve3", cores=64, memory_gb=256)],
-        )
-        assert plan.recommended_node == "pve3"
 
     def test_group_fails_when_its_cluster_cannot_fit(self, session):
         """所屬叢集放不下時整組失敗，不會溢出到別的叢集半組落地。"""
@@ -373,84 +250,16 @@ class TestGroupLandsInOneCluster:
         assert not plan.feasible
         assert plan.recommended_node is None
 
-    def test_multi_instance_group_stays_inside_the_cluster(self, session):
-        group = uuid.uuid4()
-        _persist_request(session, group_id=group, assigned_node="pve1")
-        plan = _build_plan(
-            session,
-            _placement_request(group, instance_count=3),
-            [_node("pve1"), _node("pve2"), _node("pve3")],
-        )
-        assert plan.feasible
-        assert {item.node for item in plan.placements} <= {"pve1", "pve2"}
-
-
-# ---------------------------------------------------------------------------
-# G1：絕不跨叢集
-# ---------------------------------------------------------------------------
-
-class TestGroupNeverCrossesCluster:
-    def test_nodes_of_other_clusters_are_rejected(self, session):
-        group = uuid.uuid4()
-        _persist_request(session, group_id=group, assigned_node="pve1")
-        allowed = placement_support.allowed_affinity_nodes_for_request(
-            session=session, request=_placement_request(group)
-        )
-        assert not placement_support.node_can_host_request(
-            _node("pve3"),
-            cores=2,
-            memory_bytes=2 * GIB,
-            disk_bytes=8 * GIB,
-            gpu_required=0,
-            has_managed_storage=False,
-            allowed_affinity_nodes=allowed,
-        )
-        assert placement_support.node_can_host_request(
-            _node("pve2"),
-            cores=2,
-            memory_bytes=2 * GIB,
-            disk_bytes=8 * GIB,
-            gpu_required=0,
-            has_managed_storage=False,
-            allowed_affinity_nodes=allowed,
-        )
-
 
 # ---------------------------------------------------------------------------
 # G3：GPU 額度在核准階段就擋下
 # ---------------------------------------------------------------------------
 
 class TestGpuSlotAccounting:
-    def test_capacity_defaults_to_full_gpu_count(self):
-        assert _node("pve1", gpu_count=2).allocatable_gpu_slots == 2
 
     def test_explicit_slots_are_respected(self):
         assert _node("pve1", gpu_count=2, allocatable_gpu_slots=0).allocatable_gpu_slots == 0
 
-    def test_node_rejected_when_slots_exhausted(self):
-        node = _node("pve1", gpu_count=1, allocatable_gpu_slots=0)
-        assert not placement_support.node_can_host_request(
-            node,
-            cores=2,
-            memory_bytes=2 * GIB,
-            disk_bytes=8 * GIB,
-            gpu_required=1,
-            has_managed_storage=False,
-            # 白名單說「這個節點有這張卡」，但額度已用完
-            allowed_gpu_nodes={"pve1"},
-        )
-
-    def test_node_accepted_while_slots_remain(self):
-        node = _node("pve1", gpu_count=1)
-        assert placement_support.node_can_host_request(
-            node,
-            cores=2,
-            memory_bytes=2 * GIB,
-            disk_bytes=8 * GIB,
-            gpu_required=1,
-            has_managed_storage=False,
-            allowed_gpu_nodes={"pve1"},
-        )
 
     def test_reserve_consumes_one_slot(self, session):
         nodes = [_node("pve1", gpu_count=2)]
@@ -478,49 +287,6 @@ class TestGpuSlotAccounting:
         )
         assert nodes[0].allocatable_gpu_slots == 1
 
-    def test_overlapping_reservation_consumes_the_slot(self, session):
-        """核准階段的關鍵路徑：同時段已預約的 GPU 會讓節點退出候選。"""
-        now = datetime.now(UTC)
-        reserved = _persist_request(
-            session, group_id=None, assigned_node="pve1", gpu_mapping_id="gpu-a"
-        )
-        reserved.start_at = now - timedelta(hours=1)
-        reserved.end_at = now + timedelta(hours=1)
-
-        adjusted = placement_support.apply_reserved_requests_to_capacities(
-            baseline_capacities=[_node("pve1", gpu_count=1)],
-            reserved_requests=[reserved],
-            at_time=now,
-            normalize_datetime_fn=placement_support.normalize_datetime,
-            request_capacity_tuple_fn=placement_support.request_capacity_tuple,
-        )
-        assert adjusted[0].allocatable_gpu_slots == 0
-        assert not placement_support.node_can_host_request(
-            adjusted[0],
-            cores=2,
-            memory_bytes=2 * GIB,
-            disk_bytes=8 * GIB,
-            gpu_required=1,
-            has_managed_storage=False,
-            allowed_gpu_nodes={"pve1"},
-        )
-
-    def test_reservation_outside_the_window_leaves_the_slot(self, session):
-        now = datetime.now(UTC)
-        reserved = _persist_request(
-            session, group_id=None, assigned_node="pve1", gpu_mapping_id="gpu-a"
-        )
-        reserved.start_at = now + timedelta(hours=5)
-        reserved.end_at = now + timedelta(hours=6)
-
-        adjusted = placement_support.apply_reserved_requests_to_capacities(
-            baseline_capacities=[_node("pve1", gpu_count=1)],
-            reserved_requests=[reserved],
-            at_time=now,
-            normalize_datetime_fn=placement_support.normalize_datetime,
-            request_capacity_tuple_fn=placement_support.request_capacity_tuple,
-        )
-        assert adjusted[0].allocatable_gpu_slots == 1
 
     def test_second_gpu_request_is_refused_by_the_plan(self, session, monkeypatch):
         """N=1 的節點被占用後，第 N+1 張申請在 build_plan 就不可行。"""

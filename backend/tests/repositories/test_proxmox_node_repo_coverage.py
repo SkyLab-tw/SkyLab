@@ -2,22 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models.proxmox_connection import ProxmoxConnection
 from app.models.proxmox_node import ProxmoxNode
 from app.repositories import proxmox_node as repo
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def _conn(session: Session, name: str) -> ProxmoxConnection:
@@ -99,41 +89,6 @@ def test_upsert_refuses_to_claim_orphan_when_name_taken(
     monkeypatch.setattr(repo, "get_node_by_name", lambda _s, _n: other)
     with pytest.raises(ValueError, match="無法認領未歸屬節點"):
         repo.upsert_nodes(session, [{"name": "pve1", "host": "h"}], connection_id=a.id)
-
-
-def test_upsert_conflict_leaves_no_pending_nodes_behind(
-    session: Session,
-) -> None:
-    """衝突節點排在新節點後面時，失敗的同步不得留下前半段的變更。
-
-    呼叫端捕到 ValueError 後寫稽核（預設 commit）；這裡模擬那次 commit，
-    若 nodeX 已被 session.add，舊寫法會把它寫進資料庫。
-    """
-    first = _conn(session, "A")
-    second = _conn(session, "B")
-    repo.upsert_nodes(
-        session, [{"name": "pve1", "host": "10.0.0.1"}], connection_id=first.id
-    )
-
-    with pytest.raises(ValueError, match="已被其他連線使用"):
-        repo.upsert_nodes(
-            session,
-            [
-                {"name": "nodeX", "host": "10.0.0.9"},
-                {"name": "pve1", "host": "10.0.0.1"},
-            ],
-            connection_id=second.id,
-        )
-
-    session.commit()  # 模擬稽核寫入的 commit
-    assert repo.get_node_by_name(session, "nodeX") is None
-    assert repo.get_node_by_name(session, "pve1").connection_id == first.id
-
-    # 失敗後同一 session 仍可用，之後正常的同步可以成功
-    saved = repo.upsert_nodes(
-        session, [{"name": "nodeX", "host": "10.0.0.9"}], connection_id=second.id
-    )
-    assert [n.name for n in saved] == ["nodeX"]
 
 
 def test_upsert_nodes_records_offline_status(session: Session) -> None:

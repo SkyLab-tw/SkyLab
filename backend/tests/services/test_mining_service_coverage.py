@@ -6,7 +6,7 @@ from datetime import date, datetime, time, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.exceptions import NotFoundError
 from app.models import (
@@ -18,6 +18,7 @@ from app.models import (
 )
 from app.services.monitoring import alert_service
 from app.services.security import mining_service as svc
+from tests.utils.sqlite import sqlite_engine
 
 NOW = datetime(2026, 7, 4, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -185,8 +186,7 @@ def test_process_detection_propagates_errors(monkeypatch, scheduler_session):
 
 
 def test_teacher_emails_lists_active_class_owners():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         teacher = User(email="teacher@example.com", hashed_password="x")
         inactive = User(email="old@example.com", hashed_password="x", is_active=False)
@@ -233,8 +233,7 @@ def _make_class(session, owner, student, code, status):
 
 
 def test_teacher_emails_excludes_archived_classes():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         active_teacher = User(email="active@campus.edu", hashed_password="x")
         archived_teacher = User(email="archived@campus.edu", hashed_password="x")
@@ -254,8 +253,7 @@ def test_teacher_emails_excludes_archived_classes():
 
 
 def test_teacher_emails_restricts_to_given_class():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         teacher_a = User(email="a@campus.edu", hashed_password="x")
         teacher_b = User(email="b@campus.edu", hashed_password="x")
@@ -381,8 +379,7 @@ def test_dismiss_reports_snapshot_delete_failure(monkeypatch):
 def test_is_platform_template_mother_checks_live_templates_only():
     from app.models import VMTemplate, VMTemplateStatus
 
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         session.add(
             VMTemplate(
@@ -406,8 +403,7 @@ def test_is_platform_template_mother_checks_live_templates_only():
 def test_resolve_mining_alert_events_only_closes_matching_open_alert():
     from app.models import AlertEvent, AlertMetric, AlertScope
 
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         matching = AlertEvent(
             scope=AlertScope.vm,

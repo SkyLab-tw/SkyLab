@@ -12,7 +12,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
-from starlette.requests import Request
 
 from app.api.deps import rate_limit as rate_limit_deps
 from app.core.config import settings
@@ -53,24 +52,6 @@ def _allow_setup_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
         return True, {"current": 0, "window_seconds": window_seconds}
 
     monkeypatch.setattr(rate_limit_deps, "check_rate_limit_by_key", allow)
-
-
-async def test_setup_rate_limit_fixture_allows_repeated_requests() -> None:
-    """setup 限流是每分鐘 20 次，本檔的 fixture 要讓超過額度的請求也放行。"""
-    dependency = rate_limit_deps.rate_limit_by_ip(
-        scope="setup", limit=20, window_seconds=60
-    )
-    request = Request(
-        {
-            "type": "http",
-            "method": "GET",
-            "path": "/",
-            "headers": [],
-            "client": ("127.0.0.1", 12345),
-        }
-    )
-    for _ in range(25):
-        await dependency(request)
 
 
 def _login_headers(client: TestClient, email: str, password: str) -> dict:

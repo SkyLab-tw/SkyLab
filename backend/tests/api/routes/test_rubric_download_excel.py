@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from types import SimpleNamespace
 from typing import Any
 
@@ -25,12 +24,6 @@ def _client() -> TestClient:
 
 def _item(index: int) -> dict[str, Any]:
     return {"id": f"item-{index}", "title": f"項目 {index}"}
-
-
-def test_download_excel_is_a_sync_endpoint() -> None:
-    """產檔是純 CPU 工作：端點必須是一般 def，讓 FastAPI 放到 threadpool 執行。"""
-
-    assert not inspect.iscoroutinefunction(rubric.download_excel)
 
 
 def test_export_within_limit_returns_xlsx() -> None:

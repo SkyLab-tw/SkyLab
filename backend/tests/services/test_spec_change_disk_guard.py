@@ -19,23 +19,18 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.exceptions import ProxmoxError
 from app.infrastructure.proxmox import operations as ops
 from app.services.resource import operation_lease_service
 from app.services.vm import spec_change_service as scs
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture(autouse=True)
 def _disk_operation_lease(monkeypatch: pytest.MonkeyPatch):
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     monkeypatch.setattr(scs, "_open_session", lambda: Session(engine))
     with Session(engine) as session:
         with operation_lease_service.lease(session, 150, "disk-test"):

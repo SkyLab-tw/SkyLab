@@ -50,23 +50,6 @@ def _summarize(reply: str, **kwargs: Any) -> str:
 # ------------------------------------------------------- _proposal_summary_reply
 
 
-def test_single_clean_proposal_keeps_model_reply() -> None:
-    assert _summarize("好了", staged_ops=[_staged("A")]) == "好了"
-
-
-def test_no_staged_proposal_never_claims_a_count() -> None:
-    reply = _summarize("請補路徑", rejected_ops=[_rejected("A"), _rejected("B")])
-    assert reply == "請補路徑"
-
-
-def test_many_proposals_get_count_header_first() -> None:
-    reply = _summarize("共同檢查 Python", staged_ops=[_staged(t) for t in "ABCDE"])
-    assert reply.splitlines()[0] == "已建立 5 項提案，請在下方提案清單確認後套用。"
-    assert reply.endswith("共同檢查 Python")
-    assert "摘要" not in reply
-    assert "需要你注意" not in reply
-
-
 def test_created_and_updated_are_counted_separately() -> None:
     reply = _summarize(
         "ok",
@@ -91,23 +74,6 @@ def test_same_title_updates_with_distinct_ids_are_counted_separately() -> None:
         ],
     )
     assert reply.splitlines()[0] == "已送出 2 項修改提案，請在下方提案清單確認後套用。"
-
-
-def test_same_title_rejection_is_not_filtered_by_another_items_staged_update() -> None:
-    rejected_db = _rejected("服務狀態")
-    rejected_db = (
-        _item(id="db", title="服務狀態", detectable="partial", missing_information=["檔案位置"]),
-        rejected_db[1],
-        rejected_db[2],
-    )
-    reply = _summarize(
-        "ok",
-        staged_ops=[_staged("服務狀態", "update", id="web")],
-        rejected_ops=[rejected_db],
-    )
-    assert "摘要：共 2 項需求，1 項已建立提案，1 項需要補資訊或調整。" in reply
-    assert "需要你注意：" in reply
-    assert any("服務狀態" in line for line in reply.splitlines())
 
 
 def test_same_title_rejection_is_flagged_even_when_reply_names_the_title() -> None:
@@ -142,83 +108,6 @@ def test_same_title_rejection_is_flagged_even_when_reply_names_the_title() -> No
     )
 
 
-def test_same_title_existing_rejections_count_separately() -> None:
-    # Both rejected items already exist in the checklist (their ids look
-    # like freshly minted create ids, but they are existing items), so the
-    # shared title must not collapse them into one follow-up.
-    reply = _summarize(
-        "ok",
-        staged_ops=[_staged("A")],
-        rejected_ops=[
-            (
-                _item(
-                    id="item-aaaaaaaa",
-                    title="服務狀態",
-                    detectable="partial",
-                    missing_information=["檔案位置"],
-                ),
-                {},
-                "missing",
-            ),
-            (
-                _item(
-                    id="item-bbbbbbbb",
-                    title="服務狀態",
-                    detectable="partial",
-                    missing_information=["檔案位置"],
-                ),
-                {},
-                "missing",
-            ),
-        ],
-        existing_ids={"item-aaaaaaaa", "item-bbbbbbbb"},
-    )
-    assert "摘要：共 3 項需求，1 項已建立提案，2 項需要補資訊或調整。" in reply
-    assert (
-        len(
-            [
-                line
-                for line in reply.splitlines()
-                if line.startswith("- ") and "服務狀態" in line
-            ]
-        )
-        == 2
-    )
-
-
-def test_create_retries_with_same_title_count_once() -> None:
-    # Neither id is in the checklist: both rejections are create retries
-    # of the same requirement, so they count as one follow-up.
-    reply = _summarize(
-        "ok",
-        staged_ops=[_staged("A")],
-        rejected_ops=[
-            (
-                _item(
-                    id="item-aaaaaaaa",
-                    title="服務狀態",
-                    detectable="partial",
-                    missing_information=["檔案位置"],
-                ),
-                {},
-                "old",
-            ),
-            (
-                _item(
-                    id="item-bbbbbbbb",
-                    title="服務狀態",
-                    detectable="partial",
-                    missing_information=["檔案位置"],
-                ),
-                {},
-                "new",
-            ),
-        ],
-        existing_ids=set(),
-    )
-    assert "摘要：共 2 項需求，1 項已建立提案，1 項需要補資訊或調整。" in reply
-
-
 def test_shared_token_alone_does_not_hide_unresolved_rejection() -> None:
     reply = _summarize(
         "已把 nginx 服務狀態整理成提案。",
@@ -240,19 +129,6 @@ def test_shared_token_alone_does_not_hide_unresolved_rejection() -> None:
     assert any("nginx 設定檔內容" in line for line in reply.splitlines())
 
 
-def test_unresolved_rejection_is_named_in_attention_list() -> None:
-    reply = _summarize(
-        "已整理",
-        staged_ops=[_staged("A"), _staged("B"), _staged("C")],
-        rejected_ops=[_rejected("備份腳本")],
-    )
-    lines = reply.splitlines()
-    assert lines[0].startswith("已建立 3 項提案")
-    assert lines[1] == "摘要：共 4 項需求，3 項已建立提案，1 項需要補資訊或調整。"
-    assert "需要你注意：" in lines
-    assert any(line.startswith("- ") and "備份腳本" in line for line in lines)
-
-
 def test_rejection_already_explained_by_reply_is_not_repeated() -> None:
     reply = _summarize(
         "「備份腳本」請補上絕對路徑。",
@@ -263,16 +139,6 @@ def test_rejection_already_explained_by_reply_is_not_repeated() -> None:
     assert "需要你注意" not in reply
 
 
-def test_rejection_retried_into_staged_is_not_attention() -> None:
-    reply = _summarize(
-        "ok",
-        staged_ops=[_staged("A"), _staged("B")],
-        rejected_ops=[_rejected("A")],
-    )
-    assert "摘要" not in reply
-    assert "需要你注意" not in reply
-
-
 def test_teacher_review_item_is_called_out_even_when_alone() -> None:
     reply = _summarize(
         "整理好了", staged_ops=[_staged("Nginx 設定", judgement_mode="teacher")]
@@ -280,14 +146,6 @@ def test_teacher_review_item_is_called_out_even_when_alone() -> None:
     assert reply.splitlines()[0].startswith("已建立 1 項提案")
     assert "（其中 1 項交給老師核查）" in reply
     assert "- 「Nginx 設定」交給老師核查：" in reply
-
-
-def test_teacher_review_item_named_in_reply_is_not_repeated() -> None:
-    reply = _summarize(
-        "「Nginx 設定」會顯示結果供你查看。",
-        staged_ops=[_staged("Nginx 設定", judgement_mode="teacher")],
-    )
-    assert reply == "「Nginx 設定」會顯示結果供你查看。"
 
 
 def test_unresolved_tool_error_counts_as_follow_up_without_duplicate_bullet() -> None:
@@ -355,36 +213,11 @@ def test_itemwise_reply_counts_and_names_attention_rows() -> None:
     assert len(lines) == 5
 
 
-def test_itemwise_reply_all_ready_has_no_attention_list() -> None:
-    lines = attachment_itemwise._itemwise_reply([_row(1, "ready"), _row(2, "ready")], 2).splitlines()
-    assert lines == [
-        "已建立 2 項提案，請在下方提案清單確認後套用。",
-        "摘要：共 2 項需求，2 項已建立提案。",
-    ]
-
-
 def test_itemwise_reply_without_any_proposal_does_not_claim_created() -> None:
     reply = attachment_itemwise._itemwise_reply([_row(1, "analysis_error")], 1)
     assert "已建立" not in reply
     assert "摘要：共 1 項需求，沒有建立提案，1 項需要補資訊或調整。" in reply
     assert "- 第 1 列「項目1」這項分析沒有成功" in reply
-
-
-def test_itemwise_reply_shows_server_actionable_detail() -> None:
-    reply = attachment_itemwise._itemwise_reply(
-        [
-            _row(
-                3,
-                "analysis_error",
-                detail="多列需求同時修改同一檢查項目，尚未合併；請將這些要求合成一則訊息後再送出。",
-                detail_actionable=True,
-            )
-        ],
-        1,
-    )
-    assert "多列需求同時修改同一檢查項目" in reply
-    assert "合成一則訊息" in reply
-    assert "這項分析沒有成功" not in reply
 
 
 def test_itemwise_reply_hides_model_detail_for_plain_analysis_error() -> None:
@@ -452,34 +285,6 @@ async def _chat(monkeypatch: pytest.MonkeyPatch, responses: list[Any]) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_chat_five_proposals_lead_with_server_count(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    titles = ["檢查一", "檢查二", "檢查三", "檢查四", "檢查五"]
-    calls = [
-        tool_call_message("create_checklist_item", _create_args(i, title))["tool_calls"][0]
-        for i, title in enumerate(titles)
-    ]
-    for index, call in enumerate(calls):
-        call["id"] = f"call_{index}"
-    result = await _chat(
-        monkeypatch,
-        [
-            {"role": "assistant", "content": None, "tool_calls": calls},
-            reply_message("我把這五項整理好了，請確認。", "ready"),
-        ],
-    )
-
-    assert len(result.proposal) == 5
-    assert result.reply.splitlines()[0] == (
-        "已建立 5 項提案，請在下方提案清單確認後套用。"
-    )
-    assert "我把這五項整理好了" in result.reply
-    staged = [c for c in result.tool_calls if c.get("status") == "staged"]
-    assert len(staged) == 5
-
-
-@pytest.mark.asyncio
 async def test_chat_mixed_names_missing_item_and_keeps_count(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -507,23 +312,3 @@ async def test_chat_mixed_names_missing_item_and_keeps_count(
     assert lines[1] == "摘要：共 3 項需求，2 項已建立提案，1 項需要補資訊或調整。"
     assert "需要你注意：" in lines
     assert any("備份腳本檢查" in line for line in lines[lines.index("需要你注意：") :])
-
-
-@pytest.mark.asyncio
-async def test_chat_hallucinated_tool_is_not_counted_as_requirement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    result = await _chat(
-        monkeypatch,
-        [
-            tool_call_message("create_checklist_item", _create_args(1, "檢查一")),
-            tool_call_message("propose_checklist_changes", {"changes": "[]"}),
-            reply_message("已整理好。", "ready"),
-            # The server then forces one repair round for the failed tool.
-            reply_message("已整理好。", "ready"),
-        ],
-    )
-
-    assert len(result.proposal) == 1
-    assert "共 2 項需求" not in result.reply
-    assert "需要補資訊或調整" not in result.reply

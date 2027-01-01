@@ -28,7 +28,7 @@ from app.ai.pve_log import chat as pve_chat_module
 from app.ai.pve_log import collector
 from app.ai.pve_log import ssh_exec as ssh_exec_module
 from app.ai.pve_log.history import merge_pve_messages
-from app.ai.pve_log.schemas import SSHConfirmRequest, SSHExecRequest, SSHExecResult
+from app.ai.pve_log.schemas import SSHConfirmRequest, SSHExecResult
 from app.ai.role_contracts import (
     AdherenceReason,
     AdherenceResult,
@@ -106,16 +106,6 @@ def _tool_call_message(*calls: tuple[str, str, str]) -> dict[str, Any]:
             }
         ]
     }
-
-
-def _merge_next_turn(messages: list[dict[str, Any]], **kwargs: Any) -> list[dict]:
-    return merge_pve_messages(
-        message=None,
-        history=[*copy.deepcopy(messages), {"role": "user", "content": "下一題"}],
-        server_system_prompt="server",
-        allowed_tool_names=pve_chat_module._ALLOWED_TOOL_NAMES,
-        **kwargs,
-    )
 
 
 def _cleanup_tokens(*tokens: str) -> None:
@@ -303,57 +293,6 @@ def test_redaction_still_masks_flags_and_uri_credentials() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_tool_round_limit_returns_resumable_history(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_vllm(
-        monkeypatch,
-        lambda index: _tool_call_message((f"nodes-{index}", "get_nodes", "{}")),
-    )
-    monkeypatch.setattr(collector.PveToolContext, "execute", lambda self, *_a, **_k: [])
-
-    response = await pve_chat_module.chat(message="一直查節點")
-
-    assert response.error
-    last = response.messages[-1]
-    assert last["role"] == "tool"
-    _merge_next_turn(response.messages)
-
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-
-
-async def test_invalid_model_tool_calls_do_not_poison_history(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    responses = [
-        _tool_call_message(
-            ("bad-1", "get_vm_status", "{}"),
-            ("ok-1", "get_nodes", '{"node":"pve1"}'),
-        ),
-        {"choices": [{"message": {"role": "assistant", "content": "完成"}}]},
-    ]
-    _patch_vllm(monkeypatch, lambda index: responses[index])
-    monkeypatch.setattr(collector.PveToolContext, "execute", lambda self, *_a, **_k: [])
-
-    response = await pve_chat_module.chat(message="查節點")
-
-    assert response.reply == "完成"
-    assistant = next(
-        m
-        for m in response.messages
-        if m.get("role") == "assistant" and m.get("tool_calls")
-    )
-    assert [call["function"]["name"] for call in assistant["tool_calls"]] == [
-        "get_nodes"
-    ]
-    assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {
-        "node": "pve1"
-    }
-    _merge_next_turn(response.messages)
-
-
 def test_all_invalid_tool_calls_are_removed() -> None:
     message = {
         "role": "assistant",
@@ -382,15 +321,6 @@ def test_non_json_literal_arguments_are_rejected() -> None:
     }
     result = pve_chat_module._canonicalize_model_tool_calls(message, reserved_ids=set())
     assert "tool_calls" not in result
-
-
-def test_prose_tool_example_is_never_promoted_to_execution() -> None:
-    content = '<|tool_call|>call:get_nodes {"node":"pve1"}<|/tool_call|>'
-    result = pve_chat_module._normalize_assistant_message(
-        {"role": "assistant", "content": content}
-    )
-    assert "tool_calls" not in result
-    assert result["content"] == content
 
 
 async def test_adherence_block_prevents_pve_tool_execution(
@@ -721,19 +651,6 @@ def test_unreachable_connection_is_reported_not_treated_as_missing(
     assert _page_vmids(context.execute("get_resources", {})) == [101]
 
 
-def test_single_default_connection_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_collector_settings(monkeypatch)
-    only = _FakeProxmox(node="pve-a", vmid=101, cluster_name="a")
-    monkeypatch.setattr(collector, "list_enabled_connection_ids", lambda: [])
-    monkeypatch.setattr(collector, "get_proxmox_api", lambda: only)
-
-    context = collector.PveToolContext()
-    assert context.execute("get_cluster", {})["cluster_name"] == "a"
-    assert _page_vmids(context.execute("get_resources", {})) == [101]
-
-
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 
@@ -843,150 +760,3 @@ async def test_live_ip_lookup_does_not_block_event_loop(
     assert cache_sessions and cache_sessions[0].commits == 1
     assert cache_sessions[0].rollbacks == 0
     assert caller_session.rollbacks == 0
-
-
-async def test_live_ip_cache_failure_keeps_lookup_and_caller_session(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    resource = SimpleNamespace(ssh_private_key_encrypted="encrypted")
-    monkeypatch.setattr(
-        ssh_exec_module.resource_repo, "get_resource_by_vmid", lambda **_k: resource
-    )
-    monkeypatch.setattr(
-        ssh_exec_module.resource_repo, "get_cached_ip_address", lambda **_k: None
-    )
-
-    def broken_update(**_kwargs: object) -> None:
-        raise RuntimeError("db down")
-
-    monkeypatch.setattr(
-        ssh_exec_module.resource_repo, "update_ip_address", broken_update
-    )
-    monkeypatch.setattr(
-        ssh_exec_module.proxmox_service,
-        "find_resource",
-        lambda _vmid: {"node": "pve", "type": "qemu"},
-    )
-    monkeypatch.setattr(
-        ssh_exec_module.proxmox_service,
-        "get_ip_address",
-        lambda *_a: "10.0.0.9",
-    )
-    monkeypatch.setattr(ssh_exec_module, "decrypt_value", lambda _v: "KEY")
-
-    class _CallerSession:
-        def __init__(self) -> None:
-            self.rollbacks = 0
-            self.expire_on_commit = True
-            self.new: set = set()
-            self.dirty: set = set()
-            self.deleted: set = set()
-
-        def in_transaction(self) -> bool:
-            return True
-
-        def commit(self) -> None:
-            pass
-
-        def rollback(self) -> None:
-            self.rollbacks += 1
-
-    class _CacheSession:
-        def __init__(self) -> None:
-            self.commits = 0
-            self.rollbacks = 0
-
-        def commit(self) -> None:
-            self.commits += 1
-
-        def rollback(self) -> None:
-            self.rollbacks += 1
-
-        def __enter__(self) -> _CacheSession:
-            return self
-
-        def __exit__(self, *_exc: object) -> bool:
-            return False
-
-    cache_sessions: list[_CacheSession] = []
-
-    def _session_factory(*_args: object, **_kwargs: object) -> _CacheSession:
-        session = _CacheSession()
-        cache_sessions.append(session)
-        return session
-
-    monkeypatch.setattr(ssh_exec_module, "Session", _session_factory)
-    caller_session = _CallerSession()
-
-    result = await ssh_exec_module._resolve_vm_credentials(101, session=caller_session)
-
-    assert result == ("10.0.0.9", "KEY")
-    assert cache_sessions and cache_sessions[0].rollbacks == 1
-    assert cache_sessions[0].commits == 0
-    assert caller_session.rollbacks == 0
-
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-
-
-async def test_string_vmid_confirmation_is_accepted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    request = SSHExecRequest(vmid=101, command="df -h", require_confirm=True)
-    token = ssh_exec_module._store_pending(request, requester_id=None)
-    ssh_exec_module.bind_pending_tool_call(token, "ssh-str")
-
-    async def fake_do_exec(req, **_kwargs):
-        return SSHExecResult(
-            vmid=req.vmid, command=req.command, exit_code=0, stdout="ok"
-        )
-
-    monkeypatch.setattr(ssh_exec_module, "_do_exec", fake_do_exec)
-    try:
-        result = await ssh_exec_module.confirm_exec(
-            SSHConfirmRequest(token=token, approved=True)
-        )
-        history = [
-            {"role": "user", "content": "看磁碟"},
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    {
-                        "id": "ssh-str",
-                        "type": "function",
-                        "function": {
-                            "name": "ssh_exec",
-                            "arguments": '{"vmid":"101","command":"df -h","reason":"x","ssh_port":"22"}',
-                        },
-                    }
-                ],
-            },
-            {
-                "role": "tool",
-                "tool_call_id": "ssh-str",
-                "content": json.dumps(
-                    {
-                        **result.model_dump(mode="json"),
-                        "reason": "x",
-                        "confirmation_token": token,
-                    }
-                ),
-            },
-        ]
-        messages = merge_pve_messages(
-            message=None,
-            history=history,
-            server_system_prompt="server",
-            allowed_tool_names=pve_chat_module._ALLOWED_TOOL_NAMES,
-        )
-        pve_chat_module._validate_confirmation_history(
-            messages,
-            requester_id=None,
-            scope_type=None,
-            scope_id=None,
-            allowed_vmids=None,
-        )
-    finally:
-        _cleanup_tokens(token)

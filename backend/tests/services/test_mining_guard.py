@@ -18,8 +18,7 @@ from typing import Any
 import pytest
 from proxmoxer.core import ResourceException
 from sqlalchemy import Engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 import app.models  # noqa: F401  (create_all 要看得到全部的表)
 from app.core.i18n import t, translate
@@ -55,6 +54,7 @@ from app.services.scheduling import coordinator, recurrence_scheduler
 from app.services.security import mining_guard, mining_service
 from app.services.template import template_service
 from app.services.vm import spec_change_service
+from tests.utils.sqlite import sqlite_engine
 
 # conftest 的 autouse fixture 會換掉它：在匯入時先留住原函式
 _REAL_HOLD_STATUS = mining_guard.hold_status
@@ -205,12 +205,7 @@ def _real_guard(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def engine() -> Engine:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     return engine
 
 

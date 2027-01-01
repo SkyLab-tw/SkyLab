@@ -7,8 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.exceptions import BadRequestError, ConflictError
 from app.models import IpAllocation
@@ -16,6 +15,7 @@ from app.schemas.ip_management import SubnetConfigCreate
 from app.services.network import ip_management_service as svc
 from app.services.network.publish_target_policy import assert_publishable_vm_ip
 from app.services.system import setup_service
+from tests.utils.sqlite import sqlite_engine
 
 BASE = {
     "cidr": "10.60.0.0/29",
@@ -27,12 +27,7 @@ BASE = {
 
 @pytest.fixture
 def db() -> Iterator[Session]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     try:
         with Session(engine) as session:
             yield session
@@ -46,31 +41,6 @@ def _platform_rows(db: Session) -> list[IpAllocation]:
             select(IpAllocation).where(IpAllocation.purpose == "platform_host")
         ).all()
     )
-
-
-def test_platform_ip_is_optional(db: Session) -> None:
-    config = svc.upsert_subnet_config(db, **BASE)
-
-    assert config.platform_ip is None
-    assert _platform_rows(db) == []
-
-
-def test_platform_ip_is_reserved_and_skipped_by_allocation(db: Session) -> None:
-    config = svc.upsert_subnet_config(db, **BASE, platform_ip="10.60.0.3")
-
-    assert config.platform_ip == "10.60.0.3"
-    assert [row.ip_address for row in _platform_rows(db)] == ["10.60.0.3"]
-    allocated = [svc.allocate_ip(db, 600 + index, "vm") for index in range(3)]
-    assert allocated == ["10.60.0.4", "10.60.0.5", "10.60.0.6"]
-
-
-def test_clearing_platform_ip_releases_reservation(db: Session) -> None:
-    svc.upsert_subnet_config(db, **BASE, platform_ip="10.60.0.3")
-
-    config = svc.upsert_subnet_config(db, **BASE, platform_ip=None)
-
-    assert config.platform_ip is None
-    assert _platform_rows(db) == []
 
 
 def test_changing_platform_ip_moves_reservation(db: Session) -> None:

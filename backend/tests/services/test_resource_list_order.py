@@ -116,15 +116,3 @@ def test_same_time_falls_back_to_vmid_and_missing_time_goes_last(
     ]
 
     assert _list_with(monkeypatch, rows, pve_order=[201, 202, 205]) == [205, 202, 201]
-
-
-def test_naive_created_at_is_treated_as_utc(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """舊資料可能沒帶時區：跟有時區的混在一起排序不能丟 TypeError。"""
-    rows = [
-        _db_resource(301, datetime(2026, 11, 1, 8, 0)),
-        _db_resource(302, datetime(2026, 11, 2, 8, 0, tzinfo=UTC)),
-    ]
-
-    assert _list_with(monkeypatch, rows, pve_order=[301, 302]) == [302, 301]

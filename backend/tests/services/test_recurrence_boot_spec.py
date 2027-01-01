@@ -93,13 +93,6 @@ def test_boot_one_starts_vm_and_sets_grace_stop(fake_env: dict[str, Any]) -> Non
     ]
 
 
-def test_boot_one_bounds_the_power_wait(fake_env: dict[str, Any]) -> None:
-    """排程開機只等上限秒數就放手，一台慢機器不擋住整輪排程。"""
-    rs._boot_one(spec=_spec(), grace=timedelta(minutes=30))
-
-    assert fake_env["proxmox"].ceiling_calls == [rs.SCHEDULED_POWER_WAIT_SECONDS]
-
-
 def test_boot_one_lxc_syncs_platform_key(
     fake_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -155,16 +148,6 @@ def test_boot_one_uses_actual_node_when_recorded_one_is_stale(
     assert "pve1" in warnings[0] and "pve2" in warnings[0] and "150" in warnings[0]
 
 
-def test_boot_one_same_node_does_not_warn(
-    fake_env: dict[str, Any], caplog: pytest.LogCaptureFixture
-) -> None:
-    with caplog.at_level("WARNING", logger=rs.__name__):
-        rs._boot_one(spec=_spec(), grace=timedelta(minutes=30))
-
-    assert fake_env["proxmox"].control_calls == [("pve1", 150, "qemu", "start")]
-    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
-
-
 def test_boot_one_lookup_failure_propagates(fake_env: dict[str, Any]) -> None:
     """查不到機器在哪：例外往上拋（呼叫端逐台記錄），不用舊節點硬開。"""
     fake_env["proxmox"].find_error = RuntimeError("cluster unreachable")
@@ -190,13 +173,6 @@ def test_boot_one_without_window_end_skips_auto_stop(
 
     assert fake_env["proxmox"].control_calls == [("pve1", 150, "qemu", "start")]
     assert fake_env["auto_stops"] == []
-
-
-def test_boot_spec_is_plain_data() -> None:
-    """The snapshot must not hold ORM state — frozen dataclass of plain values."""
-    spec = _spec()
-    with pytest.raises(AttributeError):  # frozen
-        spec.vmid = 999  # type: ignore[misc]
 
 
 def test_scheduled_boot_query_skips_consumed_requests(

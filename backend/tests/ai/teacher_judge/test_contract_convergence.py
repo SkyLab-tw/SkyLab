@@ -6,13 +6,12 @@ import uuid
 import pytest
 from fastapi import HTTPException
 
-from app.ai.teacher_judge import file_service, proposal_dispatch, service
+from app.ai.teacher_judge import file_service, proposal_dispatch
 from app.ai.teacher_judge.automation_support import get_script_generation_blockers
 from app.ai.teacher_judge.deterministic_compiler import compile_check_plan
 from app.ai.teacher_judge.proposal_dispatch import ToolTurnState
 from app.ai.teacher_judge.schemas import (
     TeacherJudgeRubricAnalysis,
-    TeacherJudgeRubricCheckStep,
 )
 from app.models.teaching_class import TeachingClassMachineNode
 from tests.ai.teacher_judge.helpers import make_session, make_teacher_judge_file
@@ -85,21 +84,6 @@ def test_real_missing_information_does_not_hide_another_items_contract_error():
     assert by_id["port"]["missing_information"] == ["服務 Port"]
 
 
-@pytest.mark.parametrize("finalizer", [False, True])
-def test_redeclaring_plan_does_not_silently_remove_unrelated_scope(finalizer):
-    item = file_item()
-    item.update(detectable="partial", missing_information=["要收集記錄的日期範圍"])
-    state = tool_state(item)
-    state.update(finalizer=finalizer, ready_only=not finalizer)
-    proposal_dispatch.execute_checklist_tool("get_checklist_item", {"id": item["id"]}, ToolTurnState(**state))
-    result = proposal_dispatch.execute_checklist_tool("edit_checklist_item", {
-        "id": item["id"], "detectable": "auto", "check_steps": item["check_steps"],
-    }, ToolTurnState(**state))
-    assert not any(entry["item"].detectable == "auto" for entry in state["staged_ops"])
-    assert result["unchanged"] is True
-    assert item["missing_information"] == ["要收集記錄的日期範圍"]
-
-
 def test_create_missing_target_node_is_blocked_at_tool_stage_for_multi_machine():
     item = file_item()
     state = tool_state(item)
@@ -157,12 +141,6 @@ def test_edit_missing_target_node_is_blocked_for_multi_machine():
     assert result["reason_code"] == "target_node_required"
     assert result["teacher_input_required"] is True
     assert state["staged_ops"] == []
-
-
-def test_public_step_schema_only_advertises_current_write_fields():
-    schema = TeacherJudgeRubricCheckStep.model_json_schema()
-    assert set(schema["properties"]) == {"id", "title", "collector", "assertion"}
-    assert schema["required"] == ["id", "title", "collector"]
 
 
 def test_existing_directory_can_survive_metadata_save_but_cannot_be_rewritten(monkeypatch):

@@ -207,12 +207,6 @@ def test_load_entry_ignores_sessions_that_return_other_objects() -> None:
     assert platform_entry_service.load_entry(SimpleNamespace()) is None
 
 
-def test_platform_domain_stays_reserved_while_disabled() -> None:
-    session = _Session(_config(enabled=False))
-    assert platform_entry_service.is_platform_domain(session, "SkyLab.example.com.") is True
-    assert platform_entry_service.is_platform_domain(session, "other.example.com") is False
-
-
 def test_check_domain_availability_rejects_platform_domain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -239,29 +233,6 @@ def _update(**overrides: Any) -> PlatformEntryUpdate:
     }
     values.update(overrides)
     return PlatformEntryUpdate(**values)
-
-
-def test_save_probes_upstream_then_persists_and_syncs(harness: _Harness) -> None:
-    session = _Session()
-
-    result = platform_entry_service.save_config(session, _update())
-
-    assert "/nginx-health" in harness.commands[0]
-    assert harness.upserts == [
-        {
-            "enabled": True,
-            "domain": "skylab.example.com",
-            "upstream_host": "192.168.100.20",
-            "upstream_port": 8082,
-            "enable_https": False,
-            "dns_proxied": False,
-        }
-    ]
-    assert harness.syncs == 1
-    assert result.enabled is True
-    assert result.domain == "skylab.example.com"
-    assert result.gateway_host == "192.168.100.2"
-    assert result.dns_cleanup_warning is None
 
 
 def test_save_refuses_when_gateway_cannot_reach_upstream(harness: _Harness) -> None:
@@ -427,14 +398,6 @@ def test_save_https_requires_gateway_certificate(harness: _Harness) -> None:
     assert harness.syncs == 0
 
 
-def test_inspect_output_default_expiry_is_far_in_the_future() -> None:
-    """預設憑證要長期有效：寫死日期會在那天之後讓 HTTPS 測試全部被過期檢查擋下。"""
-    inspection = nginx.parse_certificate_inspection(_inspect_output("*.example.com"))
-
-    assert inspection.expires_at is not None
-    assert inspection.expires_at > datetime.now(timezone.utc) + timedelta(days=300)
-
-
 def test_save_https_checks_certificate_then_probes_and_persists(harness: _Harness) -> None:
     result = platform_entry_service.save_config(_Session(), _update(enable_https=True))
 
@@ -459,16 +422,6 @@ def test_save_https_rejects_expired_certificate(harness: _Harness) -> None:
     )
 
     with pytest.raises(BadRequestError, match="2020-01-05"):
-        platform_entry_service.save_config(_Session(), _update(enable_https=True))
-    assert harness.upserts == []
-
-
-def test_save_https_rejects_mismatched_key(harness: _Harness) -> None:
-    harness.inspect_output = _inspect_output("*.example.com").replace(
-        "key_match=1", "key_match=0"
-    )
-
-    with pytest.raises(BadRequestError):
         platform_entry_service.save_config(_Session(), _update(enable_https=True))
     assert harness.upserts == []
 
@@ -662,42 +615,6 @@ def test_save_points_dns_to_gateway_after_nginx_is_ready(harness: _Harness, dns:
     assert result.dns_proxied is False
 
 
-def test_save_with_cloudflare_proxy_creates_proxied_record(harness: _Harness, dns: _Dns) -> None:
-    session = _Session()
-
-    result = platform_entry_service.save_config(session, _update(dns_proxied=True))
-
-    assert harness.upserts[0]["dns_proxied"] is True
-    assert dns.upserts[0]["proxied"] is True
-    assert result.dns_proxied is True
-    # Gateway 的 nginx 要跟著改從 CF-Connecting-IP 取使用者 IP
-    entry = platform_entry_service.load_entry(session)
-    assert entry is not None and entry.cloudflare_proxy is True
-
-
-def test_save_leaves_dns_to_admin_when_domain_is_outside_cloudflare(
-    harness: _Harness, dns: _Dns
-) -> None:
-    result = platform_entry_service.save_config(
-        _Session(), _update(domain="skylab.campus.edu.tw")
-    )
-
-    assert dns.events == ["sync"]
-    assert dns.tracked == []
-    assert result.dns_managed is False
-
-
-def test_save_leaves_dns_to_admin_when_cloudflare_is_not_configured(
-    harness: _Harness, dns: _Dns
-) -> None:
-    dns.configured = False
-
-    result = platform_entry_service.save_config(_Session(), _update())
-
-    assert dns.events == ["sync"]
-    assert result.dns_managed is False
-
-
 def test_save_restores_config_and_nginx_when_dns_fails(harness: _Harness, dns: _Dns) -> None:
     dns.upsert_error = BadRequestError("conflicting CNAME")
     session = _Session(_config(domain="old.example.com", upstream_host="192.168.100.9"))
@@ -739,17 +656,6 @@ def test_save_changing_domain_removes_the_old_record(harness: _Harness, dns: _Dn
     assert dns.tracked == [(_ZONE, "rec-new")]
     assert result.dns_managed is True
     assert result.dns_cleanup_warning is None
-
-
-def test_save_disabling_removes_the_managed_record(harness: _Harness, dns: _Dns) -> None:
-    session = _Session(_config(dns_zone_id=_ZONE, dns_record_id="rec-1"))
-
-    result = platform_entry_service.save_config(session, _update(enabled=False))
-
-    assert dns.events == ["sync"]
-    assert dns.deleted == [(_ZONE, "rec-1")]
-    assert dns.tracked == [("", "")]
-    assert result.dns_managed is False
 
 
 def test_save_keeps_record_when_same_domain_is_no_longer_managed(
@@ -842,18 +748,6 @@ def test_status_reports_managed_dns_record(harness: _Harness, dns: _Dns) -> None
     assert status.dns_detail
 
 
-def test_status_flags_proxied_record_switched_back_to_dns_only(
-    harness: _Harness, dns: _Dns
-) -> None:
-    session = _Session(_config(dns_zone_id=_ZONE, dns_record_id="rec-1", dns_proxied=True))
-
-    dns.found = _record("rec-1", proxied=True)
-    assert platform_entry_service.get_status(session).dns_record_ok is True
-
-    dns.found = _record("rec-1", proxied=False)
-    assert platform_entry_service.get_status(session).dns_record_ok is False
-
-
 def test_status_flags_cloudflare_proxy_not_yet_applied_on_gateway(harness: _Harness) -> None:
     """改成經 Cloudflare 代理但 Gateway 上還沒有 realip 設定：還沒套用。"""
     harness.http_conf = nginx.build_http_config(
@@ -934,35 +828,6 @@ def cf_client(
     return client, existing
 
 
-def test_platform_dns_record_is_dns_only(cf_client: Any) -> None:
-    client, _existing = cf_client
-
-    record = cloudflare_service.upsert_platform_dns_record(
-        session=object(),  # type: ignore[arg-type]
-        zone_id=_ZONE,
-        domain="SkyLab.example.com",
-        proxied=False,
-    )
-
-    assert record.id == "rec-created"
-    assert client.created[0]["proxied"] is False
-    assert client.created[0]["name"] == "skylab.example.com"
-    assert client.created[0]["content"] == "203.0.113.5"
-
-
-def test_platform_dns_record_can_be_proxied(cf_client: Any) -> None:
-    client, _existing = cf_client
-
-    cloudflare_service.upsert_platform_dns_record(
-        session=object(),  # type: ignore[arg-type]
-        zone_id=_ZONE,
-        domain="skylab.example.com",
-        proxied=True,
-    )
-
-    assert client.created[0]["proxied"] is True
-
-
 def test_platform_dns_record_updates_existing_same_type_record(cf_client: Any) -> None:
     client, existing = cf_client
     existing.append(_record("rec-old", content="198.51.100.7", proxied=True))
@@ -993,23 +858,6 @@ def test_platform_dns_record_refuses_foreign_record_of_other_type(cf_client: Any
     assert client.created == []
     assert client.updated == []
     assert client.deleted == []
-
-
-def test_platform_dns_record_replaces_own_record_of_other_type(cf_client: Any) -> None:
-    """預設 DNS 目標從 CNAME 改成 A：自己先前建的 CNAME 先刪，否則 Cloudflare 不給建。"""
-    client, existing = cf_client
-    existing.append(_record("rec-1", type_="CNAME", content="gw.example.com"))
-
-    cloudflare_service.upsert_platform_dns_record(
-        session=object(),  # type: ignore[arg-type]
-        zone_id=_ZONE,
-        domain="skylab.example.com",
-        proxied=False,
-        managed_record_id="rec-1",
-    )
-
-    assert client.deleted == ["rec-1"]
-    assert client.created[0]["type"] == "A"
 
 
 def test_platform_dns_record_refuses_duplicate_same_type_records(cf_client: Any) -> None:

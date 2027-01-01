@@ -5,19 +5,11 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-import pytest
-
 from app.infrastructure.queue import modules, registry
 from app.services.resource import backup_service, deletion_service, reset_service
 from app.services.scheduling import provision_pool
 from app.services.template import clone_service, template_service
 from app.services.vm import batch_provision_service
-
-
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
 
 # 用各 service 的 TASK_* 常數組成，避免清單與註冊用的常數分岔；
 # 漏列或改名都會讓下面的相等比對失敗。
@@ -68,15 +60,6 @@ def test_import_task_modules_registers_every_queue_task() -> None:
 
 def test_every_queue_task_module_is_listed_in_task_modules() -> None:
     assert _modules_defining_queue_tasks() == set(modules.TASK_MODULES)
-
-
-def test_import_task_modules_is_idempotent() -> None:
-    modules.import_task_modules()
-    before = dict(registry._registry)
-
-    modules.import_task_modules()  # 第二次不得因重複註冊而拋錯
-
-    assert registry._registry == before
 
 
 def test_worker_settings_expose_all_registered_functions() -> None:

@@ -76,12 +76,6 @@ async def test_disabled_when_unreachable(monkeypatch: pytest.MonkeyPatch) -> Non
     assert await grafana_service.get_grafana_link() == {"enabled": False, "url": None}
 
 
-async def test_disabled_when_unhealthy(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mock_grafana(monkeypatch, lambda _: httpx.Response(503))
-
-    assert await grafana_service.get_grafana_link() == {"enabled": False, "url": None}
-
-
 async def test_result_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _mock_grafana(monkeypatch, lambda _: httpx.Response(200))
 

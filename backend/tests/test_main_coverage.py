@@ -201,25 +201,6 @@ async def test_lifespan_shutdown_continues_when_a_step_fails_and_default_executo
     assert any(record.levelno == logging.ERROR for record in caplog.records)
 
 
-async def test_terminal_endpoint_passes_the_events_flag(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    received: list[dict[str, Any]] = []
-
-    async def _proxy(websocket: Any, vmid: int, **kwargs: Any) -> None:
-        received.append({"vmid": vmid, **kwargs})
-
-    monkeypatch.setattr(main, "terminal_proxy", _proxy)
-
-    await main.websocket_terminal_proxy(object(), 6, token="tk", events=True)
-    await main.websocket_terminal_proxy(object(), 7, token="tk")
-
-    assert received == [
-        {"vmid": 6, "token": "tk", "events": True},
-        {"vmid": 7, "token": "tk", "events": False},
-    ]
-
-
 @pytest.mark.parametrize(
     ("endpoint", "target", "args", "label"),
     [

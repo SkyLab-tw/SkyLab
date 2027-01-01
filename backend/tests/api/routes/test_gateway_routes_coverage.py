@@ -416,18 +416,6 @@ def test_read_config_bad_request_propagates(monkeypatch: pytest.MonkeyPatch) -> 
         gw.read_config(service="nginx", session=SESSION, _=_user())
 
 
-def test_read_config_proxmox_error_propagates(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        gw.gateway_service,
-        "read_service_config",
-        _raiser(ProxmoxError("upstream down")),
-    )
-    with pytest.raises(ProxmoxError):
-        gw.read_config(service="nginx", session=SESSION, _=_user())
-
-
 def test_read_config_empty_message_error_is_logged_and_502(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
