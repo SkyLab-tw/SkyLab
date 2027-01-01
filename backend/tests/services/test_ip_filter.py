@@ -332,8 +332,8 @@ def _warnings_about(vmid: int, caplog: pytest.LogCaptureFixture) -> list[str]:
     return [message for message in messages if str(vmid) in message]
 
 
-def test_the_limit_is_off_unless_the_administrator_turns_it_on() -> None:
-    assert Settings.model_fields["FIREWALL_IPFILTER_ENABLED"].default is False
+def test_the_limit_is_on_unless_the_administrator_turns_it_off() -> None:
+    assert Settings.model_fields["FIREWALL_IPFILTER_ENABLED"].default is True
 
 
 # ─── 新機器 ──────────────────────────────────────────────────────────────────

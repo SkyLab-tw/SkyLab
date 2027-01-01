@@ -17,6 +17,7 @@ import app.repositories.gateway_config as gw_repo
 import app.repositories.nat_rule as nat_repo
 import app.repositories.resource as resource_repo
 import app.repositories.reverse_proxy as rp_repo
+from app.core.config import settings
 from app.exceptions import (
     BadRequestError,
     GatewayTimeoutError,
@@ -42,6 +43,12 @@ from app.services.network import firewall_service as fw
 
 GATEWAY_DEFAULT = "SkyLab:gateway:default"
 PLATFORM_SSH = "SkyLab:platform:ssh"
+
+
+@pytest.fixture(autouse=True)
+def _without_the_source_ip_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """來源 IP 限制要查配發紀錄，這裡的替身沒有資料庫；它的測試在 test_ip_filter.py。"""
+    monkeypatch.setattr(settings, "FIREWALL_IPFILTER_ENABLED", False)
 
 
 # ─── 假 PVE 防火牆端點 ─────────────────────────────────────────────────────────

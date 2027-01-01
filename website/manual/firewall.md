@@ -177,7 +177,7 @@ Class and quick-practice network comments use an opaque scope, which is not nece
 
 ### Source IP restriction (administrators)
 
-The platform can limit a machine to sending packets only from the IP address it was assigned, so that nobody can change the IP inside a machine to pose as the Gateway or as another machine. This is off by default. To turn it on, set `FIREWALL_IPFILTER_ENABLED=true` in the deployment host's `.env` and run `docker compose up -d backend worker`; see the [environment variable reference](/operations/environment). Only the machine's first network card (`net0`) is limited.
+The platform limits a machine to sending packets only from the IP address it was assigned, so that nobody can change the IP inside a machine to pose as the Gateway or as another machine. This is on by default. To turn it off, set `FIREWALL_IPFILTER_ENABLED=false` in the deployment host's `.env` and run `docker compose up -d backend worker`; see the [environment variable reference](/operations/environment). Only the machine's first network card (`net0`) is limited.
 
 - **Machines it applies to**: LXC containers, and VMs that take the assigned address through cloud-init (cloudbase-init on Windows). VMs made from a template marked **Platform can't set password** on the [Templates](/manual/templates) page are not limited.
 - **Machines that already exist**: they are limited the next time they are started from the platform, or when you save the subnet configuration on the [IP Management](/manual/ip-management) page.

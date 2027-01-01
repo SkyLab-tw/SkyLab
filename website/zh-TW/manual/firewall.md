@@ -177,7 +177,7 @@
 
 ### 限制來源 IP（管理員）
 
-平台可以限制機器只能用配發給它的 IP 位址送出封包，避免有人在機器裡改 IP，冒充 Gateway 或別台機器。這項限制預設關閉。要開啟，請在部署主機的 `.env` 設定 `FIREWALL_IPFILTER_ENABLED=true`，再執行 `docker compose up -d backend worker`；見[環境變數對照表](/zh-TW/operations/environment)。受限制的只有機器的第一張網卡（`net0`）。
+平台限制機器只能用配發給它的 IP 位址送出封包，避免有人在機器裡改 IP，冒充 Gateway 或別台機器。這項限制預設開啟。要關閉，請在部署主機的 `.env` 設定 `FIREWALL_IPFILTER_ENABLED=false`，再執行 `docker compose up -d backend worker`；見[環境變數對照表](/zh-TW/operations/environment)。受限制的只有機器的第一張網卡（`net0`）。
 
 - **適用的機器**：LXC 容器，以及透過 cloud-init（Windows 是 cloudbase-init）套用配發位址的 VM。[範本](/zh-TW/manual/templates)頁標示「密碼無法由平台設定」的範本，用它建立的 VM 不受限制。
 - **已經存在的機器**：下次從平台開機時，或你在 [IP 管理](/zh-TW/manual/ip-management) 頁儲存子網設定時，才會加上限制。

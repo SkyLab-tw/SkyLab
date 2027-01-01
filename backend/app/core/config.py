@@ -141,7 +141,7 @@ class Settings(BaseSettings):
 
     # 每台機器只能用平台配發的 IP 送封包（PVE 的 ipfilter-net0 ipset），防止改 IP 冒用
     # Gateway 或別人的機器。只套在 IP 由平台寫進去的機器；關掉不會移除已經建好的限制
-    FIREWALL_IPFILTER_ENABLED: bool = False
+    FIREWALL_IPFILTER_ENABLED: bool = True
 
     BACKEND_CORS_ORIGINS: Annotated[
         list[AnyUrl] | str, BeforeValidator(parse_cors)
