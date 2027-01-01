@@ -162,7 +162,7 @@ jobs:
       - name: cargo audit (native)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo install --locked cargo-audit==0.23.0
+          cargo install --locked cargo-audit@0.23.0
           cargo audit --file native/skylab_native/Cargo.lock
 
       - name: Wait for Postgres
