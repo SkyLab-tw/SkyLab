@@ -97,7 +97,7 @@ Cloudflare Pages 專案 `skylab-docs` 直接連到 GitHub repo（Git integration
 1. 在 repo 安裝 Cloudflare Workers & Pages 的 GitHub App 並選 `SkyLab-tw/SkyLab`。要由組織 owner 或具 GitHub Apps Manager 角色的成員來做。
 2. 專案名稱 `skylab-docs`，production branch `main`，framework preset 選 None。
 3. Build command `bash website/scripts/cloudflare-pages-build.sh`，build output directory `website/.vitepress/dist`，root directory 留空。
-4. 環境變數 `BUN_VERSION` = `1.4.4`，與鎖檔和 CI 用的 Bun 版本一致（建置環境的預設版本較舊）；`SKIP_DEPENDENCY_INSTALL` = `1`，因為腳本自己安裝套件。
+4. 環境變數 `BUN_VERSION` = `1.4.4`，與鎖檔和 CI 用的 Bun 版本一致（建置環境的預設版本較舊）；`SKIP_DEPENDENCY_INSTALL` = `1`，因為腳本自己安裝套件。Node.js 版本不用設變數，Pages 會讀 repo 根目錄的 `.node-version`。
 5. 第一次部署後，到 Settings → Build → Build watch paths，include paths 設為 `website/*, backend/app/*, backend/scripts/export_openapi.py, .env.example`，只動到 repo 其他部分的 commit 就不會重建文件站。
 6. 到 Custom domains 加上 `docs.skylab-tw.com`；zone 在 Cloudflare 上時 DNS 紀錄會自動建立。
 7. 第一次正式部署後，把網站加進 Google Search Console 並提交 `https://docs.skylab-tw.com/sitemap.xml`。

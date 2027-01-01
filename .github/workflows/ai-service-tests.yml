@@ -44,12 +44,13 @@ jobs:
           enable-cache: true
           cache-dependency-glob: vllm-service/requirements.txt
 
+      # vLLM supports Python up to 3.14, so this service stays one version behind the backend
       - name: Set up Python
-        run: uv python install 3.11
+        run: uv python install 3.14
 
       - name: Run CPU-only service tests
         run: >-
-          uv run --no-project --python 3.11
+          uv run --no-project --python 3.14
           --with 'pytest>=9,<10'
           --with-requirements requirements.txt
           python -m pytest tests -q

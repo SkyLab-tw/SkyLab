@@ -15,6 +15,7 @@ on:
       - "!website/public/**"
       - "docker-compose.yml"
       - ".env.example"
+      - ".node-version"
       - ".github/workflows/backend-tests.yml"
 
 # Cancel in-progress runs for the same PR/branch when a new commit is pushed
@@ -71,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11"]
+        python-version: ["3.15"]
 
     # The execution-record migration tests need a migrated database whose name
     # ends in _test; without this variable they are skipped.
@@ -117,6 +118,12 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
+
+      # Some tests run the documentation site's scripts
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
 
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
@@ -225,8 +232,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
-      - name: Set up Python 3.11
-        run: uv python install 3.11
+      - name: Set up Python 3.15
+        run: uv python install 3.15
 
       - name: Sync dependencies (incl. dev)
         run: uv sync --frozen
@@ -261,7 +268,7 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - run: uv python install 3.11
+      - run: uv python install 3.15
       - run: uv sync --frozen
       - name: ruff check
         run: uv run ruff check .

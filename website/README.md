@@ -98,7 +98,7 @@ Setting it up once, in Workers & Pages → Create → Pages → Connect to Git:
 1. Install the Cloudflare Workers & Pages GitHub App on the repository and select `SkyLab-tw/SkyLab`. An owner of the organization, or a member with the GitHub Apps Manager role, has to do this.
 2. Project name `skylab-docs`, production branch `main`, framework preset None.
 3. Build command `bash website/scripts/cloudflare-pages-build.sh`, build output directory `website/.vitepress/dist`, root directory left empty.
-4. Environment variables `BUN_VERSION` = `1.4.4`, the Bun version of the lock file and of CI (the build image's default is older), and `SKIP_DEPENDENCY_INSTALL` = `1`, because the script installs the dependencies itself.
+4. Environment variables `BUN_VERSION` = `1.4.4`, the Bun version of the lock file and of CI (the build image's default is older), and `SKIP_DEPENDENCY_INSTALL` = `1`, because the script installs the dependencies itself. The Node.js version needs no variable: Pages reads `.node-version` in the repository root.
 5. After the first deploy, open Settings → Build → Build watch paths and set the include paths to `website/*, backend/app/*, backend/scripts/export_openapi.py, .env.example`, so that commits touching only other parts of the repository do not rebuild the documentation.
 6. Open Custom domains and add `docs.skylab-tw.com`; the DNS record is created automatically when the zone is on Cloudflare.
 7. After the first production deploy, add the site to Google Search Console and submit `https://docs.skylab-tw.com/sitemap.xml`.

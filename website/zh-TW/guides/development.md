@@ -6,7 +6,8 @@
 
 - Docker Engine 與 Compose ≥ 2.20（根目錄 compose 檔用到 `include`）
 - Python 用 [uv](https://docs.astral.sh/uv/)、前端用 [Bun](https://bun.sh/)
-- 後端需要 Python **3.11 以上**（`requires-python = ">=3.11"`；程式用到 3.10 沒有的 `datetime.UTC`）。CI 以 3.11 測試，正式映像跑 3.15；系統內建的版本太舊時 `uv sync` 會自動下載合適的直譯器
+- 後端需要 Python **3.15 以上**（`requires-python = ">=3.15"`），與 CI、正式映像同一版。系統內建的版本較舊時 `uv sync` 會自動下載；這需要 uv 0.13 以上（`uv self update`）。電腦上已經裝過 3.15 的早期測試版時，先跑 `uv python install 3.15`，否則 uv 會一直用舊的那版
+- 前端、官網與文件站需要 Node.js **26**（LTS）：Bun 負責安裝套件與執行腳本，Vite 和 Vitest 本身跑在 Node.js 上。確切版本寫在 repo 根目錄的 `.node-version`，CI 與 Cloudflare Pages 都讀這個檔，fnm 之類的版本管理工具也會讀
 - 要實際建機器才需要連得到的 Proxmox VE 節點或叢集；介面、認證、文件與大多數測試不需要
 
 ## Docker Compose

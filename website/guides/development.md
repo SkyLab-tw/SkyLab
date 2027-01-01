@@ -6,7 +6,8 @@ This guide covers running SkyLab locally. For production see the [Deployment Gui
 
 - Docker Engine with Compose ≥ 2.20 (the root compose file uses `include`)
 - [uv](https://docs.astral.sh/uv/) for Python, [Bun](https://bun.sh/) for the frontend
-- Python **3.11 or newer** for the backend (`requires-python = ">=3.11"`; the code uses `datetime.UTC`, which 3.10 lacks). CI tests on 3.11 and the production image runs 3.15; `uv sync` downloads a suitable interpreter if the system one is too old
+- Python **3.15 or newer** for the backend (`requires-python = ">=3.15"`), the same version CI and the production image use. `uv sync` downloads it if the system one is older; this needs uv 0.13 or newer (`uv self update`). If an early test version of 3.15 is already installed, run `uv python install 3.15` first, otherwise uv keeps using that one
+- Node.js **26** (LTS) for the frontend, introduction site and documentation site: Bun installs the packages and runs the scripts, and Vite and Vitest themselves run on Node.js. `.node-version` in the repository root holds the exact version; CI and Cloudflare Pages read it, and so do version managers such as fnm
 - A reachable Proxmox VE node or cluster if you want to provision anything; the UI, auth, docs and most tests work without one
 
 ## Docker Compose
