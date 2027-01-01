@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from app.domain.placement.models import PlacementTuning
 from app.domain.placement.schemas import NodeCapacity, PlacementRequest
 from app.exceptions import BadRequestError, NotFoundError
-from app.models.vm_request import VMRequest
+from app.models.vm_request import VMRequest, VMRequestStatus
 from app.schemas.vm_request import (
     VMRequestAvailabilityRequest,
     VMRequestAvailabilitySlot,
@@ -969,16 +969,219 @@ class _FakeSession:
         return SimpleNamespace(all=lambda: list(self.rows))
 
 
+class _RecordingSession:
+    """只回傳欄位值／聚合列的假 session，並記下執行的 statement。
+
+    舊版要 ``row.created_at``／``item.cores`` 這類 ORM 物件屬性時，
+    用純值回傳的假 session 會直接失敗；改成欄位查詢／SQL 聚合後才通過。
+    """
+
+    def __init__(self, *, rows, one_value=None) -> None:
+        self._rows = list(rows)
+        self._one_value = one_value
+        self.statements = []
+
+    def exec(self, statement):
+        self.statements.append(statement)
+        rows = self._rows
+        one_value = (
+            self._one_value
+            if self._one_value is not None
+            else (rows[0] if rows else None)
+        )
+        return SimpleNamespace(
+            all=lambda: list(rows),
+            one=lambda: one_value,
+            first=lambda: one_value,
+        )
+
+
+def _add_availability_request(session, **kwargs) -> VMRequest:
+    fields = {
+        "user_id": uuid.uuid4(),
+        "reason": "availability test",
+        "resource_type": "lxc",
+        "hostname": f"h-{uuid.uuid4().hex[:8]}",
+        "status": VMRequestStatus.pending,
+    }
+    fields.update(kwargs)
+    row = VMRequest(**fields)
+    session.add(row)
+    session.commit()
+    return row
+
+
 def test_hourly_demand_profile_skips_rows_without_created_at() -> None:
     created = datetime(2026, 9, 2, 2, tzinfo=UTC)  # 台北 10 點
     profile = svc._load_hourly_demand_profile(
-        session=_FakeSession(
-            [SimpleNamespace(created_at=None), SimpleNamespace(created_at=created)]
-        ),
+        session=_FakeSession([None, created]),
         timezone=svc.ZoneInfo("Asia/Taipei"),
     )
     assert profile[10] == 1.0
     assert sum(profile.values()) == 1.0
+
+
+def test_hourly_demand_profile_uses_sql_aggregation() -> None:
+    # 只給 created_at 欄位值（不給 ORM 物件）：新版只查單欄才算得出來
+    session = _RecordingSession(
+        rows=[
+            datetime(2026, 9, 2, 2, tzinfo=UTC),  # 台北 10 點
+            datetime(2026, 9, 2, 2, tzinfo=UTC),
+            datetime(2026, 9, 2, 3, tzinfo=UTC),  # 台北 11 點
+        ]
+    )
+    profile = svc._load_hourly_demand_profile(
+        session=session,
+        timezone=svc.ZoneInfo("Asia/Taipei"),
+    )
+    assert profile[10] == 1.0
+    assert profile[11] == 0.5
+    assert len(profile) == 24
+    assert len(session.statements) == 1
+    sql = str(session.statements[0]).lower()
+    assert "vm_requests.created_at" in sql
+    # 只選 created_at，不把整批 VMRequest 的其他欄位載進來
+    assert "vm_requests.hostname" not in sql
+    assert "vm_requests.cores" not in sql
+    assert "vm_requests.reason" not in sql
+
+
+def test_hourly_demand_profile_counts_recent_created_at_by_local_hour(
+    session,
+) -> None:
+    # 凍結的現在是 2026-09-02 01:00 UTC，30 天視窗起點是 08-03 01:00 UTC
+    _add_availability_request(session, created_at=datetime(2026, 9, 2, 2, tzinfo=UTC))
+    _add_availability_request(session, created_at=datetime(2026, 9, 2, 2, tzinfo=UTC))
+    # 狀態不影響統計：核准的申請也算進同一小時
+    _add_availability_request(
+        session,
+        created_at=datetime(2026, 9, 2, 3, tzinfo=UTC),
+        status=VMRequestStatus.approved,
+    )
+    _add_availability_request(session, created_at=datetime(2026, 9, 2, 3, tzinfo=UTC))
+    # 視窗以外的舊申請不算，否則峰值會被它拉高
+    for _ in range(5):
+        _add_availability_request(
+            session, created_at=datetime(2026, 8, 2, 2, tzinfo=UTC)
+        )
+
+    profile = svc._load_hourly_demand_profile(
+        session=session,
+        timezone=svc.ZoneInfo("Asia/Taipei"),
+    )
+    assert profile[10] == 1.0
+    assert profile[11] == 1.0
+    assert all(value == 0.0 for hour, value in profile.items() if hour not in {10, 11})
+
+
+def test_pending_pressure_ratio_uses_sql_aggregation() -> None:
+    # 只給聚合列 (cores, memory, disk) 的加總，不給 ORM 物件
+    session = _RecordingSession(rows=[(3, 2048, 35)], one_value=(3, 2048, 35))
+    ratio = svc._pending_pressure_ratio(
+        session=session,
+        baseline_capacities=[_capacity()],
+    )
+    # _capacity(): CPU 10 核、記憶體 40 GiB、磁碟 700 GiB；
+    # 最大比值是 CPU 的 3 / 10
+    assert ratio == 0.3
+    assert len(session.statements) == 1
+    sql = str(session.statements[0]).lower()
+    assert "sum(" in sql
+    assert "vm_requests.cores" in sql
+    assert "vm_requests.memory" in sql
+    assert "vm_requests.disk_size" in sql
+    assert "vm_requests.rootfs_size" in sql
+    assert "vm_requests.hostname" not in sql
+
+
+def test_pending_pressure_ratio_sums_pending_requests_in_sql(session) -> None:
+    now = datetime(2026, 9, 2, 1, tzinfo=UTC)
+    _add_availability_request(
+        session, created_at=now, cores=2, memory=1024, disk_size=10
+    )
+    # disk_size 沒給時用 rootfs_size
+    _add_availability_request(
+        session, created_at=now, cores=1, memory=1024, rootfs_size=20
+    )
+    # disk_size=0 時用 rootfs_size（正值，區分「沒還原」與「還原後夾限」）
+    _add_availability_request(
+        session, created_at=now, cores=0, memory=0, disk_size=0, rootfs_size=7
+    )
+    # disk_size=0 時 rootfs 為負值仍夾成 0
+    _add_availability_request(
+        session, created_at=now, cores=0, memory=0, disk_size=0, rootfs_size=-5
+    )
+    # disk_size 有值時不用 rootfs_size
+    _add_availability_request(
+        session, created_at=now, cores=0, memory=0, disk_size=5, rootfs_size=99
+    )
+    # cores／memory／disk_size 為負值時一律夾成 0；disk_size 為負值
+    # 仍視為「有值」，不改用 rootfs_size
+    _add_availability_request(
+        session,
+        created_at=now,
+        cores=-2,
+        memory=-512,
+        disk_size=-5,
+        rootfs_size=99,
+    )
+    # 非 pending 不算
+    _add_availability_request(
+        session,
+        created_at=now,
+        status=VMRequestStatus.approved,
+        cores=99,
+        memory=9999,
+        disk_size=999,
+    )
+
+    # 正確加總：CPU 3 核、記憶體 2048 MiB（2 GiB）、磁碟 42 GiB
+    # （10 + 20 + 7 + 0 + 5 + 0）。只斷言預設 baseline 會被 CPU
+    # 的 0.3 掩蓋記憶體與磁碟的錯誤，故三種 baseline 各讓一維成為
+    # 最大比值，分別驗證 CPU、記憶體與磁碟的加總。
+    assert (
+        svc._pending_pressure_ratio(
+            session=session,
+            baseline_capacities=[_capacity()],
+        )
+        == 0.3
+    )
+    # 記憶體基準縮到 4 GiB：2 / 4 = 0.5，成為最大比值
+    assert (
+        svc._pending_pressure_ratio(
+            session=session,
+            baseline_capacities=[_capacity(allocatable_memory_bytes=4 * GIB)],
+        )
+        == 0.5
+    )
+    # 磁碟基準縮到 70 GiB：42 / 70 = 0.6，成為最大比值
+    assert (
+        svc._pending_pressure_ratio(
+            session=session,
+            baseline_capacities=[_capacity(allocatable_disk_bytes=70 * GIB)],
+        )
+        == 0.6
+    )
+
+
+def test_pending_pressure_ratio_without_pending_or_baseline_is_zero(
+    session,
+) -> None:
+    assert (
+        svc._pending_pressure_ratio(
+            session=session,
+            baseline_capacities=[_capacity()],
+        )
+        == 0.0
+    )
+    _add_availability_request(
+        session,
+        created_at=datetime(2026, 9, 2, 1, tzinfo=UTC),
+        cores=99,
+        memory=9999,
+        disk_size=999,
+    )
+    assert svc._pending_pressure_ratio(session=session, baseline_capacities=[]) == 0.0
 
 
 def _plan(**overrides):

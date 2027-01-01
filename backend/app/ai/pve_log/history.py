@@ -23,15 +23,24 @@ _MAX_HISTORY_CHARS = 64 * 1024
 MAX_TOOL_RESULT_CHARS = 8 * 1024
 
 
-def _bounded_value(value: Any, budget: int) -> Any:
-    if len(json.dumps(value, ensure_ascii=False)) <= budget:
-        return value
+def _bounded_value_with_length(value: Any, budget: int) -> tuple[Any, int]:
+    """``_bounded_value`` 的增量版：連同結果的序列化長度一起回傳。
+
+    呼叫端拿回的長度直接扣預算，不用再把子結果序列化一次；容器
+    的長度在加入每個子項時增量累加（第一筆不算分隔符，其餘每筆
+    多兩個字元），不重算整份結果。
+    """
+    serialized_length = len(json.dumps(value, ensure_ascii=False))
+    if serialized_length <= budget:
+        return value, serialized_length
     if isinstance(value, str):
         # JSON escaping can use six characters per input character.
-        return value[: max(0, budget // 6 - 8)] + "…"
+        bounded = value[: max(0, budget // 6 - 8)] + "…"
+        return bounded, len(json.dumps(bounded, ensure_ascii=False))
     if isinstance(value, (dict, list)):
         result: Any = {} if isinstance(value, dict) else []
         remaining = budget - 2
+        result_length = 2
         if isinstance(value, dict):
             # warnings／error 放在前面，先放進預算才不會被前面的大欄位
             # 擠掉；其餘欄位維持原本順序（sort 是穩定的）。
@@ -44,21 +53,32 @@ def _bounded_value(value: Any, budget: int) -> Any:
         else:
             entries = enumerate(value)
         for key, item in entries:
-            overhead = (
-                len(json.dumps(str(key), ensure_ascii=False)) + 4
-                if isinstance(value, dict)
-                else 2
-            )
+            if isinstance(value, dict):
+                key_length = len(json.dumps(str(key), ensure_ascii=False))
+                overhead = key_length + 4
+            else:
+                key_length = 0
+                overhead = 2
             if remaining - overhead < 32:
                 break
-            bounded = _bounded_value(item, remaining - overhead)
+            bounded, bounded_length = _bounded_value_with_length(
+                item, remaining - overhead
+            )
             if isinstance(result, dict):
+                is_first = not result
                 result[key] = bounded
+                result_length += bounded_length + key_length + (2 if is_first else 4)
             else:
+                is_first = not result
                 result.append(bounded)
-            remaining -= len(json.dumps(bounded, ensure_ascii=False)) + overhead
-        return result
-    return None
+                result_length += bounded_length + (0 if is_first else 2)
+            remaining -= bounded_length + overhead
+        return result, result_length
+    return None, 4
+
+
+def _bounded_value(value: Any, budget: int) -> Any:
+    return _bounded_value_with_length(value, budget)[0]
 
 
 def tool_result_chars(result: Any) -> int:
@@ -117,11 +137,12 @@ def shrink_history_to_char_limit(
     比對）；確認驗證之後再呼叫時，剛確認的那筆最後才縮。已是截短形狀
     或內容不長的結果不重複縮，縮不下去時交回呼叫端拒絕。
     """
-    if _non_system_serialized_length(messages) <= _MAX_HISTORY_CHARS:
+    current_length = _non_system_serialized_length(messages)
+    if current_length <= _MAX_HISTORY_CHARS:
         return messages
     result = list(messages)
     for index, message in enumerate(result):
-        if _non_system_serialized_length(result) <= _MAX_HISTORY_CHARS:
+        if current_length <= _MAX_HISTORY_CHARS:
             break
         if message.get("role") != "tool":
             continue
@@ -138,7 +159,7 @@ def shrink_history_to_char_limit(
             parsed = None
         if _is_truncated_tool_result(parsed):
             continue
-        result[index] = {
+        shrunk_message = {
             **message,
             "content": json.dumps(
                 _truncated_tool_result(content),
@@ -146,6 +167,11 @@ def shrink_history_to_char_limit(
                 separators=(",", ":"),
             ),
         }
+        # 只扣被縮的那筆差額：清單筆數不變，括號與分隔符都不動。
+        current_length += len(
+            json.dumps(shrunk_message, ensure_ascii=False, default=str)
+        ) - len(json.dumps(message, ensure_ascii=False, default=str))
+        result[index] = shrunk_message
     return result
 
 
@@ -266,17 +292,19 @@ def _bounded_processes(processes: dict[str, Any], budget: int) -> dict[str, Any]
         return _bounded_value(processes, budget)
     result: dict[str, Any] = {}
     remaining = budget - 2
+    result_length = 2
     for key, item in processes.items():
         if key in top_keys:
             continue
-        overhead = len(json.dumps(str(key), ensure_ascii=False)) + 4
+        key_length = len(json.dumps(str(key), ensure_ascii=False))
+        overhead = key_length + 4
         if remaining - overhead < 32:
             break
-        bounded = _bounded_value(item, remaining - overhead)
+        bounded, bounded_length = _bounded_value_with_length(item, remaining - overhead)
+        is_first = not result
         result[key] = bounded
-        remaining -= (
-            len(json.dumps(bounded, ensure_ascii=False, default=str)) + overhead
-        )
+        result_length += bounded_length + key_length + (2 if is_first else 4)
+        remaining -= bounded_length + overhead
 
     cpu_pids: set[Any] = set()
     if isinstance(processes.get("top_cpu"), list):
@@ -288,11 +316,7 @@ def _bounded_processes(processes: dict[str, Any], budget: int) -> dict[str, Any]
     list_overhead = sum(
         len(json.dumps(key, ensure_ascii=False)) + 4 for key in top_keys
     ) + len(top_keys)
-    available = (
-        budget
-        - len(json.dumps(result, ensure_ascii=False, default=str))
-        - list_overhead
-    )
+    available = budget - result_length - list_overhead
     if available < 2 * len(top_keys):
         for key in top_keys:
             result[key] = []
@@ -312,14 +336,19 @@ def _bounded_processes(processes: dict[str, Any], budget: int) -> dict[str, Any]
         )
         result[key] = retained
         dropped = dropped or list_dropped
-    while len(json.dumps(result, ensure_ascii=False, default=str)) > budget:
+    current_length = len(json.dumps(result, ensure_ascii=False, default=str))
+    while current_length > budget:
         candidates = [
             key for key in top_keys if isinstance(result.get(key), list) and result[key]
         ]
         if not candidates:
             return _bounded_value(processes, budget)
         # 兩份清單都從尾端捨棄，維持從第一名開始的前綴。
-        result[candidates[-1]].pop()
+        retained_list = result[candidates[-1]]
+        popped = retained_list.pop()
+        current_length -= len(json.dumps(popped, ensure_ascii=False, default=str)) + (
+            2 if len(retained_list) else 0
+        )
         dropped = True
     if dropped or processes.get("may_be_truncated"):
         result["may_be_truncated"] = True
@@ -343,11 +372,9 @@ def _bounded_guest_diagnostic(value: dict[str, Any], budget: int) -> dict[str, A
             return False
         if budget_cap is not None:
             available = min(available, budget_cap)
-        bounded = _bounded_value(item, available)
+        bounded, bounded_length = _bounded_value_with_length(item, available)
         result[key] = bounded
-        remaining -= (
-            len(json.dumps(bounded, ensure_ascii=False, default=str)) + overhead
-        )
+        remaining -= bounded_length + overhead
         return True
 
     for key in ("vmid", "collected_at", "collection_duration_ms", "collection_status"):
@@ -387,12 +414,49 @@ def _bounded_guest_diagnostic(value: dict[str, Any], budget: int) -> dict[str, A
             add_bounded(key, item)
 
     # 會計若有誤差，寧可再捨棄最舊的保留日誌，也不能超過上限。
-    while len(json.dumps(result, ensure_ascii=False, default=str)) > budget:
+    current_length = len(json.dumps(result, ensure_ascii=False, default=str))
+    while current_length > budget:
         recent_logs = result.get("recent_logs")
         if not isinstance(recent_logs, dict) or not recent_logs.get("entries"):
             return _bounded_value(value, budget)
-        recent_logs["entries"].pop(0)
-        recent_logs["returned_entries"] = len(recent_logs["entries"])
+        entries = recent_logs["entries"]
+        popped = entries.pop(0)
+        current_length -= len(json.dumps(popped, ensure_ascii=False, default=str)) + (
+            2 if entries else 0
+        )
+        # returned_entries／may_be_truncated 的改寫也用差額更新長度。
+        new_returned = len(entries)
+        if "returned_entries" in recent_logs:
+            current_length += len(str(new_returned)) - len(
+                json.dumps(
+                    recent_logs["returned_entries"],
+                    ensure_ascii=False,
+                    default=str,
+                )
+            )
+        else:
+            current_length += (
+                2
+                + len(json.dumps("returned_entries", ensure_ascii=False))
+                + 2
+                + len(str(new_returned))
+            )
+        recent_logs["returned_entries"] = new_returned
+        if "may_be_truncated" in recent_logs:
+            current_length += len("true") - len(
+                json.dumps(
+                    recent_logs["may_be_truncated"],
+                    ensure_ascii=False,
+                    default=str,
+                )
+            )
+        else:
+            current_length += (
+                2
+                + len(json.dumps("may_be_truncated", ensure_ascii=False))
+                + 2
+                + len("true")
+            )
         recent_logs["may_be_truncated"] = True
     return result
 
@@ -518,21 +582,30 @@ def _trim_history_to_char_limit(
     def serialized_length(messages: list[dict[str, Any]]) -> int:
         return len(json.dumps(messages, ensure_ascii=False, default=str))
 
-    if serialized_length(normalized) <= _MAX_HISTORY_CHARS:
+    def dropped_length(dropped: list[dict[str, Any]]) -> int:
+        # 砍掉 k 筆後清單還剩至少一筆：少掉每筆的序列化長度與
+        # 每筆一個 ", " 分隔符，括號不動。
+        return sum(
+            len(json.dumps(message, ensure_ascii=False, default=str))
+            for message in dropped
+        ) + 2 * len(dropped)
+
+    current_length = serialized_length(normalized)
+    if current_length <= _MAX_HISTORY_CHARS:
         return normalized
     segments = _history_segments(normalized)
-    while (
-        len(segments) > 1
-        and serialized_length([message for segment in segments for message in segment])
-        > _MAX_HISTORY_CHARS
-    ):
+    while len(segments) > 1 and current_length > _MAX_HISTORY_CHARS:
         user_indices = [
             index
             for index, segment in enumerate(segments)
             if segment[0].get("role") == "user"
         ]
         if len(user_indices) >= 2:
+            dropped = segments[: user_indices[1]]
             del segments[: user_indices[1]]
+            current_length -= dropped_length(
+                [message for segment in dropped for message in segment]
+            )
             continue
         drop_index = next(
             (
@@ -544,6 +617,7 @@ def _trim_history_to_char_limit(
         )
         if drop_index is None:
             break
+        current_length -= dropped_length(segments[drop_index])
         del segments[drop_index]
     return [message for segment in segments for message in segment]
 

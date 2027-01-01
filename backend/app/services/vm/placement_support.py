@@ -595,7 +595,9 @@ def _live_storage_capacities(
             if cached and (time.monotonic() - cached[0]) < ttl:
                 return cached[1]
     try:
-        entries = proxmox_service.list_node_storages(node_name)
+        # 與 resolve_target_storage 共用 operations 的即時儲存清單快取：
+        # 同一 TTL 內同節點只向 PVE 抓一次，抓取失敗仍往上拋、不寫入快取。
+        entries = proxmox_service.list_node_storages_cached(node_name)
     except Exception as exc:
         logger.error(
             "Failed to read live storage capacities for node %s: %s",

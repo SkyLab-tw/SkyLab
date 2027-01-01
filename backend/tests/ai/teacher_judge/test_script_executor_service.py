@@ -630,6 +630,221 @@ def test_save_run_progress_isolates_one_bad_target_and_sanitizes_exit_code(
     assert by_vmid[102].exit_code is None
 
 
+def test_save_run_progress_only_stores_new_results(
+    sqlite_db: Session, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    artifact = _artifact(sqlite_db)
+    targets = [{"vmid": 101}, {"vmid": 102}]
+    run = _run(
+        sqlite_db, artifact.id,
+        status=TeacherJudgeScriptRunStatus.running,
+        snapshot={"targets": targets},
+    )
+    first = executor._target_failure(targets[0], "first boom", "executor_error")
+    second = executor._target_failure(targets[1], "second boom", "executor_error")
+    original_store = executor.store_target_result
+    stored_vmids: list[int] = []
+
+    def counting_store(row: Any, result: dict[str, Any]) -> None:
+        stored_vmids.append(int(result["vmid"]))
+        original_store(row, result)
+
+    monkeypatch.setattr(executor, "store_target_result", counting_store)
+    executor._save_run_progress(
+        run_id=run.id, stage="executing", targets=targets,
+        statuses={101: "failed", 102: "queued"}, done=1, results=[first],
+    )
+    executor._save_run_progress(
+        run_id=run.id, stage="executing", targets=targets,
+        statuses={101: "failed", 102: "failed"}, done=2, results=[first, second],
+    )
+    # 第二次存檔只寫新增的 102，不重寫已存好的 101。
+    assert stored_vmids == [101, 102]
+    sqlite_db.expire_all()
+    stored = sqlite_db.get(TeacherJudgeScriptRun, run.id)
+    assert stored is not None
+    assert stored.progress_json["done"] == 2
+    by_vmid = {row.vmid: row for row in stored.target_records}
+    assert by_vmid[101].reason_code == "executor_error"
+    assert by_vmid[102].reason_code == "executor_error"
+
+
+def test_save_run_progress_reports_only_successfully_stored_results(
+    sqlite_db: Session, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    artifact = _artifact(sqlite_db)
+    targets = [{"vmid": 101}, {"vmid": 102}]
+    run = _run(
+        sqlite_db, artifact.id,
+        status=TeacherJudgeScriptRunStatus.running,
+        snapshot={"targets": targets},
+    )
+    first = executor._target_failure(targets[0], "first boom", "executor_error")
+    second = executor._target_failure(targets[1], "second boom", "executor_error")
+    original_store = executor.store_target_result
+    attempts: list[int] = []
+
+    def flaky_store(row: Any, result: dict[str, Any]) -> None:
+        attempts.append(int(result["vmid"]))
+        if len(attempts) == 1:
+            raise RuntimeError("synthetic store failure")
+        original_store(row, result)
+
+    monkeypatch.setattr(executor, "store_target_result", flaky_store)
+    stored = executor._save_run_progress(
+        run_id=run.id, stage="executing", targets=targets,
+        statuses={101: "failed", 102: "failed"}, done=2, results=[first, second],
+    )
+    # 101 第一次寫入失敗，不算已存；102 成功才回報。
+    assert stored == {executor.target_key(second)}
+    stored = executor._save_run_progress(
+        run_id=run.id, stage="executing", targets=targets,
+        statuses={101: "failed", 102: "failed"}, done=2, results=[first],
+    )
+    assert stored == {executor.target_key(first)}
+    sqlite_db.expire_all()
+    stored_run = sqlite_db.get(TeacherJudgeScriptRun, run.id)
+    assert stored_run is not None
+    by_vmid = {row.vmid: row for row in stored_run.target_records}
+    assert by_vmid[101].reason_code == "executor_error"
+    assert by_vmid[102].reason_code == "executor_error"
+
+
+def test_save_run_progress_stores_only_new_results_when_results_is_full(
+    sqlite_db: Session, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    artifact = _artifact(sqlite_db)
+    targets = [{"vmid": 101}, {"vmid": 102}]
+    run = _run(
+        sqlite_db, artifact.id,
+        status=TeacherJudgeScriptRunStatus.running,
+        snapshot={"targets": targets},
+    )
+    first = executor._target_failure(targets[0], "first boom", "executor_error")
+    second = executor._target_failure(targets[1], "second boom", "executor_error")
+    original_store = executor.store_target_result
+    attempts: list[int] = []
+
+    def failing_first_store(row: Any, result: dict[str, Any]) -> None:
+        attempts.append(int(result["vmid"]))
+        if len(attempts) == 1:
+            raise RuntimeError("synthetic store failure")
+        original_store(row, result)
+
+    monkeypatch.setattr(executor, "store_target_result", failing_first_store)
+    stored = executor._save_run_progress(
+        run_id=run.id, stage="executing", targets=targets,
+        statuses={101: "failed", 102: "queued"}, done=1, results=[first],
+    )
+    assert stored == set()
+    sqlite_db.expire_all()
+    first_row = next(
+        row for row in sqlite_db.get(TeacherJudgeScriptRun, run.id).target_records
+        if row.vmid == 101
+    )
+    # 101 寫入失敗後仍是非終態：若只靠「終態就不存」，下一輪
+    # 仍會重寫它；只有真正遵守 new_results 才不會。
+    assert first_row.status not in {"completed", "failed", "cancelled"}
+    assert first_row.reason_code is None
+
+    stored_vmids: list[int] = []
+
+    def counting_store(row: Any, result: dict[str, Any]) -> None:
+        stored_vmids.append(int(result["vmid"]))
+        original_store(row, result)
+
+    monkeypatch.setattr(executor, "store_target_result", counting_store)
+    stored = executor._save_run_progress(
+        run_id=run.id, stage="executing", targets=targets,
+        statuses={101: "failed", 102: "failed"}, done=2,
+        results=[first, second], new_results=[second],
+    )
+    assert stored_vmids == [102]
+    assert stored == {executor.target_key(second)}
+    sqlite_db.expire_all()
+    stored_run = sqlite_db.get(TeacherJudgeScriptRun, run.id)
+    assert stored_run is not None
+    assert stored_run.progress_json["done"] == 2
+    assert {
+        target["vmid"]: target["reason_code"]
+        for target in stored_run.progress_json["targets"]
+    } == {101: "executor_error", 102: "executor_error"}
+    by_vmid = {row.vmid: row for row in stored_run.target_records}
+    assert by_vmid[102].reason_code == "executor_error"
+    # 101 不在 new_results 裡，結果不得被存入（狀態迴圈仍依
+    # statuses 把它標成 failed，這與是否存結果無關）。
+    assert by_vmid[101].reason_code is None
+    assert by_vmid[101].result_json == {}
+
+
+def test_execute_targets_progress_passes_only_new_results(
+    sqlite_db: Session, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json as _json
+    from concurrent.futures import ThreadPoolExecutor
+
+    artifact = _artifact(sqlite_db)
+    targets = [{"vmid": 101}, {"vmid": 102}]
+    run = _run(sqlite_db, artifact.id, snapshot={"targets": targets})
+    release = Event()
+    calls: list[dict[str, Any]] = []
+
+    def fake_save(**kwargs: Any) -> set[str]:
+        calls.append(kwargs)
+        to_store = kwargs.get("new_results", kwargs.get("results") or [])
+        return {executor.target_key(result) for result in to_store}
+
+    def remote(*, target: dict[str, Any], script_content: str) -> Any:
+        if target["vmid"] == 102:
+            assert release.wait(5)
+        return executor.RemoteScriptResult(
+            0,
+            _json.dumps({
+                "schema_version": "teacher_judge_result.v1",
+                "metadata": {"timestamp": "2026-10-14T00:00:00Z", "platform": "linux"},
+                "checks": [{"id": "check", "title": "Check", "status": "pass"}],
+                "errors": [],
+            }),
+            "",
+        )
+
+    monkeypatch.setattr(executor, "_save_run_progress", fake_save)
+    monkeypatch.setattr(executor, "_live_running_by_vmid", lambda: {})
+    monkeypatch.setattr(
+        executor, "_resolve_runtime_target",
+        lambda **kwargs: {**kwargs["target"], "run_id": str(kwargs["run"].id)},
+    )
+    monkeypatch.setattr(executor, "_execute_target_script", remote)
+    monkeypatch.setattr(executor, "PROGRESS_UPDATE_INTERVAL_SECONDS", 0.05)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as coordinator:
+            future = coordinator.submit(executor._execute_targets, run.id)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if any(call.get("done") == 1 for call in calls):
+                    break
+                time.sleep(0.01)
+            else:
+                pytest.fail("Periodic progress was not reported after first target")
+            release.set()
+            collected = future.result(timeout=5)
+    finally:
+        executor.shutdown_script_executor()
+    assert collected is not None
+    assert len(collected.results) == 2
+    # 每次存檔的 new_results 只含尚未存過的結果；results 仍是全量，
+    # 供 progress_json 取每台的 reason_code。
+    seen_new: list[int] = []
+    for call in calls:
+        assert "new_results" in call
+        for result in call["new_results"]:
+            assert int(result["vmid"]) not in seen_new
+            seen_new.append(int(result["vmid"]))
+    assert sorted(seen_new) == [101, 102]
+    assert [int(result["vmid"]) for result in calls[-1]["results"]] == [101, 102]
+    assert [int(result["vmid"]) for result in calls[-1]["new_results"]] == [102]
+
+
 # --- 解析目標的非預期例外要寫 ERROR log 且保留類別名 ---
 
 class _SilentResolutionError(Exception):

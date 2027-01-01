@@ -42,6 +42,15 @@ def _settings(**overrides: Any) -> ProxmoxSettings:
     return ProxmoxSettings(**values)
 
 
+@pytest.fixture(autouse=True)
+def _clear_node_storage_cache() -> None:
+    # resolve_target_storage 的即時儲存清單快取是行程級的；每個測試清掉，
+    # 免得前一個測試的假清單被後一個測試當成快取命中。
+    cache = getattr(ops, "_node_storage_cache", None)
+    if cache is not None:
+        cache.clear()
+
+
 @pytest.fixture
 def api(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     """節點路由到同一個假的 proxmoxer client；任務等待直接成功。"""
@@ -238,6 +247,55 @@ def test_list_all_resources_by_vmid_excludes_duplicate_vmids(
         result = ops.list_all_resources_by_vmid()
     assert result == {121: {"vmid": 121, "node": "pve-a"}}
     assert "120" in caplog.text
+
+
+def test_list_resources_by_vmids_filters_to_requested_vmids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict] = []
+
+    def _list_all_resources(**kwargs):
+        calls.append(kwargs)
+        return [
+            {"vmid": 100, "node": "pve-a", "status": "running"},
+            {"vmid": "101", "node": "pve-a", "status": "stopped"},
+            {"vmid": 102, "node": "pve-b", "status": "running"},
+            {"node": "pve-a"},
+            {"vmid": "not-a-vmid", "node": "pve-a"},
+        ]
+
+    monkeypatch.setattr(ops, "list_all_resources", _list_all_resources)
+
+    assert ops.list_resources_by_vmids([102, 100, 102, 999]) == [
+        {"vmid": 100, "node": "pve-a", "status": "running"},
+        {"vmid": 102, "node": "pve-b", "status": "running"},
+    ]
+    assert calls == [{"require_complete": False}]
+
+
+def test_list_resources_by_vmids_empty_does_not_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(**_kwargs):
+        raise AssertionError("empty vmids must not fetch cluster resources")
+
+    monkeypatch.setattr(ops, "list_all_resources", _boom)
+
+    assert ops.list_resources_by_vmids([]) == []
+
+
+def test_list_resources_by_vmids_passes_require_complete_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        ops,
+        "list_all_resources",
+        lambda **kwargs: seen.append(kwargs) or [{"vmid": 100}],
+    )
+
+    assert ops.list_resources_by_vmids([100], require_complete=True) == [{"vmid": 100}]
+    assert seen == [{"require_complete": True}]
 
 
 def test_list_all_resources_raises_on_partial_connection_failure(
@@ -649,6 +707,23 @@ def test_resolve_target_storage_keeps_requested_storage(
 ) -> None:
     monkeypatch.setattr(ops, "list_node_storages", lambda _n: _STORAGES)
     assert ops.resolve_target_storage("pve1", "ssd", required_content="images") == "ssd"
+
+
+def test_resolve_target_storage_reuses_live_storage_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 同一節點、TTL 內多次 resolve 只向 PVE 抓一次儲存清單。
+    calls: list[str] = []
+
+    def _list(node: str) -> list[dict]:
+        calls.append(node)
+        return _STORAGES
+
+    monkeypatch.setattr(ops, "list_node_storages", _list)
+    monkeypatch.setattr(ops, "_managed_enabled_storage_names", lambda _n: None)
+    assert ops.resolve_target_storage("pve1", "ssd", required_content="images") == "ssd"
+    assert ops.resolve_target_storage("pve1", None, required_content="rootdir") == "ssd"
+    assert calls == ["pve1"]
 
 
 def test_resolve_target_storage_falls_back_to_first_compatible(

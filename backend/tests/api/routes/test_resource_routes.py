@@ -656,6 +656,11 @@ def test_quota_admin_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     service.create_user_quota.return_value = with_user
     monkeypatch.setattr(quotas_route, "quota_service", service)
     session = MagicMock()
+    # 清單批次查使用者（一次 IN 查詢），找不到的配額不在結果裡
+    session.exec.return_value.all.return_value = [
+        SimpleNamespace(id=with_user.user_id, email="a@example.com")
+    ]
+    # 單筆建立／更新仍逐筆 session.get
     session.get.side_effect = lambda model, user_id: (
         SimpleNamespace(email="a@example.com") if user_id == with_user.user_id else None
     )

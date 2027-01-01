@@ -9,7 +9,8 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlmodel import Session, select
+from sqlalchemy import case
+from sqlmodel import Session, col, func, select
 
 from app.core.authorizers import require_vm_request_access
 from app.core.i18n import t
@@ -1414,17 +1415,17 @@ def _to_placement_request(
 
 def _load_hourly_demand_profile(*, session: Session, timezone: ZoneInfo) -> dict[int, float]:
     recent_window_start = datetime.now(UTC) - timedelta(days=30)
-    rows = list(
-        session.exec(
-            select(VMRequest).where(VMRequest.created_at >= recent_window_start)  # type: ignore[operator]
-        ).all()
-    )
-    counts = Counter()
-    for row in rows:
-        created_at = normalize_datetime(row.created_at)
-        if created_at is None:
+    # 只查 created_at 欄位，不載入整批 VMRequest 物件；小時仍依目標時區
+    # 在 Python 分桶（SQL 對 timestamptz 取小時會受資料庫 session 時區影響）
+    created_ats = session.exec(
+        select(VMRequest.created_at).where(VMRequest.created_at >= recent_window_start)
+    ).all()
+    counts: Counter[int] = Counter()
+    for created_at in created_ats:
+        normalized = normalize_datetime(created_at)
+        if normalized is None:
             continue
-        counts[created_at.astimezone(timezone).hour] += 1
+        counts[normalized.astimezone(timezone).hour] += 1
 
     peak = max(counts.values(), default=0)
     if peak <= 0:
@@ -1440,24 +1441,41 @@ def _pending_pressure_ratio(
     session: Session,
     baseline_capacities,
 ) -> float:
-    pending_requests = list(
-        session.exec(
-            select(VMRequest).where(VMRequest.status == VMRequestStatus.pending)
-        ).all()
-    )
-    if not pending_requests or not baseline_capacities:
+    if not baseline_capacities:
         return 0.0
 
     total_alloc_cpu = sum(max(item.allocatable_cpu_cores, 0.0) for item in baseline_capacities)
     total_alloc_mem = sum(max(item.allocatable_memory_bytes, 0) for item in baseline_capacities)
     total_alloc_disk = sum(max(item.allocatable_disk_bytes, 0) for item in baseline_capacities)
 
-    requested_cpu = sum(max(float(item.cores or 0), 0.0) for item in pending_requests)
-    requested_mem = sum(max(int(item.memory or 0), 0) * 1024 * 1024 for item in pending_requests)
-    requested_disk = sum(
-        max(int(item.disk_size or item.rootfs_size or 0), 0) * 1024**3
-        for item in pending_requests
+    # 在資料庫端加總待審核申請的三種資源，只回傳一列聚合結果，不載入
+    # 整批 VMRequest 物件。三欄都只加正值，與舊版逐筆 max(..., 0) 相同；
+    # 磁碟的 ``disk_size or rootfs_size or 0`` 用 nullif(..., 0) 還原：
+    # disk_size 為 None 或 0 時改用 rootfs_size，負值仍夾成 0。
+    effective_disk = func.coalesce(
+        func.nullif(VMRequest.disk_size, 0),
+        VMRequest.rootfs_size,
+        0,
     )
+    cpu_sum, memory_sum, disk_sum = session.exec(
+        select(
+            func.coalesce(
+                func.sum(case((col(VMRequest.cores) > 0, VMRequest.cores), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((col(VMRequest.memory) > 0, VMRequest.memory), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((effective_disk > 0, effective_disk), else_=0)),
+                0,
+            ),
+        ).where(VMRequest.status == VMRequestStatus.pending)
+    ).one()
+    requested_cpu = float(cpu_sum or 0)
+    requested_mem = int(memory_sum or 0) * 1024 * 1024
+    requested_disk = int(disk_sum or 0) * 1024**3
 
     ratios = [
         (requested_cpu / total_alloc_cpu) if total_alloc_cpu > 0 else 0.0,

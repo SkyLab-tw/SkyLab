@@ -2,7 +2,8 @@
 
 import logging
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -30,6 +31,8 @@ PEER_POLICY_EXPLICIT = "explicit"
 PEER_POLICY_SEGMENT = "segment"
 # PVE 只接受這些協定帶 dport；any 沒有 proto、icmp 類用 icmp-type，帶 dport 會被 400 拒絕
 PORT_PROTOCOLS = frozenset({"tcp", "udp", "sctp"})
+# sync_scope_rules 跨機器平行化的執行緒數（單台機器內仍串行）
+_SYNC_WORKERS = 6
 logger = logging.getLogger(__name__)
 
 
@@ -97,6 +100,26 @@ def _ip_by_vmid(session: Session, vmid: int) -> str | None:
     ).first()
 
 
+def _ips_by_vmid(session: Session, vmids: Iterable[int]) -> dict[int, str]:
+    """一次以 ``IN`` 查詢載入指定 VMID 的預留 IP（全班共用，避免逐方向查詢）。
+
+    同一 VMID 若有多筆 IP 以第一筆為準（同 ``_ip_by_vmid`` 的 ``.first()``）；
+    沒查到的 VMID 不補進字典，由呼叫端按缺少 IP 處理。
+    """
+    wanted = set(vmids)
+    if not wanted:
+        return {}
+    result: dict[int, str] = {}
+    for ip_address, vmid in session.exec(
+        select(IpAllocation.ip_address, IpAllocation.vmid).where(
+            col(IpAllocation.vmid).in_(wanted)
+        )
+    ).all():
+        if vmid is not None and vmid not in result:
+            result[vmid] = ip_address
+    return result
+
+
 @dataclass(frozen=True)
 class PlannedRule:
     """一條拓樸規則該長什麼樣、該掛在哪一台機器上。
@@ -134,6 +157,95 @@ def _rule_content_matches(existing: dict[str, Any], planned: PlannedRule) -> boo
     return True
 
 
+def _sync_one_machine(
+    *,
+    comment_prefix: str,
+    vmid: int,
+    wanted: dict[str, PlannedRule],
+    protected: set[int],
+) -> list[str]:
+    """同步單台機器的拓樸規則，只碰 PVE、不碰 DB session，可平行執行。
+
+    單台內仍串行：先刪孤兒、再建新規則（PVE 新規則一律插在最前面，
+    先建的話每建一條，剛記下的位置就整批往後位移一格，接著刪到的會是
+    剛建好的規則、gateway 規則或管理員的 extra-block DROP，而真正該刪的
+    舊白名單留在原地）。由後往前刪，前面的位置才不會因為刪除而位移。
+    """
+    errors: list[str] = []
+    try:
+        # strict：有連線列不出清單時不能把那邊的機器當成已刪除
+        info = proxmox_service.find_resource(vmid, strict=True)
+    except NotFoundError:
+        # 機器已經不在了，規則跟著它一起消失，不是問題。
+        return errors
+    except Exception:
+        # 連線問題不等於機器不在：略過不報錯的話，班級會被當成拓樸已套用
+        # 而轉為可上課，這台的白名單與孤兒規則就一直沒人處理。
+        logger.exception("Failed to look up resource vmid=%s", vmid)
+        errors.append(f"{vmid}: resource lookup failed")
+        return errors
+    node = info["node"]
+    resource_type = cast(ResourceType, info["type"])
+    try:
+        # 讀不到就不能當成「沒有規則」：那樣會重複建立、孤兒也不會被刪掉。
+        existing = firewall_service.list_vm_firewall_rules_strict(
+            node, vmid, resource_type
+        )
+    except Exception:
+        logger.exception("Failed to list firewall rules vmid=%s", vmid)
+        errors.append(f"{vmid}: firewall rules unreadable")
+        return errors
+
+    present = set()
+    seen = set()
+    stale: list[tuple[int, str]] = []
+    for row in existing:
+        comment = row.get("comment") or ""
+        if not comment.startswith(comment_prefix):
+            continue
+        seen.add(comment)
+        if comment in wanted:
+            if _rule_content_matches(row, wanted[comment]):
+                present.add(comment)
+            elif vmid not in protected and row.get("pos") is not None:
+                # comment 相同但 IP／協定等內容已過期：先刪掉再建新的，
+                # 不可因為 comment 相同就當成已存在。
+                stale.append((int(row["pos"]), comment))
+        elif vmid not in protected and row.get("pos") is not None:
+            stale.append((int(row["pos"]), comment))
+
+    for pos, comment in sorted(stale, reverse=True):
+        try:
+            firewall_service.delete_rule_by_pos(node, vmid, resource_type, pos)
+        except Exception:
+            logger.exception(
+                "Failed to remove stale topology rule vmid=%s pos=%s comment=%s",
+                vmid,
+                pos,
+                comment,
+            )
+            errors.append(f"{vmid}: stale firewall rule cleanup failed")
+
+    for comment, item in wanted.items():
+        if comment in present:
+            continue
+        if vmid in protected and comment in seen:
+            # 規劃失敗的機器保留既有規則，等下次規劃成功再比對更新，
+            # 不為內容不同的舊規則再建一條重複的。
+            continue
+        try:
+            firewall_service.create_rule(
+                node,
+                vmid,
+                resource_type,
+                {**item.rule, "enable": 1, "comment": comment},
+            )
+        except Exception:
+            logger.exception("Failed to create firewall rule vmid=%s", vmid)
+            errors.append(f"{vmid}: firewall configuration failed")
+    return errors
+
+
 def sync_scope_rules(
     *,
     comment_prefix: str,
@@ -154,90 +266,41 @@ def sync_scope_rules(
     這次的 ``planned`` 不完整，帶自家前綴的既有規則不論在不在 ``planned``
     裡都不可刪、也不要為內容不同的既有規則再建一條重複的，等下次規劃成功
     再清理。這樣「這次沒算出來」不會被當成「不該存在」。
+
+    跨機器平行化（每台機器互不相干），單台內仍串行；錯誤依 ``desired``
+    的順序彙總，不受完成順序影響。
     """
     protected = set(delete_protected_vmids or ())
     desired: dict[int, dict[str, PlannedRule]] = {vmid: {} for vmid in scope_vmids}
     for item in planned:
         desired.setdefault(item.vmid, {})[item.comment] = item
-
-    errors: list[str] = []
-    for vmid, wanted in desired.items():
-        try:
-            # strict：有連線列不出清單時不能把那邊的機器當成已刪除
-            info = proxmox_service.find_resource(vmid, strict=True)
-        except NotFoundError:
-            # 機器已經不在了，規則跟著它一起消失，不是問題。
-            continue
-        except Exception:
-            # 連線問題不等於機器不在：略過不報錯的話，班級會被當成拓樸已套用
-            # 而轉為可上課，這台的白名單與孤兒規則就一直沒人處理。
-            logger.exception("Failed to look up resource vmid=%s", vmid)
-            errors.append(f"{vmid}: resource lookup failed")
-            continue
-        node = info["node"]
-        resource_type = cast(ResourceType, info["type"])
-        try:
-            # 讀不到就不能當成「沒有規則」：那樣會重複建立、孤兒也不會被刪掉。
-            existing = firewall_service.list_vm_firewall_rules_strict(
-                node, vmid, resource_type
-            )
-        except Exception:
-            logger.exception("Failed to list firewall rules vmid=%s", vmid)
-            errors.append(f"{vmid}: firewall rules unreadable")
-            continue
-
-        present = set()
-        seen = set()
-        stale: list[tuple[int, str]] = []
-        for row in existing:
-            comment = row.get("comment") or ""
-            if not comment.startswith(comment_prefix):
-                continue
-            seen.add(comment)
-            if comment in wanted:
-                if _rule_content_matches(row, wanted[comment]):
-                    present.add(comment)
-                elif vmid not in protected and row.get("pos") is not None:
-                    # comment 相同但 IP／協定等內容已過期：先刪掉再建新的，
-                    # 不可因為 comment 相同就當成已存在。
-                    stale.append((int(row["pos"]), comment))
-            elif vmid not in protected and row.get("pos") is not None:
-                stale.append((int(row["pos"]), comment))
-
-        # 先刪孤兒、再建新規則：PVE 新規則一律插在最前面（out 規則還明確帶 pos 0），
-        # 先建的話每建一條，剛記下的位置就整批往後位移一格，接著刪到的會是剛建好的
-        # 規則、gateway 規則或管理員的 extra-block DROP，而真正該刪的舊白名單留在原地。
-        # 由後往前刪，前面的位置才不會因為刪除而位移（同 _apply_extra_block_rules）。
-        for pos, comment in sorted(stale, reverse=True):
-            try:
-                firewall_service.delete_rule_by_pos(node, vmid, resource_type, pos)
-            except Exception:
-                logger.exception(
-                    "Failed to remove stale topology rule vmid=%s pos=%s comment=%s",
-                    vmid,
-                    pos,
-                    comment,
-                )
-                errors.append(f"{vmid}: stale firewall rule cleanup failed")
-
-        for comment, item in wanted.items():
-            if comment in present:
-                continue
-            if vmid in protected and comment in seen:
-                # 規劃失敗的機器保留既有規則，等下次規劃成功再比對更新，
-                # 不為內容不同的舊規則再建一條重複的。
-                continue
-            try:
-                firewall_service.create_rule(
-                    node,
-                    vmid,
-                    resource_type,
-                    {**item.rule, "enable": 1, "comment": comment},
-                )
-            except Exception:
-                logger.exception("Failed to create firewall rule vmid=%s", vmid)
-                errors.append(f"{vmid}: firewall configuration failed")
-    return errors
+    if not desired:
+        return []
+    vmids = list(desired)
+    if len(vmids) == 1:
+        return _sync_one_machine(
+            comment_prefix=comment_prefix,
+            vmid=vmids[0],
+            wanted=desired[vmids[0]],
+            protected=protected,
+        )
+    with ThreadPoolExecutor(
+        max_workers=min(_SYNC_WORKERS, len(vmids)),
+        thread_name_prefix="class-network-sync",
+    ) as pool:
+        per_machine = pool.map(
+            lambda vmid: _sync_one_machine(
+                comment_prefix=comment_prefix,
+                vmid=vmid,
+                wanted=desired[vmid],
+                protected=protected,
+            ),
+            vmids,
+        )
+        errors: list[str] = []
+        for machine_errors in per_machine:
+            errors.extend(machine_errors)
+        return errors
 
 
 def plan_one_way(
@@ -249,15 +312,33 @@ def plan_one_way(
     target_vmid: int,
     protocol: str = "any",
     port: int | None = None,
+    ip_by_vmid: Mapping[int, str] | None = None,
+    resource_by_vmid: Mapping[int, dict[str, Any]] | None = None,
 ) -> list[PlannedRule]:
-    """單向開通需要的兩條規則：來源出站、目標入站。"""
-    source_ip = _ip_by_vmid(session, source_vmid)
-    target_ip = _ip_by_vmid(session, target_vmid)
+    """單向開通需要的兩條規則：來源出站、目標入站。
+
+    給了 ``ip_by_vmid``／``resource_by_vmid`` 就用預載入的索引（一次批次
+    載入給整班用），命中時不逐方向查 IP 與 PVE；索引未命中時退回
+    ``find_resource``（未命中會強制重抓一次，剛建立的機器還沒進快取時
+    不可直接判缺），找不到仍拋錯、由呼叫端記成防火牆設定失敗。沒給
+    索引就照舊逐筆查。
+    """
+    if ip_by_vmid is None:
+        source_ip = _ip_by_vmid(session, source_vmid)
+        target_ip = _ip_by_vmid(session, target_vmid)
+    else:
+        source_ip = ip_by_vmid.get(source_vmid)
+        target_ip = ip_by_vmid.get(target_vmid)
     if not source_ip or not target_ip:
         raise RuntimeError("課程機器缺少已預留 IP，無法套用隔離網路")
     # 兩台機器都必須還在：找不到會拋錯，由呼叫端記成防火牆設定失敗
-    proxmox_service.find_resource(source_vmid)
-    proxmox_service.find_resource(target_vmid)
+    if resource_by_vmid is None:
+        proxmox_service.find_resource(source_vmid)
+        proxmox_service.find_resource(target_vmid)
+    else:
+        for vmid in (source_vmid, target_vmid):
+            if vmid not in resource_by_vmid:
+                proxmox_service.find_resource(vmid)
     # API 已會把 any／icmp 的 port 清掉，但舊版本存下的連線仍可能帶 port：
     # 照「該協定全開」處理，comment 也跟著用無 port 的寫法，才會跟實際規則一致。
     if protocol not in PORT_PROTOCOLS:
@@ -344,12 +425,90 @@ def apply_class_topology(
             col(TeachingClassStudent.id).in_(enrollment_ids)
         )
     enrollments = session.exec(enrollment_query).all()
+    # 全班機器一次以 IN 載入再依名單列分組（vmid／狀態讀 batch task）；
+    # 使用者也一次載入，不逐學生查。
+    machines_by_enrollment: dict[uuid.UUID, list[TeachingClassStudentMachine]] = {
+        enrollment.id: [] for enrollment in enrollments
+    }
+    if enrollments:
+        for row in session.exec(
+            select(TeachingClassStudentMachine).where(
+                col(TeachingClassStudentMachine.class_student_id).in_(
+                    [enrollment.id for enrollment in enrollments]
+                )
+            )
+        ).all():
+            if row.class_student_id in machines_by_enrollment:
+                machines_by_enrollment[row.class_student_id].append(row)
+    users_by_id: dict[uuid.UUID, User] = {}
+    if enrollments:
+        users_by_id = {
+            user.id: user
+            for user in session.exec(
+                select(User).where(
+                    col(User.id).in_([enrollment.user_id for enrollment in enrollments])
+                )
+            ).all()
+        }
+    # 先算好每位學生的機器與方向，IP 與資源索引才知道一次要載哪些；
+    # 沒有任何方向時不查 IP 也不抓資源清單（同舊行為：不規劃就不用）。
+    student_plans: list[
+        tuple[
+            TeachingClassStudent,
+            dict[str, int],
+            list[tuple[int, int, str, int | None]],
+        ]
+    ] = []
+    scope_vmids: set[int] = set()
+    for enrollment in enrollments:
+        machines = [
+            row
+            for row in machines_by_enrollment[enrollment.id]
+            if row.vmid is not None and row.status == "completed"
+        ]
+        vmid_by_key = {
+            nodes[row.machine_node_id].node_key: row.vmid
+            for row in machines
+            if row.machine_node_id in nodes and row.vmid is not None
+        }
+        scope_vmids.update(row.vmid for row in machines if row.vmid is not None)
+        student_plans.append(
+            (
+                enrollment,
+                vmid_by_key,
+                list(
+                    topology_directions(
+                        peer_policy=peer_policy,
+                        edges=edges,
+                        vmid_by_key=vmid_by_key,
+                        network_by_key=network_by_key,
+                    )
+                ),
+            )
+        )
+    ip_by_vmid: dict[int, str] | None = None
+    resource_by_vmid: dict[int, dict[str, Any]] | None = None
+    if any(directions for _enrollment, _vmid_by_key, directions in student_plans):
+        try:
+            ip_by_vmid = _ips_by_vmid(session, scope_vmids)
+            resource_by_vmid = proxmox_service.list_all_resources_by_vmid()
+        except Exception:
+            # 預載入失敗（例如全部 PVE 連線都失敗）不可中斷後續流程：
+            # 退回逐筆路徑，讓每個方向各自記錯、保護 VMID，
+            # 仍回傳錯誤清單給呼叫端，不讓例外往上拋。
+            logger.exception(
+                "Failed to preload class topology index class_id=%s", class_id
+            )
+            ip_by_vmid = None
+            resource_by_vmid = None
+
     errors: list[str] = []
     planned: list[PlannedRule] = []
-    scope_vmids: set[int] = set()
     plan_failed_vmids: set[int] = set()
 
-    def plan(source_vmid: int, target_vmid: int, protocol: str, port: int | None) -> None:
+    def plan(
+        source_vmid: int, target_vmid: int, protocol: str, port: int | None
+    ) -> None:
         try:
             planned.extend(
                 plan_one_way(
@@ -360,6 +519,8 @@ def apply_class_topology(
                     target_vmid=target_vmid,
                     protocol=protocol,
                     port=port,
+                    ip_by_vmid=ip_by_vmid,
+                    resource_by_vmid=resource_by_vmid,
                 )
             )
         except Exception:
@@ -376,23 +537,8 @@ def apply_class_topology(
             plan_failed_vmids.add(source_vmid)
             plan_failed_vmids.add(target_vmid)
 
-    for enrollment in enrollments:
-        machines = [
-            row
-            for row in session.exec(
-                select(TeachingClassStudentMachine).where(
-                    TeachingClassStudentMachine.class_student_id == enrollment.id
-                )
-            ).all()
-            if row.vmid is not None and row.status == "completed"
-        ]
-        vmid_by_key = {
-            nodes[row.machine_node_id].node_key: row.vmid
-            for row in machines
-            if row.machine_node_id in nodes and row.vmid is not None
-        }
-        scope_vmids.update(row.vmid for row in machines if row.vmid is not None)
-        student = session.get(User, enrollment.user_id)
+    for enrollment, vmid_by_key, directions in student_plans:
+        student = users_by_id.get(enrollment.user_id)
         if student is not None:
             errors.extend(
                 course_publication_service.apply_for_machines(
@@ -402,12 +548,7 @@ def apply_class_topology(
                     owner=student,
                 )
             )
-        for source_vmid, target_vmid, protocol, port in topology_directions(
-            peer_policy=peer_policy,
-            edges=edges,
-            vmid_by_key=vmid_by_key,
-            network_by_key=network_by_key,
-        ):
+        for source_vmid, target_vmid, protocol, port in directions:
             plan(source_vmid, target_vmid, protocol, port)
 
     errors.extend(

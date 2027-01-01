@@ -1046,6 +1046,33 @@ def list_all_resources_by_vmid_with_unreachable(
     return _index_by_vmid(resources), unreachable
 
 
+def list_resources_by_vmids(
+    vmids: Iterable[int], *, require_complete: bool = False
+) -> list[dict]:
+    """一次抓取 pool 內資源，只回傳指定 VMID 的條目。
+
+    PVE 的 ``/cluster/resources`` 沒有依 VMID 篩選的參數，且抓取已有
+    3 秒快取與 single-flight，所以批次查詢仍只抓一次、再依 VMID 篩；
+    呼叫端拿到的是精簡清單，找不到的 VMID 不會出現在結果裡，由呼叫端
+    按既有行為處理（例如標 unknown），這裡不補預設值。條目 ``vmid``
+    無法轉成整數的略過；結果順序與 ``list_all_resources`` 相同；
+    空清單不抓取。``require_complete`` 的語意與 ``list_all_resources``
+    相同。
+    """
+    wanted = set(vmids)
+    if not wanted:
+        return []
+    matched: list[dict] = []
+    for resource in list_all_resources(require_complete=require_complete):
+        try:
+            vmid = int(resource["vmid"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if vmid in wanted:
+            matched.append(resource)
+    return matched
+
+
 def list_nodes() -> list[dict]:
     """Return all nodes across all connections."""
     return [
@@ -1197,6 +1224,41 @@ def list_node_storages(node: str) -> list[dict]:
     return proxmox.nodes(node).storage.get()
 
 
+# 節點儲存清單的 TTL 快取：(查詢時間, 原始清單複本)，失敗不寫入。
+# resolve_target_storage 與 placement_support 的即時容量
+# （_live_storage_capacities）共用同一份原始清單，同一 TTL 內同節點只
+# 向 PVE 抓一次；TTL 沿用選點來源快取的 source_cache_ttl_seconds。
+_node_storage_cache: dict[str, tuple[float, list[dict]]] = {}
+_node_storage_cache_lock = threading.Lock()
+
+
+def _node_storage_cache_ttl() -> float:
+    # 延遲匯入：選點設定檔本身不依賴任何 app 模組，匯入放在函式內避免
+    # 基礎設施層在載入時就牽出 domain 設定。
+    from app.domain.placement.config import settings as placement_settings
+
+    return float(placement_settings.source_cache_ttl_seconds)
+
+
+def list_node_storages_cached(node: str) -> list[dict]:
+    """``list_node_storages`` 的 TTL 快取版，回傳清單複本（呼叫端不得改動條目）。
+
+    抓取失敗往上拋、不寫入快取；下次呼叫會重新抓，不把失敗記成
+    「沒有儲存區」。
+    """
+    ttl = _node_storage_cache_ttl()
+    if ttl > 0:
+        with _node_storage_cache_lock:
+            cached = _node_storage_cache.get(node)
+            if cached and (time.monotonic() - cached[0]) < ttl:
+                return list(cached[1])
+    entries = list_node_storages(node)
+    if ttl > 0:
+        with _node_storage_cache_lock:
+            _node_storage_cache[node] = (time.monotonic(), list(entries))
+    return list(entries)
+
+
 def _storage_name(storage: dict) -> str | None:
     return storage.get("storage") or storage.get("id")
 
@@ -1265,7 +1327,7 @@ def resolve_target_storage(
     PVE 自己的 enabled／active 不代表管理員在「儲存管理」開放了它。
     沒有符合的候選就明確失敗，不可用 PVE 清單第一個相容的儲存區頂替。
     """
-    storages = list_node_storages(node)
+    storages = list_node_storages_cached(node)
     compatible = [
         storage
         for storage in storages

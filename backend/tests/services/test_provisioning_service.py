@@ -23,6 +23,10 @@ from app.schemas.gpu import (
 from app.services.proxmox import provisioning_service as svc
 from app.services.template import clone_service
 
+# 測試 fixture 會把這兩個函式換成替身；整合測試要還原真的實作時用這份引用
+_REAL_RESOLVE_MANAGED_STORAGE = svc._resolve_managed_storage
+_REAL_CROSS_NODE_TEMPLATE_STORAGE = svc._cross_node_template_storage
+
 _NET_CFG = {
     "bridge_name": "vmbr0",
     "prefix_len": 24,
@@ -719,6 +723,51 @@ def test_resolve_managed_storage_keeps_pve_fallback_without_managed_records(
     )
 
 
+def test_resolve_managed_storage_reuses_pick_for_same_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 單次 plan_provision 內同一個 (node, resource_type, disk_gb, shared_only)
+    # 只挑一次：第二次直接用快取，不再呼叫 select_best_storage_name 與
+    # resolve_target_storage；shared_only 不同是不同的鍵，要重新挑。
+    calls = {"select": 0, "resolve": 0}
+
+    def _select_best(**_kwargs: Any) -> str:
+        calls["select"] += 1
+        return "ceph-vm"
+
+    def _resolve_target_storage(_node: str, preferred: str, **_kwargs: Any) -> str:
+        calls["resolve"] += 1
+        return preferred
+
+    monkeypatch.setattr(
+        svc,
+        "vm_request_placement_service",
+        SimpleNamespace(select_best_storage_name=_select_best),
+    )
+    monkeypatch.setattr(
+        svc,
+        "proxmox_service",
+        SimpleNamespace(resolve_target_storage=_resolve_target_storage),
+    )
+    cache: dict[tuple[str, str, int, bool], str] = {}
+    kwargs: dict[str, Any] = dict(
+        session=MagicMock(),
+        node="pve1",
+        resource_type="vm",
+        requested_storage=None,
+        disk_gb=20,
+        required_content="images",
+        storage_cache=cache,
+    )
+    assert svc._resolve_managed_storage(**kwargs) == "ceph-vm"
+    assert svc._resolve_managed_storage(**kwargs) == "ceph-vm"
+    assert calls == {"select": 1, "resolve": 1}
+    assert cache == {("pve1", "vm", 20, False): "ceph-vm"}
+
+    assert svc._resolve_managed_storage(**{**kwargs, "shared_only": True}) == "ceph-vm"
+    assert calls == {"select": 2, "resolve": 2}
+
+
 # ── _cross_node_template_storage ───────────────────────────
 
 
@@ -801,6 +850,52 @@ def test_cross_node_storage_propagates_list_node_storages_unavailable(
             disk_gb=20,
             required_content="images",
         )
+
+
+def test_cross_node_storage_uses_plan_storage_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 快取已挑過 (target_node, resource_type, disk_gb, shared_only=True) 時，
+    # _cross_node_template_storage 經由 _resolve_managed_storage 直接用快取，
+    # 不再呼叫 select_best_storage_name 與 resolve_target_storage。
+    _patch_cross_node(monkeypatch, has_managed=True)
+    calls = {"select": 0, "resolve": 0}
+
+    def _select_best(**_kwargs: Any) -> str:
+        calls["select"] += 1
+        return "shared-store"
+
+    def _resolve_target_storage(_node: str, preferred: str, **_kwargs: Any) -> str:
+        calls["resolve"] += 1
+        return preferred
+
+    monkeypatch.setattr(
+        svc,
+        "vm_request_placement_service",
+        SimpleNamespace(select_best_storage_name=_select_best),
+    )
+    monkeypatch.setattr(
+        svc,
+        "proxmox_service",
+        SimpleNamespace(resolve_target_storage=_resolve_target_storage),
+    )
+    cache: dict[tuple[str, str, int, bool], str] = {
+        ("pve2", "vm", 20, True): "cached-shared"
+    }
+    assert (
+        svc._cross_node_template_storage(
+            session=MagicMock(),
+            template_node="pve1",
+            target_node="pve2",
+            resource_type="vm",
+            requested_storage=None,
+            disk_gb=20,
+            required_content="images",
+            storage_cache=cache,
+        )
+        == "cached-shared"
+    )
+    assert calls == {"select": 0, "resolve": 0}
 
 
 # ── _open_lxc_ssh_login ────────────────────────────────────
@@ -1138,6 +1233,59 @@ def test_plan_provision_vm_cross_node_with_shared_storage_and_quick_key(
     assert plan["target_storage"] == "shared-store"
     assert plan["fallback_storage"] == "store-pve1"
     assert plan["password_custom"] is False
+
+
+def test_plan_provision_picks_storage_once_per_key(
+    monkeypatch: pytest.MonkeyPatch, plan_env: SimpleNamespace
+) -> None:
+    # 真的 _resolve_managed_storage／_cross_node_template_storage 下，跨節點
+    # VM 規劃只挑兩次：目標節點的共享鍵與範本節點的一般鍵，各一次；
+    # 回傳形狀（target_storage／fallback_storage）不變。
+    monkeypatch.setattr(svc, "_resolve_managed_storage", _REAL_RESOLVE_MANAGED_STORAGE)
+    monkeypatch.setattr(
+        svc, "_cross_node_template_storage", _REAL_CROSS_NODE_TEMPLATE_STORAGE
+    )
+    select_calls: list[tuple[str, str, int, bool]] = []
+
+    def _select_best(**kwargs: Any) -> str:
+        select_calls.append(
+            (
+                kwargs["node_name"],
+                kwargs["resource_type"],
+                kwargs["disk_gb"],
+                kwargs["shared_only"],
+            )
+        )
+        return (
+            "shared-store" if kwargs["shared_only"] else f"store-{kwargs['node_name']}"
+        )
+
+    monkeypatch.setattr(
+        svc,
+        "vm_request_placement_service",
+        SimpleNamespace(
+            _to_placement_request=lambda _r: object(),
+            DEFAULT_PLACEMENT_STRATEGY="priority_dominant_share",
+            select_best_storage_name=_select_best,
+        ),
+    )
+    monkeypatch.setattr(
+        svc.proxmox_service,
+        "resolve_target_storage",
+        lambda node, preferred, **_kwargs: preferred,
+    )
+    monkeypatch.setattr(
+        svc.placement_support,
+        "build_storage_pool_state",
+        lambda **_kwargs: ({}, True),
+    )
+
+    plan = svc.plan_provision(session=_FakeSession(), db_request=_db_request())
+
+    assert select_calls == [("pve2", "vm", 30, True), ("pve1", "vm", 30, False)]
+    assert plan["target_node"] == "pve2"
+    assert plan["target_storage"] == "shared-store"
+    assert plan["fallback_storage"] == "store-pve1"
 
 
 def test_plan_provision_vm_no_shared_storage_falls_back_to_template_node(

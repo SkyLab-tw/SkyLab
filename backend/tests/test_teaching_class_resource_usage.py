@@ -87,6 +87,17 @@ def test_class_resource_usage_endpoint_reads_pve_once_for_the_whole_class(
             return _Result()
 
     calls = []
+
+    def _list_resources_by_vmids(vmids, **_kwargs):
+        calls.append(list(vmids))
+        return [
+            {"vmid": 7300, "status": "running", "cpu": 0.1, "mem": 1, "maxmem": 2},
+            {"vmid": 7301, "status": "stopped", "cpu": 0, "mem": 0, "maxmem": 2},
+        ]
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("resource usage must not call list_all_resources")
+
     monkeypatch.setattr(
         teaching_classes,
         "_get_class",
@@ -99,15 +110,10 @@ def test_class_resource_usage_endpoint_reads_pve_once_for_the_whole_class(
     )
     monkeypatch.setattr(
         teaching_classes.proxmox_service,
-        "list_all_resources",
-        lambda: (
-            calls.append(True)
-            or [
-                {"vmid": 7300, "status": "running", "cpu": 0.1, "mem": 1, "maxmem": 2},
-                {"vmid": 7301, "status": "stopped", "cpu": 0, "mem": 0, "maxmem": 2},
-            ]
-        ),
+        "list_resources_by_vmids",
+        _list_resources_by_vmids,
     )
+    monkeypatch.setattr(teaching_classes.proxmox_service, "list_all_resources", _boom)
 
     response = teaching_classes.get_class_resource_usage(
         class_id=class_id,
@@ -115,5 +121,5 @@ def test_class_resource_usage_endpoint_reads_pve_once_for_the_whole_class(
         current_user=SimpleNamespace(),
     )
 
-    assert calls == [True]
+    assert calls == [[7300, 7301]]
     assert [item.vmid for item in response.items] == [7300, 7301]

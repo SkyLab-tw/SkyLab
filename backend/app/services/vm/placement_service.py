@@ -361,7 +361,26 @@ def _select_current_for_request(
     request: PlacementRequest,
     current_node: str | None = None,
 ) -> CurrentPlacementSelection:
-    """依節點「現在」的容量選點（不看預約時段）。"""
+    """依節點「現在」的容量選點（不看預約時段）。
+
+    整段決策包在 ``cluster_state_scope`` 裡：外部帳本（
+    ``approved_spec_change_machines``）與即時容量各抓一次叢集快照時，
+    重用同一份，不跨決策共用。
+    """
+    with placement_support.cluster_state_scope():
+        return _select_current_for_request_inner(
+            session=session,
+            request=request,
+            current_node=current_node,
+        )
+
+
+def _select_current_for_request_inner(
+    *,
+    session: Session,
+    request: PlacementRequest,
+    current_node: str | None = None,
+) -> CurrentPlacementSelection:
     ledger_machines = _external_load(
         session, active_at=datetime.now(UTC)
     )
@@ -441,7 +460,28 @@ def _feasible_nodes_over_window(
     核准選點（select_reserved_target_node_for_request）與審核預覽
     （get_preview_node_scores）共用同一套判斷，兩邊的可行節點才會一致。
     reserved_requests 為 None 時查詢與時段重疊的已核准申請。
+
+    整段決策包在 ``cluster_state_scope`` 裡：外部帳本與即時容量各抓一次
+    叢集快照時重用同一份，不跨決策共用。
     """
+    with placement_support.cluster_state_scope():
+        return _feasible_nodes_over_window_inner(
+            session=session,
+            request=request,
+            start_at=start_at,
+            end_at=end_at,
+            reserved_requests=reserved_requests,
+        )
+
+
+def _feasible_nodes_over_window_inner(
+    *,
+    session: Session,
+    request: PlacementRequest,
+    start_at: datetime,
+    end_at: datetime,
+    reserved_requests: list[VMRequest] | None,
+) -> _WindowFeasibility:
     ledger_machines = _external_load(session, active_at=start_at)
     baseline_capacities = _live_capacities(session, ledger_machines=ledger_machines)
     _cpu_overcommit_ratio, disk_overcommit_ratio = get_overcommit_ratios(session)
@@ -1100,7 +1140,26 @@ def get_preview_node_scores(
     `selected_node` 由呼叫端傳入核准路徑（rebuild_reserved_assignments）算出的
     投影落點 —— 預覽標示的「選定節點」因此與按下核准後的實際落點同源，不會
     出現兩套答案。未傳入時就地問一次核准會用的同一個函式。
+
+    整段預覽包在 ``cluster_state_scope`` 裡：先算可行節點、再就地選點的
+    兩次檢查重用同一份叢集快照，不跨預覽共用。
     """
+    with placement_support.cluster_state_scope():
+        return _get_preview_node_scores_inner(
+            session=session,
+            db_request=db_request,
+            reserved_requests=reserved_requests,
+            selected_node=selected_node,
+        )
+
+
+def _get_preview_node_scores_inner(
+    *,
+    session: Session,
+    db_request: VMRequest,
+    reserved_requests: list[VMRequest] | None = None,
+    selected_node: str | None = None,
+) -> list[NodeScoreBreakdown]:
     start_at, end_at = _request_window(db_request)
     if not start_at or not end_at:
         return []

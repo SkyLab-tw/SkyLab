@@ -364,8 +364,17 @@ def _save_run_progress(
     done: int,
     preflight_results: list[dict[str, Any]] | None = None,
     results: list[dict[str, Any]] | None = None,
+    new_results: list[dict[str, Any]] | None = None,
     target_updates: dict[int, dict[str, Any]] | None = None,
-) -> None:
+) -> set[str]:
+    """寫進度並回傳這次已存好（或原本就已是終態）的結果鍵。
+
+    ``results`` 是全量結果，只供 ``progress_json`` 取每台的 ``reason_code``；
+    ``new_results`` 是本次要存的結果，沒給時沿用 ``results``。呼叫端以回傳的
+    鍵追蹤已存結果，下次只傳新增的，不重寫已存好的結果；寫入失敗的目標
+    不在回傳裡，下次仍會再傳一次。``progress_json`` 寫入語意不變，每次
+    都照 ``stage``／``statuses``／``done`` 全量重寫。
+    """
     with Session(engine) as session:
         run = session.get(
             TeacherJudgeScriptRun, run_id, with_for_update=_RUN_ROW_LOCK,
@@ -375,30 +384,43 @@ def _save_run_progress(
         )
         # 執行中途被回收（或已收尾）的 run 不再寫進度，以免蓋掉 failed 的狀態
         if run is None or run.status != TeacherJudgeScriptRunStatus.running:
-            return
+            return set()
         initialize_targets(session, run)
         records = {row.target_key: row for row in run.target_records}
-        for result in results or []:
+        stored: set[str] = set()
+        failed_keys: set[str] = set()
+        for result in new_results if new_results is not None else results or []:
             result_row = records.get(target_key(result))
-            if result_row is not None and result_row.status not in TERMINAL_TARGET_STATUSES:
-                # 逐台隔離：單台寫入失敗（例如壞的結束碼）不該讓整輪
-                # 進度寫入中止，其他目標仍要存得進去。
-                try:
-                    store_target_result(
-                        result_row, _result_with_safe_exit_code(result),
-                    )
-                except Exception:
-                    logger.exception(
-                        "Unable to store Teacher Judge target result run=%s vmid=%s",
-                        run_id, result.get("vmid"),
-                    )
+            if result_row is None:
+                continue
+            if result_row.status in TERMINAL_TARGET_STATUSES:
+                # 已存好（或由 initialize_targets 剛存好），不重寫。
+                stored.add(target_key(result))
+                continue
+            # 逐台隔離：單台寫入失敗（例如壞的結束碼）不該讓整輪
+            # 進度寫入中止，其他目標仍要存得進去。
+            try:
+                store_target_result(
+                    result_row, _result_with_safe_exit_code(result),
+                )
+            except Exception:
+                logger.exception(
+                    "Unable to store Teacher Judge target result run=%s vmid=%s",
+                    run_id, result.get("vmid"),
+                )
+                # 記下來：下面的迴圈不能把這台直接標成終態，否則下次
+                # 存檔會以為已存好、永遠不再重試。
+                failed_keys.add(target_key(result))
+                continue
+            if result.get("status") in TERMINAL_TARGET_STATUSES:
+                stored.add(target_key(result))
         for target in targets:
             row = records[target_key(target)]
             update = (target_updates or {}).get(_target_vmid(target), {})
             for key in ("queued_at", "started_at"):
                 if key in update and getattr(row, key) is None:
                     setattr(row, key, update[key])
-            if row.status in TERMINAL_TARGET_STATUSES:
+            if target_key(target) in failed_keys or row.status in TERMINAL_TARGET_STATUSES:
                 continue
             row.status = statuses.get(_target_vmid(target), "queued")
             row.stage = str(update.get("stage") or row.stage)
@@ -414,6 +436,7 @@ def _save_run_progress(
         session.add(run)
         update_batch(session, run.run_batch_id)
         session.commit()
+        return stored
 
 
 def _load_run_and_artifact(
@@ -1406,13 +1429,39 @@ def _execute_targets(
         update_batch(session, run.run_batch_id)
         session.commit()
         session.refresh(run)
-        _save_run_progress(
-            run_id=run_id,
+        saved_result_keys: set[str] = set()
+
+        def save_progress_incremental(
+            *, stage: str, statuses: dict[int, str], done: int,
+            results: list[dict[str, Any]],
+            target_updates: dict[int, dict[str, Any]] | None = None,
+        ) -> None:
+            # 只把尚未存好的結果交給 _save_run_progress 存；results 仍傳全量，
+            # 讓 progress_json 每次都帶齊每台的 reason_code。寫入失敗的
+            # 目標不在回傳裡，下次存檔仍會再傳。
+            new_results = [
+                result for result in results
+                if target_key(result) not in saved_result_keys
+            ]
+            stored = _save_run_progress(
+                run_id=run_id,
+                stage=stage,
+                targets=targets,
+                statuses=statuses,
+                done=done,
+                preflight_results=preflight_results,
+                results=results,
+                new_results=new_results,
+                target_updates=target_updates,
+            )
+            if stored:
+                saved_result_keys.update(stored)
+
+        save_progress_incremental(
             stage="executing",
-            targets=targets,
             statuses=statuses,
             done=len(preflight_results),
-            preflight_results=preflight_results,
+            results=[],
         )
         live_by_vmid = _live_running_by_vmid() if targets else {}
 
@@ -1467,13 +1516,10 @@ def _execute_targets(
         # 收掉解析目標時開的交易（含 ensure_guest_os 只 flush 的補偵測結果）
         session.commit()
 
-    _save_run_progress(
-        run_id=run_id,
+    save_progress_incremental(
         stage="executing",
-        targets=targets,
         statuses=statuses,
         done=len(preflight_results) + len(early_results),
-        preflight_results=preflight_results,
         results=early_results,
     )
 
@@ -1556,13 +1602,10 @@ def _execute_targets(
                     with progress_lock:
                         snapshot = dict(statuses)
                         updates = {key: dict(value) for key, value in target_updates.items()}
-                    _save_run_progress(
-                        run_id=run_id,
+                    save_progress_incremental(
                         stage="executing",
-                        targets=targets,
                         statuses=snapshot,
                         done=len(results),
-                        preflight_results=preflight_results,
                         results=results,
                         target_updates=updates,
                     )
@@ -1588,10 +1631,11 @@ def _execute_targets(
                         statuses[_target_vmid(result)] = str(result["status"])
             if pending or interrupted or (stop_event is not None and stop_event.is_set() and results):
                 try:
-                    _save_run_progress(
-                        run_id=run_id, stage="finalizing", targets=targets,
-                        statuses=statuses, done=len(results),
-                        preflight_results=preflight_results, results=results,
+                    save_progress_incremental(
+                        stage="finalizing",
+                        statuses=statuses,
+                        done=len(results),
+                        results=results,
                         target_updates=target_updates,
                     )
                 except Exception:
@@ -1600,13 +1644,10 @@ def _execute_targets(
     if stop_event is not None and stop_event.is_set():
         return None
     results.sort(key=lambda item: int(item.get("vmid") or 0))
-    _save_run_progress(
-        run_id=run_id,
+    save_progress_incremental(
         stage="finalizing",
-        targets=targets,
         statuses=statuses,
         done=len(results),
-        preflight_results=preflight_results,
         results=results,
         target_updates=target_updates,
     )

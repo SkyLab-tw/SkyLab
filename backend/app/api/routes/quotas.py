@@ -3,6 +3,7 @@
 import uuid
 
 from fastapi import APIRouter
+from sqlmodel import col, select
 
 from app.api.deps import AdminUser, CurrentUser, SessionDep
 from app.models import AuditAction, ResourceQuota, User
@@ -25,8 +26,18 @@ from app.services.user import audit_service
 router = APIRouter(prefix="/quotas", tags=["quotas"])
 
 
-def _to_public(session: SessionDep, quota: ResourceQuota) -> ResourceQuotaPublic:
-    user = session.get(User, quota.user_id)
+def _to_public(
+    session: SessionDep,
+    quota: ResourceQuota,
+    *,
+    users_by_id: dict[uuid.UUID, User] | None = None,
+) -> ResourceQuotaPublic:
+    # 清單路徑預先批次載入使用者後傳入字典，避免逐筆查 User；
+    # 單筆建立／更新仍用 session.get。
+    if users_by_id is not None:
+        user = users_by_id.get(quota.user_id)
+    else:
+        user = session.get(User, quota.user_id)
     user_email = user.email if user else None
     return ResourceQuotaPublic(
         id=quota.id,
@@ -130,7 +141,15 @@ def replace_ai_model_limits(
 @router.get("", response_model=list[ResourceQuotaPublic])
 def list_quotas(session: SessionDep, _: AdminUser) -> list[ResourceQuotaPublic]:
     quotas = quota_service.list_user_quotas(session)
-    return [_to_public(session, q) for q in quotas]
+    if not quotas:
+        return []
+    users_by_id = {
+        row.id: row
+        for row in session.exec(
+            select(User).where(col(User.id).in_({quota.user_id for quota in quotas}))
+        ).all()
+    }
+    return [_to_public(session, q, users_by_id=users_by_id) for q in quotas]
 
 
 @router.post("", response_model=ResourceQuotaPublic, status_code=201)
