@@ -1438,6 +1438,34 @@ def test_onboot_left_on_after_a_halt_is_reported(
         assert reported == []
 
 
+@pytest.mark.parametrize(
+    ("rtype", "halted_power"), [("qemu", "paused"), ("lxc", "stopped")]
+)
+@pytest.mark.parametrize("locked", [True, False])
+@pytest.mark.usefixtures("owner")
+def test_ban_halt_reports_onboot_left_on_when_running(
+    session: Session,
+    machine: FakeMachine,
+    rtype: str,
+    halted_power: str,
+    locked: bool,
+) -> None:
+    """停權時機器還在執行：停得下來但開機自啟關不掉，要回傳提醒；關得掉就沒有提醒。"""
+    machine.type = rtype
+    machine.config_locked = locked
+    incident = _incident(session, resource_type=rtype)
+
+    note = mining_service._halt_for_ban(incident)
+
+    assert machine.power == halted_power
+    if locked:
+        assert machine.config.get("onboot") != 0
+        assert note is not None and "開機自啟" in note
+    else:
+        assert machine.config.get("onboot") == 0
+        assert note is None
+
+
 @pytest.mark.parametrize("rtype", ["lxc", "qemu"])
 @pytest.mark.parametrize("unreadable", [False, True])
 @pytest.mark.usefixtures("quiet_mining", "owner")
