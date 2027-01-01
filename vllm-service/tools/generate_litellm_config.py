@@ -38,6 +38,9 @@ DEFAULT_RPM = 20
 DEFAULT_REMOTE_PARALLEL = 16
 # litellm.rpm: false 時寫進 model_info，Campus 後端只認這個標記判定「不限制」。
 UNLIMITED_MARKER = "campus_unlimited"
+# 改名過渡期的舊名稱（legacy_aliases）各自是一個 deployment，但背後是同一個模型。
+# 在舊名稱的 model_info 寫上正式 alias，Campus 後端才知道要合併計算容量。
+CANONICAL_MARKER = "campus_canonical_alias"
 
 
 def _path(value: str) -> Path:
@@ -210,6 +213,10 @@ def load_models(path: Path) -> list[dict[str, Any]]:
             raise ValueError(
                 f"模型 {alias} 的 model_info 不可自行設定 {UNLIMITED_MARKER}，不限制請用 litellm.rpm: false"
             )
+        if CANONICAL_MARKER in model_info:
+            raise ValueError(
+                f"模型 {alias} 的 model_info 不可自行設定 {CANONICAL_MARKER}，舊名稱請寫在 legacy_aliases"
+            )
         if "mode" in model_info and (
             not isinstance(model_info["mode"], str) or not model_info["mode"].strip()
         ):
@@ -305,6 +312,7 @@ def _deployment(model: dict[str, Any], public_name: str, mode: str) -> dict[str,
             "mode": "chat",
             "capabilities": model["capabilities"],
             **model["model_info"],
+            **({CANONICAL_MARKER: model["alias"]} if public_name != model["alias"] else {}),
         },
     }
 

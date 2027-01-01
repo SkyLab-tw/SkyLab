@@ -187,6 +187,12 @@ def test_litellm_generator_matches_models_and_uses_env_references(tmp_path: Path
     assert "model_name: public-model" in generated
     assert "model_name: old-public-model" in generated
     assert "model: hosted_vllm/upstream-model" in generated
+    # 只有舊名稱帶正式名稱的標記，Campus 後端據此合併計算容量
+    infos = {
+        entry["model_name"]: entry["model_info"] for entry in yaml.safe_load(generated)["model_list"]
+    }
+    assert infos["old-public-model"]["campus_canonical_alias"] == "public-model"
+    assert "campus_canonical_alias" not in infos["public-model"]
     assert "api_base: http://127.0.0.1:8103/v1" in generated
     assert "api_key: os.environ/VLLM_UPSTREAM_API_KEY" in generated
     assert "master_key: os.environ/LITELLM_MASTER_KEY" in generated
@@ -303,6 +309,27 @@ def test_litellm_generator_rejects_unlimited_misuse(tmp_path: Path, model: dict)
     )
     assert result.returncode != 0
     assert "rpm: false" in result.stderr.decode("utf-8") or "rpm 為 false" in result.stderr.decode("utf-8")
+
+
+def test_load_models_rejects_a_hand_written_canonical_marker(tmp_path: Path) -> None:
+    """正式名稱的標記只由產生器依 legacy_aliases 寫入，自己填會把兩個模型的容量混在一起。"""
+    models_path = tmp_path / "models.json"
+    models_path.write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "one",
+                    "served_model_name": "one",
+                    "model_name": "one",
+                    "api_port": 8103,
+                    "model_info": {"campus_canonical_alias": "other"},
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="legacy_aliases"):
+        load_models(models_path)
 
 
 @pytest.mark.parametrize("rpm", [True, 0, "10"])

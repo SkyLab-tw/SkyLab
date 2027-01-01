@@ -213,6 +213,28 @@ def test_known_pre_call_limit_signatures(message, reason):
     )
 
 
+async def test_renamed_model_shares_the_queue_of_its_new_name(monkeypatch, runtime):
+    # 改名過渡期：舊名稱排正式名稱的佇列，但送給 LiteLLM 與用量紀錄仍是請求寫的名稱
+    admission, records = runtime
+    monkeypatch.setattr(relay.model_capacity, "canonical", {"B": "A"})
+    sent, queues = [], []
+
+    async def handle(req):
+        sent.append(json.loads(req.content)["model"])
+        queues.append({name: state.active for name, state in admission._models.items()})
+        return httpx.Response(200, request=req, json={"model": "A", "usage": {}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
+        for model in ("B", "A"):
+            req, _ = request()
+            assert (await generation(req, model=model)).status_code == 200
+
+    assert sent == ["B", "A"]
+    assert queues == [{"A": 1}, {"A": 1}]
+    assert [record["model_name"] for record in records] == ["B", "A"]
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("model", ["A", "other"])
 async def test_429_retry_preserves_payload_model_request_id_and_records_once(

@@ -17,6 +17,7 @@ from app.services.llm_gateway.model_capacity import (
     FALLBACK_RPM,
     FALLBACK_SEATS,
     ModelCapacityTable,
+    parse_canonical_aliases,
     parse_model_aliases,
     parse_model_info,
     parse_model_seats,
@@ -229,6 +230,61 @@ async def test_reads_capacity_and_missing_rpm_uses_fallback(runtime_key) -> None
         "embed": 120,
         "free": None,
     }
+
+
+def _renamed(old_info: dict | None = None, *, with_new: bool = True) -> dict:
+    """改名過渡期：新舊名稱各一個 deployment，各自帶完整容量。"""
+    params = {"rpm": 60, "max_parallel_requests": 24}
+    new = {"model_name": "new", "litellm_params": params, "model_info": {}}
+    old = {
+        "model_name": "old",
+        "litellm_params": params,
+        "model_info": (
+            {"campus_canonical_alias": "new"} if old_info is None else old_info
+        ),
+    }
+    return {"data": [new, old] if with_new else [old]}
+
+
+def test_canonical_alias_needs_a_usable_target() -> None:
+    assert parse_canonical_aliases(_renamed()) == {"old": "new"}
+    # 沒有標記、標記不合法、標到自己：不合併
+    for info in (
+        {},
+        {"campus_canonical_alias": ""},
+        {"campus_canonical_alias": 1},
+        {"campus_canonical_alias": "old"},
+    ):
+        assert parse_canonical_aliases(_renamed(info)) == {}
+    # 正式名稱不在清單裡：沒有容量可以共用，舊名稱照自己的算
+    assert parse_canonical_aliases(_renamed(with_new=False)) == {}
+
+
+def test_canonical_alias_ignores_chains_and_conflicts() -> None:
+    def entry(name: str, target: str | None) -> dict:
+        info = {} if target is None else {"campus_canonical_alias": target}
+        return {"model_name": name, "litellm_params": {}, "model_info": info}
+
+    chained = {"data": [entry("a", None), entry("b", "a"), entry("c", "b")]}
+    assert parse_canonical_aliases(chained) == {"b": "a"}
+    conflicting = {
+        "data": [entry("a", None), entry("b", None), entry("c", "a"), entry("c", "b")]
+    }
+    assert parse_canonical_aliases(conflicting) == {}
+
+
+async def test_renamed_model_uses_the_capacity_of_its_new_name(runtime_key) -> None:
+    payload = _renamed()
+    payload["data"][1]["litellm_params"] = {"rpm": 5, "max_parallel_requests": 2}
+    upstream = Upstream()
+    upstream.responses = [httpx.Response(200, json=payload)]
+    table, _clock = _table(upstream)
+    await table.refresh()
+    assert table.canonical_alias("old") == "new"
+    assert table.canonical_alias("unknown") == "unknown"
+    assert table.capacity_for("old") == table.capacity_for("new") == 60
+    assert table.seats_for("old") == table.seats_for("new") == 24
+    assert table.models() == {"new": 60, "old": 60}
 
 
 async def test_failure_keeps_last_value(runtime_key) -> None:

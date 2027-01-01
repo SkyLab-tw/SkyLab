@@ -205,6 +205,17 @@ LiteLLM 本身「不填 `rpm` 就不限速」；Campus 另外套預設 20，**�
 不會長時間佔住 vLLM 的模型（例如 embedding）；不限速模型在上游過載時沒有後端排隊保護，請求會直接
 進到 vLLM 內部排隊，上游回 429 時後端仍會暫停該模型並以單一請求試探恢復。
 
+**模型改名**：把 `alias` 改成新名稱，舊名稱寫進 `legacy_aliases`，讓呼叫端有時間改：
+
+```json
+"alias": "new-name",
+"legacy_aliases": [{ "name": "old-name", "remove_after": "2027-06-30" }]
+```
+
+這段期間兩個名稱都能用。它們是同一個模型，所以後端合併計算：排同一個佇列，共用新名稱的容量與
+處理席位。產生器會在舊名稱的 `model_info` 加上 `campus_canonical_alias` 標記，這個標記不可自行填寫。
+每個人的上限仍依名稱分別設定。過了 `remove_after` 的日期，產生器會報錯，要先刪掉這一筆才能繼續。
+
 ## 4. 正式啟動與既有獨立 gateway 接管
 
 需要 Linux Docker Engine、Docker Compose 2.20 以上，以及包含 `PyYAML`、

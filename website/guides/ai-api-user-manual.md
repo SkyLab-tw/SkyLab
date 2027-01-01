@@ -212,6 +212,15 @@ LiteLLM itself does not rate-limit a model without `rpm`; Campus applies a defau
 
 Rule of thumb: **keep chat models that generate for a long time limited** (with the `rpm` measured by benchmark). `false` only suits models that answer quickly and do not hold vLLM for long (embedding models, for example). An unlimited model has no backend queue protecting it when the upstream is overloaded; requests go straight into vLLM's internal queue. If the upstream returns 429, the backend still pauses the model and probes it with a single request before resuming.
 
+**Renaming a model:** change `alias` to the new name and list the old one in `legacy_aliases`, so callers have time to switch:
+
+```json
+"alias": "new-name",
+"legacy_aliases": [{ "name": "old-name", "remove_after": "2027-06-30" }]
+```
+
+Both names work during this time. They reach the same model, so the backend counts them together: one queue, one capacity and one set of processing seats, taken from the new name. The generator marks the old name with `campus_canonical_alias` in `model_info` for this; do not write that marker yourself. Per-user limits are still set for each name. After the `remove_after` date the generator refuses to run until you delete the entry.
+
 ## 4. Production launch and taking over an existing standalone gateway
 
 Requires Linux Docker Engine, Docker Compose 2.20 or later, and a Python with `PyYAML` and

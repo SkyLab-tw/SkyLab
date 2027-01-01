@@ -11,6 +11,9 @@ LiteLLM 的 ``/model/info`` 回傳在 ``litellm_params.rpm``。後端在背景�
 - 暫時讀不到但之前讀到過：沿用最後一次成功讀到的值。
 - 同一 alias 有多個 deployment 時，LiteLLM 分別限制每個 deployment，所以加總；
   其中任何一個不限就整個不限，否則任何一個沒設就當成沒設。
+- 模型改名的過渡期，新舊名稱在 LiteLLM 是兩個 alias，背後是同一個模型。產生器在
+  舊名稱的 ``model_info`` 寫上 ``campus_canonical_alias``（正式名稱），這裡據此把舊名稱
+  換成正式名稱：兩者共用同一份容量、席位與佇列，不會各算各的而超過實際容量。
 
 處理席位（同時處理數）用同樣的方式讀 ``litellm_params.max_parallel_requests``：
 本機模型由產生器填入 vLLM 的 ``max_num_seqs``。讀不到時用 ``FALLBACK_SEATS``。
@@ -37,6 +40,7 @@ REQUEST_TIMEOUT_SECONDS = 5.0
 FALLBACK_RPM = 20
 FALLBACK_SEATS = 16
 UNLIMITED_MARKER = "campus_unlimited"
+CANONICAL_MARKER = "campus_canonical_alias"
 
 
 def parse_model_aliases(payload: Any) -> list[str]:
@@ -56,6 +60,27 @@ def parse_model_info(payload: Any) -> dict[str, int | None]:
 def parse_model_seats(payload: Any) -> dict[str, int | None]:
     """``{alias: max_parallel_requests}``；規則同 :func:`parse_model_info`。"""
     return _per_alias(payload, "max_parallel_requests")
+
+
+def parse_canonical_aliases(payload: Any) -> dict[str, str]:
+    """``{舊名稱: 正式名稱}``（改名過渡期的 alias）。
+
+    正式名稱不在回應裡，或它本身又是別人的舊名稱時不收：沒有可以共用的容量，
+    舊名稱維持獨立計算。同一個舊名稱標到不同的正式名稱時也不收。
+    """
+    targets: dict[str, set[str | None]] = {}
+    for alias, entry in _entries(payload):
+        info = entry.get("model_info")
+        marker = info.get(CANONICAL_MARKER) if isinstance(info, dict) else None
+        valid = isinstance(marker, str) and marker and marker != alias
+        targets.setdefault(alias, set()).add(marker if valid else None)
+    canonical = {alias for alias, names in targets.items() if names == {None}}
+    result: dict[str, str] = {}
+    for alias, names in targets.items():
+        target = next(iter(names)) if len(names) == 1 else None
+        if target is not None and target in canonical:
+            result[alias] = target
+    return result
 
 
 def _entries(payload: Any) -> list[tuple[str, dict[str, Any]]]:
@@ -106,19 +131,26 @@ class ModelCapacityTable:
         self.aliases: list[str] = []
         self.capacities: dict[str, int | None] = {}
         self.seats: dict[str, int | None] = {}
+        self.canonical: dict[str, str] = {}
         self.loaded = False
         self.next_refresh = 0.0
         self._task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
+    def canonical_alias(self, alias: str) -> str:
+        """改名過渡期的舊名稱換成正式名稱，其他名稱原樣回傳。"""
+        return self.canonical.get(alias, alias)
+
     def capacity_for(self, alias: str | None) -> int | None:
         """模型容量；``None`` 為不限，讀不到時用 FALLBACK_RPM。"""
+        alias = None if alias is None else self.canonical_alias(alias)
         if alias is None or alias not in self.capacities:
             return FALLBACK_RPM
         return self.capacities[alias]
 
     def seats_for(self, alias: str | None) -> int | None:
         """處理席位（同時處理數上限）；``None`` 為不限，讀不到時用 FALLBACK_SEATS。"""
+        alias = None if alias is None else self.canonical_alias(alias)
         if alias is None or alias not in self.seats:
             return FALLBACK_SEATS
         return self.seats[alias]
@@ -146,6 +178,7 @@ class ModelCapacityTable:
             aliases = parse_model_aliases(payload)
             capacities = parse_model_info(payload)
             seats = parse_model_seats(payload)
+            canonical = parse_canonical_aliases(payload)
         except (httpx.HTTPError, ValueError, RecursionError):
             logger.warning(
                 "Reading model capacity from LiteLLM /model/info failed; %s",
@@ -156,6 +189,7 @@ class ModelCapacityTable:
         self.aliases = aliases
         self.capacities = capacities
         self.seats = seats
+        self.canonical = canonical
         self.loaded = True
 
     async def refresh_if_due(self) -> None:

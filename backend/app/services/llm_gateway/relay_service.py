@@ -2175,8 +2175,11 @@ async def _relay_attempts(
             discovery_elapsed = time.monotonic() - discovery_started
             ticket.wait_remaining -= discovery_elapsed
             observation.catalogue_ms = discovery_elapsed * 1000
+        # 排隊用正式名稱：改名過渡期的新舊名稱是同一個模型，要排同一個佇列
         ticket.model = (
-            observation.model_name if observation.model_name in names else None
+            model_capacity.canonical_alias(observation.model_name)
+            if observation.model_name in names
+            else None
         )
         queue._update_metrics()
         headers = service_headers(request, request_id=observation.request_id)
