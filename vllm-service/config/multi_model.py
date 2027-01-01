@@ -131,7 +131,14 @@ def load_model_instances(
             raise ValueError(f"模型配置 #{idx} 缺少 'served_model_name' 欄位")
         if served_model_name in seen_served_model_name:
             raise ValueError(f"served_model_name 重複: {served_model_name}")
-        
+
+        # 本機模型的 model_name 與 api_port 都是必填：漏填時不可落回
+        # .env.API 或 Settings 預設值，否則會以別的模型或埠啟動卻不報錯。
+        model_name = effective_model_config.get("model_name")
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ValueError(f"模型配置 #{idx} 缺少 'model_name' 欄位")
+        upstream_connection(effective_model_config)
+
         # 建立 Settings，使用模型配置覆蓋 .env 的值
         # 需要將 JSON 的 snake_case 轉為環境變數格式
         model_env_overrides = {}
@@ -173,8 +180,17 @@ def load_model_instances(
         }
         
         for json_key, env_key in field_mapping.items():
-            if json_key in effective_model_config:
-                model_env_overrides[env_key] = str(effective_model_config[json_key])
+            if json_key not in effective_model_config:
+                continue
+            value = effective_model_config[json_key]
+            if value is None:
+                # JSON null 代表未設定，略過該欄位；不可轉成字串 "None"。
+                continue
+            if isinstance(value, (dict, list)):
+                # JSON 物件／陣列要用合法 JSON 序列化，不可變成 Python repr。
+                model_env_overrides[env_key] = json.dumps(value)
+            else:
+                model_env_overrides[env_key] = str(value)
         
         # 臨時設定環境變數（在 Settings 初始化時會被讀取）
         original_env = {}
@@ -215,9 +231,11 @@ def validate_cluster_resources(instances: list[ModelInstanceConfig]) -> None:
     """驗證多模型資源配置，避免明顯 OOM。"""
     total_gpu_util = sum(i.settings.gpu_memory_utilization for i in instances)
     hard_limit = float(os.getenv("CLUSTER_GPU_UTIL_HARD_LIMIT", "0.95"))
-    if total_gpu_util >= hard_limit:
+    # 上限是「不得超過」：總和恰好等於上限（如單一模型採用預設 0.95）應通過，
+    # 留 1e-9 浮點誤差，避免加總誤差讓等於上限的配置被誤擋。
+    if total_gpu_util - hard_limit > 1e-9:
         raise ValueError(
             "本機模型 GPU_MEMORY_UTILIZATION 總和過高: "
-            f"{total_gpu_util:.2f} >= {hard_limit:.2f}"
+            f"{total_gpu_util:.2f} > CLUSTER_GPU_UTIL_HARD_LIMIT={hard_limit:.2f}"
         )
 

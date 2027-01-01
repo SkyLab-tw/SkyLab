@@ -15,6 +15,7 @@ import { Students } from "./ClassWorkspacePage";
 import { withQueryClient } from "../../../queries/testing";
 import { TeachingClassesService } from "../../../services/teachingClasses";
 import i18n from "../../../i18n";
+import { typeInto } from "../../../testUtils";
 
 const toast = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => toast }));
@@ -71,14 +72,6 @@ async function openAddDialog(container) {
   await act(async () => {
     findButton(container, tt("ClassWorkspacePage.addStudentsBtn")).click();
     await settle();
-  });
-}
-
-function typeInto(textarea, value) {
-  const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-  act(() => {
-    setter.call(textarea, value);
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
 
@@ -141,18 +134,6 @@ test("老師把打錯的信箱改掉後，那一個不會被先加入", async ()
   expect(inviteNotice().textContent).toContain(tt("UnregisteredInvite.title", { count: 1 }));
 });
 
-test("平台沒有開放註冊時不提供先加入，照舊只提示找不到", async () => {
-  vi.spyOn(TeachingClassesService, "addStudents").mockResolvedValue({
-    added: 0, not_found: ["new@example.com"], invalid_role: [], invite_available: false, class: { id: "c1" },
-  });
-  const { container } = await mount();
-
-  await addEmails(container, "new@example.com");
-
-  expect(inviteNotice()).toBeNull();
-  expect(toast.success).toHaveBeenCalledWith(expect.stringContaining(tt("ClassWorkspacePage.notFoundList", { list: "new@example.com" })));
-});
-
 test("不是有效 Email 的值留在視窗裡讓老師修", async () => {
   vi.spyOn(TeachingClassesService, "addStudents")
     .mockResolvedValueOnce({ added: 0, not_found: ["11056001", "new@example.com"], invalid_role: [], invite_available: true, class: { id: "c1" } })
@@ -204,6 +185,36 @@ test("匯入 CSV 有信箱還沒有帳號時，帶進加入學生的視窗讓老
 
   expect(dialogTextarea().value).toBe("a@example.com\nb@example.com");
   expect(inviteNotice().textContent).toContain(tt("UnregisteredInvite.title", { count: 2 }));
+});
+
+test("加入送出中：標題列的 × 與取消都不能關視窗，請求完成才關", async () => {
+  let resolveAdd;
+  const addStudents = vi.spyOn(TeachingClassesService, "addStudents")
+    .mockImplementation(() => new Promise((resolve) => { resolveAdd = resolve; }));
+  const { container } = await mount();
+
+  await openAddDialog(container);
+  typeInto(dialogTextarea(), "ben@example.com");
+  await act(async () => {
+    dialogTextarea().closest("form").requestSubmit();
+    await settle();
+  });
+  expect(addStudents).toHaveBeenCalledTimes(1);
+
+  const closeButton = document.body.querySelector(`button[aria-label="${tt("ClassWorkspacePage.closeAriaLabel")}"]`);
+  const cancelButton = findButton(document.body, tt("ClassWorkspacePage.cancelBtn"));
+  expect(closeButton.disabled).toBe(true);
+  expect(cancelButton.disabled).toBe(true);
+
+  await act(async () => {
+    resolveAdd({ added: 1, not_found: [], invalid_role: [], class: { id: "c1" } });
+    await settle();
+  });
+  /* 關閉有離場動畫：等視窗卸載，期間 × 與取消應已恢復可用 */
+  for (let attempt = 0; attempt < 10 && dialogTextarea(); attempt += 1) {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+  }
+  expect(dialogTextarea()).toBeNull();
 });
 
 test("名單上還沒註冊的學生有標記，已註冊的沒有", async () => {

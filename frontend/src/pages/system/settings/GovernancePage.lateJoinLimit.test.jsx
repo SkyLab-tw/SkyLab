@@ -4,13 +4,13 @@
  * 0 是合法值（只有管理員能補加），表單要照原樣顯示 0、不能當成空白；改值後存檔要把數字送出去。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import en from "../../../locales/en/system.json";
 import ja from "../../../locales/ja/system.json";
 import zhTW from "../../../locales/zh-TW/system.json";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { flushLong as flush, host, root, setupRoot, typeIntoAsync as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -71,31 +71,13 @@ function governanceConfig(overrides = {}) {
   };
 }
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   /* 存檔回傳送出去的內容，跟後端存好後回整份設定一樣 */
   mocks.updateConfig.mockImplementation(async (payload) => ({ ...payload }));
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
-
-async function flush() {
-  await act(async () => {
-    /* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-  });
-}
+setupRoot();
 
 async function renderPage(config) {
   mocks.getConfig.mockResolvedValue(config);
@@ -108,14 +90,6 @@ function lateJoinLimitInput() {
   const label = [...host.querySelectorAll("label")]
     .find((el) => el.textContent.includes("GovernanceTab.classLateJoinLimit"));
   return label?.querySelector('input[type="number"]') ?? null;
-}
-
-async function typeInto(input, value) {
-  await act(async () => {
-    /* React 追蹤 value 的 tracker 要先繞過，input 事件才會被當成有變化 */
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
 }
 
 async function submit() {
@@ -161,28 +135,44 @@ test("a limit of 0 is shown as 0, and changing it to 8 saves the number 8", asyn
   await submit();
 
   expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
-  const payload = mocks.updateConfig.mock.calls[0][0];
-  expect(payload.class_late_join_limit).toBe(8);
-  /* 其餘欄位照原值一起送出 */
-  expect(payload.provision_max_concurrency).toBe(4);
+  /* 只送有變更的欄位，不把其餘欄位的舊值整份送回去蓋掉別人剛改的設定 */
+  expect(mocks.updateConfig.mock.calls[0][0]).toEqual({ class_late_join_limit: 8 });
   expect(mocks.toast.success).toHaveBeenCalledWith("GovernanceTab.toastSaved");
   expect(lateJoinLimitInput().value).toBe("8");
 });
 
-test("changing the limit to 0 saves the number 0, not an empty value", async () => {
-  await renderPage(governanceConfig({ class_late_join_limit: 5 }));
+test("saving only sends the field that changed, not the whole stale form", async () => {
+  await renderPage(governanceConfig());
 
-  const input = lateJoinLimitInput();
-  expect(input.value).toBe("5");
-
-  await typeInto(input, "0");
-  expect(saveButton().disabled).toBe(false);
-
+  const cpuInput = [...host.querySelectorAll("label")]
+    .find((el) => el.textContent.includes("GovernanceTab.alertCpuThreshold"))
+    .querySelector('input[type="number"]');
+  await typeInto(cpuInput, "95");
   await submit();
 
   expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
-  expect(mocks.updateConfig.mock.calls[0][0].class_late_join_limit).toBe(0);
-  expect(lateJoinLimitInput().value).toBe("0");
+  expect(mocks.updateConfig.mock.calls[0][0]).toEqual({ alert_cpu_threshold: 95 });
+});
+
+test("fields are disabled while saving, so edits made mid-save are not overwritten by the response", async () => {
+  let resolveUpdate;
+  mocks.updateConfig.mockImplementation(() => new Promise((resolve) => { resolveUpdate = resolve; }));
+  await renderPage(governanceConfig({ class_late_join_limit: 5 }));
+
+  const input = lateJoinLimitInput();
+  await typeInto(input, "8");
+  await submit();
+
+  expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
+  expect(mocks.updateConfig.mock.calls[0][0]).toEqual({ class_late_join_limit: 8 });
+  expect(input.disabled).toBe(true);
+
+  resolveUpdate(governanceConfig({ class_late_join_limit: 8 }));
+  await flush();
+
+  expect(lateJoinLimitInput().disabled).toBe(false);
+  expect(lateJoinLimitInput().value).toBe("8");
+  expect(saveButton().disabled).toBe(true);
 });
 
 describe("locale keys", () => {

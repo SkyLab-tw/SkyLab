@@ -1,8 +1,7 @@
-# Python
-__pycache__
-app.egg-info
-*.pyc
-.mypy_cache
-.coverage
-htmlcov
-.venv
+# 這份檔案不會被 Docker 讀取，不要在這裡加規則。
+#
+# 後端映像的 build context 是專案根目錄（見 docker-compose.yml 的
+# context: .），Docker 只讀 context 根目錄的 .dockerignore（或
+# backend/Dockerfile.dockerignore，但沒有這個檔）。所以放
+# 在 backend/ 底下的 .dockerignore 完全不生效，Python 位元組碼、
+# 快取等排除規則一律寫在根目錄的 .dockerignore，新增規則請改那一份。

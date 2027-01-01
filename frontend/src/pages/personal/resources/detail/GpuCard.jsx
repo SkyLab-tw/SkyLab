@@ -254,6 +254,11 @@ export default function GpuCard({ vmid, isAdmin, openRequest, requestStateUnknow
               idPrefix={PICKER_ID}
               options={options}
               value={selection}
+              current={
+                !isAdmin && current.length === 1
+                  ? { mapping_id: current[0].mapping_id, mdev_profile: current[0].mdev_profile || null }
+                  : null
+              }
               onChange={setSelection}
               allowNone={!isAdmin && current.length > 0}
               disabled={locked || busy}

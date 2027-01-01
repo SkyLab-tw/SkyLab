@@ -11,12 +11,14 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from openai import AsyncOpenAI
-
-from benchmark._common import latency_stats, stream_chat
+from benchmark._common import _create_openai_client, latency_stats, stream_chat
 from config.multi_model import probe_host
 from config.settings import Settings, get_settings
+
+if TYPE_CHECKING:
+    from openai import AsyncOpenAI
 
 
 @dataclass
@@ -255,10 +257,12 @@ async def run_benchmark(
     print(f"  Prompt:     {_prompt[:50]}{'...' if len(_prompt) > 50 else ''}")
     print(f"{'='*70}\n")
 
-    client = AsyncOpenAI(
-        base_url=f"http://{probe_host(s.api_host)}:{s.api_port}/v1",
-        api_key=s.api_key,
-        timeout=s.request_timeout,
+    # 共用 _create_openai_client：關閉 SDK 內建重試（max_retries=0），
+    # loopback 時不走 HTTP_PROXY；本支程式沒有外層重試，429 直接列為失敗。
+    client = _create_openai_client(
+        f"http://{probe_host(s.api_host)}:{s.api_port}/v1",
+        s.api_key,
+        s.request_timeout,
     )
 
     messages = [{"role": "user", "content": _prompt}]
@@ -353,7 +357,7 @@ def main():
     parser.add_argument("--no-save", action="store_true", help="不儲存報告")
     args = parser.parse_args()
 
-    asyncio.run(
+    report = asyncio.run(
         run_benchmark(
             total_requests=args.requests,
             concurrency=args.concurrency,
@@ -362,6 +366,11 @@ def main():
             save_report=not args.no_save,
         )
     )
+    if report.successful_requests == 0:
+        # 報告已照常儲存；全部失敗時以非零狀態結束，讓外層腳本／自動化
+        # 不會把服務沒啟動誤判為成功。
+        print("[Benchmark] 全部請求失敗（成功數為 0），以非零狀態結束")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

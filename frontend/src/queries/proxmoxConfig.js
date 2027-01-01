@@ -54,15 +54,20 @@ export function usePveStoragesQuery({ enabled = true } = {}) {
 export function useProxmoxConfigCacheUpdater() {
   const queryClient = useQueryClient();
   return {
-    setConfig(config) {
+    /* 寫入前先取消還在路上的重抓：存檔前送出的舊回應不能晚到而把剛寫入的設定蓋回去 */
+    async setConfig(config) {
+      await queryClient.cancelQueries({ queryKey: proxmoxConfigKeys.config });
       queryClient.setQueryData(proxmoxConfigKeys.config, config);
     },
-    updateStorage(updated) {
+    /* 寫入前先取消還在路上的重抓：存檔前送出的舊回應不能晚到而把剛寫入的設定蓋回去 */
+    async updateStorage(updated) {
+      await queryClient.cancelQueries({ queryKey: proxmoxConfigKeys.storages });
       queryClient.setQueryData(proxmoxConfigKeys.storages, (prev) => (
         Array.isArray(prev) ? prev.map((s) => (s.id === updated.id ? updated : s)) : prev
       ));
     },
-    updateNode(updated) {
+    async updateNode(updated) {
+      await queryClient.cancelQueries({ queryKey: proxmoxConfigKeys.nodes });
       queryClient.setQueryData(proxmoxConfigKeys.nodes, (prev) => (
         Array.isArray(prev) ? prev.map((n) => (n.id === updated.id ? updated : n)) : prev
       ));

@@ -54,9 +54,13 @@ engine = create_engine(
     pool_recycle=1800,
     pool_use_lifo=True,
     # 池上限（pool_size + max_overflow）必須 ≥ anyio threadpool 併發數（40），
-    # 否則高併發下持有 threadpool token 的請求會互等連線而餓死。
+    # 否則高併發下持有 threadpool token 的請求會互等連線而餓死；還要再留餘裕
+    # 給 lifespan 的三個迴圈（每個一把 leader 鎖連線加一條任務連線）與
+    # async 長串流抱著的交易，否則同步端點全滿時排程任務等 30 秒後就
+    # QueuePool TimeoutError。PgBouncer 的 DEFAULT_POOL_SIZE 要 ≥ 這個上限
+    # （見 docker-compose.yml），兩層只放大一層還是不夠。
     pool_size=10,
-    max_overflow=40,
+    max_overflow=50,
 )
 
 

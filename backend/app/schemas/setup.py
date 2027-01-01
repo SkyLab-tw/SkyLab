@@ -81,6 +81,9 @@ class SetupProxmoxTestResult(BaseModel):
     nodes: list[ProxmoxNodePublic] = []
     storages: list[SetupStoragePublic] = []
     error: str | None = None
+    # 部分節點的 storage 讀不到時仍回成功，但要告訴前端哪些節點沒讀到，
+    # 否則管理員會以為 Storage 清單是完整的（全部讀不到時 success 為 False）
+    storage_failed_nodes: list[str] = []
 
 
 class SetupProxmoxCreate(ProxmoxConnectionCreate):

@@ -3,8 +3,10 @@
 import uuid
 from datetime import datetime
 
+import sqlalchemy as sa
 from sqlmodel import Session, select
 
+from app.models import User
 from app.models.wireguard_peer import MANUAL_CONFIG_DEVICE_ID, WireGuardPeer
 
 
@@ -63,14 +65,29 @@ def list_revoked_before(*, session: Session, cutoff: datetime) -> list[WireGuard
     the record off ``MANUAL_CONFIG_DEVICE_ID`` (see
     ``MANUAL_CONFIG_REMOVED_PREFIX``), so from then on it is released here like
     any revoked desktop device.
+
+    The exception is an account that can no longer be restored: once the user
+    has left the recycle bin (``deleted_at`` set, ``trashed_at`` cleared by
+    ``forget_deleted_user``), nobody can sign in to remove the config, so a
+    manual record belonging to such an account is released here too. Accounts
+    still in the recycle bin (``trashed_at`` set) keep their manual record,
+    so a restored account's file still works.
     """
     return list(
         session.exec(
-            select(WireGuardPeer).where(
+            select(WireGuardPeer)
+            .join(User, User.id == WireGuardPeer.user_id, isouter=True)
+            .where(
                 WireGuardPeer.active.is_(False),
                 WireGuardPeer.revoked_at.is_not(None),
                 WireGuardPeer.revoked_at < cutoff,
-                WireGuardPeer.device_id != MANUAL_CONFIG_DEVICE_ID,
+                sa.or_(
+                    WireGuardPeer.device_id != MANUAL_CONFIG_DEVICE_ID,
+                    sa.and_(
+                        User.deleted_at.is_not(None),
+                        User.trashed_at.is_(None),
+                    ),
+                ),
             )
         ).all()
     )

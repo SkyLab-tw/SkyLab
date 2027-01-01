@@ -6,25 +6,28 @@ import { buildAboutInfo } from "./scripts/aboutInfo.mjs";
 
 export default defineConfig(({ mode }) => {
   const rootEnv = loadEnv(mode, path.resolve(import.meta.dirname, ".."), "");
-  const enableSignup = process.env.ENABLE_SIGNUP ?? rootEnv.ENABLE_SIGNUP ?? "true";
   const frontendPort = Number(
     process.env.FRONTEND_PORT || process.env.PORT || rootEnv.FRONTEND_HOST_PORT,
   ) || 5173;
   const backendPort = Number(
     process.env.BACKEND_PORT || rootEnv.BACKEND_HOST_PORT,
   ) || 8000;
+  // 「關於」分頁的原始碼連結覆寫：shell 環境變數優先，否則用根目錄 .env 的值
+  const repoUrl = process.env.SKYLAB_REPO_URL || rootEnv.SKYLAB_REPO_URL;
 
   return {
     define: {
-      "import.meta.env.ENABLE_SIGNUP": JSON.stringify(enableSignup),
       // 帳號設定「關於」分頁：版本、commit、授權與直接依賴清單，建置時從 package.json 產生
-      __SKYLAB_ABOUT__: JSON.stringify(buildAboutInfo(import.meta.dirname)),
+      __SKYLAB_ABOUT__: JSON.stringify(
+        buildAboutInfo(import.meta.dirname, repoUrl),
+      ),
     },
     plugins: [
       react(),
       // React Compiler：建置時自動 memo 化元件與 hook，取代手寫 useMemo／useCallback。
       // 違反 hooks 規則的元件會被整個略過（不報錯），既有行為不變。
       // plugin-react 6 不再接受 babel 選項，要經 @rolldown/plugin-babel 掛 preset。
+      // @babel/core 停在 7：用 8 編譯時，解構參數有預設值的元件與 hook 會整批被略過。
       babel({ presets: [reactCompilerPreset()] }),
     ],
     server: {

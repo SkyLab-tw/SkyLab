@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel
 
 from app.ai.teacher_judge import attachment_service, session_service
 from app.models.teacher_judge_attachment import TeacherJudgeSessionAttachment
@@ -13,12 +13,11 @@ from app.models.teacher_judge_session import (
     TeacherJudgeSessionMessage,
 )
 from app.services.rubric_parser import parse_document
+from tests.utils.sqlite import sqlite_session
 
 
 def _session() -> Session:
-    engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine)
-    return Session(engine)
+    return sqlite_session()
 
 
 def test_parse_document_supports_markdown_and_text() -> None:

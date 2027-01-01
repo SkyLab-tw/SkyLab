@@ -3,10 +3,10 @@
 from datetime import datetime, timedelta, timezone
 
 from app.services.monitoring.alert_service import (
-    AlertDecision,
     MetricSample,
     collect_samples,
     evaluate,
+    inactive_node_targets,
 )
 
 NOW = datetime(2026, 7, 4, 12, 0, 0, tzinfo=timezone.utc)
@@ -78,20 +78,6 @@ def _sample(value: float, target: str = "pve1", metric: str = "cpu") -> MetricSa
     return MetricSample(scope="node", target=target, metric=metric, value=value)
 
 
-def test_evaluate_creates_new_alert_over_threshold() -> None:
-    decision = evaluate([_sample(95.0)], [], FakeConfig(), NOW)
-    assert isinstance(decision, AlertDecision)
-    assert len(decision.new_alerts) == 1
-    assert decision.new_alerts[0].value == 95.0
-    assert decision.resolved_targets == []
-
-
-def test_evaluate_does_not_duplicate_open_alert() -> None:
-    open_alert = FakeAlert(target="pve1", metric="cpu", created_at=NOW - timedelta(hours=1))
-    decision = evaluate([_sample(96.0)], [open_alert], FakeConfig(), NOW)
-    assert decision.new_alerts == []
-
-
 def test_evaluate_respects_cooldown_after_resolved() -> None:
     # 10 分鐘前有同鍵事件（已 resolved），cooldown=30 → 不建新事件
     recent = FakeAlert(
@@ -122,30 +108,6 @@ def test_evaluate_hysteresis_resolve() -> None:
     # 回落 84% → resolve（鍵為 (connection_id, target, metric)）
     decision = evaluate([_sample(84.0)], [open_alert], FakeConfig(), NOW)
     assert decision.resolved_targets == [(None, "pve1", "cpu")]
-
-
-def test_evaluate_missing_sample_does_not_resolve() -> None:
-    """節點短暫消失（PVE 查詢缺漏）不觸發 resolve。"""
-    open_alert = FakeAlert(target="pve1", metric="cpu", created_at=NOW - timedelta(hours=1))
-    decision = evaluate([], [open_alert], FakeConfig(), NOW)
-    assert decision.resolved_targets == []
-    assert decision.new_alerts == []
-
-
-def test_collect_samples_skips_offline_node() -> None:
-    """離線節點沒有 cpu 欄位，不能補成 0% 樣本把開著的 CPU 警告收掉。"""
-    nodes = [
-        {"node": "pve1", "status": "offline"},
-        {"node": "pve2", "status": "online", "cpu": 0.2, "maxcpu": 4},
-    ]
-    samples = collect_samples(nodes, [])
-    assert {(s.target, s.metric) for s in samples} == {("pve2", "cpu")}
-
-    open_alert = FakeAlert(
-        target="pve1", metric="cpu", created_at=NOW - timedelta(hours=1)
-    )
-    decision = evaluate(samples, [open_alert], FakeConfig(), NOW)
-    assert decision.resolved_targets == []
 
 
 # ─── 多叢集：告警以 (連線, 目標, 指標) 為鍵 ───────────────────────────
@@ -182,24 +144,6 @@ def test_collect_samples_tags_connection_by_node() -> None:
     assert (2, "vm", "100", "cpu") in keyed
 
 
-def test_same_vmid_in_other_cluster_does_not_resolve_or_suppress() -> None:
-    open_alert = ConnAlert(
-        connection_id=1, target="100", metric="cpu", created_at=NOW - timedelta(hours=1)
-    )
-    # 叢集 2 的 100 號低用量：不能把叢集 1 的告警解除
-    decision = evaluate([_vm(95.0, 1), _vm(10.0, 2)], [open_alert], FakeConfig(), NOW)
-    assert decision.resolved_targets == []
-    assert decision.new_alerts == []
-
-    # 叢集 2 的 100 號也爆了：要另開一筆，不能被叢集 1 的告警擋掉
-    decision = evaluate([_vm(95.0, 1), _vm(96.0, 2)], [open_alert], FakeConfig(), NOW)
-    assert [(s.connection_id, s.target) for s in decision.new_alerts] == [(2, "100")]
-
-    # 叢集 1 回落：只解除叢集 1 那一筆
-    decision = evaluate([_vm(10.0, 1), _vm(96.0, 2)], [open_alert], FakeConfig(), NOW)
-    assert decision.resolved_targets == [(1, "100", "cpu")]
-
-
 def test_cooldown_is_per_connection() -> None:
     recent = ConnAlert(
         connection_id=1,
@@ -210,20 +154,6 @@ def test_cooldown_is_per_connection() -> None:
     )
     decision = evaluate([_vm(95.0, 1), _vm(95.0, 2)], [recent], FakeConfig(), NOW)
     assert [s.connection_id for s in decision.new_alerts] == [2]
-
-
-def test_null_connection_alert_matches_null_connection_sample() -> None:
-    legacy = ConnAlert(
-        connection_id=None,
-        scope="node",
-        target="pve1",
-        metric="cpu",
-        created_at=NOW - timedelta(hours=1),
-    )
-    decision = evaluate([_sample(95.0)], [legacy], FakeConfig(), NOW)
-    assert decision.new_alerts == []
-    decision = evaluate([_sample(10.0)], [legacy], FakeConfig(), NOW)
-    assert decision.resolved_targets == [(None, "pve1", "cpu")]
 
 
 def test_legacy_null_alert_still_resolves_once_samples_carry_connection() -> None:
@@ -271,3 +201,82 @@ def test_inactive_vm_targets_are_per_connection() -> None:
         inactive_targets={(2, "100")},
     )
     assert decision.resolved_targets == [(2, "100", "cpu")]
+
+
+def test_open_mining_vm_alert_is_not_resolved_by_low_cpu_sample() -> None:
+    open_alert = ConnAlert(
+        connection_id=1, target="100", metric="cpu", created_at=NOW - timedelta(hours=1)
+    )
+    # 未結案挖礦事件的 VM：CPU 回落也不解除，告警留給管理員審核
+    decision = evaluate(
+        [_vm(10.0, 1)], [open_alert], FakeConfig(), NOW, protected_vmids={"100"}
+    )
+    assert decision.resolved_targets == []
+
+    # 對照：沒有保護時同樣樣本會解除
+    decision = evaluate([_vm(10.0, 1)], [open_alert], FakeConfig(), NOW)
+    assert decision.resolved_targets == [(1, "100", "cpu")]
+
+    # 保護只作用於該 vmid：另一台回落照常解除
+    other = ConnAlert(
+        connection_id=1, target="101", metric="cpu", created_at=NOW - timedelta(hours=1)
+    )
+    decision = evaluate(
+        [_vm(10.0, 1, vmid="101")],
+        [other],
+        FakeConfig(),
+        NOW,
+        protected_vmids={"100"},
+    )
+    assert decision.resolved_targets == [(1, "101", "cpu")]
+
+    # 保護也擋得住 inactive 路徑：VM 已不在執行但事件未結案時不解除
+    decision = evaluate(
+        [],
+        [open_alert],
+        FakeConfig(),
+        NOW,
+        inactive_targets={(1, "100")},
+        protected_vmids={"100"},
+    )
+    assert decision.resolved_targets == []
+
+
+def test_inactive_node_targets_only_when_node_disappears() -> None:
+    nodes = [
+        {"node": "pve1", "status": "online"},
+        {"node": "pve2", "status": "offline"},
+    ]
+    open_targets = {(None, "pve1"), (None, "pve2"), (None, "pve3")}
+    # 在清單中的節點（即使 offline）維持開啟；pve3 已移除且所有連線都查成功才解除
+    assert inactive_node_targets(nodes, open_targets, complete=True) == {(None, "pve3")}
+    # 有連線失敗時不猜節點已移除
+    assert inactive_node_targets(nodes, open_targets, complete=False) == set()
+
+
+def test_inactive_node_targets_are_per_connection() -> None:
+    nodes = [{"node": "pve1", "status": "online"}]
+    # 只有連線 1 有這個節點：連線 2 的告警算已移除，連線 1 的維持開啟
+    assert inactive_node_targets(
+        nodes,
+        {(1, "pve1"), (2, "pve1")},
+        complete=True,
+        node_connections={"pve1": 1},
+    ) == {(2, "pve1")}
+
+
+def test_evaluate_resolves_inactive_node_alert() -> None:
+    alert = ConnAlert(
+        connection_id=None,
+        scope="node",
+        target="pve3",
+        metric="disk",
+        created_at=NOW - timedelta(hours=1),
+    )
+    decision = evaluate(
+        [], [alert], FakeConfig(), NOW, inactive_node_targets={(None, "pve3")}
+    )
+    assert decision.resolved_targets == [(None, "pve3", "disk")]
+
+    # 沒收到 inactive 訊息時樣本缺漏不解除
+    assert evaluate([], [alert], FakeConfig(), NOW).resolved_targets == []

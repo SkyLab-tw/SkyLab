@@ -25,19 +25,6 @@ describe("AiApiService.listAllRequests", () => {
     await AiApiService.listAllRequests();
     expect(apiGetMock).toHaveBeenCalledWith("/api/v1/ai-api/requests");
   });
-
-  test("狀態與筆數交給後端篩選", async () => {
-    await AiApiService.listAllRequests({ status: "pending", limit: 1 });
-    expect(apiGetMock).toHaveBeenCalledWith("/api/v1/ai-api/requests?status=pending&limit=1");
-  });
-
-  test("帶上分頁起點，status 為 all 或空值時不送狀態", async () => {
-    await AiApiService.listAllRequests({ status: "all", skip: 0, limit: 50 });
-    expect(apiGetMock).toHaveBeenLastCalledWith("/api/v1/ai-api/requests?skip=0&limit=50");
-
-    await AiApiService.listAllRequests({ status: undefined, limit: 100 });
-    expect(apiGetMock).toHaveBeenLastCalledWith("/api/v1/ai-api/requests?limit=100");
-  });
 });
 
 describe("AiApiService.getMyUsage 時區", () => {

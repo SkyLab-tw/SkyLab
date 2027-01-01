@@ -1,8 +1,8 @@
 {
-  "quota.violation.cpu": "CPUがクォータを超過しています（現在 {used} + 追加 {delta} > 上限 {limit} cores）",
-  "quota.violation.memory": "メモリがクォータを超過しています（現在 {used} + 追加 {delta} > 上限 {limit} MB）",
-  "quota.violation.disk": "ディスクがクォータを超過しています（現在 {used} + 追加 {delta} > 上限 {limit} GB）",
-  "quota.violation.instances": "インスタンス数がクォータを超過しています（現在 {used} + 追加 {delta} > 上限 {limit} 台）",
+  "quota.violation.cpu": "CPUがクォータを超過しています（現在 {used} + 追加 {delta} > 上限 {limit} cores）。現在の使用量にはごみ箱のマシンも含まれます。完全に削除すると解放されます",
+  "quota.violation.memory": "メモリがクォータを超過しています（現在 {used} + 追加 {delta} > 上限 {limit} MB）。現在の使用量にはごみ箱のマシンも含まれます。完全に削除すると解放されます",
+  "quota.violation.disk": "ディスクがクォータを超過しています（現在 {used} + 追加 {delta} > 上限 {limit} GB）。現在の使用量にはごみ箱のマシンも含まれます。完全に削除すると解放されます",
+  "quota.violation.instances": "インスタンス数がクォータを超過しています（現在 {used} + 追加 {delta} > 上限 {limit} 台）。現在の使用量にはごみ箱のマシンも含まれます。完全に削除すると解放されます",
   "recommendation.usageLabel.coursework": "授業課題",
   "recommendation.usageLabel.teaching": "教育サービス",
   "recommendation.usageLabel.research": "研究用途",
@@ -13,6 +13,7 @@
   "recommendation.gpuCandidateReason": "この GPU には現在利用可能な空き容量があり、デフォルトの推奨として適しています。",
   "recommendation.gpuReasonSelected": "AI が現在利用可能な GPU とノードの状況に基づき最適なマッピングを選択しました。",
   "recommendation.gpuReasonInsufficient": "ユーザーが GPU を明示的に必要としていますが、現在利用可能な GPU 容量が不足しています。",
+  "recommendation.gpuReasonLookupFailed": "ユーザーが GPU を明示的に必要としていますが、GPU の状態を一時的に確認できません。フォームで利用可能な GPU をご確認ください。",
   "recommendation.recommendedPathWhy": "AI が要件と利用可能なデバイスに基づいて推奨パスを計画しました。",
   "recommendation.environmentReason.vm": "オペレーティングシステムまたは環境要件を満たすため VM を使用します。",
   "recommendation.environmentReason.lxc": "より軽量なサービス展開を実現するため LXC を使用します。",
@@ -25,5 +26,7 @@
   "recommendation.summary.sourceMissing": "OS はフォームで選択してください",
   "recommendation.summary.gpuSelected": "GPU：{gpu}。",
   "recommendation.summary.gpuUnavailable": "現在利用できる GPU がないため、GPU なしの構成で申請し、空きが出たら調整してください。",
+  "recommendation.summary.gpuLookupFailed": "GPU の状態を一時的に確認できないため、フォームで利用可能な GPU をご確認ください。",
+  "recommendation.summary.windowsUnavailable": "現在利用できる Windows の OS がないため、フォームで別の OS を選択してください。",
   "recommendation.summary.fallback": "今回は AI による計画が完了しなかったため、入力済みの要件からルールで生成した構成です。送信前にご確認ください。"
 }

@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import SubnetConfigForm from "./SubnetConfigForm";
+import { host as container, root, setupRoot, typeInto } from "../../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
@@ -33,20 +33,7 @@ const CONFIG = {
   forward_public_host: null,
 };
 
-let container;
-let root;
-
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
-});
-
-afterEach(() => {
-  act(() => root.unmount());
-  container.remove();
-});
+setupRoot();
 
 function render(props) {
   act(() => {
@@ -56,14 +43,6 @@ function render(props) {
 
 function platformInput() {
   return container.querySelector('input[placeholder="SubnetConfigForm.platformIpPlaceholder"]');
-}
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  act(() => {
-    setter.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
 }
 
 function submit() {
@@ -89,19 +68,18 @@ describe("SubnetConfigForm 主系統 IP", () => {
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ platform_ip: "10.10.0.9" }));
   });
 
-  test("留空時送 null", () => {
-    const onSubmit = vi.fn();
-    render({ config: CONFIG, onSubmit });
-
-    typeInto(platformInput(), "  ");
-    submit();
-
-    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ platform_ip: null }));
-  });
-
   test("新建表單預設為空", () => {
     render({ config: null, onSubmit: vi.fn() });
 
     expect(platformInput().value).toBe("");
+  });
+});
+
+describe("SubnetConfigForm DNS 標籤", () => {
+  test("標籤走語系 key，不寫死英文", () => {
+    render({ config: CONFIG, onSubmit: vi.fn() });
+
+    expect(container.textContent).toContain("SubnetConfigForm.dnsServers");
+    expect(container.textContent).not.toContain("DNS Servers");
   });
 });

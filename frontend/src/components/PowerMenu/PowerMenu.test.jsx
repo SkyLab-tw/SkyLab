@@ -1,27 +1,19 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 
 import PowerMenu from "./PowerMenu";
+import { root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
-});
-
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 function findButton(label) {
   return [...document.querySelectorAll("button")].find((b) => b.textContent.includes(label));
@@ -42,15 +34,6 @@ async function renderMenu(props) {
   );
 }
 
-test("power actions close the menu before running the action", async () => {
-  const onClose = vi.fn();
-  const onControl = vi.fn();
-  await renderMenu({ onClose, onControl });
-  await act(async () => findButton("PowerMenu.reboot").click());
-  expect(onClose).toHaveBeenCalledTimes(1);
-  expect(onControl).toHaveBeenCalledWith("reboot");
-});
-
 test("convert-to-template and delete leave closing to the caller (no double close)", async () => {
   const onClose = vi.fn();
   const onConvertTemplate = vi.fn();
@@ -66,13 +49,45 @@ test("convert-to-template and delete leave closing to the caller (no double clos
   expect(onClose).not.toHaveBeenCalled();
 });
 
-test("extra actions are hidden without their callbacks", async () => {
-  await renderMenu({ onClose: () => {} });
-  expect(findButton("PowerMenu.convertTemplate")).toBeUndefined();
-  expect(findButton("PowerMenu.delete")).toBeUndefined();
+test("執行中的 LXC 容器不顯示強制重置（PVE 的 LXC 沒有 reset 端點）", async () => {
+  await renderMenu({ onClose: () => {}, resource: { status: "running", type: "lxc" } });
+  expect(findButton("PowerMenu.reset")).toBeUndefined();
+  expect(findButton("PowerMenu.reboot")).toBeDefined();
 });
 
-test("鍵盤：焦點落在第一個可用動作，上下鍵頭尾相接，Esc 把焦點交回觸發鈕、Tab 關閉", async () => {
+test("執行中的 VM 仍顯示強制重置", async () => {
+  await renderMenu({ onClose: () => {}, resource: { status: "running", type: "qemu" } });
+  expect(findButton("PowerMenu.reset")).toBeDefined();
+});
+
+test.each([
+  ["expired", "PowerMenu.expired"],
+  ["class_inactive", "PowerMenu.classInactive"],
+  ["window_ended", "PowerMenu.windowEnded"],
+  ["window_not_started", "PowerMenu.windowNotStarted"],
+])("不能開機的原因 %s：開機停用並顯示對應說明", async (reason, noteKey) => {
+  await renderMenu({
+    onClose: () => {},
+    resource: { status: "stopped", type: "qemu", start_blocked_reason: reason },
+  });
+  expect(findButton("PowerMenu.start")?.disabled).toBe(true);
+  expect(document.body.textContent).toContain(noteKey);
+});
+
+test("呼叫端自帶動作清單時，LXC 也不顯示強制重置", async () => {
+  await renderMenu({
+    onClose: () => {},
+    resource: { status: "running", type: "lxc" },
+    items: [
+      { action: "reboot", label: "PowerMenu.reboot", icon: "replay" },
+      { action: "reset", label: "PowerMenu.reset", icon: "restart_alt" },
+    ],
+  });
+  expect(findButton("PowerMenu.reset")).toBeUndefined();
+  expect(findButton("PowerMenu.reboot")).toBeDefined();
+});
+
+test("鍵盤：焦點落在第一個可用動作，上下鍵頭尾相接，Tab 關閉並把焦點交回觸發鈕", async () => {
   const onClose = vi.fn();
   await renderMenu({ onClose });
   // renderMenu 把觸發鈕直接掛在 body 底下

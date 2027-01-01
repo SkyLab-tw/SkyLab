@@ -18,26 +18,50 @@ from app.infrastructure.ssh import forget_host_key, generate_ed25519_keypair
 
 
 class _FakeChannel:
+    def __init__(self, out: bytes = b"ok", err: bytes = b"") -> None:
+        self._out = bytearray(out)
+        self._err = bytearray(err)
+        self.closed = False
+
+    @property
+    def eof_received(self) -> bool:
+        return not self._out and not self._err
+
+    def recv_ready(self) -> bool:
+        return bool(self._out)
+
+    def recv(self, nbytes: int) -> bytes:
+        data = bytes(self._out[:nbytes])
+        del self._out[:nbytes]
+        return data
+
+    def recv_stderr_ready(self) -> bool:
+        return bool(self._err)
+
+    def recv_stderr(self, nbytes: int) -> bytes:
+        data = bytes(self._err[:nbytes])
+        del self._err[:nbytes]
+        return data
+
+    def exit_status_ready(self) -> bool:
+        return not self._out and not self._err
+
     def recv_exit_status(self) -> int:
         return 0
 
+    def close(self) -> None:
+        self.closed = True
+
 
 class _FakeStream:
-    def __init__(self, data: str = "") -> None:
-        self._data = data
-        self._consumed = False
-        self.channel = _FakeChannel()
-
-    def read(self, size: int = -1) -> bytes:
-        if self._consumed:
-            return b""
-        self._consumed = True
-        return self._data.encode()
+    def __init__(self, channel: _FakeChannel) -> None:
+        self.channel = channel
 
 
 class _FakeSSHClient:
     def exec_command(self, *_args, **_kwargs):
-        return None, _FakeStream("ok"), _FakeStream("")
+        channel = _FakeChannel()
+        return None, _FakeStream(channel), _FakeStream(channel)
 
     def close(self) -> None:
         return None

@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const courses = { listSchedule: vi.fn() };
 const resources = { list: vi.fn(), get: vi.fn(), start: vi.fn(), shutdown: vi.fn() };
@@ -25,24 +25,11 @@ const { sessionDayLabel } = await import("./CourseTicket");
 const { createTestQueryClient, withQueryClient } = await import("../../../queries/testing");
 const { resourceKeys } = await import("../../../queries/resources");
 
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   localStorage.clear();
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 it("renders the home overview from the schedule, resources and quick templates only", async () => {
   courses.listSchedule.mockResolvedValue([
@@ -60,6 +47,38 @@ it("renders the home overview from the schedule, resources and quick templates o
   expect(quickPractice.listTemplates).toHaveBeenCalledTimes(1);
   expect(host.textContent).toContain("Linux 入門");
   expect(host.textContent).toContain("lab-web");
+});
+
+it("confirms shutdown with the course environment name instead of the hostname", async () => {
+  courses.listSchedule.mockResolvedValue([]);
+  resources.list.mockResolvedValue([
+    { vmid: 201, name: "cls-59cd29db-1-1", course_environment_name: "Linux 系統管理", type: "lxc", status: "running" },
+  ]);
+  resources.shutdown.mockResolvedValue({});
+  quickPractice.listTemplates.mockResolvedValue([]);
+  quickPractice.listMySessions.mockResolvedValue([]);
+  confirmMock.mockResolvedValue(true);
+
+  const originalT = translation.t;
+  translation.t = (key, params) => (params?.name ? `${key}:${params.name}` : key);
+  try {
+    await act(async () => root.render(withQueryClient(<MemoryRouter><StudentHomePage /></MemoryRouter>)));
+    await flush();
+
+    const shutdown = [...host.querySelectorAll("button")]
+      .find((button) => button.getAttribute("aria-label")?.startsWith("HomeOverview.shutdownAria"));
+    expect(shutdown).toBeTruthy();
+    await act(async () => shutdown.click());
+    await flush();
+  } finally {
+    translation.t = originalT;
+  }
+
+  expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({
+    title: "HomeOverview.confirmShutdownTitle:Linux 系統管理",
+  }));
+  expect(confirmMock.mock.calls[0][0].title).not.toContain("cls-59cd29db-1-1");
+  expect(resources.shutdown).toHaveBeenCalledWith(201);
 });
 
 it("marks the shut-down machine as stopped in the shared resources cache", async () => {
@@ -86,19 +105,6 @@ it("marks the shut-down machine as stopped in the shared resources cache", async
   /* 只改那一台，不整頁重抓 */
   expect(resources.list).toHaveBeenCalledTimes(1);
   expect(client.getQueryData(resourceKeys.mine).resources.map((item) => item.status)).toEqual(["stopped", "running"]);
-});
-
-it("keeps the page usable when only the schedule fails", async () => {
-  courses.listSchedule.mockRejectedValue(new Error("500"));
-  resources.list.mockResolvedValue([{ vmid: 101, name: "lab-web", type: "lxc", status: "running" }]);
-  quickPractice.listTemplates.mockResolvedValue([]);
-  quickPractice.listMySessions.mockResolvedValue([]);
-
-  await act(async () => root.render(withQueryClient(<MemoryRouter><StudentHomePage /></MemoryRouter>)));
-  await flush();
-
-  expect(host.textContent).not.toContain("StudentHomePage.loadingLabel");
-  expect(host.textContent).toContain("lab-web");
 });
 
 it("keeps the failed-machines panel up during a background retry instead of flashing back to loading", async () => {

@@ -1,5 +1,12 @@
 import { Suspense, lazy } from "react";
-import { Navigate, Route, Routes, useParams, useSearchParams } from "react-router-dom";
+import {
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useParams,
+  useSearchParams,
+} from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useAuth } from "./contexts/AuthContext";
 import DashboardLayout from "./layout/DashboardLayout";
@@ -134,8 +141,31 @@ function LegacySettingsRedirect() {
   return <Navigate to={target} replace />;
 }
 
+/** 登入後要回到的站內路徑：只接受以單一斜線開頭、不是 /login 本身的路徑，其餘回首頁。
+    state 可能來自歷史紀錄裡被改過的內容，外部網址與協議相對網址（//host）一律不接受。
+    state 帶 userId（登入過期時記下的原使用者）且和現在登入的使用者不同時回首頁，
+    不要把換帳號的人帶到前一個人的頁面；一開始就未登入沒有 userId，照常回原頁。 */
+function loginReturnTarget(state, currentUserId) {
+  if (
+    state?.userId != null
+    && currentUserId != null
+    && String(state.userId) !== String(currentUserId)
+  ) {
+    return "/dashboard";
+  }
+  const from = state?.from;
+  if (typeof from !== "string" || !from.startsWith("/") || from.startsWith("//")) {
+    return "/dashboard";
+  }
+  if (from.split("?")[0] === "/login") return "/dashboard";
+  return from;
+}
+
 function App() {
-  const { user, loading, authStatus, authError, retrySession, loginPreflightPending } = useAuth();
+  const { user, loading, authStatus, authError, retrySession, loginPreflightPending, signedOut, expiredUserId } = useAuth();
+  /* 路徑判斷要用訂閱 router 的 useLocation：讀 window.location 時 App 不會跟著導航
+     重繪，提早回傳的開發頁與驗證頁就停在舊畫面（網址已經變了，畫面還在）。 */
+  const location = useLocation();
   useModalScrollLock();
   /* 連不上後按「重新連線」：重新驗證期間 authStatus 回到 checking，但上一輪的錯誤還留著。
      這段期間畫面留在斷線頁播「接上」的動畫，不要閃回「正在驗證登入狀態」卡再閃回來 */
@@ -143,24 +173,24 @@ function App() {
   const isAdmin = isAdminUser(user);
   const canTeach = canTeachUser(user);
   const isDeviceApproval = Boolean(
-    new URLSearchParams(window.location.search).get("device_code"),
+    new URLSearchParams(location.search).get("device_code"),
   );
   const isResetLink =
-    (window.location.pathname === "/login" || window.location.pathname === "/reset-password") &&
-    hasResetToken(window.location.search);
+    (location.pathname === "/login" || location.pathname === "/reset-password") &&
+    hasResetToken(location.search, location.hash);
 
   /* 開發用樣式對照頁：不需登入、不打後端，放在所有登入閘門之前 */
-  if (DevStylePage && window.location.pathname === "/dev/style") {
+  if (DevStylePage && location.pathname === "/dev/style") {
     return <Suspense fallback={<AuthBootstrapState />}><DevStylePage /></Suspense>;
   }
-  if (LoginPreview && window.location.pathname === "/dev/login") {
+  if (LoginPreview && location.pathname === "/dev/login") {
     return <Suspense fallback={<AuthBootstrapState />}><LoginPreview /></Suspense>;
   }
 
-  if (window.location.pathname === "/verify-email-change") {
+  if (location.pathname === "/verify-email-change") {
     return <Suspense fallback={<AuthBootstrapState />}><VerifyEmailChangePage /></Suspense>;
   }
-  if (window.location.pathname === "/verify-signup") {
+  if (location.pathname === "/verify-signup") {
     return <Suspense fallback={<AuthBootstrapState />}><VerifySignupPage /></Suspense>;
   }
 
@@ -207,14 +237,15 @@ function App() {
       <Route
         path="/login"
         element={
-          user && !isDeviceApproval && !hasResetToken(window.location.search) ? (
-            <Navigate to="/dashboard" replace />
+          user && !isDeviceApproval && !hasResetToken(location.search, location.hash) ? (
+            /* 登入前被導去登入頁的站內路徑（例如推播通知的深層連結）優先回到原頁，沒有才去首頁 */
+            <Navigate to={loginReturnTarget(location.state, user?.id)} replace />
           ) : (
             <LoginRoute />
           )
         }
       />
-      {/* 重設密碼信的連結 /reset-password?token=...：保留查詢字串轉到 /login，登入前後都要能用 */}
+      {/* 重設密碼信的連結 /reset-password#token=...（舊信件為 ?token=...）：保留 token 轉到 /login，登入前後都要能用 */}
       <Route path="/reset-password" element={<ResetPasswordRedirect />} />
       {/* 初始化精靈：登入前後都可開，完成後頁面自己會提示已初始化 */}
       <Route
@@ -339,8 +370,33 @@ function App() {
           <Route path="*" element={<NotFoundPage />} />
         </Route>
       ) : (
-        /* 未登入時所有路徑（含 /）都導向登入；對外的介紹頁是獨立的官網（site/） */
-        <Route path="*" element={<Navigate to="/login" replace />} />
+        /* 未登入時所有路徑（含 /）都導向登入；對外的介紹頁是獨立的官網（site/）。
+           帶上原本的站內路徑，登入後回到原頁，不要一律丟去首頁。
+           主動登出時不帶 from：換帳號登入後不要回到前一個人的頁面。
+           登入過期時帶上過期前的使用者 id，登入後換帳號時 loginReturnTarget 會擋下。 */
+        <Route
+          path="*"
+          element={
+            signedOut ? (
+              <Navigate to="/login" replace />
+            ) : expiredUserId != null ? (
+              <Navigate
+                to="/login"
+                replace
+                state={{
+                  from: `${location.pathname}${location.search}`,
+                  userId: expiredUserId,
+                }}
+              />
+            ) : (
+              <Navigate
+                to="/login"
+                replace
+                state={{ from: `${location.pathname}${location.search}` }}
+              />
+            )
+          }
+        />
       )}
     </Routes>
   );

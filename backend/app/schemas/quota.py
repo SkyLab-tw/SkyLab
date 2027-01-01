@@ -58,7 +58,7 @@ class GlobalQuotaUpdate(BaseModel):
     # AI 額度 0 = 無限（與其他配額欄位相同）
     ai_rpm_student: int | None = Field(default=None, ge=0, le=1000)
     ai_rpm_teacher: int | None = Field(default=None, ge=0, le=1000)
-    ai_max_in_progress: int | None = Field(default=None, ge=0)
+    ai_max_in_progress: int | None = Field(default=None, ge=0, le=2147483647)
 
 
 class AIModelLimitUpdate(BaseModel):

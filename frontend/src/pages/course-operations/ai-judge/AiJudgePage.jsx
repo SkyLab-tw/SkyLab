@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import LoadingState from "../../../components/LoadingState/LoadingState";
@@ -45,10 +45,18 @@ function classLoadError(reason) {
   return { kind: "failed" };
 }
 
-export function toAiJudgeMembers(students) {
+export function toAiJudgeMembers(students, roster = []) {
+  /* 教室學生回應沒有名單列 id，檢查結果的 student_id 卻是名單列 id：
+     用班級詳情的名單（user_id 唯一）對應，機器重建換了 VMID 才能用學生＋節點比對。
+     回應若帶自己的 id 優先用它，不依賴名單對應。 */
+  const enrollmentIdByUserId = new Map(
+    (Array.isArray(roster) ? roster : [])
+      .filter((row) => row?.user_id != null && row?.id != null)
+      .map((row) => [String(row.user_id), row.id]),
+  );
   return (Array.isArray(students) ? students : []).flatMap((student) =>
     (student.vms ?? []).map((vm) => ({
-      student_id: student.id,
+      student_id: student.id ?? enrollmentIdByUserId.get(String(student.user_id)),
       user_id: student.user_id,
       email: student.email,
       full_name: student.full_name,
@@ -62,14 +70,15 @@ export function toAiJudgeMembers(students) {
   );
 }
 
-function LockedFeature() {
+export function LockedFeature({ status }) {
   const { t } = useTranslation("teaching");
+  const archived = status === "archived";
   return (
     <section className={styles.lockedFeature} data-guide="ai-judge-locked">
       <span><MIcon name="lock" size={22} /></span>
       <div>
-        <h2>{t("ClassWorkspacePage.notYetAvailableTitle", { label: t("ClassWorkspacePage.tabAiLabel") })}</h2>
-        <p>{t("ClassWorkspacePage.lockedFeatureDesc")}</p>
+        <h2>{t(archived ? "ClassWorkspacePage.archivedFeatureTitle" : "ClassWorkspacePage.notYetAvailableTitle", { label: t("ClassWorkspacePage.tabAiLabel") })}</h2>
+        <p>{t(archived ? "ClassWorkspacePage.archivedFeatureDesc" : "ClassWorkspacePage.lockedFeatureDesc")}</p>
       </div>
     </section>
   );
@@ -89,14 +98,17 @@ export default function AiJudgePage() {
   const loadError = classQuery.data === undefined && !classQuery.isFetching ? classLoadError(classQuery.error) : null;
 
   /* 老師上課中途才開學生機器，機器標籤的開機燈號要跟著變：15 秒刷新、分頁隱藏時暫停、
-     背景刷新失敗保留上一份；內容沒變時 structural sharing 讓 members 維持同一個參考，不重繪 */
+     背景刷新失敗保留上一份；內容沒變時 structural sharing 讓原始資料維持同一個參考，
+     members 依原始資料與班級名單對應，兩者都沒變時維持同一個參考，不重繪 */
   const membersActive = item?.status === "active";
   const membersQuery = useClassStudentsQuery(item?.id, {
     enabled: membersActive,
     refetchInterval: MEMBERS_REFRESH_MS,
-    select: toAiJudgeMembers,
   });
-  const members = membersQuery.data ?? EMPTY;
+  const members = useMemo(
+    () => (membersQuery.data ? toAiJudgeMembers(membersQuery.data, item?.students) : EMPTY),
+    [membersQuery.data, item?.students],
+  );
   /* 只有第一次載入顯示載入中：首載失敗後的輪詢重試不可把 AiJudgePanel 換成載入畫面（會清掉面板狀態）。
      沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，所以用 useQueryView：失敗後重試期間仍算失敗 */
   const membersView = useQueryView(membersQuery);
@@ -149,7 +161,7 @@ export default function AiJudgePage() {
         onSelect={(key) => { if (key !== "ai") leaveTo(`/class-management/${classId}/${key}`); }}
       />
       <div className={styles.workspaceContent}>
-        {item.status !== "active" ? <LockedFeature /> : membersLoading ? <LoadingState text={t("AiJudgePage.loadingMachines")} /> : <AiJudgePanel classId={item.id} members={members} machineNodes={item.machine_nodes ?? []} weeks={item.weeks} />}
+        {item.status !== "active" ? <LockedFeature status={item.status} /> : membersLoading ? <LoadingState text={t("AiJudgePage.loadingMachines")} /> : <AiJudgePanel classId={item.id} members={members} machineNodes={item.machine_nodes ?? []} weeks={item.weeks} />}
       </div>
     </div>
   );

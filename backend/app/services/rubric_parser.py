@@ -30,6 +30,15 @@ _ZIP_LOCAL_HEADER_SIGNATURE = b"PK\x03\x04"
 # 單份 PDF 的頁數上限：pdfplumber 逐頁抽字與表格，頁數沒有上限時
 # 一份檔案就能把 worker 佔住幾十分鐘。
 MAX_PDF_PAGES = 200
+# PDF 純文字分行容差：同一行不同字型／字級的 top 常有零點幾 pt 的差異，
+# 差在這個範圍內視為同一行（pdfplumber 的 extract_words 沒有 line_number）。
+PDF_LINE_TOLERANCE_PT = 3.0
+# Word 表格單一儲存格的跨欄上限：w:gridSpan 以 int() 讀入沒有範圍檢查，
+# 不夾住的話一個儲存格就能讓 row.cells 展開出數億個元素。
+MAX_GRID_SPAN = 63
+# .docx 解析過程累計的輸出字數上限：超過就中止，不要等解析完才檢查，
+# 否則展開後的字串還會再乘上 gridSpan。
+MAX_DOCX_EXTRACTED_CHARS = 12_000
 # .doc 轉檔（LibreOffice）的逾時秒數
 DOC_CONVERT_TIMEOUT_SECONDS = 30
 
@@ -96,23 +105,128 @@ def parse_docx(file_bytes: bytes) -> str:
     """用 python-docx 解析 .docx，段落與表格都轉為 Markdown 文字。"""
     from docx import Document  # type: ignore
 
+    from app.core.i18n import t
+
     _guard_zip_document(file_bytes)
     doc = Document(io.BytesIO(file_bytes))
     lines: list[str] = []
+    total_chars = 0
+
+    def _charge(chars: int) -> None:
+        nonlocal total_chars
+        total_chars += chars
+        if total_chars > MAX_DOCX_EXTRACTED_CHARS:
+            raise ValueError(
+                t(
+                    "rubric_parser.extracted_text_too_large",
+                    limit=MAX_DOCX_EXTRACTED_CHARS,
+                )
+            )
 
     for block in _iter_block_items(doc):
         if block["type"] == "paragraph":
             text = block["text"].strip()
             if text:
+                _charge(len(text))
                 lines.append(text)
         elif block["type"] == "table":
-            rows = [
-                [_clean_cell(cell.text) for cell in row.cells]
-                for row in block["table"].rows
-            ]
+            rows = _docx_table_rows(block["table"], _charge)
             lines.extend(_markdown_table(rows))
 
     return "\n".join(lines)
+
+
+def _bounded_grid_span(tc) -> int:  # type: ignore
+    """儲存格的跨欄數，夾在 1 到 MAX_GRID_SPAN 之間。
+
+    ``tc.grid_span`` 只做 int() 轉換，惡意檔案可以寫 20 億；直接拿去
+    range() 展開就會耗盡記憶體，所以只允許合理上限內的跨欄。
+    """
+    return max(1, min(int(tc.grid_span), MAX_GRID_SPAN))
+
+
+def _local_tag(element) -> str:  # type: ignore
+    """XML 標籤的本地名稱（去掉命名空間前綴）。"""
+    return element.tag.split("}")[-1] if "}" in element.tag else element.tag
+
+
+def _iter_expanded_children(parent) -> Iterator:  # type: ignore
+    """依文件順序走訪子元素，遇到 ``w:sdt`` 就改走訪它的 ``w:sdtContent``。
+
+    用棧展開而非遞迴，巢狀的內容控制項再深也不會爆掉呼叫棧；
+    控制項沒有 ``w:sdtContent`` 時沒有內容可取，直接略過。
+    """
+    stack: list[Iterator] = [iter(parent.iterchildren())]
+    while stack:
+        try:
+            child = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        if _local_tag(child) == "sdt":
+            for content in child.iterchildren():
+                if _local_tag(content) == "sdtContent":
+                    stack.append(iter(content.iterchildren()))
+                    break
+            continue
+        yield child
+
+
+def _inline_text(element) -> str:  # type: ignore
+    """取段落（或超連結）內的文字，依文件順序取 ``w:r`` 與 ``w:hyperlink``。
+
+    不能用 ``Paragraph.text``：它只看段落的直接子元素，包在
+    ``w:sdt`` 裡的 run 會被略過。超連結內的 run 也要展開同樣的
+    控制項，所以超連結遞迴呼叫自己。
+    """
+    parts: list[str] = []
+    for child in _iter_expanded_children(element):
+        tag = _local_tag(child)
+        if tag == "r":
+            parts.append(child.text or "")
+        elif tag == "hyperlink":
+            parts.append(_inline_text(child))
+    return "".join(parts)
+
+
+def _tc_text(tc) -> str:  # type: ignore
+    """取實際 ``w:tc`` 內的段落文字，每個儲存格只取一次。
+
+    段落可能包在 ``w:sdt`` 裡，所以走訪時要展開內容控制項，
+    段落文字也要走 ``_inline_text`` 展開段落內的控制項。
+    """
+    parts: list[str] = []
+    for child in _iter_expanded_children(tc):
+        if _local_tag(child) == "p":
+            parts.append(_inline_text(child))
+    return "\n".join(parts)
+
+
+def _docx_table_rows(table, charge) -> list[list[str]]:  # type: ignore
+    """把表格轉成列清單，直接走訪列內的實際 ``w:tc``。
+
+    不要用 ``row.cells``：它會依 gridSpan 把同一個儲存格重複產生，
+    展開的次數完全由檔案決定。跨欄只補空欄表示，不重複文字，
+    並把展開後的欄位數也計入輸出字數上限。列與儲存格也可能
+    包在 ``w:sdt`` 裡，所以走訪時要展開內容控制項，否則後面的
+    欄會往前錯位。
+    """
+    rows: list[list[str]] = []
+    for tr in _iter_expanded_children(table._tbl):  # type: ignore[attr-defined]
+        if _local_tag(tr) != "tr":
+            continue
+        row: list[str] = []
+        for tc in _iter_expanded_children(tr):
+            if _local_tag(tc) != "tc":
+                continue
+            span = _bounded_grid_span(tc)
+            text = _clean_cell(_tc_text(tc))
+            charge(len(text) + span)
+            row.append(text)
+            if span > 1:
+                row.extend([""] * (span - 1))
+        rows.append(row)
+    return rows
 
 
 def _clean_cell(value: object) -> str:
@@ -187,20 +301,26 @@ def parse_pdf(file_bytes: bytes) -> str:
 
             non_table_words = [w for w in words if not _in_any_table_bbox(w)]
 
-            # 依行號或 y 座標重建純文字行
-            lines_by_key: dict[int, list[dict]] = {}
-            for w in non_table_words:
-                key = w.get("line_number")
-                if key is None:
-                    # 退而求其次：用 top 四捨五入當作行的 key
-                    key = int(round(float(w.get("top", 0.0))))
-                key = int(key)
-                lines_by_key.setdefault(key, []).append(w)
+            # 依 top 容差重建純文字行：pdfplumber 的 extract_words()
+            # 沒有 line_number 欄位，四捨五入又會把同一行差 0.2pt 的
+            # 字拆開，所以先依 top 排序，再把相近的 top 併成同一行。
+            sorted_words = sorted(
+                non_table_words,
+                key=lambda ww: (float(ww.get("top", 0.0)), float(ww.get("x0", 0.0))),
+            )
+            grouped_lines: list[list[dict]] = []
+            line_anchor_top: float | None = None
+            for w in sorted_words:
+                top = float(w.get("top", 0.0))
+                if line_anchor_top is None or abs(top - line_anchor_top) > PDF_LINE_TOLERANCE_PT:
+                    grouped_lines.append([])
+                    line_anchor_top = top
+                grouped_lines[-1].append(w)
 
             page_text_lines: list[str] = []
-            for key in sorted(lines_by_key.keys()):
+            for words_in_group in grouped_lines:
                 words_in_line = sorted(
-                    lines_by_key[key], key=lambda ww: float(ww.get("x0", 0.0))
+                    words_in_group, key=lambda ww: float(ww.get("x0", 0.0))
                 )
                 text_line = " ".join(
                     str(ww.get("text", "")).strip()
@@ -218,10 +338,12 @@ def parse_pdf(file_bytes: bytes) -> str:
 
 def parse_text(file_bytes: bytes) -> str:
     """解析 UTF-8 文字文件，保留 Markdown／純文字原貌。"""
+    from app.core.i18n import t
+
     try:
         return file_bytes.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
-        raise ValueError("文字文件必須使用 UTF-8 編碼。") from exc
+        raise ValueError(t("rubric_parser.text_not_utf8")) from exc
 
 
 def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
@@ -316,14 +438,14 @@ def _iter_block_items(doc):  # type: ignore
     此函式利用 XML element 順序確保正確排列。
     """
 
-    body = doc.element.body
-    for child in body.iterchildren():
-        tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+    from docx.table import Table  # type: ignore
+
+    # 遇到 w:sdt 時改走訪它的 w:sdtContent 裡的段落與表格，
+    # 否則內容控制項包住的內容會被整塊略過（_iter_expanded_children
+    # 會用棧展開，巢狀的控制項再深也不會爆掉呼叫棧）。
+    for child in _iter_expanded_children(doc.element.body):
+        tag = _local_tag(child)
         if tag == "p":
-            from docx.text.paragraph import Paragraph  # type: ignore
-
-            yield {"type": "paragraph", "text": Paragraph(child, doc).text}
+            yield {"type": "paragraph", "text": _inline_text(child)}
         elif tag == "tbl":
-            from docx.table import Table  # type: ignore
-
             yield {"type": "table", "table": Table(child, doc)}

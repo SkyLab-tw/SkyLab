@@ -10,7 +10,7 @@ export const userKeys = Object.freeze({
   registrationPolicy: ["users", "registrationPolicy"],
 });
 
-/** 管理員：全部使用者（service 自己分頁補齊） */
+/** 管理員：全部使用者（service 自己分頁補齊；回傳 { data, count, truncated }，截斷時仍有已載入的清單） */
 export function useAllUsersQuery({ enabled = true, refetchInterval = LIST_REFRESH_INTERVAL } = {}) {
   return useQuery({
     queryKey: userKeys.list,
@@ -60,7 +60,18 @@ export function useUserCacheUpdater() {
     }
     queryClient.setQueryData(queryKey, (prev) => (prev === undefined ? prev : mapper(prev)));
   };
-  const patchList = (mapper) => patch(userKeys.list, (prev) => (Array.isArray(prev) ? mapper(prev) : prev));
+  /* 快取是 { data, count, truncated }：增刪改只換 data，truncated 原樣保留；
+     未截斷時 count 跟著已載入筆數走（新增／刪除後仍等於清單長度），
+     截斷時 count 是後端回報的總筆數，不因就地改動而動 */
+  const patchList = (mapper) => patch(userKeys.list, (prev) => {
+    if (!prev || !Array.isArray(prev.data)) return prev;
+    const data = mapper(prev.data);
+    return {
+      ...prev,
+      data,
+      count: prev.truncated || typeof prev.count !== "number" ? prev.count : data.length,
+    };
+  });
   return {
     /** 單筆更新回來的資料就地寫進清單 */
     update(updated) {

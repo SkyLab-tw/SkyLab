@@ -22,7 +22,7 @@ from sqlmodel import Session
 
 from app.core.db import engine
 from app.domain.placement.window import open_ended_window_end
-from app.exceptions import NotFoundError, ProxmoxError
+from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
     get_nodes_for_connection,
@@ -40,7 +40,7 @@ from app.schemas.gpu import (
     VmGpuPublic,
     mdev_status_of,
 )
-from app.services.proxmox import gpu_service
+from app.services.proxmox import gpu_builds, gpu_service
 
 logger = logging.getLogger(__name__)
 
@@ -284,26 +284,155 @@ def attached_mapping_ids(vmid: int) -> list[str]:
     return [gpu.mapping_id for gpu in list_vm_gpus(str(resource["node"]), vmid)]
 
 
-def _gpu_option(node: str, mapping_id: str) -> GPUSummary:
-    """這個節點所在連線上這張卡的選項；連線上沒有這個 mapping 時拋 NotFoundError。"""
-    for option in gpu_service.list_gpu_options(node):
-        if option.mapping_id == mapping_id:
-            return option
-    raise NotFoundError(f"GPU mapping '{mapping_id}' not found")
+def _mapping_detail_on_node(mapping_id: str, node: str) -> GPUMappingDetail:
+    """這個節點上這張卡的明細，只看這個節點的 maps。
+
+    ``get_gpu_mapping(node=...)`` 的狀態探測這個節點每張實體卡各一個裝置，
+    不會受同一個 mapping 在其他節點（例如第一個節點離線）的探測結果影響。
+    節點被停用時 ``get_gpu_mapping`` 會因 enabled 檢查拋 BadRequestError；
+    停用只是不再放新機器，現有機器仍要能原地調整，所以改用節點所屬連線
+    直接讀 mapping 清單、自行篩出這個節點的 maps 重建明細（只讀，不檢查
+    enabled）。節點不存在或連線停用時仍拋原本的錯誤。
+    """
+    try:
+        return gpu_service.get_gpu_mapping(mapping_id, node=node)
+    except BadRequestError:
+        record = next(
+            (
+                item
+                for item in gpu_service._mapping_node_records()
+                if getattr(item, "name", None) == node
+            ),
+            None,
+        )
+        if record is None or getattr(record, "enabled", True):
+            raise
+        mappings = gpu_service._read_pci_mappings(get_proxmox_api_for_node(node))
+        mapping = next(
+            (item for item in mappings if item.get("id") == mapping_id), None
+        )
+        if mapping is None:
+            raise NotFoundError(f"GPU mapping '{mapping_id}' not found")
+        maps = [
+            device
+            for device in gpu_service._parse_mapping_maps(mapping)
+            if device.node == node
+        ]
+        used_by = [
+            item
+            for item in gpu_service._build_usage_map().get(mapping_id, [])
+            if item.node == node
+        ]
+        return gpu_service._build_mapping_detail(
+            mapping_id=mapping_id,
+            description=mapping.get("description", ""),
+            maps=maps,
+            used_by=used_by,
+            managed_vmids=gpu_service._get_managed_vmids(),
+            mapping_is_mdev=gpu_service._mapping_is_mdev(mapping),
+        )
 
 
-def _device_path_on(node: str, mapping_id: str) -> str | None:
-    """mapping 在這個節點上的裝置位址；這個節點沒有這張卡時回 None。"""
+def _device_paths_on(node: str, mapping_id: str) -> list[str]:
+    """mapping 在這個節點上每張實體卡的一個裝置位址，依 bus 去重。
+
+    同一張卡的 SR-IOV 多個 VF 共用一個 bus，只需探測其中一個；不同
+    bus 是不同實體卡，探測結果不能互相代替（第一張放滿或探測失敗時，
+    其他卡仍可能建得出規格）。
+    """
     mapping = proxmox_service.get_pci_mapping(
         get_proxmox_api_for_node(node), mapping_id
     )
-    return next(
-        (
-            device.path
-            for device in gpu_service._parse_mapping_maps(mapping)
-            if device.node == node and device.path
-        ),
-        None,
+    paths: list[str] = []
+    seen_buses: set[str] = set()
+    for device in gpu_service._parse_mapping_maps(mapping):
+        if device.node != node or not device.path:
+            continue
+        bus = gpu_service._bus_key(device.path.strip())
+        if bus in seen_buses:
+            continue
+        seen_buses.add(bus)
+        paths.append(device.path)
+    return paths
+
+
+@dataclass(frozen=True)
+class CreatableProfilesResult:
+    """``creatable_profiles_on`` 的結果，加上探測是否失敗。
+
+    ``profiles`` 的語意和 ``creatable_profiles_on`` 一樣：None＝裸直通卡，
+    空清單＝現在建不出任何規格。``unknown`` 為 True 時空清單是因為探測失敗
+    （明細狀態 unknown、mapping 讀不到或 mdev 探測逾時），不是卡真的滿了：
+    呼叫端不可把這當成放不下而搬到別的節點或回「已滿」。
+    """
+
+    profiles: list[str] | None
+    unknown: bool = False
+
+
+def creatable_profiles_state(
+    node: str, mapping_id: str
+) -> CreatableProfilesResult:
+    """``creatable_profiles_on`` 的狀態版：探測失敗時 ``unknown`` 為 True。"""
+    try:
+        detail = _mapping_detail_on_node(mapping_id, node)
+    except Exception as exc:
+        logger.error(
+            "Failed to read GPU mapping %s on node %s for creatable profiles: %s",
+            mapping_id,
+            node,
+            exc,
+        )
+        return CreatableProfilesResult([], unknown=True)
+    status = mdev_status_of(detail)
+    if status == "passthrough":
+        return CreatableProfilesResult(None)
+    if status == "unknown":
+        return CreatableProfilesResult([], unknown=True)
+    try:
+        paths = _device_paths_on(node, mapping_id)
+    except Exception as exc:
+        logger.error(
+            "Failed to read device paths for GPU mapping %s on node %s: %s",
+            mapping_id,
+            node,
+            exc,
+        )
+        return CreatableProfilesResult([], unknown=True)
+    if not paths:
+        # 這個節點沒有這張卡的裝置：不是探測失敗，是真的沒有可建的規格
+        return CreatableProfilesResult([])
+    # 每張實體卡各探測一次再合併：只看第一張時，第一張放滿（回空）或
+    # 探測失敗（回 None），會把其他卡的規格誤判成建不出來。None 與 {}
+    # 不能混為一談：至少一張成功就用合併結果，只有成功卡合併後是空
+    # 的、且有卡探測失敗時才算 unknown（全部失敗也一樣）。
+    merged: dict[str, Any] = {}
+    any_success = False
+    any_failed = False
+    for path in paths:
+        probed = gpu_service._get_mdev_types(node, path)
+        if probed is None:
+            any_failed = True
+            # 原始例外在 gpu_service._fetch_mdev_types 只記 debug，這是唯一看得到的紀錄
+            logger.error(
+                "vGPU profile probe failed for mapping %s (%s on %s); treating as none creatable",
+                mapping_id,
+                path,
+                node,
+            )
+            continue
+        any_success = True
+        merged.update(probed)
+    if not any_success or (not merged and any_failed):
+        return CreatableProfilesResult([], unknown=True)
+    ordered = sorted(merged.items(), key=lambda item: (item[1].vram_mb, item[0]))
+    # 規格會被組進 hostpci 的 mdev=…，名稱不合白名單的不給選
+    return CreatableProfilesResult(
+        [
+            mdev_type
+            for mdev_type, _profile in ordered
+            if gpu_service.is_valid_mdev_profile(mdev_type)
+        ]
     )
 
 
@@ -311,36 +440,14 @@ def creatable_profiles_on(node: str, mapping_id: str) -> list[str] | None:
     """這個節點上這張卡現在建得出來的 vGPU 規格（mdev type），VRAM 小到大。
 
     None＝裸直通卡（沒有 vGPU 規格）；清單可能是空的（卡滿了，或探測失敗）。
-    是不是 vGPU 以選項的 ``has_mdev`` 為準，不看 ``profiles``：``profiles`` 來自
-    行程內累積的型錄加上 mapping 第一個裝置的探測，後端剛重啟而那張卡又滿了時
-    會是空的。不帶規格的裸 VF 對 NVIDIA vGPU 不能用，所以探測失敗時回空清單，
-    不可當成裸直通。
+    是不是 vGPU 以這個節點明細的狀態為準，不看 ``profiles``：``profiles``
+    來自行程內累積的型錄加上探測，後端剛重啟而那張卡又滿了時會是空的。
+    狀態只探這個節點的裝置，不可拿 mapping 第一個節點的探測結果套用到
+    其他節點（第一個節點離線時其他節點的卡仍要用）。不帶規格的裸 VF
+    對 NVIDIA vGPU 不能用，所以探測失敗時回空清單，不可當成裸直通。
+    要區分探測失敗與真的滿了時用 ``creatable_profiles_state``。
     """
-    status = mdev_status_of(_gpu_option(node, mapping_id))
-    if status == "passthrough":
-        return None
-    if status == "unknown":
-        return []
-    path = _device_path_on(node, mapping_id)
-    if path is None:
-        return []
-    probed = gpu_service._get_mdev_types(node, path)
-    if probed is None:
-        # 原始例外在 gpu_service._fetch_mdev_types 只記 debug，這是唯一看得到的紀錄
-        logger.error(
-            "vGPU profile probe failed for mapping %s (%s on %s); treating as none creatable",
-            mapping_id,
-            path,
-            node,
-        )
-        return []
-    ordered = sorted(probed.items(), key=lambda item: (item[1].vram_mb, item[0]))
-    # 規格會被組進 hostpci 的 mdev=…，名稱不合白名單的不給選
-    return [
-        mdev_type
-        for mdev_type, _profile in ordered
-        if gpu_service.is_valid_mdev_profile(mdev_type)
-    ]
+    return creatable_profiles_state(node, mapping_id).profiles
 
 
 def _describe(gpu: VmGpu, option: GPUSummary | None) -> VmGpuPublic:
@@ -398,10 +505,20 @@ def _pending_change(
     request: SpecChangeRequest, resource: dict, attached: list[Any]
 ) -> PendingGpuChange:
     source_node = str(resource["node"])
-    attached_rows = [
-        (item, None) if isinstance(item, str) else (item[0], item[1] or None)
-        for item in attached
-    ]
+    # 帶 profile 的 attached（tuple）可以和 requested 做 multiset 差；
+    # 只有 mapping ID 的 attached（字串）不知道保留的是哪種 profile，
+    # 只能保守處理，見下方 fallback。
+    attached_rows: list[tuple[str, str | None]] = []
+    known_attached_rows: list[tuple[str, str | None]] = []
+    unknown_attached_by_mapping: Counter[str] = Counter()
+    for item in attached:
+        if isinstance(item, str):
+            unknown_attached_by_mapping[item] += 1
+            attached_rows.append((item, None))
+        else:
+            row = (item[0], item[1] or None)
+            known_attached_rows.append(row)
+            attached_rows.append(row)
     attached_ids = [mapping_id for mapping_id, _profile in attached_rows]
     requested_rows = [
         (mapping_id, profile or None)
@@ -447,22 +564,21 @@ def _pending_change(
             for (mapping_id, profile), count in additional_rows.items():
                 reservations[(connection_id, target_node, mapping_id, profile)] += count
         else:
-            # attached 目前只保存 mapping ID，無法確認保留的是哪種 profile。
-            # explicit profile 為了 fail closed 而全部預留；未指定規格的卡才使用
-            # 原本的增量數，避免把 profile 盲扣成另一種規格。
-            for mapping_id in dict.fromkeys(mapping_id for mapping_id, _ in requested_rows):
-                rows = [row for row in requested_rows if row[0] == mapping_id]
-                additional = slots.get(mapping_id, 0)
-                explicit = [row for row in rows if row[1] is not None]
-                if explicit:
-                    for mapping, profile in explicit:
-                        reservations[(connection_id, target_node, mapping, profile)] += 1
-                    rows = [row for row in rows if row[1] is None]
-                for mapping, profile in rows:
-                    if additional <= 0:
-                        break
-                    reservations[(connection_id, target_node, mapping, profile)] += 1
-                    additional -= 1
+            # 快照和現況不同時，以現況為準：帶 profile 的 attached 已算在
+            # PVE 用量裡，只預留 requested 扣掉現況 multiset 之後的差額
+            # （例如部分套用後已掛上的那張同一規格，不可再預留一次）。
+            additional_rows = Counter(requested_rows) - Counter(known_attached_rows)
+            # 拿不到 profile 的 attached 仍佔一個用量名額，但不知道是哪種
+            # profile：只把它扣在未指定規格的 requested 上，指定規格的一律
+            # 預留，避免把別種規格的卡盲扣成所要的規格。
+            for mapping_id, unknown_count in unknown_attached_by_mapping.items():
+                none_key = (mapping_id, None)
+                if additional_rows.get(none_key):
+                    additional_rows[none_key] -= min(unknown_count, additional_rows[none_key])
+                    if additional_rows[none_key] == 0:
+                        del additional_rows[none_key]
+            for (mapping_id, profile), count in additional_rows.items():
+                reservations[(connection_id, target_node, mapping_id, profile)] += count
 
     # 只有要搬移的才在目標節點佔 CPU／記憶體／磁碟；不搬移的不讀，條目缺欄位
     # 也不必記 warning
@@ -641,7 +757,7 @@ def _used_by_others(
     ``gpu_service._unlisted_nodes_around``）。
 
     用嚴格的 ``gpu_service.usage_scan``：整次掃描失敗時例外往上拋，不可當成沒人
-    在用（``get_gpu_used_slots_by_node`` 會吞掉錯誤回空的）。
+    在用。
     """
     if scan is None:
         scan = gpu_service.usage_scan(node)
@@ -715,7 +831,12 @@ def _resolve_demand_profile(
     allow_auto: bool,
     auto_for_new: bool = False,
 ) -> tuple[str | None, GPUProfileOption | None, bool]:
-    """Resolve a demand to a known profile; False means capacity is unknown."""
+    """Resolve a demand to a known profile; False means capacity is unknown.
+
+    A demand without a profile counts as the one it will be given
+    (``gpu_service.auto_profile``).  ``auto_for_new`` is for a card about to be
+    attached: it needs a profile that can be created right now.
+    """
     profile = profile or None
     status = _mdev_status(detail)
     if status == "unknown":
@@ -728,23 +849,30 @@ def _resolve_demand_profile(
         return profile, spec, spec is not None and _valid_profile(spec)
     if not allow_auto:
         return None, None, False
-    candidates = [item for item in specs.values() if _valid_profile(item)]
-    if not candidates:
+    chosen = gpu_service.auto_profile(detail.profiles, creatable_only=auto_for_new)
+    if chosen is None:
         return None, None, False
-    if auto_for_new:
-        # New automatic allocation follows provisioning's smallest-creatable rule.
-        creatable = [item for item in candidates if item.creatable]
-        if not creatable:
-            return None, None, False
-        chosen = min(creatable, key=lambda item: (item.vram_mb, item.mdev_type))
-    else:
-        # Existing approved auto requests did not store a profile. Use the
-        # largest known framebuffer so a later smaller profile cannot under-reserve.
-        chosen = max(candidates, key=lambda item: (item.vram_mb, item.mdev_type))
     return chosen.mdev_type, chosen, True
 
 
-def _profile_free_slots(
+@dataclass(frozen=True)
+class FreeSlotsResult:
+    """空位查詢的結果，加上探測失敗的節點。
+
+    ``values`` 的語意和 ``free_slots_by_node`` 一樣（帶 ``requested`` 時負數
+    代表放不下）。``unknown_nodes`` 是 mapping 明細讀不到、mdev 探測失敗
+    （狀態 unknown 但節點確實有這張卡的裝置）、或用量／預留的規格無法解析
+    而無法判斷空位的節點：這些節點的 ``values`` 只是保守的失敗值，不代表
+    真的滿了，呼叫端不可據此搬到別的節點或回「已滿」。用量掃描裡用量不明的
+    節點不在這裡（呼叫端用 ``usage_unreadable_nodes`` 判斷，那裡的空位也是
+    保守的 0／-1，但要先確認節點確實有這張卡才算）。
+    """
+
+    values: dict[str, int]
+    unknown_nodes: frozenset[str] = frozenset()
+
+
+def _profile_free_slots_detailed(
     mapping_id: str,
     *,
     node: str,
@@ -756,28 +884,51 @@ def _profile_free_slots(
     reserved: dict[ReservationKey, int],
     mdev_profile: str | None,
     requested: Sequence[GpuSpec] | None = None,
-) -> dict[str, int]:
-    """Profile-aware free slots, including aggregate VRAM and max-instances."""
+    building_vmids: frozenset[int] = frozenset(),
+    detail_by_node: dict[str, GPUMappingDetail] | None = None,
+    detail_failures: frozenset[str] = frozenset(),
+) -> FreeSlotsResult:
+    """Profile-aware free slots, including aggregate VRAM and max-instances.
+
+    ``building_vmids``：替申請單正在建、卡已經掛上的機器。它們的申請不在
+    ``unbuilt_requests`` 裡，馬上就會開機，所以還沒開機也要算顯存。
+    ``detail_by_node``：呼叫端已用 ``list_gpu_mappings`` 的結果算好的
+    逐節點明細；給了就直接用，不再逐節點重新讀 mapping。
+    ``detail_failures``：呼叫端已試過、讀不到明細的節點，不再重讀，直接標
+    成未知。
+    """
     connection_id = get_connection_id_for_node(node)
     result: dict[str, int] = {}
+    unknown: set[str] = set()
     for name in nodes:
         failure_value = -1 if requested is not None else 0
         if name in unreadable:
             result[name] = failure_value
             continue
-        try:
-            detail = gpu_service.get_gpu_mapping(mapping_id, node=name)
-        except Exception as exc:
-            logger.error(
-                "Failed to read GPU mapping %s on node %s for profile capacity: %s",
-                mapping_id,
-                name,
-                exc,
-            )
+        if detail_by_node is not None and name in detail_by_node:
+            detail = detail_by_node[name]
+        elif name in detail_failures:
+            unknown.add(name)
             result[name] = failure_value
             continue
+        else:
+            try:
+                detail = _mapping_detail_on_node(mapping_id, name)
+            except Exception as exc:
+                logger.error(
+                    "Failed to read GPU mapping %s on node %s for profile capacity: %s",
+                    mapping_id,
+                    name,
+                    exc,
+                )
+                unknown.add(name)
+                result[name] = failure_value
+                continue
         status = _mdev_status(detail)
         if status == "unknown":
+            # 沒有裝置的節點是真的沒有這張卡，不是探測失敗
+            if detail.maps:
+                unknown.add(name)
             result[name] = failure_value
             continue
 
@@ -801,12 +952,16 @@ def _profile_free_slots(
                 valid = False
                 break
             used[profile] += 1
-            if status == "mdev" and info.status == "running":
+            if status == "mdev" and (
+                info.status == "running" or int(info.vmid) in building_vmids
+            ):
                 if spec is None:
                     valid = False
                     break
                 used_vram += spec.vram_mb
         if not valid:
+            # 用量／未建機／預留有規格無法解析：空位不明，不可當成真的滿了
+            unknown.add(name)
             result[name] = failure_value
             continue
 
@@ -837,6 +992,8 @@ def _profile_free_slots(
                     break
                 other_vram += spec.vram_mb
         if not valid:
+            # 用量／未建機／預留有規格無法解析：空位不明，不可當成真的滿了
+            unknown.add(name)
             result[name] = failure_value
             continue
 
@@ -865,6 +1022,8 @@ def _profile_free_slots(
                     break
                 other_vram += spec.vram_mb * count
         if not valid:
+            # 用量／未建機／預留有規格無法解析：空位不明，不可當成真的滿了
+            unknown.add(name)
             result[name] = failure_value
             continue
 
@@ -905,6 +1064,9 @@ def _profile_free_slots(
                 result[name] = remaining if requested is not None else max(0, remaining)
             continue
         if not detail.used_vram_known or detail.total_vram_mb <= 0:
+            # 已用顯存或總顯存不明：空位無法判斷，不可當成真的滿了
+            if detail.maps:
+                unknown.add(name)
             result[name] = failure_value
             continue
 
@@ -925,13 +1087,24 @@ def _profile_free_slots(
             result[name] = failure_value
             continue
 
-        remaining_slots = (
-            device_count
-            - sum(used.values())
-            - sum(unbuilt.values())
-            - sum(reserved_counts.values())
-            - sum(additional.values())
-        )
+        if detail.is_sriov:
+            # SR-IOV：每個 VF 是一個掛載點，位址數是總上限。
+            remaining_slots = (
+                device_count
+                - sum(used.values())
+                - sum(unbuilt.values())
+                - sum(reserved_counts.values())
+                - sum(additional.values())
+            )
+        else:
+            # 非 SR-IOV 的 mdev 卡只有一個 PCI 位址，卻能同時建立多個
+            # mdev 實例，位址數不是上限：由各規格的 max_instances ×
+            # 實體卡數與 VRAM 決定（下方 free_values 的另外兩項）。
+            remaining_slots = sum(
+                detail.physical_gpu_count * spec.max_instances
+                for _profile, spec in candidates
+                if spec is not None
+            )
         remaining_vram = (
             detail.total_vram_mb - used_vram - other_vram - additional_vram
         )
@@ -957,7 +1130,67 @@ def _profile_free_slots(
             if requested is not None
             else max(free_values, default=0)
         )
-    return result
+    return FreeSlotsResult(values=result, unknown_nodes=frozenset(unknown))
+
+
+def _profile_free_slots(
+    mapping_id: str,
+    *,
+    node: str,
+    vmid: int,
+    nodes: Sequence[str],
+    unreadable: frozenset[str],
+    scan: gpu_service.UsageScan,
+    unbuilt_requests: Sequence[Any],
+    reserved: dict[ReservationKey, int],
+    mdev_profile: str | None,
+    requested: Sequence[GpuSpec] | None = None,
+    building_vmids: frozenset[int] = frozenset(),
+    detail_by_node: dict[str, GPUMappingDetail] | None = None,
+    detail_failures: frozenset[str] = frozenset(),
+) -> dict[str, int]:
+    """``_profile_free_slots_detailed`` 的舊介面，只回空位數字。"""
+    return _profile_free_slots_detailed(
+        mapping_id,
+        node=node,
+        vmid=vmid,
+        nodes=nodes,
+        unreadable=unreadable,
+        scan=scan,
+        unbuilt_requests=unbuilt_requests,
+        reserved=reserved,
+        mdev_profile=mdev_profile,
+        requested=requested,
+        building_vmids=building_vmids,
+        detail_by_node=detail_by_node,
+        detail_failures=detail_failures,
+    ).values
+
+
+def _node_detail_from_listing(
+    mapping: GPUMappingDetail,
+    node: str,
+    scan: gpu_service.UsageScan,
+    managed_vmids: set[int],
+) -> GPUMappingDetail:
+    """從 ``list_gpu_mappings`` 已取得的 maps 重建這個節點的明細。
+
+    只篩出這個節點的 maps 與用量再走 ``_build_mapping_detail``，探測的是
+    這個節點每張實體卡各一個裝置；不再為每個 (mapping, 節點) 重新向 PVE 讀
+    mapping 清單與查節點歸屬。
+    """
+    maps = [item for item in mapping.maps if item.node == node]
+    used_by = [
+        item for item in scan.usage.get(mapping.id, []) if item.node == node
+    ]
+    return gpu_service._build_mapping_detail(
+        mapping_id=mapping.id,
+        description=mapping.description,
+        maps=maps,
+        used_by=used_by,
+        managed_vmids=managed_vmids,
+        mapping_is_mdev=mapping.mdev_status == "mdev",
+    )
 
 
 def get_gpu_free_slots_by_node(
@@ -967,15 +1200,65 @@ def get_gpu_free_slots_by_node(
 
     用完整 usage scan 與 mapping 的 profile catalog，逐節點、逐 profile 計算；
     回傳值是所有 mapping 在該節點可指派實例數的總和。
+
+    選節點算每個節點的容量時都會呼叫這裡，不管那台機器需不需要顯卡，所以 PVE 上的
+    顯卡資料讀不到時不拋錯，只當成沒有空位並記 ERROR：不需要顯卡的機器照樣依 CPU
+    與記憶體選節點，需要顯卡的選不到那些節點。沒列在結果裡的節點就是 0 個（沒有
+    顯卡，或它的連線讀不到 mapping），呼叫端不可當成「不知道」而放行。
     """
     reserved: Counter[ReservationKey] = Counter()
     for key, count in reservations or []:
         reserved[_coerce_reservation_key(key)] += count
     result: dict[str, int] = {}
-    for mapping in gpu_service.list_gpu_mappings():
+    try:
+        mappings = gpu_service.list_gpu_mappings()
+    except Exception as exc:
+        # 連線讀不到（ProxmoxError）時各連線的原因已經逐條記過，不必再附 traceback
+        logger.error(
+            "Failed to list GPU mappings; treating every node as having no free "
+            "GPU slot: %s",
+            exc,
+            exc_info=not isinstance(exc, ProxmoxError),
+        )
+        return result
+    try:
+        managed_vmids = gpu_service._get_managed_vmids()
+    except Exception as exc:
+        logger.error("Failed to read managed VM ids for GPU capacity: %s", exc)
+        managed_vmids = set()
+    for mapping in mappings:
         nodes = sorted({item.node for item in mapping.maps if item.node})
         for node in nodes:
-            scan = gpu_service.usage_scan(node)
+            try:
+                scan = gpu_service.usage_scan(node)
+            except Exception:
+                logger.error(
+                    "Failed to scan GPU usage for node %s; treating it as having "
+                    "no free GPU slot",
+                    node,
+                    exc_info=True,
+                )
+                result[node] = 0
+                continue
+            try:
+                if mapping.mdev_status == "unknown":
+                    # 清單明細的狀態 unknown 時，頂層的 mdev 旗標已經
+                    # 遺失（例如同一個 mapping 橫跨多個節點、其中一個節點
+                    # 探測失敗）：沿用清單重建會把探測成功但回空清單的節點
+                    # 誤判成裸直通卡。只對這種 mapping 逐節點重讀明細，
+                    # 讀到原始的頂層旗標；其他 mapping 照舊沿用清單。
+                    detail = _mapping_detail_on_node(mapping.id, node)
+                else:
+                    detail = _node_detail_from_listing(mapping, node, scan, managed_vmids)
+            except Exception as exc:
+                logger.error(
+                    "Failed to build GPU mapping %s detail on node %s: %s",
+                    mapping.id,
+                    node,
+                    exc,
+                )
+                result[node] = 0
+                continue
             free = _profile_free_slots(
                 mapping.id,
                 node=node,
@@ -986,12 +1269,13 @@ def get_gpu_free_slots_by_node(
                 unbuilt_requests=[],
                 reserved=dict(reserved),
                 mdev_profile=None,
+                detail_by_node={node: detail},
             )
             result[node] = result.get(node, 0) + free.get(node, 0)
     return result
 
 
-def free_slots_by_node(
+def free_slots_by_node_detailed(
     mapping_id: str,
     *,
     session: Session,
@@ -999,13 +1283,38 @@ def free_slots_by_node(
     vmid: int,
     window: tuple[datetime, datetime],
     exclude_request_id: uuid.UUID | None = None,
+    exclude_vm_request_id: uuid.UUID | None = None,
     mdev_profile: str | None = None,
     requested: Sequence[GpuSpec] | None = None,
-) -> dict[str, int]:
+    fresh_usage: bool = False,
+    unbuilt_requests: Sequence[Any] | None = None,
+) -> FreeSlotsResult:
     """機器（在 ``node`` 上）所在連線的每個節點，這張卡還能再給它幾張。
 
-    容量 − PVE 已用（不含這台自己的）− 時段內未建機的新機申請 − 已核准未套用
-    的顯卡調整預留（``exclude_request_id`` 那張不算），不低於 0。
+    傳入 ``unbuilt_requests`` 時用呼叫端已篩好的未建機申請（例如選點在某個
+    檢查點當下生效的預留），不查資料庫；沒傳時照舊查 ``window`` 內重疊的
+    未建機申請。傳入的清單呼叫端要保證已依 mapping 與檢查點篩好，空清單
+    代表沒有未建機申請。
+
+    容量 − PVE 已用（不含這台自己的）− 時段內未建機的新機申請
+    （``exclude_vm_request_id`` 那張不算）− 已核准未套用的顯卡調整預留
+    （``exclude_request_id`` 那張不算），不低於 0。帶 ``requested`` 時回傳再扣掉
+    這些卡之後的餘數，負的代表放不下。
+
+    兩個排除參數是不同資料表的 id，不可混用：``exclude_request_id`` 是規格調整
+    申請（``SpecChangeRequest``），``exclude_vm_request_id`` 是新機申請
+    （``VMRequest``）。替一張新機申請掛卡時一定要帶後者：那張申請這時還沒記下
+    VMID，不排除的話它要的卡會被算兩次（未建機一次、``requested`` 一次）。
+
+    同時在建的別台，卡已經掛上、申請單還沒記下 VMID 的，只算 PVE 用量那一份
+    （``gpu_builds``）。
+
+    還沒建機的申請沒指定規格時，照它建機時會拿到的規格預留
+    （``gpu_service.auto_profile``）。
+
+    用量平常讀 ``gpu_service`` 的短期快取。真的要掛卡之前的最後一次檢查帶
+    ``fresh_usage``，讀完申請單才重新掃描：別的行程在上一次掃描之後掛上卡、又記下
+    VMID 的那台，申請單裡已經沒有它，舊的用量裡也還沒有。
 
     用量不明的節點不知道還剩多少，一律回 0（不可當成那些機器沒掛卡）：有機器
     設定讀不到的（含節點離線），以及這台所在的連線這次列不出機器（連不上或列
@@ -1014,15 +1323,33 @@ def free_slots_by_node(
     別的連線列不出機器不影響這台。用量掃描整次失敗時例外往上拋。
     """
     nodes = sorted(get_nodes_for_connection(get_connection_id_for_node(node)) | {node})
-    scan = gpu_service.usage_scan(node)
     start, end = window
-    unbuilt_requests = list(
-        vm_request_repo.get_unprovisioned_gpu_requests_overlapping_window(
+    if unbuilt_requests is None:
+        # 先讀申請單、再讀用量。反過來的話，中間剛好掛好卡、記下 VMID 的那一張兩邊都
+        # 看不到，它的名額會被當成空的。用量可能來自快取：同一個行程掛卡後會清掉它，
+        # 別的行程不會，所以掛卡前的檢查要帶 fresh_usage
+        unbuilt_requests = vm_request_repo.get_unprovisioned_gpu_requests_overlapping_window(
             session=session,
             gpu_mapping_id=mapping_id,
             window_start=start,
             window_end=end,
+            exclude_request_id=exclude_vm_request_id,
         )
+    elif exclude_vm_request_id is not None:
+        # 呼叫端傳入的清單可能還含自己，排除參數仍要生效
+        unbuilt_requests = [
+            item
+            for item in unbuilt_requests
+            if getattr(item, "id", None) != exclude_vm_request_id
+        ]
+    unbuilt_requests = list(unbuilt_requests)
+    scan = (
+        gpu_service.usage_scan(node, fresh=True)
+        if fresh_usage
+        else gpu_service.usage_scan(node)
+    )
+    unbuilt_requests, building_vmids = gpu_builds.split_attached_requests(
+        session, unbuilt_requests, scan.usage.get(mapping_id, [])
     )
     reserved = reserved_slots(session, exclude_request_id=exclude_request_id)
     has_profile_dimension = (
@@ -1038,7 +1365,7 @@ def free_slots_by_node(
         )
     )
     if has_profile_dimension:
-        return _profile_free_slots(
+        return _profile_free_slots_detailed(
             mapping_id,
             node=node,
             vmid=vmid,
@@ -1049,6 +1376,7 @@ def free_slots_by_node(
             reserved=reserved,
             mdev_profile=mdev_profile,
             requested=requested,
+            building_vmids=building_vmids,
         )
 
     capacity = gpu_service.get_gpu_node_counts(mapping_id)
@@ -1063,18 +1391,117 @@ def free_slots_by_node(
         _connection_id, reserved_node, reserved_mapping, _profile = _coerce_reservation_key(key)
         if reserved_mapping == mapping_id:
             reserved_by_mapping_node[(reserved_mapping, reserved_node)] += count
-    return {
-        name: 0
-        if name in unreadable
-        else max(
-            0,
-            capacity.get(name, 0)
-            - used.get(name, 0)
-            - unbuilt[name]
-            - reserved_by_mapping_node[(mapping_id, name)],
+    return FreeSlotsResult(
+        values={
+            name: 0
+            if name in unreadable
+            else max(
+                0,
+                capacity.get(name, 0)
+                - used.get(name, 0)
+                - unbuilt[name]
+                - reserved_by_mapping_node[(mapping_id, name)],
+            )
+            for name in nodes
+        }
+    )
+
+
+def free_slots_by_node(
+    mapping_id: str,
+    *,
+    session: Session,
+    node: str,
+    vmid: int,
+    window: tuple[datetime, datetime],
+    exclude_request_id: uuid.UUID | None = None,
+    exclude_vm_request_id: uuid.UUID | None = None,
+    mdev_profile: str | None = None,
+    requested: Sequence[GpuSpec] | None = None,
+    fresh_usage: bool = False,
+    unbuilt_requests: Sequence[Any] | None = None,
+) -> dict[str, int]:
+    """``free_slots_by_node_detailed`` 的舊介面，只回空位數字。"""
+    return free_slots_by_node_detailed(
+        mapping_id,
+        session=session,
+        node=node,
+        vmid=vmid,
+        window=window,
+        exclude_request_id=exclude_request_id,
+        exclude_vm_request_id=exclude_vm_request_id,
+        mdev_profile=mdev_profile,
+        requested=requested,
+        fresh_usage=fresh_usage,
+        unbuilt_requests=unbuilt_requests,
+    ).values
+
+
+def free_slots_for_requested_groups(
+    mapping_id: str,
+    *,
+    session: Session,
+    node: str,
+    vmid: int,
+    window: tuple[datetime, datetime],
+    exclude_request_id: uuid.UUID | None = None,
+    exclude_vm_request_id: uuid.UUID | None = None,
+    groups: Sequence[Sequence[GpuSpec]],
+) -> list[FreeSlotsResult]:
+    """一次算出同一張卡多組 ``requested``（例如空白預設加每個 vGPU 規格）的空位。
+
+    用量掃描、未建機申請單、預留帳本與逐節點 mapping 明細只讀一次，
+    各組只在記憶體裡用同一份明細與帳本算剩餘量，回傳順序和 ``groups`` 一致。
+    逐組呼叫 ``free_slots_by_node`` 時每組都要重讀這些資料，規格一多就
+    變成對 PVE 的大量循序請求。
+    """
+    if not groups:
+        return []
+    nodes = sorted(get_nodes_for_connection(get_connection_id_for_node(node)) | {node})
+    start, end = window
+    unbuilt_requests = vm_request_repo.get_unprovisioned_gpu_requests_overlapping_window(
+        session=session,
+        gpu_mapping_id=mapping_id,
+        window_start=start,
+        window_end=end,
+        exclude_request_id=exclude_vm_request_id,
+    )
+    scan = gpu_service.usage_scan(node)
+    unbuilt_requests, building_vmids = gpu_builds.split_attached_requests(
+        session, unbuilt_requests, scan.usage.get(mapping_id, [])
+    )
+    reserved = reserved_slots(session, exclude_request_id=exclude_request_id)
+    detail_by_node: dict[str, GPUMappingDetail] = {}
+    detail_failures: set[str] = set()
+    for name in nodes:
+        try:
+            detail_by_node[name] = _mapping_detail_on_node(mapping_id, name)
+        except Exception as exc:
+            logger.error(
+                "Failed to read GPU mapping %s on node %s for profile capacity: %s",
+                mapping_id,
+                name,
+                exc,
+            )
+            detail_failures.add(name)
+    return [
+        _profile_free_slots_detailed(
+            mapping_id,
+            node=node,
+            vmid=vmid,
+            nodes=nodes,
+            unreadable=scan.unreadable_nodes,
+            scan=scan,
+            unbuilt_requests=unbuilt_requests,
+            reserved=reserved,
+            mdev_profile=None,
+            requested=list(group),
+            building_vmids=building_vmids,
+            detail_by_node=detail_by_node,
+            detail_failures=frozenset(detail_failures),
         )
-        for name in nodes
-    }
+        for group in groups
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1121,18 +1548,18 @@ def _shared_storages(session: Session, node: str) -> set[str]:
     }
 
 
-def _required_spec(specs: dict, key: str, *, node: str, vmid: int) -> int:
-    value = specs.get(key)
-    if value is None:
-        raise ProxmoxError(f"VM {vmid} on {node} has no '{key}' in its config")
-    return int(value)
+# PVE 設定沒寫 cores／memory 時的預設值（QemuServer.pm：cores 預設 1、
+# memory 預設 512 MiB）；GET config 不會列出沒設定的鍵，不可當成讀不到。
+_DEFAULT_CORES = 1
+_DEFAULT_MEMORY_MB = 512
 
 
 def machine_footprint(node: str, vmid: int, *, session: Session) -> MachineFootprint:
     """把這台（在 ``node`` 上）整台搬走要帶的 CPU、記憶體與本機磁碟。
 
     儲存在 ``proxmox_storages`` 裡這個節點標成共用的不算本機；查不到的儲存當成
-    本機（寧可多帶）。
+    本機（寧可多帶）。設定讀得到但沒寫 cores／memory 時用 PVE 預設值；
+    讀設定本身失敗時例外照常往上拋。
     """
     specs = proxmox_service.get_current_specs(node, vmid, "qemu")
     config = proxmox_service.get_config(node, vmid, "qemu", current=True)
@@ -1142,8 +1569,13 @@ def machine_footprint(node: str, vmid: int, *, session: Session) -> MachineFootp
     if cores_value is None:
         cores_value = specs.get("cpu")
     if cores_value is None:
-        raise ProxmoxError(f"VM {vmid} on {node} has no CPU cores in its config")
+        cores_value = _DEFAULT_CORES
     cores = int(cores_value) * int(config.get("sockets") or 1)
+    memory_value = specs.get("memory")
+    if memory_value is None:
+        memory_value = config.get("memory")
+    if memory_value is None:
+        memory_value = _DEFAULT_MEMORY_MB
     shared = _shared_storages(session, node)
     local_gb = 0
     local_disk_known = True
@@ -1157,7 +1589,7 @@ def machine_footprint(node: str, vmid: int, *, session: Session) -> MachineFootp
         local_disk_known = local_disk_known and volume[2]
     return MachineFootprint(
         cores=cores,
-        memory_mb=_required_spec(specs, "memory", node=node, vmid=vmid),
+        memory_mb=int(memory_value),
         local_disk_gb=local_gb,
         local_storages=frozenset(local_storages),
         local_disk_known=local_disk_known,

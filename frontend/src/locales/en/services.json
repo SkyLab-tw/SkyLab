@@ -2,10 +2,10 @@
   "api.authRecoveryMessage": "The login verification service is temporarily unreachable. Please try again later.",
   "api.sessionChangedIgnored": "Your login state has changed, so the response from the old session was ignored.",
   "api.requestTimeout": "The request timed out. Please try again later.",
+  "api.networkError": "Could not reach the server. Please check your network connection and try again.",
+  "users.listAllTruncated": "The number of accounts exceeds the single-load limit, so only {{loaded}} of {{total}} accounts were loaded. Search and statistics cover only the loaded accounts, and unloaded accounts cannot be searched or edited here.",
   "aiJudge.waitTimeout": "Waiting for the AI response timed out; the outcome is unknown. Refresh this check and review the saved response or proposal before resending.",
   "aiJudge.linuxTemplateLabel": "General Linux/LXC",
-  "aiJudge.defaultBlankSessionTitle": "Untitled Check",
-  "aiJudge.defaultBlankRubricName": "Blank Rubric",
   "image.readFailed": "Couldn't read the image file.",
   "image.convertFailed": "Couldn't convert the image."
 }

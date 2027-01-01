@@ -9,13 +9,9 @@ from app.ai.adherence_check import ADHERENCE_MAX_TOKENS, check_adherence
 from app.ai.role_contracts import (
     AdherenceReason,
     AdherenceVerdict,
-    CandidateDecision,
     OutputMode,
     RoleContract,
     adherence_result_schema,
-    candidate_decision_schema,
-    parse_candidate_decision,
-    validate_candidate_ids,
 )
 from app.ai.system_config import SystemAIVLLMConfig
 
@@ -45,29 +41,6 @@ def _response(content: str, *, finish_reason: str = "stop") -> dict[str, Any]:
             }
         ]
     }
-
-
-def test_candidate_decision_rejects_extra_fields_and_unknown_ids() -> None:
-    with pytest.raises(ValueError):
-        parse_candidate_decision({"candidate_ids": ["a"], "answer": "任意文字"})
-    decision = CandidateDecision(candidate_ids=["a"])
-    with pytest.raises(ValueError, match="unknown"):
-        validate_candidate_ids(decision, {"b"}, 1)
-
-
-def test_candidate_decision_rejects_duplicates_and_preserves_order() -> None:
-    with pytest.raises(ValueError, match="duplicate"):
-        validate_candidate_ids(CandidateDecision(candidate_ids=["a", "a"]), {"a"}, 2)
-    assert validate_candidate_ids(
-        CandidateDecision(candidate_ids=["b", "a"]), {"a", "b"}, 2
-    ) == ("b", "a")
-
-
-def test_candidate_schema_is_closed_and_bounded() -> None:
-    schema = candidate_decision_schema(["a", "b"], 2)
-    assert schema["additionalProperties"] is False
-    assert "uniqueItems" not in schema["properties"]["candidate_ids"]
-    assert schema["properties"]["candidate_ids"]["items"]["enum"] == ["a", "b"]
 
 
 def test_adherence_schema_only_allows_runtime_valid_pairs() -> None:

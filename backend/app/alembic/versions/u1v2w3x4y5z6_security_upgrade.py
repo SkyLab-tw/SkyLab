@@ -37,7 +37,10 @@ def _get_secret_key() -> str:
     env_path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", ".env")
     env_path = os.path.normpath(env_path)
     if os.path.exists(env_path):
-        with open(env_path) as f:
+        # .env.example (and any .env copied from it) has UTF-8 Chinese
+        # comments. Reading with the locale default (cp950 on zh-TW
+        # Windows) raises UnicodeDecodeError before SECRET_KEY is reached.
+        with open(env_path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line.startswith("SECRET_KEY="):

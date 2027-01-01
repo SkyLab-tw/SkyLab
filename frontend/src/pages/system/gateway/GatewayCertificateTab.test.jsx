@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import GatewayCertificateTab from "./GatewayCertificateTab";
 import { withQueryClient } from "../../../queries/testing";
+import { deferred, flushLong as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getCertificate: vi.fn(),
@@ -28,23 +28,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
 }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => mocks.confirm }));
-
-let root;
-let host;
-
-/* TanStack Query 以 macrotask 批次通知，先等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 8; i += 1) await Promise.resolve();
-  });
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
 
 function buttonByText(text) {
   return [...host.querySelectorAll("button")].find((b) => b.textContent.includes(text));
@@ -70,16 +53,9 @@ const healthyStatus = {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("GatewayCertificateTab expiry wording", () => {
   async function renderStatus(expiresAt) {
@@ -104,6 +80,36 @@ describe("GatewayCertificateTab expiry wording", () => {
     expect(host.textContent).toContain("GatewayPage.certWarnExpired");
     expect(host.textContent).toContain("GatewayPage.certStatusExpiredValue");
     expect(host.textContent).not.toContain("GatewayPage.certStatusExpiresValue");
+  });
+});
+
+describe("GatewayCertificateTab expiry date", () => {
+  test("the expiry date follows the interface language with zero-padded fields", async () => {
+    /* 全域 t mock 只回傳 key、吃掉參數：這組測試要用插值版的 t，把日期參數放進畫面 */
+    const previousT = mocks.t;
+    mocks.t = (key, params) => (key === "GatewayPage.certStatusExpiresValue" && params ? String(params.date) : key);
+    try {
+      mocks.getCertificate.mockResolvedValue(config);
+      mocks.getCertificateStatus.mockResolvedValue({ ...healthyStatus, expires_at: "2099-01-02" });
+
+      await act(async () => { root.render(withQueryClient(<GatewayCertificateTab gatewayReady onGoToConnection={() => {}} />)); });
+      await flush();
+
+      expect(host.textContent).toContain("2099/01/02");
+      expect(host.textContent).not.toContain("1/2/2099");
+    } finally {
+      mocks.t = previousT;
+    }
+  });
+
+  test("an unparsable expiry date falls back to the dash instead of a locale date", async () => {
+    mocks.getCertificate.mockResolvedValue(config);
+    mocks.getCertificateStatus.mockResolvedValue({ ...healthyStatus, expires_at: "not-a-date" });
+
+    await act(async () => { root.render(withQueryClient(<GatewayCertificateTab gatewayReady onGoToConnection={() => {}} />)); });
+    await flush();
+
+    expect(host.textContent).toContain("—");
   });
 });
 

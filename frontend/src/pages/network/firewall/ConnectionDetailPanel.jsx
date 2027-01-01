@@ -39,6 +39,7 @@ export default function ConnectionDetailPanel({
   resolveName,
   onClose,
   onDelete,
+  onEditService,
   lockedHint = "",
   onToggleIndexing,
   indexingBusy = false,
@@ -58,6 +59,8 @@ export default function ConnectionDetailPanel({
   const kindTone = isInbound ? styles.toneInfo : isOutbound ? styles.toneSuccess : styles.toneNeutral;
   const bidirectional = edge.direction === "bidirectional";
   const ports = edge.ports ?? [];
+  const sourceName = resolveName(edge.source_vmid);
+  const targetName = resolveName(edge.target_vmid);
 
   return (
     <div className={`${styles.panel} ${closing ? styles.panelOut : ""}`}>
@@ -81,9 +84,9 @@ export default function ConnectionDetailPanel({
       {/* 兩端與方向：一眼看出資料往哪走 */}
       <div className={styles.section}>
         <div className={styles.endpoints}>
-          <span className={styles.endpoint}>{resolveName(edge.source_vmid)}</span>
+          <span className={styles.endpoint} title={sourceName}>{sourceName}</span>
           <MIcon name={bidirectional ? "sync_alt" : "arrow_forward"} size={16} />
-          <span className={styles.endpoint}>{resolveName(edge.target_vmid)}</span>
+          <span className={styles.endpoint} title={targetName}>{targetName}</span>
         </div>
         <div className={styles.badgeRow}>
           <span className={`${styles.badge} ${kindTone}`}>{t(kindKey)}</span>
@@ -109,11 +112,12 @@ export default function ConnectionDetailPanel({
               const mode = portMode(port);
               const meta = MODE_META[mode];
               const detail = modeDetail(port, mode);
+              const label = describePort(port);
               return (
                 <li key={`${port.protocol}-${port.port}-${i}`} className={styles.portRow}>
                   <MIcon name={meta.icon} size={14} />
                   <div className={styles.portInfo}>
-                    <span className={styles.portText}>{describePort(port)}</span>
+                    <span className={styles.portText} title={label}>{label}</span>
                     <span className={styles.portMode}>
                       {t(meta.labelKey)}
                       {detail ? ` · ${detail}` : ""}
@@ -132,13 +136,26 @@ export default function ConnectionDetailPanel({
                   {mode === PORT_MODE.DOMAIN && allowOpen && (
                     <a
                       className={styles.openLink}
-                      href={`https://${port.domain}`}
+                      href={`${port.enable_https === false ? "http" : "https"}://${port.domain}`}
                       target="_blank"
                       rel="noreferrer"
                       title={t("ConnectionPanel.openUrl")}
                     >
                       <MIcon name="open_in_new" size={14} />
                     </a>
+                  )}
+                  {/* 已發布的對外服務逐條可改：只有入站、有 port 且呼叫端能管理這台機器時才給，
+                      無 port 協定不是對外服務、模板與已發布環境不走這裡 */}
+                  {onEditService && isInbound && !edge.topology_managed && port.port > 0 && (
+                    <button
+                      type="button"
+                      className={styles.openLink}
+                      onClick={() => onEditService(port)}
+                      aria-label={t("ConnectionPanel.editService")}
+                      title={t("ConnectionPanel.editService")}
+                    >
+                      <MIcon name="edit" size={14} />
+                    </button>
                   )}
                 </li>
               );

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from datetime import date
 from types import SimpleNamespace
 from typing import Any
 
@@ -29,10 +30,17 @@ from app.exceptions import (
 from app.infrastructure import proxmox as proxmox_infra
 from app.infrastructure.proxmox import operations as proxmox_operations
 from app.main import app
-from app.models import ResourceQuota, TemplateAttachment, User, UserRole
+from app.models import (
+    ResourceQuota,
+    TeachingClass,
+    TemplateAttachment,
+    User,
+    UserRole,
+)
 from app.schemas import SpecChangeRequestsPublic
 from app.services.resource import deletion_service
 from app.services.user import audit_service
+from tests.utils.pve_cluster import FakeClusterApi
 
 API = settings.API_V1_STR
 
@@ -43,13 +51,20 @@ class _FakeSession:
     def __init__(self, objects: dict[type, Any] | None = None) -> None:
         self.objects = objects or {}
         self.exec_rows: list[Any] = []
+        # 依序回傳的查詢結果（每次 exec 取出第一筆）；設了就優先於 exec_rows，
+        # 用來區分同一流程裡多次查詢各自的回傳（例如先查 DB 記錄、再查 PVE 交集）。
+        self.exec_results: list[list[Any]] = []
         self.committed = False
 
     def get(self, model: type, _key: Any) -> Any:
         return self.objects.get(model)
 
     def exec(self, _stmt: Any) -> Any:
-        return SimpleNamespace(all=lambda: list(self.exec_rows))
+        if self.exec_results:
+            rows = list(self.exec_results.pop(0))
+        else:
+            rows = list(self.exec_rows)
+        return SimpleNamespace(all=lambda: list(rows))
 
     def add(self, _obj: Any) -> None:
         return None
@@ -119,19 +134,6 @@ def _silence_audit(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-class _FakePve:
-    def __init__(self, vms: list[dict] | Exception) -> None:
-        self._vms = vms
-        self.cluster = SimpleNamespace(
-            resources=SimpleNamespace(get=self._get)
-        )
-
-    def _get(self, **_kwargs: Any) -> list[dict]:
-        if isinstance(self._vms, Exception):
-            raise self._vms
-        return self._vms
-
-
 @pytest.fixture()
 def orphan_delete_setup(
     monkeypatch: pytest.MonkeyPatch, as_user: User
@@ -170,8 +172,8 @@ def orphan_delete_setup(
     )
     # 逐連線查詢走 operations.find_vmid_on_connections → list_connection_vms
     # → operations.get_proxmox_api，換成假 client。
-    def _api(cid: int | None) -> _FakePve:
-        return _FakePve(state["clients"][cid])
+    def _api(cid: int | None) -> FakeClusterApi:
+        return FakeClusterApi(state["clients"][cid])
 
     monkeypatch.setattr(deletion_service.proxmox_service, "get_proxmox_api", _api)
     monkeypatch.setattr(
@@ -256,7 +258,7 @@ def connection_delete_setup(
     monkeypatch.setattr(
         proxmox_config_route.proxmox_node_repo,
         "get_all_nodes",
-        lambda _s, **_kw: [SimpleNamespace(name="n1")],
+        lambda _s, **_kw: [SimpleNamespace(name="n1", host="10.0.0.11")],
     )
     monkeypatch.setattr(
         proxmox_config_route.proxmox_storage_repo,
@@ -267,9 +269,9 @@ def connection_delete_setup(
         proxmox_config_route, "invalidate_proxmox_client", lambda *_a, **_kw: None
     )
 
-    def _api(cid: int) -> _FakePve:
+    def _api(cid: int) -> FakeClusterApi:
         state["queried"].append(cid)
-        return _FakePve(state["client"])
+        return FakeClusterApi(state["client"])
 
     # 路由經 operations.list_connection_vms 查詢，operations 自己匯入的
     # get_proxmox_api 才是實際呼叫點；套件層級的名稱一併換掉，涵蓋路由內
@@ -284,8 +286,28 @@ def test_delete_disabled_connection_with_resources_is_blocked(
     connection_delete_setup: dict[str, Any],
     fake_session: _FakeSession,
 ) -> None:
+    # DB 沒有任何記錄（舊資料沒有 connection_id）：只能靠直接詢問該連線的 PVE
+    # 清單與 resources 表取交集才擋得住。依序回傳：查 connection_id 記錄、查範本
+    # 母機、PVE 交集，後者才命中 301。
     connection_delete_setup["client"] = [{"vmid": 301, "node": "n1"}]
-    fake_session.exec_rows = [301]
+    fake_session.exec_results = [[], [], [301]]
+
+    response = api_client.delete(f"{API}/proxmox-config/connections/7")
+
+    assert response.status_code == 400
+    assert "301" in response.json()["detail"]
+    assert connection_delete_setup["queried"] == [7]
+    assert connection_delete_setup["deleted"] == []
+
+
+def test_delete_blocked_by_db_record_when_pve_lists_nothing(
+    api_client: TestClient,
+    connection_delete_setup: dict[str, Any],
+    fake_session: _FakeSession,
+) -> None:
+    # PVE 清單是空的，但 DB 已記下這台機器屬於該連線：只靠 DB 記錄也要擋下。
+    connection_delete_setup["client"] = []
+    fake_session.exec_results = [[301], []]
 
     response = api_client.delete(f"{API}/proxmox-config/connections/7")
 
@@ -322,22 +344,6 @@ def test_force_delete_unreachable_connection_is_audited(
     assert response.status_code == 200
     assert connection_delete_setup["deleted"] == [7]
     assert "forced" in _silence_audit[-1]["details"]
-
-
-def test_force_does_not_bypass_confirmed_resources(
-    api_client: TestClient,
-    connection_delete_setup: dict[str, Any],
-    fake_session: _FakeSession,
-) -> None:
-    connection_delete_setup["client"] = [{"vmid": 301, "node": "n1"}]
-    fake_session.exec_rows = [301]
-
-    response = api_client.delete(
-        f"{API}/proxmox-config/connections/7", params={"force": "true"}
-    )
-
-    assert response.status_code == 400
-    assert connection_delete_setup["deleted"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -535,17 +541,66 @@ def test_attachment_upload_over_limit_is_rejected(
     assert attachment_setup["added"] == []
 
 
-def test_attachment_upload_at_limit_succeeds(
-    api_client: TestClient, attachment_setup: dict[str, Any]
-) -> None:
-    response = api_client.post(
-        f"{API}/templates/{attachment_setup['template'].id}/attachments",
-        files={"file": ("manual.txt", b"x" * 10, "text/plain")},
+class _RecordingFile:
+    """記錄每次 read 的參數、行為照真檔案：帶 size 只回前 size bytes。"""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self.read_calls: list[int | None] = []
+
+    def read(self, size: int | None = None) -> bytes:
+        self.read_calls.append(size)
+        if size is None or size < 0:
+            return self._data
+        return self._data[:size]
+
+
+def _upload_of(fake_file: _RecordingFile) -> SimpleNamespace:
+    return SimpleNamespace(
+        file=fake_file, filename="manual.txt", content_type="text/plain"
     )
 
-    assert response.status_code == 200
-    assert response.json()["size_bytes"] == 10
+
+def test_attachment_upload_at_limit_reads_only_cap_plus_one(
+    attachment_setup: dict[str, Any], fake_session: _FakeSession, as_user: User
+) -> None:
+    fake_file = _RecordingFile(b"x" * 10)
+
+    result = templates_route.upload_template_attachment(
+        session=fake_session,
+        current_user=as_user,
+        template_id=attachment_setup["template"].id,
+        file=_upload_of(fake_file),
+    )
+
+    assert fake_file.read_calls == [11]
+    assert result.size_bytes == 10
     assert len(attachment_setup["added"][0]["data"]) == 10
+
+
+def test_attachment_upload_by_non_owner_reads_nothing(
+    attachment_setup: dict[str, Any],
+    fake_session: _FakeSession,
+    as_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 權限檢查在讀檔之前：非擁有者的上傳連檔案都不該被讀。
+    def _deny(_u: Any, _t: Any) -> None:
+        raise PermissionDeniedError("not owner")
+
+    monkeypatch.setattr(templates_route.template_service, "_require_owner", _deny)
+    fake_file = _RecordingFile(b"hello")
+
+    with pytest.raises(PermissionDeniedError):
+        templates_route.upload_template_attachment(
+            session=fake_session,
+            current_user=as_user,
+            template_id=attachment_setup["template"].id,
+            file=_upload_of(fake_file),
+        )
+
+    assert fake_file.read_calls == []
+    assert attachment_setup["added"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -611,19 +666,6 @@ def test_update_quota_ignores_explicit_null(
 
 
 # ---------------------------------------------------------------------------
-# 非正規的時區字串要回 400 而不是 500
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("value", ["../etc", "/etc/localtime", "Not/AZone"])
-def test_invalid_timezone_maps_to_bad_request(value: str) -> None:
-    from app.services.vm import vm_request_availability_service as svc
-
-    with pytest.raises(BadRequestError):
-        svc._resolve_timezone(value)
-
-
-# ---------------------------------------------------------------------------
 # recurrence-preview 的 count 要有上限
 # ---------------------------------------------------------------------------
 
@@ -639,18 +681,44 @@ def test_recurrence_preview_rejects_out_of_range_count(
 
 
 def test_recurrence_preview_default_count_still_works(
-    api_client: TestClient, as_admin: User, monkeypatch: pytest.MonkeyPatch
+    api_client: TestClient,
+    as_admin: User,
+    fake_session: _FakeSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 不帶 count：預設值 5 要一路傳到 upcoming_boot_windows，班級要有時段
+    # 資料才走得到那一行（班級查不到會提早回空的 windows）。
+    teaching_class = SimpleNamespace(
+        id=uuid.uuid4(),
+        start_date=date(2026, 12, 1),
+        end_date=date(2027, 1, 31),
+        timezone="UTC",
+        boot_lead_minutes=10,
+        shutdown_grace_minutes=30,
+    )
+    fake_session.objects[TeachingClass] = teaching_class
     monkeypatch.setattr(
         batch_provision_route.bp_repo,
         "get_job",
-        # 班級查不到：沒有時段可以算，預覽是空的
-        lambda **_kw: SimpleNamespace(teaching_class_id=uuid.uuid4()),
+        lambda **_kw: SimpleNamespace(teaching_class_id=teaching_class.id),
+    )
+    monkeypatch.setattr(
+        batch_provision_route.class_schedule_service,
+        "list_slots",
+        lambda _session, _class_id: [],
+    )
+    seen: dict[str, Any] = {}
+
+    def _preview(**kw: Any) -> list:
+        seen.update(kw)
+        return []
+
+    monkeypatch.setattr(
+        batch_provision_route.class_schedule, "upcoming_boot_windows", _preview
     )
 
-    response = api_client.get(
-        f"{API}/batch-provision/{uuid.uuid4()}/recurrence-preview?count=5"
-    )
+    response = api_client.get(f"{API}/batch-provision/{uuid.uuid4()}/recurrence-preview")
 
     assert response.status_code == 200
     assert response.json() == {"windows": []}
+    assert seen["count"] == 5

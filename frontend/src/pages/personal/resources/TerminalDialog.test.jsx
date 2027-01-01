@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const { state, i18n, toast } = vi.hoisted(() => ({
   /* fitSize 是這個瀏覽器的視窗放得下的格數；writeCallbacks 是 xterm 還沒畫完的寫入 */
-  state: { term: null, sockets: [], fitSize: { cols: 120, rows: 40 }, writeCallbacks: [] },
+  state: { term: null, termOptions: null, sockets: [], fitSize: { cols: 120, rows: 40 }, writeCallbacks: [], resizeObservers: [] },
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
   toast: { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }));
@@ -14,17 +13,21 @@ vi.mock("react-i18next", async (original) => ({ ...await original(), useTranslat
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
-    constructor() {
+    constructor(options) {
+      state.termOptions = options;
       this.cols = 80;
       this.rows = 24;
       this.written = [];
       this.dataHandlers = [];
       this.resizeHandlers = [];
+      this.keyHandlers = [];
       state.term = this;
     }
     loadAddon(addon) { addon.terminal = this; }
     open() {}
-    attachCustomKeyEventHandler() {}
+    attachCustomKeyEventHandler(handler) { this.keyHandlers.push(handler); }
+    hasSelection() { return true; }
+    getSelection() { return "selected text"; }
     focus() {}
     dispose() {}
     /* 真的 xterm 是非同步畫的：callback 要等測試放行才叫 */
@@ -63,6 +66,7 @@ vi.mock("../../../components/Modal/Modal", () => ({
 }));
 
 import TerminalDialog from "./TerminalDialog";
+import { host, root, setupRoot } from "../../../testUtils";
 
 class FakeWebSocket {
   static OPEN = 1;
@@ -76,27 +80,38 @@ class FakeWebSocket {
   close() {}
 }
 
-let host, root;
+/* 記住觀察的目標，讓測試可以模擬瀏覽器在元素大小改變（捲軸出現也會）時呼叫回呼 */
+class FakeResizeObserver {
+  constructor(callback) {
+    this.callback = callback;
+    this.targets = [];
+    state.resizeObservers.push(this);
+  }
+  observe(target) { this.targets.push(target); }
+  unobserve() {}
+  disconnect() {}
+  trigger() { this.callback([], this); }
+}
+
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   vi.stubGlobal("WebSocket", FakeWebSocket);
-  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  vi.stubGlobal("ResizeObserver", FakeResizeObserver);
   vi.stubGlobal("requestAnimationFrame", (callback) => setTimeout(callback, 16));
   state.term = null;
+  state.termOptions = null;
   state.sockets = [];
   state.fitSize = { cols: 120, rows: 40 };
   state.writeCallbacks = [];
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
+  state.resizeObservers = [];
+  i18n.i18n.language = "zh-TW";
 });
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 function binary(text) {
   return new TextEncoder().encode(text).buffer;
@@ -140,6 +155,14 @@ async function openConnected() {
   return socket;
 }
 
+/* 模擬被觀察元素大小改變，等待防抖之後的排版 */
+async function triggerResizeObserver() {
+  await act(async () => {
+    state.resizeObservers.forEach((observer) => observer.trigger());
+    vi.advanceTimersByTime(100);
+  });
+}
+
 /* 誤點視窗旁邊不能把操作中的終端關掉：只能按標題列的 × */
 it("does not close when the area beside the window is clicked", async () => {
   await open();
@@ -147,11 +170,16 @@ it("does not close when the area beside the window is clicked", async () => {
   expect(state.modalProps.backdropClose).toBe(false);
 });
 
-it("asks the backend for control events", async () => {
+it("sends the interface language and reconnects when it changes", async () => {
   const socket = await open();
+  expect(new URL(socket.url).searchParams.get("lang")).toBe("zh-TW");
 
-  expect(socket.url).toContain("/ws/terminal/105?");
-  expect(socket.url).toContain("events=1");
+  i18n.i18n.language = "ja";
+  await act(async () => root.render(<TerminalDialog resource={{ vmid: 105, name: "lab" }} onClose={() => {}} />));
+
+  expect(state.sockets).toHaveLength(2);
+  expect(new URL(state.sockets[1].url).searchParams.get("lang")).toBe("ja");
+  i18n.i18n.language = "zh-TW";
 });
 
 it("reports its own size once after connecting to a fresh session", async () => {
@@ -161,6 +189,20 @@ it("reports its own size once after connecting to a fresh session", async () => 
 
   expect(grid()).toEqual([120, 40]);
   expect(socket.sent).toEqual(["1:120:40:"]);
+});
+
+it("does not send terminal query replies generated while the replayed output is drawn", async () => {
+  const socket = await open();
+  await receive(socket, binary("OK\x1b[6nhello"));
+
+  /* 重播還沒畫完：xterm 回答重播裡的游標位置查詢，這不是使用者輸入，不能送進容器 */
+  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("\x1b[1;1R")); });
+  expect(socket.sent).toEqual([]);
+
+  await settle();
+  expect(socket.sent).toEqual(["1:120:40:"]);
+  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("a")); });
+  expect(socket.sent).toEqual(["1:120:40:", "0:1:a"]);
 });
 
 it("draws the replay at the size it was printed in before taking its own size", async () => {
@@ -179,23 +221,36 @@ it("draws the replay at the size it was printed in before taking its own size", 
   expect(sharedSize()).toBe(false);
 });
 
-it("follows another viewer's resize without echoing it back", async () => {
+it("keeps a shared size for other terminal query replies, including DCS and OSC responses", async () => {
   const socket = await openConnected();
   await receive(socket, sizeEvent(90, 20));
 
-  expect(grid()).toEqual([90, 20]);
-  expect(socket.sent).toEqual([]);
-  expect(sharedSize()).toBe(true);
-});
+  const replies = [
+    "\x1b[>0;276;0c",
+    "\x1b[0n",
+    "\x1b[?25;1$y",
+    /* 帶修飾鍵的 F3 也是這種形狀：只略過搶大小，不丟資料 */
+    "\x1b[1;2R",
+    "\x1b[?1;1R",
+    "\x1bP1$r0m\x1b\\",
+    "\x1b]11;rgb:0000/0000/0000\x07",
+    "\x1b]11;rgb:0000/0000/0000\x1b\\",
+    "\x1b[?1;2c\x1b[1;1R",
+  ];
+  for (const reply of replies) {
+    await act(async () => { state.term.dataHandlers.forEach((handler) => handler(reply)); });
 
-it("takes the terminal back to its own size when typing after someone else resized", async () => {
-  const socket = await openConnected();
-  await receive(socket, sizeEvent(90, 20));
+    expect(socket.sent.at(-1)).toBe(`0:${new TextEncoder().encode(reply).length}:${reply}`);
+    expect(socket.sent).not.toContain("1:120:40:");
+    expect(grid()).toEqual([90, 20]);
+    expect(sharedSize()).toBe(true);
+  }
 
-  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("a")); });
+  /* 混入一般輸入就不是整段自動回應：照使用者打字處理，先換回自己的大小 */
+  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("\x1b[?1;2ca")); });
 
+  expect(socket.sent.at(-2)).toBe("1:120:40:");
   expect(grid()).toEqual([120, 40]);
-  expect(socket.sent).toEqual(["1:120:40:", "0:1:a"]);
   expect(sharedSize()).toBe(false);
 });
 
@@ -212,14 +267,6 @@ it("scrolls the frame back to the start once the terminal is its own size again"
   expect([frame.scrollTop, frame.scrollLeft]).toEqual([0, 0]);
 });
 
-it("sends only the input when nobody else changed the size", async () => {
-  const socket = await openConnected();
-
-  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("é")); });
-
-  expect(socket.sent).toEqual(["0:2:é"]);
-});
-
 it("reports its own size again when its window changes after someone else resized", async () => {
   const socket = await openConnected();
   await receive(socket, sizeEvent(90, 20));
@@ -232,6 +279,38 @@ it("reports its own size again when its window changes after someone else resize
 
   expect(grid()).toEqual([110, 35]);
   expect(socket.sent).toEqual(["1:110:35:"]);
+  expect(sharedSize()).toBe(false);
+});
+
+it("keeps a larger shared size when only the frame's scrollbar appears", async () => {
+  const socket = await openConnected();
+  /* 先讓尺寸觀察記住外層目前的寬高（瀏覽器剛開始觀察時就會回報一次） */
+  await triggerResizeObserver();
+  await receive(socket, sizeEvent(90, 20));
+  expect(grid()).toEqual([90, 20]);
+  expect(sharedSize()).toBe(true);
+
+  /* 跟著別人的格數後 .terminalWrap 出現捲軸，觀察回呼又來一次，但外層寬高沒變，
+     不能把大小搶回自己的 */
+  await triggerResizeObserver();
+
+  expect(grid()).toEqual([90, 20]);
+  expect(socket.sent).toEqual([]);
+  expect(sharedSize()).toBe(true);
+});
+
+it("takes its own size again when the outer frame really changes size", async () => {
+  const socket = await openConnected();
+  await triggerResizeObserver();
+  await receive(socket, sizeEvent(90, 20));
+  const area = host.querySelector("[data-shared-size]").parentElement;
+  Object.defineProperty(area, "offsetWidth", { configurable: true, get: () => 800 });
+  Object.defineProperty(area, "offsetHeight", { configurable: true, get: () => 600 });
+
+  await triggerResizeObserver();
+
+  expect(grid()).toEqual([120, 40]);
+  expect(socket.sent).toEqual(["1:120:40:"]);
   expect(sharedSize()).toBe(false);
 });
 
@@ -266,13 +345,6 @@ it("still shows output from a server that sends it as text frames", async () => 
 
   expect(state.term.written.map((entry) => entry.text)).toEqual(["welcome", "ls\r\n", '{"status": "ok"}\r\n']);
   expect(socket.sent).toEqual(["1:120:40:"]);
-});
-
-it("writes terminal output that arrives after connecting", async () => {
-  const socket = await openConnected();
-  await receive(socket, binary("ls\r\n"));
-
-  expect(state.term.written.at(-1).text).toBe("ls\r\n");
 });
 
 /* ── 連不上、斷線：畫面上直接重新連線，不必重新整理整頁 ── */
@@ -318,7 +390,108 @@ it("uses red icon buttons with accessible names for clear and reset", async () =
 
   expect(clear).not.toBeNull();
   expect(reset).not.toBeNull();
+  /* 清除與重設是破壞性動作：標題列要給它們紅色款，不只是有名字 */
+  expect(clear.className).toMatch(/btnDanger/);
+  expect(reset.className).toMatch(/btnDanger/);
   /* 標題只寫機器名稱，類型給報讀與滑過圖示 */
   expect(host.textContent).not.toContain("titlePrefix");
   expect(host.textContent).toContain("lab");
+});
+
+/* ── 複製失敗的提示：全螢幕時全站通知看不到，要畫在終端裡 ── */
+
+async function pressCopyShortcut() {
+  await act(async () => {
+    state.term.keyHandlers.forEach((handler) => handler({ type: "keydown", ctrlKey: true, shiftKey: true, code: "KeyC" }));
+    await Promise.resolve();
+  });
+}
+
+it("shows the copy failure inside the console while fullscreen instead of a toast", async () => {
+  toast.error.mockReset();
+  await open();
+  const originalFullscreen = document.fullscreenElement;
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(document, "fullscreenElement", { value: host, configurable: true });
+  Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+  try {
+    await pressCopyShortcut();
+
+    expect(host.querySelector('[data-testid="terminal-copy-notice"]')?.textContent).toContain("TerminalDialog.copyFailed");
+    expect(toast.error).not.toHaveBeenCalled();
+
+    await act(async () => { vi.advanceTimersByTime(4500); });
+    expect(host.querySelector('[data-testid="terminal-copy-notice"]')).toBeNull();
+  } finally {
+    Object.defineProperty(document, "fullscreenElement", { value: originalFullscreen, configurable: true });
+    Object.defineProperty(navigator, "clipboard", { value: originalClipboard, configurable: true });
+  }
+});
+
+it("shows the copy failure inside the console while fullscreen when the clipboard write rejects", async () => {
+  toast.error.mockReset();
+  await open();
+  const originalFullscreen = document.fullscreenElement;
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(document, "fullscreenElement", { value: host, configurable: true });
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: vi.fn(() => Promise.reject(new Error("denied"))) },
+    configurable: true,
+  });
+  try {
+    await pressCopyShortcut();
+
+    expect(host.querySelector('[data-testid="terminal-copy-notice"]')?.textContent).toContain("TerminalDialog.copyFailed");
+    expect(toast.error).not.toHaveBeenCalled();
+  } finally {
+    Object.defineProperty(document, "fullscreenElement", { value: originalFullscreen, configurable: true });
+    Object.defineProperty(navigator, "clipboard", { value: originalClipboard, configurable: true });
+  }
+});
+
+it("still uses a toast for the copy failure outside fullscreen", async () => {
+  toast.error.mockReset();
+  await open();
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: vi.fn(() => Promise.reject(new Error("denied"))) },
+    configurable: true,
+  });
+  try {
+    await pressCopyShortcut();
+  } finally {
+    Object.defineProperty(navigator, "clipboard", { value: originalClipboard, configurable: true });
+  }
+
+  expect(toast.error).toHaveBeenCalledWith("TerminalDialog.copyFailed");
+  expect(host.querySelector('[data-testid="terminal-copy-notice"]')).toBeNull();
+});
+
+it("copies the selection with the legacy path when the Clipboard API is unavailable", async () => {
+  toast.error.mockReset();
+  await open();
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+  let valueInTextarea;
+  document.execCommand = vi.fn(() => {
+    valueInTextarea = document.querySelector("textarea")?.value;
+    return true;
+  });
+  const focusTarget = document.createElement("button");
+  document.body.append(focusTarget);
+  focusTarget.focus();
+  try {
+    await pressCopyShortcut();
+
+    expect(document.execCommand).toHaveBeenCalledWith("copy");
+    expect(valueInTextarea).toBe("selected text");
+    expect(document.querySelector("textarea")).toBeNull();
+    expect(document.activeElement).toBe(focusTarget);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-testid="terminal-copy-notice"]')).toBeNull();
+  } finally {
+    Object.defineProperty(navigator, "clipboard", { value: originalClipboard, configurable: true });
+    delete document.execCommand;
+    focusTarget.remove();
+  }
 });

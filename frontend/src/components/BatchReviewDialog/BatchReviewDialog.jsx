@@ -67,8 +67,10 @@ export default function BatchReviewDialog({
         {preview.map((item) => (
           <li key={item.id} className={styles.item}>
             {item.icon && <MIcon name={item.icon} size={16} />}
-            <span className={styles.itemName}>{item.name}</span>
-            {item.sub && <span className={styles.itemSub}>{item.sub}</span>}
+            <span className={styles.itemTexts}>
+              <span className={styles.itemName} title={item.name}>{item.name}</span>
+              {item.sub && <span className={styles.itemSub} title={item.sub}>{item.sub}</span>}
+            </span>
           </li>
         ))}
         {rest > 0 && <li className={styles.more}>{moreLabel(rest)}</li>}

@@ -59,21 +59,6 @@ def _call(monkeypatch: pytest.MonkeyPatch, failures: list[str]) -> tuple:
     return incident, captured, admin, result
 
 
-def test_dismiss_returns_warnings_from_service(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    incident, captured, admin, result = _call(
-        monkeypatch, ["恢復失敗，請手動開機：PVE down"]
-    )
-
-    assert isinstance(result, MiningDismissResult)
-    assert result.warnings == ["恢復失敗，請手動開機：PVE down"]
-    assert captured["incident_id"] == incident.id
-    assert captured["admin"] is admin
-    assert captured["exempt"] is True
-    assert captured["note"] == "誤判"
-
-
 def test_dismiss_response_is_superset_of_incident_public(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

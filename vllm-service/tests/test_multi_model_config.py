@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 import main as launcher_main
-from config.multi_model import load_model_instances
+from config.multi_model import load_model_instances, validate_cluster_resources
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from generate_litellm_config import load_models, render_config
@@ -73,6 +73,40 @@ def test_models_json_fields_become_vllm_serve_args(tmp_path: Path) -> None:
     assert args[args.index("--mamba-ssm-cache-dtype") + 1] == "float32"
     assert "--max-num-partial-prefills" not in args
     assert "--max-long-partial-prefills" not in args
+
+
+def test_load_model_instances_rejects_auto_tool_choice_without_parser_at_load(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """第二個模型漏了 tool_call_parser 時，載入時就失敗，不能等啟動。"""
+    monkeypatch.delenv("ENABLE_AUTO_TOOL_CHOICE", raising=False)
+    monkeypatch.delenv("TOOL_CALL_PARSER", raising=False)
+    env_path = tmp_path / ".env"
+    models_path = tmp_path / "models.json"
+    _write_env(env_path)
+    models_path.write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "first",
+                    "served_model_name": "first-model",
+                    "model_name": "first-model",
+                    "api_port": 8103,
+                },
+                {
+                    "alias": "second",
+                    "served_model_name": "second-model",
+                    "model_name": "second-model",
+                    "api_port": 8104,
+                    "enable_auto_tool_choice": True,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="TOOL_CALL_PARSER"):
+        load_model_instances(base_env_file=env_path, models_json_file=models_path)
 
 
 def test_litellm_generator_rejects_non_object_capabilities(tmp_path: Path) -> None:
@@ -153,6 +187,12 @@ def test_litellm_generator_matches_models_and_uses_env_references(tmp_path: Path
     assert "model_name: public-model" in generated
     assert "model_name: old-public-model" in generated
     assert "model: hosted_vllm/upstream-model" in generated
+    # 只有舊名稱帶正式名稱的標記，Campus 後端據此合併計算容量
+    infos = {
+        entry["model_name"]: entry["model_info"] for entry in yaml.safe_load(generated)["model_list"]
+    }
+    assert infos["old-public-model"]["campus_canonical_alias"] == "public-model"
+    assert "campus_canonical_alias" not in infos["public-model"]
     assert "api_base: http://127.0.0.1:8103/v1" in generated
     assert "api_key: os.environ/VLLM_UPSTREAM_API_KEY" in generated
     assert "master_key: os.environ/LITELLM_MASTER_KEY" in generated
@@ -271,6 +311,27 @@ def test_litellm_generator_rejects_unlimited_misuse(tmp_path: Path, model: dict)
     assert "rpm: false" in result.stderr.decode("utf-8") or "rpm 為 false" in result.stderr.decode("utf-8")
 
 
+def test_load_models_rejects_a_hand_written_canonical_marker(tmp_path: Path) -> None:
+    """正式名稱的標記只由產生器依 legacy_aliases 寫入，自己填會把兩個模型的容量混在一起。"""
+    models_path = tmp_path / "models.json"
+    models_path.write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "one",
+                    "served_model_name": "one",
+                    "model_name": "one",
+                    "api_port": 8103,
+                    "model_info": {"campus_canonical_alias": "other"},
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="legacy_aliases"):
+        load_models(models_path)
+
+
 @pytest.mark.parametrize("rpm", [True, 0, "10"])
 def test_litellm_generator_rejects_bad_rpm(tmp_path: Path, rpm: object) -> None:
     models_path = tmp_path / "models.json"
@@ -285,6 +346,40 @@ def test_litellm_generator_rejects_bad_rpm(tmp_path: Path, rpm: object) -> None:
     )
     assert result.returncode != 0
     assert "litellm.rpm" in result.stderr.decode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "litellm",
+    [
+        {"rpm": 60, "max_parallel_request": 4},
+        {"tpm": 1000},
+        {"timeout": 60},
+    ],
+)
+def test_litellm_generator_rejects_unknown_litellm_fields(tmp_path: Path, litellm: dict) -> None:
+    """litellm 區塊只認 rpm 與 max_parallel_requests，拼錯或多餘欄位不可被無聲丟棄。"""
+    models_path = tmp_path / "models.json"
+    models_path.write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "one",
+                    "served_model_name": "one",
+                    "model_name": "one",
+                    "api_port": 8103,
+                    "litellm": litellm,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="不支援的欄位") as excinfo:
+        load_models(models_path)
+
+    for field in litellm:
+        if field not in {"rpm", "max_parallel_requests"}:
+            assert field in str(excinfo.value)
 
 
 def test_litellm_generator_rejects_bad_parallel_limit(tmp_path: Path) -> None:
@@ -472,3 +567,212 @@ def test_launcher_still_accepts_legacy_gateway_flags(monkeypatch) -> None:
 
     assert len(calls) == 1
     assert calls[0].base_env == ".env.API"
+
+
+def _write_local_env_with_fallbacks(path: Path) -> None:
+    # 若漏填欄位被放行，MODEL_NAME／API_PORT 會讓載入看似成功。
+    path.write_text(
+        "API_HOST=127.0.0.1\nAPI_KEY=test-key\n"
+        "HF_CACHE_DIR=/tmp/nonexistent-hf-cache\n"
+        "MODEL_NAME=fallback-model\nAPI_PORT=8000",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("model_name", ["__MISSING__", "", "   ", 123, None])
+def test_local_model_requires_model_name_even_when_base_env_has_fallback(
+    tmp_path: Path, model_name: object
+) -> None:
+    env_path = tmp_path / ".env"
+    models_path = tmp_path / "models.json"
+    _write_local_env_with_fallbacks(env_path)
+    model: dict = {
+        "alias": "gemma-x",
+        "served_model_name": "gemma-x",
+        "api_port": 8103,
+    }
+    if model_name != "__MISSING__":
+        model["model_name"] = model_name
+    models_path.write_text(json.dumps([model]), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="model_name"):
+        load_model_instances(base_env_file=env_path, models_json_file=models_path)
+
+
+@pytest.mark.parametrize(
+    "api_port", ["__MISSING__", "8103", 8103.0, 0, 65536, True, None]
+)
+def test_local_model_requires_valid_api_port_even_when_base_env_has_fallback(
+    tmp_path: Path, api_port: object
+) -> None:
+    env_path = tmp_path / ".env"
+    models_path = tmp_path / "models.json"
+    _write_local_env_with_fallbacks(env_path)
+    model: dict = {
+        "alias": "gemma-x",
+        "served_model_name": "gemma-x",
+        "model_name": "gemma-x",
+    }
+    if api_port != "__MISSING__":
+        model["api_port"] = api_port
+    models_path.write_text(json.dumps([model]), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="api_port"):
+        load_model_instances(base_env_file=env_path, models_json_file=models_path)
+
+
+def test_null_fields_are_omitted_instead_of_becoming_none_string(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    models_path = tmp_path / "models.json"
+    _write_env(env_path)
+    models_path.write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "qwen",
+                    "served_model_name": "qwen",
+                    "model_name": "qwen-model",
+                    "api_port": 8104,
+                    "quantization": None,
+                    "speculative_config": None,
+                    "long_prefill_token_threshold": None,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    settings = load_model_instances(
+        base_env_file=env_path, models_json_file=models_path
+    )[0].settings
+    args = settings.build_vllm_serve_args()
+
+    assert settings.quantization == ""
+    assert settings.speculative_config == ""
+    assert settings.long_prefill_token_threshold is None
+    assert "--quantization" not in args
+    assert "--long-prefill-token-threshold" not in args
+
+
+def test_object_and_array_fields_are_serialized_as_json(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    models_path = tmp_path / "models.json"
+    _write_env(env_path)
+    limit_mm = {"image": 5, "video": 1}
+    speculative = {"method": "ngram", "num_speculative_tokens": 2}
+    models_path.write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "qwen",
+                    "served_model_name": "qwen",
+                    "model_name": "qwen-model",
+                    "api_port": 8104,
+                    "limit_mm_per_prompt": limit_mm,
+                    "speculative_config": speculative,
+                    "generation_config": ["vllm"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    settings = load_model_instances(
+        base_env_file=env_path, models_json_file=models_path
+    )[0].settings
+    args = settings.build_vllm_serve_args()
+
+    assert settings.limit_mm_per_prompt == json.dumps(limit_mm)
+    assert settings.speculative_config == json.dumps(speculative)
+    assert settings.generation_config == json.dumps(["vllm"])
+    assert json.loads(args[args.index("--limit-mm-per-prompt") + 1]) == limit_mm
+    assert json.loads(args[args.index("--speculative-config") + 1]) == speculative
+
+
+@pytest.mark.parametrize("gpu_memory_utilization", ["__MISSING__", 0.95])
+def test_cluster_check_allows_single_model_at_default_gpu_utilization(
+    tmp_path: Path, monkeypatch, gpu_memory_utilization: object
+) -> None:
+    env_path = tmp_path / ".env"
+    models_path = tmp_path / "models.json"
+    _write_env(env_path)
+    model: dict = {
+        "alias": "qwen",
+        "served_model_name": "qwen",
+        "model_name": "qwen-model",
+        "api_port": 8104,
+    }
+    if gpu_memory_utilization != "__MISSING__":
+        model["gpu_memory_utilization"] = gpu_memory_utilization
+    models_path.write_text(json.dumps([model]), encoding="utf-8")
+    monkeypatch.setenv("CLUSTER_GPU_UTIL_HARD_LIMIT", "0.95")
+
+    instances = load_model_instances(base_env_file=env_path, models_json_file=models_path)
+
+    assert instances[0].settings.gpu_memory_utilization == 0.95
+    validate_cluster_resources(instances)
+
+
+def test_cluster_check_allows_total_exactly_at_hard_limit(tmp_path: Path, monkeypatch) -> None:
+    env_path = tmp_path / ".env"
+    models_path = tmp_path / "models.json"
+    _write_env(env_path)
+    models_path.write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "one",
+                    "served_model_name": "one",
+                    "model_name": "one",
+                    "api_port": 8103,
+                    "gpu_memory_utilization": 0.475,
+                },
+                {
+                    "alias": "two",
+                    "served_model_name": "two",
+                    "model_name": "two",
+                    "api_port": 8104,
+                    "gpu_memory_utilization": 0.475,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLUSTER_GPU_UTIL_HARD_LIMIT", "0.95")
+
+    instances = load_model_instances(base_env_file=env_path, models_json_file=models_path)
+
+    validate_cluster_resources(instances)
+
+
+def test_cluster_check_rejects_total_above_hard_limit(tmp_path: Path, monkeypatch) -> None:
+    env_path = tmp_path / ".env"
+    models_path = tmp_path / "models.json"
+    _write_env(env_path)
+    models_path.write_text(
+        json.dumps(
+            [
+                {
+                    "alias": "one",
+                    "served_model_name": "one",
+                    "model_name": "one",
+                    "api_port": 8103,
+                    "gpu_memory_utilization": 0.5,
+                },
+                {
+                    "alias": "two",
+                    "served_model_name": "two",
+                    "model_name": "two",
+                    "api_port": 8104,
+                    "gpu_memory_utilization": 0.5,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLUSTER_GPU_UTIL_HARD_LIMIT", "0.95")
+
+    instances = load_model_instances(base_env_file=env_path, models_json_file=models_path)
+
+    with pytest.raises(ValueError, match="CLUSTER_GPU_UTIL_HARD_LIMIT"):
+        validate_cluster_resources(instances)

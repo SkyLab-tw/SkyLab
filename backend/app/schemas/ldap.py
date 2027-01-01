@@ -2,7 +2,9 @@
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.core.i18n import t
 
 
 class LdapLoginRequest(BaseModel):
@@ -54,6 +56,26 @@ class LdapConfigUpdate(BaseModel):
     admin_group_dn: str | None = Field(default=None, max_length=512)
     auto_create_users: bool | None = None
     connect_timeout_seconds: int | None = Field(default=None, ge=1, le=60)
+
+    @field_validator("user_filter_template")
+    @classmethod
+    def _check_user_filter_template(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        # 儲存時就擋下不合法的範本：登入時才發現（見
+        # infrastructure/ldap/client.py 的 _build_search_filter）時，
+        # 設定早就存進去了。規則與登入路徑一致：必須包含
+        # ``{username}``，且不可有其他大括號。讀取既有設定走
+        # LdapConfigPublic，不經這裡，舊的不合法設定仍讀得到。
+        remainder = value.replace("{username}", "")
+        if "{username}" not in value or "{" in remainder or "}" in remainder:
+            raise ValueError(
+                t(
+                    "ldap.userFilterTemplateMustUseUsernamePlaceholder",
+                    placeholder="{username}",
+                )
+            )
+        return value
 
 
 class LdapTestResult(BaseModel):

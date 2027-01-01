@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
+import app.infrastructure.ssh as ssh_pkg
 from app.core.config import settings
-from app.models import IpAllocation
+from app.models import IpAllocation, TeachingClass, TeachingClassStatus
 from app.schemas.firewall import PortSpec
 from app.services.network import (
     cloudflare_service,
@@ -19,31 +20,9 @@ from app.services.network import (
     wireguard_service,
 )
 from app.services.network import firewall_service as fw
+from tests.utils.sqlite import sqlite_engine
 
 # ─── firewall_service ─────────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize(
-    ("source", "target", "port", "protocol", "expected"),
-    [
-        ("gateway", 101, 80, "tcp", {"type": "internet_connection", "target_vmid": 101}),
-        ("gateway", 101, 0, "icmp", {"type": "internet_connection", "target_vmid": 101}),
-        (101, "gateway", 53, "udp", {"type": "gateway_connection", "source_vmid": 101}),
-        (101, "gateway", 0, "esp", {"type": "gateway_connection", "source_vmid": 101}),
-        (101, 102, 22, "tcp", {"type": "connection", "source_vmid": 101}),
-    ],
-)
-def test_make_connection_comment_round_trips_gateway_endpoints(
-    source: int | str, target: int | str, port: int, protocol: str, expected: dict
-) -> None:
-    parsed = fw._parse_connection_comment(
-        fw._make_connection_comment(source, target, port, protocol)
-    )
-    assert parsed is not None
-    for key, value in expected.items():
-        assert parsed[key] == value
-    assert parsed["port"] == port
-    assert parsed["protocol"] == protocol
 
 
 def test_matches_ports_none_means_any_port() -> None:
@@ -116,29 +95,21 @@ def test_is_valid_hostname(value: str, valid: bool) -> None:
 # ─── ip_management_service ────────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _no_ssh_host_key_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    # release_ip 會清除回收位址的 SSH host key；測試不可動到執行者家目錄的
+    # known_hosts 檔案。
+    monkeypatch.setattr(ssh_pkg, "forget_host_key", lambda _host: None)
+
+
 @pytest.fixture
 def db_session():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     try:
         with Session(engine) as session:
             yield session
     finally:
         engine.dispose()
-
-
-def test_has_vm_allocations_ignores_reservations(db_session: Session) -> None:
-    db_session.add(IpAllocation(ip_address="10.0.0.1", purpose="subnet_gateway"))
-    db_session.commit()
-    assert ip_management_service._has_vm_allocations(db_session) is False
-
-    db_session.add(IpAllocation(ip_address="10.0.0.20", purpose="lxc", vmid=120))
-    db_session.commit()
-    assert ip_management_service._has_vm_allocations(db_session) is True
 
 
 def test_release_ip_restores_quick_practice_reservation_purpose(
@@ -167,13 +138,24 @@ def test_release_ip_restores_quick_practice_reservation_purpose(
 
 
 def test_release_ip_restores_class_reservation_purpose(db_session: Session) -> None:
+    # 還在上課的班級才會把釋放的 IP 還原成預留
+    teaching_class = TeachingClass(
+        owner_id=uuid.uuid4(),
+        name="網路實習",
+        code="NET101",
+        term="115-1",
+        start_date=date(2026, 9, 1),
+        end_date=date(2027, 1, 15),
+        status=TeachingClassStatus.active,
+    )
+    db_session.add(teaching_class)
     db_session.add(
         IpAllocation(
             ip_address="10.0.0.31",
             purpose="vm",
             vmid=131,
             reservation_key="class:node-a:user",
-            teaching_class_id=uuid.uuid4(),
+            teaching_class_id=teaching_class.id,
         )
     )
     db_session.commit()

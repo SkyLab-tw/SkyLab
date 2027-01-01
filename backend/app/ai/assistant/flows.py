@@ -44,8 +44,8 @@ class NavigationStep:
 class NavigationFlow:
     flow_id: str
     title: str
+    # 只有模型看得到，用來挑流程：使用者常講、標題裡沒有的說法要寫在這裡
     summary: str
-    keywords: tuple[str, ...]
     steps: tuple[NavigationStep, ...]
     access: RouteAccess = "all"
 
@@ -54,21 +54,7 @@ _FLOWS: tuple[NavigationFlow, ...] = (
     NavigationFlow(
         flow_id="request_machine",
         title="申請一台機器",
-        summary="從填申請單到機器可以使用的完整流程。",
-        keywords=(
-            "申請機器",
-            "申請一台",
-            "我要一台",
-            "借一台",
-            "要機器",
-            "開機器",
-            "申請 vm",
-            "申請 lxc",
-            "申請容器",
-            "申請虛擬機",
-            "要 gpu",
-            "申請 gpu",
-        ),
+        summary="從填申請單到機器可以使用的完整流程：申請或借一台虛擬機（VM）、容器（LXC），或有 GPU 的機器。",
         steps=(
             NavigationStep(
                 title="打開申請單",
@@ -97,24 +83,7 @@ _FLOWS: tuple[NavigationFlow, ...] = (
     NavigationFlow(
         flow_id="publish_service",
         title="把機器上的服務對外公開",
-        summary="讓別人用網址連到你機器上跑的服務。",
-        keywords=(
-            "對外公開",
-            "公開網站",
-            "網站公開",
-            "公開服務",
-            "服務對外",
-            "對外服務",
-            "外部連線",
-            "外面連",
-            "別人連",
-            "網址",
-            "網站上線",
-            "reverse proxy",
-            "反向代理",
-            "開埠",
-            "https",
-        ),
+        summary="讓別人從外面用網址連到你機器上跑的網站或服務，例如網站要上線。平台會代為處理反向代理（reverse proxy）與 HTTPS，不用自己架。",
         steps=(
             NavigationStep(
                 title="確認服務",
@@ -134,22 +103,7 @@ _FLOWS: tuple[NavigationFlow, ...] = (
     NavigationFlow(
         flow_id="connect_remote",
         title="從自己的電腦遠端連線到機器",
-        summary="網頁的「進入機器」只適合簡單測試；要遠端開發或寫程式，先用連線 App（或 WireGuard 設定檔）連上，再用自己電腦上的 SSH 工具（VS Code、終端機等）連進機器。",
-        keywords=(
-            "遠端連線",
-            "遠端主機",
-            "連到主機",
-            "連進機器",
-            "ssh",
-            "終端機",
-            "vscode",
-            "vs code",
-            "putty",
-            "mobaxterm",
-            "遠端桌面",
-            "rdp",
-            "連線 app",
-        ),
+        summary="網頁的「進入機器」只適合簡單測試；要遠端開發或寫程式，先用連線 App（或 WireGuard 設定檔）連上，再用自己電腦上的 SSH 工具（VS Code、PuTTY、MobaXterm、終端機等）連進主機。虛擬機的遠端桌面（RDP）也要先這樣連上。",
         steps=(
             NavigationStep(
                 title="安裝連線 App 並連線",
@@ -171,8 +125,7 @@ _FLOWS: tuple[NavigationFlow, ...] = (
     NavigationFlow(
         flow_id="open_class",
         title="建立班級",
-        summary="班級與課表、學生名單、選用或建立教學環境、每週任務，最後送出建機給管理員審核。機器範本是教學環境的可選來源，不是班級。",
-        keywords=("開班", "開一個班", "新班級", "建立班級", "建立課堂", "帶班", "開課"),
+        summary="老師要開課、開班或帶新的班級時用：填班級與課表、學生名單、選用或建立教學環境、每週任務，最後送出建機給管理員審核。機器範本是教學環境的可選來源，不是班級。",
         access="staff",
         # 步驟與 ClassSetupPage 的 STEPS 一一對應（班級與課表→學生名單→教學環境→每週任務→確認建立）
         steps=(
@@ -206,14 +159,7 @@ _FLOWS: tuple[NavigationFlow, ...] = (
     NavigationFlow(
         flow_id="prepare_environment",
         title="建立教學環境",
-        summary="在教學環境編輯頁填基本資料、加入機器配置，再確認發布並鎖定版本。依套用方式提供正式課程、快速練習或兩者。",
-        keywords=(
-            "建立教學環境",
-            "新增教學環境",
-            "環境範本",
-            "多機環境",
-            "建立課程環境",
-        ),
+        summary="做一組課程要用的多機環境（課程環境、環境範本）：在教學環境編輯頁填基本資料、加入機器配置，再確認發布並鎖定版本。依套用方式提供正式課程、快速練習或兩者。",
         access="staff",
         steps=(
             NavigationStep(
@@ -239,17 +185,7 @@ _FLOWS: tuple[NavigationFlow, ...] = (
     NavigationFlow(
         flow_id="share_template",
         title="把機器做成範本給別人用",
-        summary="裝好一台機器後轉成範本，並決定開放給誰。",
-        keywords=(
-            "做範本",
-            "轉範本",
-            "建立範本",
-            "建立機器範本",
-            "變成範本",
-            "範本給學生",
-            "共用環境",
-            "母範本",
-        ),
+        summary="裝好一台機器後轉成機器範本（母範本），並決定開放給誰，例如讓學生申請時直接選用裝好軟體的共用環境。",
         access="staff",
         steps=(
             NavigationStep(
@@ -274,8 +210,7 @@ _FLOWS: tuple[NavigationFlow, ...] = (
     NavigationFlow(
         flow_id="review_requests",
         title="處理待審的機器申請",
-        summary="審核申請並確認機器真的開出來了。",
-        keywords=("審核申請", "處理申請", "待審", "核准", "批准申請"),
+        summary="審核使用者的機器申請：核准（批准）或拒絕，並確認機器真的開出來了。",
         access="admin",
         steps=(
             NavigationStep(
@@ -300,15 +235,7 @@ _FLOWS: tuple[NavigationFlow, ...] = (
     NavigationFlow(
         flow_id="review_class_batch",
         title="審核班級建機",
-        summary="老師送出班級後，審核整班機器並確認建立完成。",
-        keywords=(
-            "班級審核",
-            "審核班級",
-            "班級建機",
-            "批次審核",
-            "批次開通",
-            "整班機器",
-        ),
+        summary="老師送出班級後，批次審核並開通整班的機器，再確認建立完成。",
         access="admin",
         steps=(
             NavigationStep(

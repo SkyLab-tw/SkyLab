@@ -12,6 +12,7 @@ import ConsoleHeader from "../../../components/Console/ConsoleHeader";
 import ConsoleOverlay from "../../../components/Console/ConsoleOverlay";
 import useConsoleKeyboard, { isKeyboardLockSupported } from "../../../hooks/useConsoleKeyboard";
 import { useToast } from "../../../hooks/useToast";
+import { copyText } from "../../../utils/copyText";
 import styles from "./ConsoleDialog.module.scss";
 
 /* 保留瀏覽器的剪貼簿動作：Ctrl+Shift+V、Shift+Insert 觸發 paste、Ctrl+Insert 觸發 copy，
@@ -39,6 +40,56 @@ function isCopyShortcut(event) {
     && !event.altKey && !event.metaKey && event.code === "KeyC";
 }
 
+/* xterm 收到終端查詢時自動產生的回應：裝置屬性（…c）、游標位置（…R）、
+   裝置狀態（…n）、模式查詢回報（…$y），以及 DCS／OSC 回應。
+   這些不是使用者打字：多人共用時不該搶終端大小，但仍要送給容器，
+   只有一個用戶端連線時程式還需要收到回應。整段資料都要是這種
+   回應才算，混入一般輸入就照使用者輸入處理。帶修飾鍵的 F3 會送
+   \x1b[1;2R 這種和游標位置回報一樣的形狀，所以也只略過搶大小、不丟資料。 */
+function isTerminalAutoResponse(data) {
+  if (typeof data !== "string" || data.length === 0) return false;
+  let index = 0;
+  while (index < data.length) {
+    if (data[index] !== "\x1b") return false;
+    const next = data[index + 1];
+    if (next === "[") {
+      /* CSI：參數位元組都小於 0x40，終止位元組在 0x40～0x7e */
+      let end = index + 2;
+      while (end < data.length && !(data.charCodeAt(end) >= 0x40 && data.charCodeAt(end) <= 0x7e)) end += 1;
+      if (end >= data.length) return false;
+      const params = data.slice(index + 2, end);
+      const final = data[end];
+      if (final === "c") {
+        /* 裝置屬性回報：\x1b[?1;2c、\x1b[>0;276;0c 等 */
+      } else if (final === "R" && /^\??\d+(;\d+)?$/.test(params)) {
+        /* 游標位置回報：\x1b[1;1R、\x1b[?1;1R */
+      } else if (final === "n" && /^\d+$/.test(params)) {
+        /* 裝置狀態回報：\x1b[0n */
+      } else if (final === "y" && /^\??\d+(;\d+)?\$$/.test(params)) {
+        /* 模式查詢回報：\x1b[?25;1$y */
+      } else {
+        return false;
+      }
+      index = end + 1;
+    } else if (next === "P") {
+      /* DCS 回應，以 ST（\x1b\\）結尾；沒結尾時整段剩下的都算這一個回應 */
+      const terminator = data.indexOf("\x1b\\", index + 2);
+      if (terminator === -1) return true;
+      index = terminator + 2;
+    } else if (next === "]") {
+      /* OSC 回應，以 BEL 或 ST 結尾；沒結尾時整段剩下的都算這一個回應 */
+      const bel = data.indexOf("\x07", index + 2);
+      const terminator = data.indexOf("\x1b\\", index + 2);
+      if (bel === -1 && terminator === -1) return true;
+      if (terminator === -1 || (bel !== -1 && bel < terminator)) index = bel + 1;
+      else index = terminator + 2;
+    } else {
+      return false;
+    }
+  }
+  return index > 0;
+}
+
 /**
  * LXC 終端機的標題列與終端本體，不含外框：放進彈出視窗（TerminalDialog）或詳情頁的「畫面」分頁都可以。
  * 外框要是直欄的 flex 容器並給定高度，終端會撐滿標題列以下的空間。
@@ -50,7 +101,7 @@ function isCopyShortcut(event) {
  */
 export default function TerminalConsole({ resource, frameRef, titleId, onClose }) {
   const { user } = useAuth();
-  const { t } = useTranslation("personal");
+  const { t, i18n } = useTranslation("personal");
   const toast = useToast();
   const [status, setStatus]       = useState("connecting");
   const [error, setError]         = useState("");
@@ -59,8 +110,13 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
   const [attempt, setAttempt] = useState(0);
   /* 終端目前的格數是別人調的：畫面可能比自己的視窗大，外框要能捲動 */
   const [sharedSize, setSharedSize] = useState(false);
+  /* 全螢幕期間全站通知在全螢幕元素外、看不到，複製失敗的提示改畫在終端裡 */
+  const [copyNotice, setCopyNotice] = useState(null);
+  const copyNoticeTimerRef = useRef(null);
+  const mountedRef = useRef(true);
 
   const termDivRef  = useRef(null);
+  const areaRef     = useRef(null);
   const termRef     = useRef(null);
 
   useConsoleKeyboard(termDivRef, { active: status === "connected", allowDefault: keepsBrowserClipboard });
@@ -70,6 +126,29 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
     document.addEventListener("fullscreenchange", handler);
     return () => document.removeEventListener("fullscreenchange", handler);
   }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      window.clearTimeout(copyNoticeTimerRef.current);
+    };
+  }, []);
+
+  /* 複製失敗的提示：全螢幕時全站通知在全螢幕元素外看不到，改畫在終端裡（跟全站通知一樣 4 秒消失）；
+     非全螢幕照舊用全站通知 */
+  function showCopyFailed() {
+    if (!document.fullscreenElement) {
+      toast.error(t("TerminalDialog.copyFailed"));
+      return;
+    }
+    if (!mountedRef.current) return;
+    setCopyNotice(t("TerminalDialog.copyFailed"));
+    window.clearTimeout(copyNoticeTimerRef.current);
+    copyNoticeTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setCopyNotice(null);
+    }, 4000);
+  }
 
   function toggleFullscreen() {
     if (!document.fullscreenElement) frameRef?.current?.requestFullscreen?.();
@@ -85,18 +164,22 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
     setError("");
     let pingInterval = null;
     let isReady = false;
+    /* 重播保留的輸出還在畫的時候：xterm 會回答裡面的終端查詢，這些回應不是使用者輸入，
+       不能送進容器，否則發問的程式早就結束了，回應會變成打在提示字元上的亂碼 */
+    let replaying = false;
     /* 套用別人調的大小、或自己正要明講大小時，不讓 onResize 再送一次 */
     let quietResize = false;
     /* 目前的格數是別人調的（跟自己視窗放得下的不同） */
     let foreignSize = false;
 
+    /* 資料來自 PVE termproxy 的真 PTY，換行轉換由 PTY（termios）處理：不要開 convertEol，
+       否則全螢幕程式用單獨的 LF 往下移一列時，游標會被拉回行首 */
     const term = new Terminal({
       cursorBlink: true,
       fontSize: 14,
       fontFamily: 'Menlo, Monaco, "Courier New", monospace',
       theme: codeTheme(),
       scrollback: 5000,
-      convertEol: true,
     });
 
     const fitAddon = new FitAddon();
@@ -108,9 +191,10 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
       if (!isCopyShortcut(event)) return true;
       if (term.hasSelection()) {
         const text = term.getSelection();
-        /* 非 https 沒有 Clipboard API；明講複製失敗，Ctrl+Insert 走 copy 事件不受限 */
-        if (!navigator.clipboard?.writeText) toast.error(t("TerminalDialog.copyFailed"));
-        else navigator.clipboard.writeText(text).catch(() => toast.error(t("TerminalDialog.copyFailed")));
+        /* 非 https 沒有 Clipboard API 時改走舊式複製，Ctrl+Insert 走 copy 事件不受限 */
+        copyText(text).then((copied) => {
+          if (!copied) showCopyFailed();
+        });
       }
       return false;
     });
@@ -123,9 +207,11 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
       try { fitAddon.fit(); } catch {}
     }, 100);
 
-    /* events=1：告訴後端這個頁面看得懂控制事件（別人調了終端大小），後端才會送 */
+    /* events=1：告訴後端這個頁面看得懂控制事件（別人調了終端大小），後端才會送。
+       lang 是使用者選的介面語言（瀏覽器 WebSocket 不能自訂 Accept-Language
+       標頭），後端關線原因等文字才會用選的語言 */
     const token   = AuthStorage.getAccessToken() ?? "";
-    const ws      = new WebSocket(`${wsBaseUrl()}/ws/terminal/${resource.vmid}?token=${encodeURIComponent(token)}&events=1`);
+    const ws      = new WebSocket(`${wsBaseUrl()}/ws/terminal/${resource.vmid}?token=${encodeURIComponent(token)}&events=1&lang=${encodeURIComponent(i18n.language ?? "zh-TW")}`);
     ws.binaryType = "arraybuffer";
 
     function markForeignSize(value) {
@@ -220,8 +306,10 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
       /* OK 後面跟著後端替這台機器保留的輸出（關掉視窗前的畫面）。
          它是照當時的終端大小印的，要等畫完才換成自己的大小，否則排版會亂 */
       const replay = data.slice(2);
-      if (replay.length) term.write(replay, takeOver);
-      else takeOver();
+      if (replay.length) {
+        replaying = true;
+        term.write(replay, () => { replaying = false; takeOver(); });
+      } else takeOver();
     };
 
     /* 還沒連上就斷：當成連不上；連上之後才斷：斷線（後端會替機器保留畫面，重新連線會接回來） */
@@ -238,9 +326,10 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
     };
 
     term.onData((d) => {
-      if (ws.readyState !== WebSocket.OPEN || !isReady) return;
-      /* 別人調過大小之後自己開始打字：換回自己視窗的大小 */
-      if (foreignSize) claimSize();
+      if (ws.readyState !== WebSocket.OPEN || !isReady || replaying) return;
+      /* 別人調過大小之後自己開始打字：換回自己視窗的大小。
+         xterm 自動回答終端查詢時不是打字，不搶大小，但回應仍要送給容器 */
+      if (foreignSize && !isTerminalAutoResponse(d)) claimSize();
       ws.send(`0:${new TextEncoder().encode(d).length}:${d}`);
     });
 
@@ -250,14 +339,26 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
       sendSize();
     });
 
+    /* 觀察外層 .terminalArea，不要觀察 .terminalWrap：跟著別人的較大格數時 .terminalWrap
+       會出現捲軸，捲軸會縮小它的 content box，觀察它就會誤判成視窗變小，把大小搶回自己的。
+       外層不出現捲軸，只有視窗真的變大變小，外層的寬高才會變 */
+    const area = areaRef.current;
+    let lastAreaSize = null;
     let resizeTimer = null;
     const onResize = () => {
       clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => { try { fitAddon.fit(); } catch {} }, 50);
+      resizeTimer = setTimeout(() => {
+        if (area) {
+          const size = `${area.offsetWidth}x${area.offsetHeight}`;
+          if (size === lastAreaSize) return;
+          lastAreaSize = size;
+        }
+        try { fitAddon.fit(); } catch {}
+      }, 50);
     };
     window.addEventListener("resize", onResize);
     const ro = new ResizeObserver(onResize);
-    ro.observe(el);
+    if (area) ro.observe(area);
 
     return () => {
       isAlive = false;
@@ -268,7 +369,8 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
       term.dispose();
       ws.close();
     };
-  }, [resource?.vmid, attempt]);
+    /* 語言變了要重連：舊連線的 lang 還是切換前的語言 */
+  }, [resource?.vmid, attempt, i18n.language]);
 
   /* 清掉、重設之後焦點留在終端，可以直接繼續打字 */
   function clearScreen() {
@@ -315,8 +417,33 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
         onClose={onClose}
       />
 
-      <div className={styles.terminalArea}>
+      <div ref={areaRef} className={styles.terminalArea}>
         <div ref={termDivRef} className={styles.terminalWrap} data-shared-size={sharedSize ? "" : undefined} />
+        {copyNotice && (
+          <div
+            data-testid="terminal-copy-notice"
+            role="alert"
+            style={{
+              position: "absolute",
+              top: 12,
+              left: "50%",
+              transform: "translateX(-50%)",
+              maxWidth: "calc(100% - 32px)",
+              padding: "8px 14px",
+              borderRadius: 8,
+              background: "#8a3324",
+              color: "#fff",
+              fontSize: 14,
+              lineHeight: 1.5,
+              textAlign: "center",
+              zIndex: 10,
+              pointerEvents: "none",
+              boxShadow: "0 4px 16px rgba(0, 0, 0, 0.35)",
+            }}
+          >
+            {copyNotice}
+          </div>
+        )}
         {status === "connecting" && (
           <ConsoleOverlay
             icon="terminal"

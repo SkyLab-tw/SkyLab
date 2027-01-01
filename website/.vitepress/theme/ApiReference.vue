@@ -2,7 +2,7 @@
 // Interactive REST API reference rendered by Scalar from public/openapi.json.
 // The schema is produced by backend/scripts/export_openapi.py before the build;
 // Scalar itself is loaded from a CDN at runtime.
-import { onMounted, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useData, withBase } from 'vitepress'
 
 const SCALAR_SRC = 'https://cdn.jsdelivr.net/npm/@scalar/api-reference@1'
@@ -10,9 +10,34 @@ const SCALAR_SRC = 'https://cdn.jsdelivr.net/npm/@scalar/api-reference@1'
 const { isDark, lang } = useData()
 const container = ref<HTMLElement | null>(null)
 const state = ref<'loading' | 'ready' | 'missing' | 'failed'>('loading')
-let instance: { updateConfiguration?: (config: Record<string, unknown>) => void } | null = null
+let instance: {
+  destroy?: () => void
+} | null = null
+let unmounted = false
+let apiUrl = ''
 
 const zh = () => lang.value === 'zh-TW'
+
+// Scalar 只在建立時讀一次 darkMode，之後改設定也無法讓配色跟著變，
+// 所以切換主題時要銷毀舊實例、再用完整設定重建，否則 url 與各 hide 選項會遺失。
+function scalarConfig(url: string, dark: boolean): Record<string, unknown> {
+  return {
+    url,
+    darkMode: dark,
+    hideDarkModeToggle: true,
+    hideClientButton: true,
+    hideTestRequestButton: true,
+    showSidebar: true,
+  }
+}
+
+function createInstance(dark: boolean): void {
+  if (unmounted || !container.value || !apiUrl) return
+  const Scalar = (window as unknown as {
+    Scalar: { createApiReference: (el: HTMLElement, config: Record<string, unknown>) => typeof instance }
+  }).Scalar
+  instance = Scalar.createApiReference(container.value, scalarConfig(apiUrl, dark))
+}
 
 function loadScalar(): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -29,32 +54,36 @@ function loadScalar(): Promise<void> {
 
 onMounted(async () => {
   const url = withBase('/openapi.json')
+  apiUrl = url
   try {
     const head = await fetch(url, { method: 'HEAD' })
+    if (unmounted) return
     if (!head.ok) {
       state.value = 'missing'
       return
     }
     await loadScalar()
-    const Scalar = (window as unknown as {
-      Scalar: { createApiReference: (el: HTMLElement, config: Record<string, unknown>) => typeof instance }
-    }).Scalar
-    instance = Scalar.createApiReference(container.value!, {
-      url,
-      darkMode: isDark.value,
-      hideDarkModeToggle: true,
-      hideClientButton: true,
-      hideTestRequestButton: true,
-      showSidebar: true,
-    })
-    state.value = 'ready'
+    if (unmounted || !container.value) return
+    createInstance(isDark.value)
+    if (!unmounted) state.value = 'ready'
   } catch {
-    state.value = 'failed'
+    if (!unmounted) state.value = 'failed'
   }
 })
 
+onBeforeUnmount(() => {
+  unmounted = true
+  // Scalar 的 destroy() 會拆掉它自己的 Vue app、document 監聽器與全域樣式；
+  // VitePress 換頁不重整 window，不呼叫的話這些都會留在站內其他頁。
+  instance?.destroy?.()
+  instance = null
+})
+
 watch(isDark, (dark) => {
-  instance?.updateConfiguration?.({ darkMode: dark })
+  if (!instance || !container.value || !apiUrl || unmounted) return
+  instance.destroy?.()
+  instance = null
+  createInstance(dark)
 })
 </script>
 

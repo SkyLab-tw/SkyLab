@@ -43,16 +43,29 @@ _TEACHER_RESULT_GAP_MARKERS = (
 )
 
 
-def _execution_missing_information(item: TeacherJudgeRubricItem) -> list[str]:
-    """Keep collection gaps, but never block teacher judgement on an answer key."""
-    missing = list(item.missing_information)
-    if item.judgement_mode != "teacher":
-        return missing
+def without_teacher_result_gaps(
+    missing_information: list[str], *, judgement_mode: str
+) -> list[str]:
+    """Drop answer-key gaps that a teacher-judged item does not need.
+
+    Teacher-judged items collect evidence and let the teacher decide, so a
+    missing expected answer/result/content or passing rule is not a
+    collection gap. Other judgement modes keep every gap.
+    """
+    if judgement_mode != "teacher":
+        return list(missing_information)
     return [
         value
-        for value in missing
+        for value in missing_information
         if not any(marker.casefold() in value.casefold() for marker in _TEACHER_RESULT_GAP_MARKERS)
     ]
+
+
+def _execution_missing_information(item: TeacherJudgeRubricItem) -> list[str]:
+    """Keep collection gaps, but never block teacher judgement on an answer key."""
+    return without_teacher_result_gaps(
+        list(item.missing_information), judgement_mode=item.judgement_mode
+    )
 
 
 def non_empty_argv(value: Any) -> bool:
@@ -267,23 +280,37 @@ def get_script_generation_blockers(
             continue
 
         if item.detectable == "partial":
-            missing = list(item.missing_information)
-            if not missing:
-                missing = [
-                    item.fallback.strip()
-                    if item.fallback and item.fallback.strip()
-                    else "完整的服務名稱、程式位置、連接埠或取證範圍"
-                ]
-            blockers.append(
-                {
-                    "item_id": item.id,
-                    "title": item.title,
-                    "status": "missing_info",
-                    "missing_information": missing,
-                    "reason_code": "automatic_detection_information_missing",
-                }
-            )
-            continue
+            # Teacher-judged items must not be blocked on an answer key the
+            # teacher will supply themselves; only a result-only gap falls
+            # through to the step checks below, like an auto item.
+            missing = _execution_missing_information(item)
+            if missing:
+                blockers.append(
+                    {
+                        "item_id": item.id,
+                        "title": item.title,
+                        "status": "missing_info",
+                        "missing_information": missing,
+                        "reason_code": "automatic_detection_information_missing",
+                    }
+                )
+                continue
+            if item.judgement_mode != "teacher":
+                blockers.append(
+                    {
+                        "item_id": item.id,
+                        "title": item.title,
+                        "status": "missing_info",
+                        "missing_information": [
+                            item.fallback.strip()
+                            if item.fallback and item.fallback.strip()
+                            else "完整的服務名稱、程式位置、連接埠或取證範圍"
+                        ],
+                        "reason_code": "automatic_detection_information_missing",
+                    }
+                )
+                continue
+            # Fall through: judge the item by its actual check steps.
 
         missing = _item_missing_information(
             item,
@@ -301,6 +328,14 @@ def get_script_generation_blockers(
                 }
             )
         else:
+            if item.detectable == "partial" and item.judgement_mode == "teacher":
+                # Stored items normalized before teacher result gaps were
+                # filtered can still be partial even though their steps are
+                # complete and only an answer key was missing. Promote them
+                # in the caller's analysis so the typed-plan check below and
+                # downstream canonicalization see the same auto item.
+                item.detectable = "auto"
+                item.missing_information = []
             complete_items.append(item)
 
     # A missing scope on one item must not hide invalid steps on another.
@@ -366,4 +401,5 @@ __all__ = [
     "ensure_script_generation_supported",
     "get_script_generation_blockers",
     "missing_step_information",
+    "without_teacher_result_gaps",
 ]

@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import TemplateCloneDialog from "./TemplateCloneDialog";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   clone: vi.fn(),
@@ -31,13 +32,6 @@ const VM_TEMPLATE = Object.freeze({ id: "tpl-w", name: "Win11", resource_type: "
 
 let host;
 let root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function open(template = VM_TEMPLATE) {
   await act(async () => {

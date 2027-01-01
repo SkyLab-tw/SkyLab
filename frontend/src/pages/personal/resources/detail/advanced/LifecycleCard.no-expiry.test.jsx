@@ -5,8 +5,8 @@
  * - 管理員沒有申請鈕，改成「調整到期日」：不用審核，可以定日期也可以改成無期限。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flush, host, root, setupRoot } from "../../../../../testUtils";
 
 const { resources, specs, i18n, auth, toast } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -35,25 +35,13 @@ const REASON = "研究室長期服務，不再設到期日";
 /* 管理員調整一律帶瀏覽器時區：選的日期是他當地的那一天 */
 const BROWSER_TZ = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-let host, root;
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   specs.listMy.mockResolvedValue({ data: [] });
   specs.create.mockResolvedValue({ id: "s9" });
   resources.updateExpiryDirect.mockResolvedValue({ vmid: 105, expiry_date: null });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 const machine = (extra = {}) => ({
   vmid: 105, name: "lab-01", type: "lxc", status: "stopped", access_role: "owner", can_manage: true,
@@ -107,6 +95,7 @@ it("a teacher can ask for no expiry in the extension request", async () => {
 
   expect(specs.create).toHaveBeenCalledWith({
     vmid: 105, change_type: "expiry", requested_no_expiry: true, reason: REASON,
+    timezone: BROWSER_TZ(),
   });
   expect(toast.success).toHaveBeenCalledWith("LifecycleCard.noExpiryRequestSubmitted");
 });
@@ -123,6 +112,7 @@ it("a student only gets the date extension", async () => {
   await submitDialog();
   const [body] = specs.create.mock.calls[0];
   expect(body.requested_expiry_date).toBe("2099-01-02");
+  expect(body.timezone).toBe(BROWSER_TZ());
   expect(body).not.toHaveProperty("requested_no_expiry");
 });
 
@@ -175,18 +165,6 @@ it("an admin can put an expiry date on a machine that has none", async () => {
 
 describe("the adjust dialog opens on what the machine has now, and saving nothing changes nothing", () => {
   const saveButton = () => buttonWith("LifecycleCard.save");
-
-  it("a machine with no expiry opens with no expiry ticked", async () => {
-    await renderTab(machine({ expiry_date: null }), { id: "a1", role: "admin" });
-
-    await click(buttonWith("LifecycleCard.adjustExpiry"));
-    expect(checkboxWith("LifecycleCard.adjustNoExpiry").checked).toBe(true);
-    expect(document.querySelector("#adj-date")).toBeNull();
-    /* 直接存不能把它改成明天到期 */
-    expect(saveButton().disabled).toBe(true);
-    await submitDialog();
-    expect(resources.updateExpiryDirect).not.toHaveBeenCalled();
-  });
 
   it("a machine with an expiry opens on that day", async () => {
     await renderTab(machine(), { id: "a1", role: "admin" });

@@ -15,6 +15,7 @@ from .core import (
     Credential,
     LoadConfigurationError,
 )
+from .settings import CAPACITY_ENV, SEATS_ENV
 
 
 def _unquote_dotenv(value: str, *, path: Path, line_number: int) -> str:
@@ -79,7 +80,8 @@ def load_local_values(
     process_values = os.environ if environ is None else environ
     for name, value in process_values.items():
         if (
-            name == "AI_API_PUBLIC_BASE_URL" or CCAI_KEY_NAME_RE.fullmatch(name)
+            name in {"AI_API_PUBLIC_BASE_URL", CAPACITY_ENV, SEATS_ENV}
+            or CCAI_KEY_NAME_RE.fullmatch(name)
         ) and value.strip():
             values[name] = value.strip()
     return values

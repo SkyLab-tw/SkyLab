@@ -40,7 +40,7 @@ export default function GroupImportDialog({ closing, busy, onClose, onImport }) 
       title={t("GroupImportDialog.title")}
       actions={(
         <>
-          <button type="button" className={shared.btnSecondary} onClick={onClose}>{t("GroupImportDialog.cancel")}</button>
+          <button type="button" className={shared.btnSecondary} disabled={busy} onClick={onClose}>{t("GroupImportDialog.cancel")}</button>
           <button type="submit" className={shared.btnPrimary} disabled={!canSubmit}>
             {busy ? t("GroupImportDialog.importing") : t("GroupImportDialog.submit")}
           </button>

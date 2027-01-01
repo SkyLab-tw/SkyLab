@@ -5,7 +5,7 @@ SkyLab AI API — 模型呼叫測試
 
 使用方式：
     python test_ai_api.py                # 執行基本測試（列表、非串流、串流）
-    python test_ai_api.py --rate-limit   # 測試速率限制（19 個並發 + 6 個序列）
+    python test_ai_api.py --rate-limit   # 測試速率限制（依 /rate-limit/status 決定發送量）
     python test_ai_api.py --full         # 執行完整測試（包含速率限制）
 """
 
@@ -95,6 +95,37 @@ def chat(model: str):
     print("    ✓ 成功")
 
 
+def _parse_stream_payload(payload: object) -> tuple[str, bool, str | None]:
+    """把一個串流 JSON 片段拆成 (內容, 是否帶 usage, 錯誤訊息)。
+
+    保活已送出 200 後的錯誤會以 ``{"error": ...}`` 送出，沒有 ``choices``；
+    結尾的用量片段 ``choices`` 為空陣列；``delta.content`` 也可能是 null。
+    三種情況都不能當成壞片段略過後照常報成功，也不能讓索引或長度計算例外。
+    """
+    if not isinstance(payload, dict):
+        return "", False, None
+    if "error" in payload:
+        error = payload["error"]
+        if isinstance(error, dict):
+            message = error.get("message") or str(error)
+        else:
+            message = str(error)
+        return "", False, message
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "", "usage" in payload, None
+    first = choices[0]
+    if not isinstance(first, dict):
+        return "", "usage" in payload, None
+    delta = first.get("delta")
+    if not isinstance(delta, dict):
+        return "", "usage" in payload, None
+    content = delta.get("content") or ""
+    if not isinstance(content, str):
+        content = ""
+    return content, "usage" in payload, None
+
+
 def chat_stream(model: str):
     """串流呼叫"""
     print("\n[3] 串流呼叫")
@@ -103,6 +134,7 @@ def chat_stream(model: str):
 
     start = time.time()
     char_count = 0
+    saw_done = False
 
     try:
         with httpx.stream(
@@ -126,44 +158,60 @@ def chat_stream(model: str):
                     continue
                 chunk_str = line[6:]
                 if chunk_str == "[DONE]":
+                    saw_done = True
                     break
                 try:
-                    delta = json.loads(chunk_str)["choices"][0]["delta"].get(
-                        "content", ""
-                    )
-                    print(delta, end="", flush=True)
-                    char_count += len(delta)
-                except (json.JSONDecodeError, KeyError):
+                    payload = json.loads(chunk_str)
+                except json.JSONDecodeError:
                     # Ignore malformed chunks during streaming
-                    pass
+                    continue
+                content, _has_usage, error_message = _parse_stream_payload(payload)
+                if error_message is not None:
+                    print(f"\n    ✗ 串流中錯誤: {error_message}")
+                    return
+                if content:
+                    print(content, end="", flush=True)
+                    char_count += len(content)
 
     except httpx.RequestError as e:
         print(f"\n    ✗ 連線錯誤: {e}")
         return
 
     elapsed = time.time() - start
+    if char_count == 0 and not saw_done:
+        print("\n    ✗ 未收到任何內容或 [DONE]，不視為成功")
+        return
     print(f"\n    ✓ 成功 ({elapsed:.1f}s，共 {char_count} 字)")
 
 
-def check_rate_limit_status():
-    """檢查速率限制狀態"""
-    print("\n[4] 查詢速率限制狀態")
-
+def _fetch_rate_limit_status() -> dict | None:
+    """查詢速率限制狀態，回傳原始 JSON；查詢失敗回 None，不假設預設值。"""
     with httpx.Client(timeout=10) as client:
         r = client.get(
             f"{BACKEND_URL}/ai-proxy/rate-limit/status",
             headers=header(),
         )
-
     if r.status_code != 200:
         print(f"    ✗ 失敗 {r.status_code}: {r.text}")
-        return
-
+        return None
     data = r.json()
+    return data if isinstance(data, dict) else None
+
+
+def check_rate_limit_status() -> dict | None:
+    """檢查速率限制狀態，回傳狀態資料（供速率限制測試決定發送量）。"""
+    print("\n[4] 查詢速率限制狀態")
+
+    data = _fetch_rate_limit_status()
+    if data is None:
+        return None
+
     print(f"    限制：{data['limit_per_minute']} 次/分鐘")
     print(f"    已用：{data['current_usage']} 次")
     print(f"    剩餘：{data['remaining']} 次")
     print(f"    重置時間：{data['reset_at']}")
+    if data.get("max_in_progress") is not None:
+        print(f"    同時進行上限：{data['max_in_progress']}")
 
     if data.get("disabled"):
         print("    ⚠️  Redis 已禁用 - 速率限制未生效")
@@ -171,35 +219,91 @@ def check_rate_limit_status():
         print(f"    ⚠️  Redis 錯誤: {data['error']}")
     else:
         print("    ✓ Redis 正常運作")
+    return data
+
+
+def _rate_limit_detail_info(detail: object) -> tuple[str, str]:
+    """從 429 的 detail 取 (scope, 顯示訊息)；scope 區分帳號額度與同時進行數。"""
+    if not isinstance(detail, dict):
+        return "", ""
+    scope = str(detail.get("scope") or "")
+    message = f"{detail.get('current', '?')}/{detail.get('limit', '?')}"
+    return scope, message
+
+
+def _plan_rate_limit_test(
+    status: dict | None, concurrent_count: int, sequential_count: int
+) -> tuple[int, int] | None:
+    """依狀態決定實際發送量，回傳 (並發數, 序列數)；無法測帳號額度時回 None。
+
+    並發數不得超過同時進行上限，否則會先被 scope=in_progress 擋下，與 Redis
+    的帳號額度無關。序列數要補足到總數超過剩餘額度，否則永遠觸發不到
+    scope=account。額度為 None（管理員或不限額度）時沒有帳號額度可測。
+    """
+    if not isinstance(status, dict):
+        return None
+    remaining = status.get("remaining")
+    if not isinstance(remaining, int) or isinstance(remaining, bool):
+        return None
+    max_in_progress = status.get("max_in_progress")
+    concurrent = concurrent_count
+    if isinstance(max_in_progress, int) and not isinstance(max_in_progress, bool):
+        if max_in_progress <= 0:
+            return None
+        concurrent = min(concurrent_count, max_in_progress)
+    # 總數至少比剩餘額度多 5 個，與原本 25 個請求對 20 次的設計相同。
+    sequential = max(sequential_count, remaining + 5 - concurrent)
+    return concurrent, sequential
 
 
 def test_rate_limit(model: str, concurrent_count: int = 19, sequential_count: int = 6):
     """
-    測試速率限制功能（改進版：並發 + 序列）
+    測試速率限制功能（並發 + 序列）
 
-    策略：
-    1. 先同時發送 19 個並發請求（避免壓垮後端）
-    2. 等待並發請求完成
-    3. 再逐一發送 6 個序列請求
+    先查 /rate-limit/status：並發數不超過同時進行上限，總數超過剩餘
+    帳號額度。429 依 detail.scope 分開統計——只有 scope=account 才證明
+    Redis 的帳號額度在運作；scope=in_progress 是行程內的同時進行數
+    上限，與 Redis 無關。
 
     預期行為：
-    - Redis 啟用時：前 20 個成功，後 5 個被擋下 (429)
-    - Redis 禁用時：所有 25 個請求都成功
+    - Redis 啟用時：額度用完後出現 scope=account 的 429
+    - Redis 禁用時：帳號額度不擋，全部成功（同時進行數仍可能擋並發）
     """
+    status = _fetch_rate_limit_status()
+    plan = _plan_rate_limit_test(status, concurrent_count, sequential_count)
+    if plan is None:
+        print(
+            "    ✗ 無法依狀態決定發送量（狀態查詢失敗或帳號不限額度），"
+            "不執行速率限制測試"
+        )
+        return
+    concurrent_count, sequential_count = plan
     total_requests = concurrent_count + sequential_count
 
     print("\n[5] 速率限制壓力測試（優化版）")
     print(f"    階段 1: 同時發送 {concurrent_count} 個並發請求")
     print(f"    階段 2: 逐一發送 {sequential_count} 個序列請求")
     print(f"    總計: {total_requests} 個請求")
-    print("    限制: 20 次/分鐘")
-    print(f"    預期: 前 20 個成功，第 21-{total_requests} 個被擋下 (HTTP 429)")
+    print(f"    帳號額度：{status.get('limit_per_minute')} 點/分鐘，"
+          f"剩餘 {status.get('remaining')}，"
+          f"同時進行上限：{status.get('max_in_progress')}")
+    print("    預期: 額度用完後出現 scope=account 的 429")
     print()
 
     success_count = 0
     rate_limited_count = 0
+    account_limited_count = 0
+    in_progress_limited_count = 0
     error_count = 0
     results = []
+
+    def record_429(scope: str) -> None:
+        nonlocal rate_limited_count, account_limited_count, in_progress_limited_count
+        rate_limited_count += 1
+        if scope == "account":
+            account_limited_count += 1
+        elif scope == "in_progress":
+            in_progress_limited_count += 1
 
     start_time = time.time()
 
@@ -208,12 +312,14 @@ def test_rate_limit(model: str, concurrent_count: int = 19, sequential_count: in
     # ========================================
     print(f"    階段 1: 發送 {concurrent_count} 個並發請求...")
 
-    async def send_concurrent_request(session_id: int) -> tuple[int, int, str, str]:
+    async def send_concurrent_request(
+        session_id: int,
+    ) -> tuple[int, int, str, str, str]:
         """
         發送單個並發請求
 
         Returns:
-            (session_id, status_code, status_text, detail)
+            (session_id, status_code, status_text, detail, scope)
         """
         async with httpx.AsyncClient(timeout=60) as client:
             try:
@@ -229,23 +335,31 @@ def test_rate_limit(model: str, concurrent_count: int = 19, sequential_count: in
                 )
 
                 if response.status_code == 200:
-                    return (session_id, 200, "成功", "")
+                    return (session_id, 200, "成功", "", "")
                 elif response.status_code == 429:
-                    detail = response.json().get("detail", {})
-                    if isinstance(detail, dict):
-                        msg = f"{detail.get('current', '?')}/{detail.get('limit', '?')}"
-                        return (session_id, 429, "速率限制", msg)
-                    return (session_id, 429, "速率限制", "")
+                    try:
+                        raw_detail = response.json().get("detail", {})
+                    except ValueError:
+                        raw_detail = {}
+                    scope, msg = _rate_limit_detail_info(raw_detail)
+                    text = (
+                        "帳號額度限制"
+                        if scope == "account"
+                        else "同時進行數限制"
+                        if scope == "in_progress"
+                        else "速率限制"
+                    )
+                    return (session_id, 429, text, msg, scope)
                 else:
                     error_text = response.text[:100]
-                    return (session_id, response.status_code, "錯誤", error_text)
+                    return (session_id, response.status_code, "錯誤", error_text, "")
 
             except httpx.TimeoutException as e:
-                return (session_id, 0, "超時", str(e)[:50])
+                return (session_id, 0, "超時", str(e)[:50], "")
             except httpx.ConnectError as e:
-                return (session_id, 0, "連線失敗", str(e)[:50])
+                return (session_id, 0, "連線失敗", str(e)[:50], "")
             except Exception as e:
-                return (session_id, 0, "異常", str(e)[:50])
+                return (session_id, 0, "異常", str(e)[:50], "")
 
     async def run_concurrent_requests():
         tasks = [send_concurrent_request(i + 1) for i in range(concurrent_count)]
@@ -255,14 +369,14 @@ def test_rate_limit(model: str, concurrent_count: int = 19, sequential_count: in
     concurrent_results = asyncio.run(run_concurrent_requests())
 
     # 處理並發結果
-    for req_id, status_code, status_text, detail in concurrent_results:
+    for req_id, status_code, status_text, detail, scope in concurrent_results:
         results.append((req_id, status_code, status_text, detail))
 
         if status_code == 200:
             success_count += 1
             symbol = "✓"
         elif status_code == 429:
-            rate_limited_count += 1
+            record_429(scope)
             symbol = "✗"
         else:
             error_count += 1
@@ -279,7 +393,8 @@ def test_rate_limit(model: str, concurrent_count: int = 19, sequential_count: in
     elapsed_phase1 = time.time() - start_time
     print(f"\n    階段 1 完成 (耗時 {elapsed_phase1:.2f}s)")
     print(
-        f"    當前統計: ✓ {success_count}  ✗ 限制 {rate_limited_count}  ✗ 錯誤 {error_count}"
+        f"    當前統計: ✓ {success_count}  ✗ 帳號額度 {account_limited_count}"
+        f"  ✗ 同時進行數 {in_progress_limited_count}  ✗ 錯誤 {error_count}"
     )
 
     # ========================================
@@ -311,15 +426,24 @@ def test_rate_limit(model: str, concurrent_count: int = 19, sequential_count: in
                     results.append((req_num, 200, "成功", ""))
 
                 elif response.status_code == 429:
-                    rate_limited_count += 1
-                    detail = response.json().get("detail", {})
-                    if isinstance(detail, dict):
-                        msg = f"{detail.get('current', '?')}/{detail.get('limit', '?')}"
-                        print(f"    [{req_num:2d}] ✗ 速率限制 (429) - 使用量: {msg}")
-                        results.append((req_num, 429, "速率限制", msg))
+                    try:
+                        raw_detail = response.json().get("detail", {})
+                    except ValueError:
+                        raw_detail = {}
+                    scope, msg = _rate_limit_detail_info(raw_detail)
+                    record_429(scope)
+                    text = (
+                        "帳號額度限制"
+                        if scope == "account"
+                        else "同時進行數限制"
+                        if scope == "in_progress"
+                        else "速率限制"
+                    )
+                    if msg:
+                        print(f"    [{req_num:2d}] ✗ {text} (429) - 使用量: {msg}")
                     else:
-                        print(f"    [{req_num:2d}] ✗ 速率限制 (429)")
-                        results.append((req_num, 429, "速率限制", ""))
+                        print(f"    [{req_num:2d}] ✗ {text} (429)")
+                    results.append((req_num, 429, text, msg))
 
                 else:
                     error_count += 1
@@ -361,20 +485,26 @@ def test_rate_limit(model: str, concurrent_count: int = 19, sequential_count: in
     print("    ╠══════════════════════════════════════════╣")
     print(f"    ║  總請求數：{total_requests:2d}                         ║")
     print(f"    ║  ✓ 成功：{success_count:2d}                           ║")
-    print(f"    ║  ✗ 被限制：{rate_limited_count:2d}                         ║")
+    print(f"    ║  ✗ 帳號額度：{account_limited_count:2d}                       ║")
+    print(f"    ║  ✗ 同時進行數：{in_progress_limited_count:2d}                   ║")
+    print(f"    ║  ✗ 其他被限制：{rate_limited_count - account_limited_count - in_progress_limited_count:2d}                    ║")
     print(f"    ║  ✗ 其他錯誤：{error_count:2d}                         ║")
     print("    ╠══════════════════════════════════════════╣")
 
-    # 判斷測試結果
+    # 判斷測試結果：只有 scope=account 的 429 才證明 Redis 帳號額度在運作。
+    # scope=in_progress 是行程內的同時進行數上限，與 Redis 無關。
     if error_count > 0:
         print(f"    ║  ⚠️  發生 {error_count} 個錯誤，請檢查以下問題：   ║")
         print("    ║  1. 後端服務是否正常運行           ║")
         print("    ║  2. VLLM Gateway 是否可訪問        ║")
         print("    ║  3. API Key 是否有效               ║")
         print("    ║  4. 網路連線是否正常               ║")
-    elif rate_limited_count > 0:
-        print("    ║  ✅ Redis 速率限制正常運作！        ║")
-        print(f"    ║     成功擋下 {rate_limited_count} 個超限請求           ║")
+    elif account_limited_count > 0:
+        print("    ║  ✅ Redis 帳號額度限制正常運作！      ║")
+        print(f"    ║     成功擋下 {account_limited_count} 個超限請求           ║")
+    elif in_progress_limited_count > 0:
+        print("    ║  ⚠️  只出現同時進行數限制，未證明帳號額度 ║")
+        print("    ║     scope=in_progress 與 Redis 無關        ║")
     elif success_count == total_requests:
         print("    ║  ⚠️  所有請求都成功 - Redis 可能未啟用 ║")
         print("    ║     請檢查 .env 中的 REDIS_ENABLED  ║")
@@ -387,7 +517,7 @@ def test_rate_limit(model: str, concurrent_count: int = 19, sequential_count: in
     if error_count > 0:
         print("\n    錯誤詳情:")
         for req_id, status_code, status_text, detail in results:
-            if status_text not in ["成功", "速率限制"]:
+            if status_text not in ["成功", "帳號額度限制", "同時進行數限制", "速率限制"]:
                 print(f"      [{req_id:2d}] {status_text} ({status_code}): {detail}")
 
         print("\n    💡 常見問題排查:")
@@ -434,7 +564,7 @@ if __name__ == "__main__":
 
         # 詢問是否執行速率限制測試
         print("\n" + "=" * 55)
-        response = input("  是否執行速率限制測試？(將發送 25 個請求) [y/N]: ")
+        response = input("  是否執行速率限制測試？(發送量依 /rate-limit/status 決定) [y/N]: ")
         if response.lower() in ["y", "yes"]:
             test_rate_limit(model, concurrent_count=19, sequential_count=6)
         else:

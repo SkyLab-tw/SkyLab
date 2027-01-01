@@ -212,6 +212,15 @@ LiteLLM itself does not rate-limit a model without `rpm`; Campus applies a defau
 
 Rule of thumb: **keep chat models that generate for a long time limited** (with the `rpm` measured by benchmark). `false` only suits models that answer quickly and do not hold vLLM for long (embedding models, for example). An unlimited model has no backend queue protecting it when the upstream is overloaded; requests go straight into vLLM's internal queue. If the upstream returns 429, the backend still pauses the model and probes it with a single request before resuming.
 
+**Renaming a model:** change `alias` to the new name and list the old one in `legacy_aliases`, so callers have time to switch:
+
+```json
+"alias": "new-name",
+"legacy_aliases": [{ "name": "old-name", "remove_after": "2027-06-30" }]
+```
+
+Both names work during this time. They reach the same model, so the backend counts them together: one queue, one capacity and one set of processing seats, taken from the new name. The generator marks the old name with `campus_canonical_alias` in `model_info` for this; do not write that marker yourself. Per-user limits are still set for each name. After the `remove_after` date the generator refuses to run until you delete the entry.
+
 ## 4. Production launch and taking over an existing standalone gateway
 
 Requires Linux Docker Engine, Docker Compose 2.20 or later, and a Python with `PyYAML` and
@@ -399,7 +408,7 @@ and pass `--no-buffer` to curl to receive `data:` events line by line. Reasoning
 reasoning tokens first; if `content` comes back empty with `finish_reason=length`, increase the token
 budget and check the model parser first rather than concluding that the connection is broken.
 
-Embeddings can be sent in batches: pass an array of strings as `input` and one request returns the same number of vectors (match them by `index` in `data`), counted as **one call** against the quota; embeddings have no separate quota. A request body is limited to 1 MiB (`AI_API_MAX_REQUEST_BODY_BYTES`; larger bodies get 413), so split large data into batches below that size:
+Embeddings can be sent in batches: pass an array of strings as `input` and one request returns the same number of vectors (match them by `index` in `data`), counted as **one call** against the quota; embeddings have no separate quota. A request body is limited to 8 MiB by default (`AI_API_MAX_REQUEST_BODY_BYTES`; larger bodies get 413). This applies to every kind of request, and an image sent as base64 takes about 4/3 of its file size. Split large data into batches below the limit:
 
 ```bash
 curl --fail --silent --show-error \
@@ -433,6 +442,8 @@ with urlopen(request, timeout=240) as response:
     payload = json.load(response)
 print(payload["choices"][0]["message"])
 ```
+
+A query string on the URL is not forwarded to the model service, so put every parameter in the JSON body.
 
 ### Reading quotas and the queue
 
@@ -471,11 +482,11 @@ How the fair queue works:
 - Each model releases one request every `60 ÷ (model capacity × 0.9)` seconds, and never more requests in progress than its processing seats; when the seats are full, requests wait their turn until one finishes. Unlimited models (`litellm.rpm: false`) skip the interval and the seats and only queue when 256 requests are in progress across all models. The queue takes turns between users: everyone's **first** request goes ahead of anyone's **second** request, and one user's requests are handled in the order they were sent.
 - Each model queues at most "releases per minute × 110 ÷ 60" requests (what can be released within 110 seconds, leaving 10 seconds for later users who move ahead under the turn-taking rule). When the queue is full and the new request's user has fewer requests queued for this model than the user with the most, that user's **newest** request gives up its place (gets 503) and the new request goes in; otherwise the new request gets 503. Users who send many requests at once are the first to give way.
 - A request that waits more than 120 seconds gets 503 and is never sent to the model; if the client disconnects, the request leaves the queue.
-- At most 64 requests can be at the entrance before queueing at the same time, and at most 300 can be queued or in progress in total; beyond that the response is also 503.
+- At most 64 requests can be at the entrance before queueing at the same time, and at most 300 can be queued or in progress in total; beyond that the response is also 503. The entrance also has per-key and per-account limits: at most 32 requests in the entrance stage (authentication and receiving the body) for one key, and at most 32 generation requests from one account reading their bodies at the same time; exceeding either also returns 503.
 - The 503 has `code` `server_busy` and a `Retry-After` estimated from the queue length; wait for it before retrying instead of resending immediately.
 - Time limits: at most 120 seconds of queueing; once released, a request runs to completion, with at most 30 minutes of generation.
 - If the result is ready within 30 seconds of release, the response is unchanged. After 30 seconds the backend first returns HTTP 200 and then sends keepalive data every 15 seconds, so proxies along the way do not drop an idle connection: an SSE comment `: keep-alive` for streaming, a newline before the JSON body for non-streaming. Standard SSE parsers and JSON parsers skip them; the OpenAI SDK needs nothing extra.
-- An error that happens after keepalive has started (generation over 30 minutes, an upstream error) can no longer change the status code: a non-streaming body is `{"error": {...}}`, and a stream ends with one `data: {"error": {...}}` event. Check the body for `error` instead of relying on the status code alone.
+- An error that happens after keepalive has started (generation over 30 minutes, an upstream error) can no longer change the status code: a non-streaming body is `{"error": {...}}`, and a stream ends with one `data: {"error": {...}}` event. Check the body for `error` instead of relying on the status code alone. If a streaming request fails before the model has produced any output, the error event also carries a numeric `status` field holding the original HTTP status code (for example 429 or 400), so clients can decide whether to retry. Errors that happen after output has started, and non-streaming bodies, do not have this field, so do not assume it is always present.
 - Set the client timeout as the gap between two reads (for example the read timeout of httpx or urllib), 240 seconds is recommended; do not set a total request timeout shorter than the expected generation time. Deploying or restarting the backend interrupts requests in progress.
 
 For example, with a model capacity of 60 the model releases 54 requests per minute and queues at most 99; if 100 users send one request each, all are accepted and the last one is released after about 110 seconds. For 100 users to queue for the same model at once, the model capacity must be at least 60.
@@ -503,9 +514,12 @@ unset AI_API_SMOKE_KEY
 `verify-litellm-staging.sh` needs curl and jq; it checks that the gateway's model list equals the aliases
 in `models.json`, that every deployment is healthy and that the backend container reaches the gateway.
 `verify-ai-api-cutover.sh` needs curl and python3; it lists the models visible to the key and sends one
-short non-streaming chat completion to each, so it consumes a little model usage (use a dedicated test
-key). It does not test streaming, `/completions` or `/responses`. Run `unset CAMPUS_AI_API_KEY` when you
-are done.
+short non-streaming request to each: a chat completion for chat models and an embeddings request for
+embedding models, so it consumes a little model usage (use a dedicated test key). Embedding models are
+recognised from the `mode` or `supported_endpoints` fields in the model list; set
+`AI_API_SMOKE_EMBEDDING_MODELS` (comma- or space-separated model IDs) for embedding models the model
+list does not identify that way. It does not test streaming, `/completions` or `/responses`. Run
+`unset CAMPUS_AI_API_KEY` when you are done.
 
 ### Live health check (points, queueing, long-output keepalive)
 
@@ -521,9 +535,14 @@ locally.
   admin key and pass `--allow-admin`.
 - `AI_API_CAPACITY=model=C,...`: model capacity C (`litellm.rpm` in `models.json`; measure it with
   `run_sharegpt_benchmark.sh`). The queue limit is Q = floor(1.65 x C). Models without a value make
-  `queue.burst`, `queue.fairness` and `queue.overflow` SKIP.
-- `AI_API_SEATS=model=S,...`: model processing seats (`max_num_seqs`), used by `combo.long-under-queue`.
+  `queue.burst`, `queue.fairness`, `queue.overflow` and `combo.long-under-queue` SKIP.
+- `AI_API_SEATS=model=S,...`: model processing seats (`max_num_seqs`), used by `combo.long-under-queue`
+  (which also needs `AI_API_CAPACITY`).
   Both can be overridden temporarily with `--capacity M=C` and `--seats M=S`; the CLI wins over the file.
+- `--unlimited-model M`: the platform-unlimited model (`litellm.rpm: false` in `models.json`) for
+  `queue.unlimited-model`. It is only tested when explicitly specified, with an admin key and
+  `--allow-admin`; without it the check SKIPs. A per-user unlimited limit (status `limit` is `null`)
+  does not mean the platform is unlimited, so the check never picks a model from that.
 
 ```bash
 python scripts/AI_live_test/ai_api_health_live.py --list                  # list every check, no network
@@ -541,7 +560,8 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # firs
 | `--suite a,b` | Run only these groups (`pre`, `points`, `queue`, `keepalive`, `combo`) with every check in them; `pre` always runs first |
 | `--only P` / `--skip P` | Select / exclude by check ID, `*` allowed, repeatable; `--only` beats the profile; a mistyped ID is an error (exit 2) |
 | `--model`, `--long-model`, `--queue-model` | Model for general / keepalive / queue checks; `--model` defaults to the limited model with the smallest per-user limit N; `--long-model` defaults to `--model`, and when neither is given to the slowest limited model as measured; `--queue-model` defaults to `--model` |
-| `--long-seconds`, `--long-tokens-cap`, `--prompt-tokens` | Keepalive: seconds to generate (quick 45, full 330), `max_tokens` cap (4096), prompt size for the long-prompt check |
+| `--unlimited-model M` | Platform-unlimited model (`litellm.rpm: false`) for `queue.unlimited-model`; required, otherwise that check SKIPs. A per-user unlimited limit is not the same as platform unlimited |
+| `--long-seconds`, `--long-tokens-cap`, `--prompt-tokens` | Keepalive: seconds to generate (quick 45, full 330), `max_tokens` cap (16384), prompt size for the long-prompt check; if a model's `max_model_len` is smaller and the request returns 400, lower the cap yourself |
 | `--keepalive-after`, `--keepalive-interval` | Backend keepalive timing, default 30 / 15 s (matches `relay_service.py`); change only if the backend changed |
 | `--duration`, `--queue-slack` | `queue.retry-storm` duration (60) and the allowance added to the `queue.burst` time limit (30 s) |
 | `--per-key` | Requests in flight per key, replacing the conservative default of 3; use only when the account's concurrency is known to be unlimited (e.g. admins), so `queue.burst` and `queue.overflow` can be filled with few keys |
@@ -582,6 +602,8 @@ points window to clear (up to 65 s) when needed.
 | `--start` stuck waiting for LiteLLM readiness | `docker compose logs litellm`; usually wrong `DATABASE_URL` credentials/host, or the first migration is still running |
 | Key issuance returns HTTP 400 | Another key already uses the alias `campus-ai-api-service`: put that key into `AI_API_API_KEY`, or revoke it in LiteLLM and rerun |
 | 429 | Check `detail.scope`: `account` is the account points per minute (see §6 for the points each model takes), `in_progress` the in-progress count; retry after the `Retry-After` delay |
+| 400 `unsupported_parameter` / `invalid_model` | The body contains a field that only LiteLLM uses, such as `fallbacks`, `num_retries`, `timeout` or `extra_headers`, or `model` is a comma-separated list. Neither is supported; remove the field named in `error.param`, or send a single model ID. These requests take no points |
+| 400 `too_many_sequences` | The request would expand into more sequences than the model's seat count allows: `n` or `best_of` is too large, or a `/completions` `prompt` array has too many entries (when the seat count cannot be read, the limit is 16). Lower `n` or `best_of`, or split a `prompt` array across separate requests. These requests take no points |
 | 403 `model_not_allowed` | The model is offline (an administrator set its per-user limit to `0`); use another model from `/models` |
 | 413 / 415 | Request exceeds `AI_API_MAX_REQUEST_BODY_BYTES`, or Content-Type is not JSON |
 | 503 `server_busy` | The queue is full, the request waited more than 120 seconds (including when the processing seats stay full), or it gave way to another user; retry after the `Retry-After` delay |

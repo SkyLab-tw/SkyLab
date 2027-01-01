@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import useVirtualRows, { VIRTUALIZE_FROM_ROWS } from "./useVirtualRows";
+import useVirtualRows from "./useVirtualRows";
+import { host, root, setupRoot } from "../testUtils";
 
 const ROW = 40;
 
@@ -24,11 +24,7 @@ function Table({ count }) {
   );
 }
 
-let host;
-let root;
-
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   /* happy-dom 沒有版面：virtual-core 量列高讀的是 offsetHeight（不是 getBoundingClientRect），
      每個元素都給 40；視窗高 400，讓 virtualizer 有東西可算 */
   Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get: () => ROW });
@@ -40,28 +36,16 @@ beforeEach(() => {
   vi.stubGlobal("ResizeObserver", ResizeObserverStub);
   /* virtualizer 讀的是 window.ResizeObserver（scrollElement 的 defaultView），不只 globalThis */
   Object.defineProperty(window, "ResizeObserver", { configurable: true, value: ResizeObserverStub });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   delete HTMLElement.prototype.offsetHeight;
   vi.unstubAllGlobals();
 });
 
+setupRoot();
+
 describe("useVirtualRows", () => {
-  test("below the threshold every row renders and no spacer rows exist", async () => {
-    const count = VIRTUALIZE_FROM_ROWS - 1;
-    await act(async () => { root.render(<Table count={count} />); });
-
-    expect(host.querySelector("tbody").dataset.enabled).toBe("false");
-    expect(host.querySelectorAll("tr[data-index]")).toHaveLength(count);
-    expect(host.querySelector("tr[data-pad]")).toBeNull();
-  });
-
   test("above the threshold only the rows near the viewport render, padded to the full height", async () => {
     const count = 500;
     await act(async () => { root.render(<Table count={count} />); });

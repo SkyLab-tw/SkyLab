@@ -39,7 +39,7 @@
       {
         "name": "gateway_vm",
         "label": "Gateway VM",
-        "description": "Gateway 主機在 PVE 上的 VM／LXC 名稱；名稱含 gateway 的會排在最前面並預設選取",
+        "description": "以 VMID 選取 VM／LXC（顯示文字附上名稱與節點）；名稱含 gateway 的會排在最前面並預設選取",
         "type": "query",
         "datasource": {
           "type": "influxdb",
@@ -49,8 +49,9 @@
         "multi": false,
         "includeAll": false,
         "sort": 0,
-        "query": "import \"influxdata/influxdb/schema\"\nimport \"strings\"\nschema.tagValues(bucket: v.defaultBucket, tag: \"host\", predicate: (r) => r._measurement == \"system\" and (r.object == \"qemu\" or r.object == \"lxc\"), start: -1d)\n  |> map(fn: (r) => ({_value: r._value, priority: if strings.containsStr(v: strings.toLower(v: r._value), substr: \"gateway\") then 0 else 1}))\n  |> sort(columns: [\"priority\", \"_value\"])\n  |> keep(columns: [\"_value\"])",
-        "definition": "PVE guests (gateway first)",
+        "query": "import \"strings\"\nfrom(bucket: v.defaultBucket)\n  |> range(start: -1d)\n  |> filter(fn: (r) => r._measurement == \"system\" and (r.object == \"qemu\" or r.object == \"lxc\") and r._field == \"uptime\")\n  |> group(columns: [\"vmid\"])\n  |> sort(columns: [\"_time\"])\n  |> last()\n  |> group()\n  |> map(fn: (r) => ({_value: r.vmid + \" · \" + (if exists r.host then r.host else \"\") + \" · \" + r.nodename, priority: if strings.containsStr(v: strings.toLower(v: if exists r.host then r.host else \"\"), substr: \"gateway\") then 0 else 1}))\n  |> sort(columns: [\"priority\", \"_value\"])\n  |> keep(columns: [\"_value\"])",
+        "regex": "/^(?<value>\\d+) · (?<text>.*)$/",
+        "definition": "PVE guests by VMID (gateway first)",
         "current": {}
       }
     ]
@@ -516,7 +517,7 @@
             "uid": "skylab-influxdb"
           },
           "refId": "A",
-          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"cpustat\" and r.object == \"nodes\" and r.host =~ /^${node:regex}$/ and r._field == \"iowait\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: r._value * 100.0}))\n  |> keep(columns: [\"_time\", \"_value\", \"_field\", \"host\"])\n  |> group(columns: [\"host\"])"
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"cpustat\" and r.object == \"nodes\" and r.host =~ /^${node:regex}$/ and r._field == \"wait\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: r._value * 100.0}))\n  |> keep(columns: [\"_time\", \"_value\", \"_field\", \"host\"])\n  |> group(columns: [\"host\"])"
         }
       ],
       "fieldConfig": {
@@ -1018,7 +1019,7 @@
             "uid": "skylab-influxdb"
           },
           "refId": "A",
-          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"system\" and r.host == \"${gateway_vm}\" and (r.object == \"qemu\" or r.object == \"lxc\") and r._field == \"cpu\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: r._value * 100.0}))\n  |> keep(columns: [\"_time\", \"_value\", \"host\"])"
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"system\" and r.vmid == \"${gateway_vm}\" and (r.object == \"qemu\" or r.object == \"lxc\") and r._field == \"cpu\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> map(fn: (r) => ({r with _value: r._value * 100.0}))\n  |> keep(columns: [\"_time\", \"_value\", \"host\", \"vmid\", \"nodename\"])\n  |> group(columns: [\"host\", \"vmid\", \"nodename\"])"
         }
       ],
       "fieldConfig": {
@@ -1098,7 +1099,7 @@
             "uid": "skylab-influxdb"
           },
           "refId": "A",
-          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"system\" and r.host == \"${gateway_vm}\" and (r.object == \"qemu\" or r.object == \"lxc\") and (r._field == \"mem\" or r._field == \"maxmem\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\", \"_field\"])\n  |> group(columns: [\"_field\"])"
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"system\" and r.vmid == \"${gateway_vm}\" and (r.object == \"qemu\" or r.object == \"lxc\") and (r._field == \"mem\" or r._field == \"maxmem\"))\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\", \"_field\", \"vmid\", \"nodename\"])\n  |> group(columns: [\"_field\", \"vmid\", \"nodename\"])"
         }
       ],
       "fieldConfig": {
@@ -1177,7 +1178,7 @@
             "uid": "skylab-influxdb"
           },
           "refId": "A",
-          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"system\" and r.host == \"${gateway_vm}\" and (r.object == \"qemu\" or r.object == \"lxc\") and (r._field == \"netin\" or r._field == \"netout\"))\n  |> group(columns: [\"_field\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)\n  |> derivative(unit: 1s, nonNegative: true)\n  |> keep(columns: [\"_time\", \"_value\", \"_field\"])"
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"system\" and r.vmid == \"${gateway_vm}\" and (r.object == \"qemu\" or r.object == \"lxc\") and (r._field == \"netin\" or r._field == \"netout\"))\n  |> group(columns: [\"_field\", \"vmid\", \"nodename\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)\n  |> derivative(unit: 1s, nonNegative: true)\n  |> keep(columns: [\"_time\", \"_value\", \"_field\", \"vmid\", \"nodename\"])"
         }
       ],
       "fieldConfig": {
@@ -1256,7 +1257,7 @@
             "uid": "skylab-influxdb"
           },
           "refId": "A",
-          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"system\" and r.host == \"${gateway_vm}\" and (r.object == \"qemu\" or r.object == \"lxc\") and (r._field == \"diskread\" or r._field == \"diskwrite\"))\n  |> group(columns: [\"_field\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)\n  |> derivative(unit: 1s, nonNegative: true)\n  |> keep(columns: [\"_time\", \"_value\", \"_field\"])"
+          "query": "from(bucket: v.defaultBucket)\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"system\" and r.vmid == \"${gateway_vm}\" and (r.object == \"qemu\" or r.object == \"lxc\") and (r._field == \"diskread\" or r._field == \"diskwrite\"))\n  |> group(columns: [\"_field\", \"vmid\", \"nodename\"])\n  |> aggregateWindow(every: v.windowPeriod, fn: last, createEmpty: false)\n  |> derivative(unit: 1s, nonNegative: true)\n  |> keep(columns: [\"_time\", \"_value\", \"_field\", \"vmid\", \"nodename\"])"
         }
       ],
       "fieldConfig": {

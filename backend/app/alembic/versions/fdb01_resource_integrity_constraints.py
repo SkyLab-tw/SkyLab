@@ -169,8 +169,11 @@ def upgrade():
 
 
 def downgrade():
+    # uq_tunnel_proxies_vmid_service belongs to ec01: its upgrade created
+    # it and its downgrade drops it. Dropping it here too would leave
+    # ec01's downgrade (which drops without IF EXISTS) failing on a
+    # missing constraint.
     _drop_constraint_if_exists("tunnel_proxies", "uq_tunnel_proxies_visitor_port")
-    _drop_constraint_if_exists("tunnel_proxies", "uq_tunnel_proxies_vmid_service")
     _drop_constraint_if_exists("tunnel_proxies", "fk_tunnel_proxies_vmid_resources")
     _drop_constraint_if_exists(
         "reverse_proxy_rule",

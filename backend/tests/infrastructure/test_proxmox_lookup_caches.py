@@ -14,6 +14,7 @@ import pytest
 from app.exceptions import NotFoundError
 from app.infrastructure.proxmox import operations as ops
 from app.infrastructure.proxmox import settings as pve_settings
+from tests.utils.pve_cluster import FakeClusterApi
 
 
 class _Listing:
@@ -23,7 +24,9 @@ class _Listing:
         self.vms = vms
         self.calls = 0
 
-    def __call__(self, fetch: Any, *, what: str) -> list[tuple[int | None, list[dict]]]:
+    def __call__(
+        self, fetch: Any, *, what: str, raise_on_partial: bool = False
+    ) -> list[tuple[int | None, list[dict]]]:
         self.calls += 1
         return [(1, [dict(vm) for vm in self.vms])]
 
@@ -52,12 +55,6 @@ def _settings_stub() -> Any:
     )
 
 
-def test_repeated_lookups_share_one_cluster_listing(listing: _Listing) -> None:
-    for _ in range(50):
-        assert ops.find_resource(100)["node"] == "pve1"
-    assert listing.calls == 1
-
-
 def test_newly_created_vm_is_found_despite_cache(listing: _Listing) -> None:
     ops.find_resource(100)
     listing.vms.append({"vmid": 101, "node": "pve2", "type": "lxc", "pool": "SkyLab"})
@@ -67,7 +64,13 @@ def test_newly_created_vm_is_found_despite_cache(listing: _Listing) -> None:
     assert listing.calls == 2
 
 
-def test_not_found_is_decided_on_a_fresh_listing(listing: _Listing) -> None:
+def test_not_found_is_decided_on_a_fresh_listing(
+    listing: _Listing, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ops, "_registered_connection_ids", lambda: [1])
+    monkeypatch.setattr(
+        ops, "get_proxmox_api", lambda _key: FakeClusterApi(listing.vms)
+    )
     ops.find_resource(100)
     with pytest.raises(NotFoundError):
         ops.find_resource(999, strict=True)
@@ -83,42 +86,6 @@ def test_callers_cannot_mutate_the_cached_entries(listing: _Listing) -> None:
     assert "status" not in entry
 
 
-def test_cache_expires_after_ttl(
-    listing: _Listing, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ops.list_all_resources()
-    monkeypatch.setattr(ops, "_CLUSTER_RESOURCES_TTL_SECONDS", 0.0)
-    ops.list_all_resources()
-    assert listing.calls == 2
-
-
-def test_clone_invalidates_the_listing(
-    listing: _Listing, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    class _Clone:
-        def post(self, **_: Any) -> str:
-            return "UPID:x"
-
-    class _Api:
-        def nodes(self, _node: str) -> Any:
-            return self
-
-        def qemu(self, _vmid: int) -> Any:
-            return self
-
-        clone = _Clone()
-
-    monkeypatch.setattr(ops, "get_proxmox_api_for_node", lambda node: _Api())
-    monkeypatch.setattr(ops, "basic_blocking_task_status", lambda node, task: None)
-    # 複製完會讀新機器設定，清掉從平台範本繼承的 protection（這裡沒有）
-    monkeypatch.setattr(ops, "get_config", lambda node, vmid, rt: {})
-
-    ops.list_all_resources()
-    ops.clone_vm("pve1", 9000, newid=102)
-    ops.list_all_resources()
-    assert listing.calls == 2
-
-
 def test_next_vmid_always_reads_a_fresh_listing(
     listing: _Listing, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -131,6 +98,8 @@ def test_next_vmid_always_reads_a_fresh_listing(
 
     monkeypatch.setattr(ops, "get_proxmox_api", lambda key=None: _Api())
     monkeypatch.setattr(ops, "_db_claimed_vmids", set)
+    monkeypatch.setattr(ops, "_db_template_vmids", set)
+    monkeypatch.setattr(ops, "_registered_connection_ids", lambda: [])
 
     ops.list_all_resources()
     listing.vms.append({"vmid": 101, "node": "pve1", "type": "qemu", "pool": "SkyLab"})

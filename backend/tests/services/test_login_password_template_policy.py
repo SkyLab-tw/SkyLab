@@ -19,24 +19,19 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.core.security import decrypt_value
 from app.exceptions import BadRequestError
 from app.models import VMTemplate, VMTemplateStatus
 from app.services.template import password_policy
 from tests.utils.login_password import hash_matches
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture()
 def db() -> Iterator[Session]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
     engine.dispose()

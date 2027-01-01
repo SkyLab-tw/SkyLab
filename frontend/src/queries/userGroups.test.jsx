@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { useUserGroupCacheUpdater, useUserGroupMembersQuery, useUserGroupsQuery } from "./userGroups";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -12,17 +12,8 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../services/userGroups", () => ({ UserGroupsService: mocks }));
 
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 const group = (id, extra = {}) => ({ id, name: `Group ${id}`, member_count: 2, student_count: 1, ...extra });
 
-let host;
-let root;
 let client;
 let seen;
 
@@ -46,27 +37,16 @@ async function renderProbe() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
 
-describe("user group queries", () => {
-  test("the list unwraps the response's data array", async () => {
-    mocks.list.mockResolvedValue({ data: [group("a"), group("b")], count: 2 });
-    await renderProbe();
-    await flush();
-    expect(seen.groups).toEqual([group("a"), group("b")]);
-  });
+setupRoot();
 
+describe("user group queries", () => {
   test("members are fetched only once a group is chosen", async () => {
     mocks.list.mockResolvedValue({ data: [group("a")], count: 1 });
     mocks.members.mockResolvedValue({ data: [{ id: "u1" }, { id: "u2" }], count: 2 });

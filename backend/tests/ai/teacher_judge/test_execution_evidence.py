@@ -167,7 +167,7 @@ def test_transport_failure_keeps_acquired_evidence(monkeypatch, failure):
                 return 2, "shell output", "shell cannot enter directory"
         return 0, "", ""
 
-    def read(sftp, path, limit):
+    def read(sftp, path, limit, *, deadline=None):
         reads.append(path)
         if failure == "shell":
             return "", False

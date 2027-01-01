@@ -17,18 +17,14 @@ const seatCpu = (i) => 18 + ((i * 37) % 61);
  *   建班精靈設好課表、名單與教學環境 → 按「送出建機」→ 管理員「班級審核」核准 → 全班機器一起建；
  *   有幾台沒建成功時，整班按「重試失敗項目」（會再送管理員審核），不能點單台重開；
  *   全部建好後，AI 導師檢查依檢查項目在每台機器上跑腳本，紅色是沒通過的同學，點一下看哪一項沒過。
- * 檢查完就過關。
- * preview：示意畫面，停在 AI 導師檢查完的樣子。
  */
-export default function ClassroomGame({ onWin, onEvent, preview = false }) {
+export default function ClassroomGame({ onEvent }) {
   const emit = useEmit(onEvent);
   const { t } = useTranslation("pixel");
   const { t: tl } = useTranslation("landing");
   const reasons = t("classroom.reasons", { returnObjects: true });
-  const [seats, setSeats] = useState(() =>
-    Array.from({ length: TOTAL }, (_, i) => (!preview ? "off" : FAILS.includes(i) ? "fail" : "pass")),
-  );
-  const [phase, setPhase] = useState(preview ? "checked" : "idle"); // idle | review | building | failed | retrying | ready | checking | checked
+  const [seats, setSeats] = useState(() => Array.from({ length: TOTAL }, () => "off"));
+  const [phase, setPhase] = useState("idle"); // idle | review | building | failed | retrying | ready | checking | checked
   const [picked, setPicked] = useState(null);
   const timers = useRef([]);
 
@@ -66,7 +62,6 @@ export default function ClassroomGame({ onWin, onEvent, preview = false }) {
     for (let i = 0; i < TOTAL; i += 1) later(i * STAGGER_MS, () => setSeat(i, FAILS.includes(i) ? "fail" : "pass"));
     later(TOTAL * STAGGER_MS + 200, () => {
       setPhase("checked");
-      onWin?.();
       emit("checked");
     });
   };
@@ -82,8 +77,7 @@ export default function ClassroomGame({ onWin, onEvent, preview = false }) {
   if (phase === "ready") status = t("classroom.allUp", { n: TOTAL });
   if (phase === "checking") status = t("classroom.checking");
   if (phase === "checked") {
-    // 示意畫面不能點，不提「點紅色座位看原因」
-    status = t(preview ? "classroom.resultShort" : "classroom.result", { pass: TOTAL - FAILS.length, fail: FAILS.length });
+    status = t("classroom.result", { pass: TOTAL - FAILS.length, fail: FAILS.length });
   }
 
   return (
@@ -103,7 +97,12 @@ export default function ClassroomGame({ onWin, onEvent, preview = false }) {
               data-state={state}
               data-act={state === "fail" ? "picked" : undefined}
               disabled={!clickable}
-              title={state === "off" ? seatId(i) : t("classroom.seat", { id: seatId(i), cpu: seatCpu(i) })}
+              title={
+                // 沒上線的狀態（off／stuck／restarting，與 online 的排除條件一致）沒有機器在跑，不顯示 CPU 用量
+                state === "off" || state === "stuck" || state === "restarting"
+                  ? seatId(i)
+                  : t("classroom.seat", { id: seatId(i), cpu: seatCpu(i) })
+              }
               aria-label={seatId(i)}
               onClick={() => {
                 setPicked(i);

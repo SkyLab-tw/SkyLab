@@ -32,19 +32,47 @@ export const FOCUSABLE = [
  * @returns {(event: KeyboardEvent) => void} 掛在框本體的 onKeyDown，處理 Tab
  */
 export default function useDialogKeyboard(ref, { active = true, onEscape, trapTab = true, manageFocus = true } = {}) {
-  const latest = useRef({ onEscape });
+  const latest = useRef({ onEscape, trapTab });
   useEffect(() => {
-    latest.current = { onEscape };
+    latest.current = { onEscape, trapTab };
   });
+
+  /* 開啟的那次 render 就記下原本的焦點：React 的 autoFocus 在 commit 階段就呼叫 focus()，
+     比 effect 早，effect 裡再讀 document.activeElement 會記到框內的 autoFocus 元素，
+     關閉時那個元素已從 DOM 移除，焦點就還不回去。 */
+  const restoreTargetRef = useRef(null);
+  const previousActivationRef = useRef({ active: false, manageFocus: false });
+  if (active && manageFocus
+    && (!previousActivationRef.current.active || !previousActivationRef.current.manageFocus)) {
+    const el = document.activeElement;
+    restoreTargetRef.current = el instanceof HTMLElement ? el : null;
+  }
+  previousActivationRef.current = { active, manageFocus };
 
   useEffect(() => {
     if (!active) return undefined;
     const token = {};
     openStack.push(token);
     const handleKey = (event) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
       if (openStack[openStack.length - 1] !== token) return;
-      latest.current.onEscape?.();
+      if (event.key === "Escape") {
+        /* 組字中的 Esc 是取消選字，不是關對話框 */
+        if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+        latest.current.onEscape?.();
+        return;
+      }
+      /* 焦點真的在框外時 keydown 不會經過框本體的 onKeyDown，這裡在 window 攔下，
+         把焦點拉回框內；焦點在框內（或框內元件的 portal）時交給回傳的處理函式 */
+      if (event.key !== "Tab" || event.defaultPrevented || !latest.current.trapTab) return;
+      const node = ref.current;
+      if (!node || node.contains(document.activeElement)) return;
+      const items = [...node.querySelectorAll(FOCUSABLE)].filter((el) => el.getClientRects().length > 0);
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      event.preventDefault();
+      (event.shiftKey ? items[items.length - 1] : items[0]).focus({ preventScroll: true });
     };
     window.addEventListener("keydown", handleKey);
     return () => {
@@ -56,10 +84,12 @@ export default function useDialogKeyboard(ref, { active = true, onEscape, trapTa
   useEffect(() => {
     if (!active || !manageFocus) return undefined;
     const node = ref.current;
-    const previous = document.activeElement;
+    const previous = restoreTargetRef.current;
     if (node && !node.contains(document.activeElement)) node.focus({ preventScroll: true });
     return () => {
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+      if (previous instanceof HTMLElement && previous.isConnected && !(node && node.contains(previous))) {
+        previous.focus({ preventScroll: true });
+      }
     };
     /* ref 是穩定的物件，只在開關時處理 */
   }, [active, manageFocus]);

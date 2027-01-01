@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 from ai_api_live import points_checks as pc
 from ai_api_live.checks import FAIL, PASS, SKIP
@@ -61,6 +63,45 @@ async def test_shared_pool_skips_without_two_distinct_limited_models():
     px = proxy(limits={"model-a": 20, "model-b": 20})
     outcome, _ = await run(pc.check_shared_pool, px)
     assert outcome.status == SKIP
+
+
+async def test_shared_pool_does_not_use_model_missing_from_models():
+    # status 有 old-model（N 最小），但 /models 沒有它：first／second
+    # 都應從上線的有限模型選，不應對 old-model 送請求
+    px = proxy(
+        limits={"old-model": 5, "model-a": 20, "model-b": 10, "free": None, "off": 0}
+    )
+    requested: list[str] = []
+    original = px.handler
+
+    async def recording(request):
+        if request.url.path.endswith("/chat/completions"):
+            try:
+                requested.append(json.loads(request.content)["model"])
+            except (KeyError, TypeError, ValueError):
+                pass
+        return await original(request)
+
+    px.handler = recording
+    ctx = make_ctx(px)
+    await ctx.refresh_statuses()
+    ctx.models = ("model-a", "model-b")
+    outcome = await pc.check_shared_pool(ctx)
+    assert outcome.status == PASS, outcome.evidence
+    assert "old-model" not in requested
+    assert outcome.details["model_a"] == "model-b"
+    assert outcome.details["model_b"] == "model-a"
+
+
+async def test_shared_pool_skips_when_all_limited_models_are_offline():
+    # 全部有限模型都不在 /models 時應 SKIP，而不是對下線模型送請求後 FAIL
+    px = proxy(limits={"old-model": 5, "old-other": 10})
+    ctx = make_ctx(px)
+    await ctx.refresh_statuses()
+    ctx.models = ("model-a",)
+    outcome = await pc.check_shared_pool(ctx)
+    assert outcome.status == SKIP, outcome.evidence
+    assert px.generated == 0
 
 
 # ── exhaust ─────────────────────────────────────────────────

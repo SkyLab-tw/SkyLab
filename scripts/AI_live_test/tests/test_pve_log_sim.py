@@ -191,6 +191,14 @@ def test_pve_context_tools_match_world(sim):
     assert detail["summary"]["node"] == world.target["node"]
     assert detail["config"]["memory_mb"] == world.target["memory_mb"] and detail["config"]["cpu_cores"] == world.target["cores"]
     assert set(detail) == {"summary", "status", "config", "network_interfaces"}
+    target_index = next(i for i, item in enumerate(world.resources) if item["vmid"] == world.target_vmid)
+    if world.target["type"] == "lxc":
+        assert any(
+            item["name"] == "eth0" and item["inet"] == f"192.0.2.{target_index + 10}/24"
+            for item in detail["network_interfaces"]
+        )
+    else:
+        assert detail["network_interfaces"] == []
     missing = ctx.execute("get_resource_detail", {"vmid": world.missing_vmid})
     assert str(world.missing_vmid) in missing["error"] and ctx.errors == []
     with pytest.raises(AssertionError):
@@ -223,6 +231,8 @@ def _points():
         "_ssh_exec_sync": ssh_exec._ssh_exec_sync,
         "_run_probe_batch_sync": ssh_exec._run_probe_batch_sync,
         "_log_ssh_audit": ssh_exec._log_ssh_audit,
+        "proxmox_service": ssh_exec.proxmox_service,
+        "_log_guest_diagnostic_audit": ssh_exec._log_guest_diagnostic_audit,
     }
 
 
@@ -232,7 +242,7 @@ def test_patches_restore_after_exit_and_error(sim):
     with env.installed():
         during = _points()
         assert all(during[name] is not before[name] for name in before)
-        assert len(env.installed_points) == 6
+        assert len(env.installed_points) == 8
     assert _points() == before
     with pytest.raises(RuntimeError, match="boom"), env.installed():
         raise RuntimeError("boom")
@@ -276,6 +286,8 @@ def test_missing_point_fails_without_patching(sim, monkeypatch):
     assert chat._record_chat_usage is before["_record_chat_usage"]
     assert ssh_exec._ssh_exec_sync is before["_ssh_exec_sync"]
     assert ssh_exec._log_ssh_audit is before["_log_ssh_audit"]
+    assert ssh_exec.proxmox_service is before["proxmox_service"]
+    assert ssh_exec._log_guest_diagnostic_audit is before["_log_guest_diagnostic_audit"]
 
 
 def test_confirm_lifecycle_through_real_ssh_exec(sim):
@@ -305,11 +317,60 @@ def test_confirm_lifecycle_through_real_ssh_exec(sim):
         run(scenario())
     assert [(item["command"], item["approved"]) for item in world.executions] == [("uname -r", True)]
     assert [(row["action"], row["confirmed"], row["outcome"]) for row in env.audit] == [
+        ("ai_ssh_exec", True, f"host={sim.SIM_HOST} started"),
         ("ai_ssh_exec", True, f"host={sim.SIM_HOST} exit_code=0"),
         ("ai_ssh_exec_blocked", False, "user_rejected"),
     ]
+    assert env.isolation() == {"ok": True, "violations": []}
+    assert [row["vmid"] for row in env.guest_diagnostic_audits] == [world.missing_vmid, vmid]
+    assert [(row["action"], row["outcome"]) for row in run(env.audit_rows(world.created_at))] == [
+        ("ai_ssh_exec", f"host={sim.SIM_HOST} exit_code=0"),
+        ("ai_ssh_exec_blocked", "user_rejected"),
+    ]
     extras = env.round_extras()["sim"]
     assert extras["unapproved_executions"] == 0 and extras["probe_batches"] == 1
+
+
+def test_sim_proxmox_service_matches_world(sim):
+    from app.ai.pve_log import ssh_exec
+    from app.ai.pve_log.ssh_exec import _lookup_live_ip, _resolve_guest_ssh_user
+
+    env = sim.SimEnvironment(seed=3)
+    with env.installed():
+        vmid, _fields = env.round_target()
+        world = env.world
+        resource = next(item for item in world.resources if item["vmid"] == vmid)
+        found = ssh_exec.proxmox_service.find_resource(vmid)
+        assert found["node"] == resource["node"] and found["type"] == resource["type"] and found["status"] == "running"
+        index = next(i for i, item in enumerate(world.resources) if item["vmid"] == vmid)
+        expected_ip = f"192.0.2.{index + 10}"
+        assert ssh_exec.proxmox_service.get_ip_address(resource["node"], vmid, resource["type"]) == expected_ip
+        assert _lookup_live_ip(vmid) == expected_ip
+        assert _lookup_live_ip(world.missing_vmid) is None
+        if resource["type"] == "lxc":
+            assert _resolve_guest_ssh_user(vmid) == "root"
+            assert ssh_exec.proxmox_service.get_config(resource["node"], vmid, "lxc") == {}
+        else:
+            assert ssh_exec.proxmox_service.get_config(resource["node"], vmid, "qemu")["ciuser"] == sim.SIM_CIUSER
+            assert _resolve_guest_ssh_user(vmid) == sim.SIM_CIUSER
+        with pytest.raises(RuntimeError):
+            ssh_exec.proxmox_service.find_resource(world.missing_vmid)
+        with pytest.raises(AssertionError):
+            ssh_exec.proxmox_service.__getattr__("start_vm")
+        assert env.isolation()["violations"] == ["proxmox_service.start_vm"]
+
+
+def test_sim_guest_diagnostic_audit_stays_in_memory(sim):
+    from app.ai.pve_log.guest_diagnostics import GUEST_DIAGNOSTIC_PROBES
+    from app.ai.pve_log.ssh_exec import run_guest_probe_batch
+
+    env = sim.SimEnvironment(seed=3)
+    with env.installed():
+        vmid, _fields = env.round_target()
+        results = run(run_guest_probe_batch(vmid, GUEST_DIAGNOSTIC_PROBES))
+        assert all(item.exit_code == 0 for item in results.values())
+        assert [row["vmid"] for row in env.guest_diagnostic_audits] == [vmid]
+        assert env.isolation() == {"ok": True, "violations": []}
 
 
 # ---------------------------------------------------------------- 主程式：S1／S2 與只在模擬環境的題目

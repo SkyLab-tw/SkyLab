@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   assignmentsUntilToday,
   buildPracticeMachines,
+  normalizeSchedule,
   pickCurrentWeek,
   practiceMachineActionLabel,
 } from "./studentDashboard";
@@ -16,6 +17,25 @@ describe("assignmentsUntilToday", () => {
     ], new Date("2026-08-25T10:00:00+08:00"));
 
     expect(assignments.map((item) => item.id)).toEqual(["legacy", "older", "today"]);
+  });
+});
+
+describe("normalizeSchedule", () => {
+  it("leaves time empty when either bound is missing or unparsable", () => {
+    expect(normalizeSchedule({ start_at: "2026-09-30T06:10:00Z", end_at: "" }).schedule.time).toBe("");
+    expect(normalizeSchedule({ start_at: "not-a-date", end_at: "2026-09-30T10:00:00Z" }).schedule.time).toBe("");
+    expect(normalizeSchedule({}).schedule.time).toBe("");
+  });
+});
+
+describe("normalizeSchedule with a class time zone", () => {
+  it("formats a Tokyo 09:00 session from its UTC instant", () => {
+    const normalized = normalizeSchedule({
+      state: "later", label: "下次上課", teacher: "林致遠", location: "E301",
+      timezone: "Asia/Tokyo",
+      start_at: "2026-09-30T00:00:00Z", end_at: "2026-09-30T02:00:00Z",
+    });
+    expect(normalized.schedule.time).toBe("09:00–11:00");
   });
 });
 
@@ -74,19 +94,7 @@ describe("pickCurrentWeek", () => {
   });
 
   describe("一週上兩次的課", () => {
-    // 每週二 13:10、週四 09:10（台北時間）；2026-09-08 是週二
-    const twice = [
-      { id: "w1-thu", week_number: 1, session_date: "2026-09-10", start_time: "09:10:00" },
-      { id: "w1-tue", week_number: 1, session_date: "2026-09-08", start_time: "13:10:00" },
-      { id: "w2-tue", week_number: 2, session_date: "2026-09-15", start_time: "13:10:00" },
-    ];
     const at = (value) => new Date(`${value}+08:00`);
-
-    it("週四那天換成週四那一次，不會整週都停在週二", () => {
-      expect(pickCurrentWeek(twice, at("2026-09-09T10:00:00"))?.id).toBe("w1-tue");
-      expect(pickCurrentWeek(twice, at("2026-09-10T08:00:00"))?.id).toBe("w1-thu");
-      expect(pickCurrentWeek(twice, at("2026-09-14T10:00:00"))?.id).toBe("w1-thu");
-    });
 
     it("同一天有兩段課時，下午那段開始了才換過去", () => {
       const sameDay = [

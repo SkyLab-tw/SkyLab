@@ -6,7 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-GatewayService = Literal["nginx", "wireguard"]
+from app.core.i18n import t
+
 GatewayInstallState = Literal["idle", "running", "succeeded", "failed", "interrupted"]
 
 # Linux 網卡名稱最長 15 字元；這些值會當成環境變數交給 install.sh，
@@ -55,20 +56,6 @@ class ServiceActionResult(BaseModel):
     output: str
 
 
-class GatewayServiceVersionInfo(BaseModel):
-    service: GatewayService
-    current_version: str | None = None
-    target_version: str | None = None
-    update_available: bool | None = None
-    source: str
-    detection_error: str | None = None
-
-
-class GatewayServiceVersionsResult(BaseModel):
-    items: list[GatewayServiceVersionInfo]
-    checked_at: datetime
-
-
 class GatewayWireGuardOverview(BaseModel):
     mode: str
     interface: str
@@ -89,17 +76,27 @@ class GatewayWireGuardOverview(BaseModel):
     inspected_at: datetime
 
 
+def _default_wireguard_listen_port() -> int:
+    # 監聽 port 和介面、子網一樣要和後端的 WIREGUARD_ENDPOINT_PORT 一致，
+    # 否則用戶端拿到的 endpoint 與實際監聽的 port 會對不上
+    from app.core.config import settings
+
+    return settings.WIREGUARD_ENDPOINT_PORT
+
+
 class GatewayInstallOptions(BaseModel):
     """一鍵安裝時交給 install.sh 的參數（對應腳本裡同名的環境變數）。
 
-    WireGuard 的介面名稱與兩個子網要和後端的 WIREGUARD_* 設定一致，
-    所以不開放在這裡改，直接取自 settings。
+    WireGuard 的介面名稱、監聽 port 與兩個子網要和後端的 WIREGUARD_* 設定
+    一致，所以不開放在這裡改，直接取自 settings。
     """
 
     ingress_interface: str = Field(default="eth0", pattern=_INTERFACE_NAME_PATTERN)
     vm_interface: str = Field(default="eth1", pattern=_INTERFACE_NAME_PATTERN)
     snat_address: str = Field(default="10.10.0.2", max_length=45)
-    listen_port: int = Field(default=51821, ge=1, le=65535)
+    listen_port: int = Field(
+        default_factory=_default_wireguard_listen_port, ge=1, le=65535
+    )
     forward_port_start: int = Field(default=30000, ge=1, le=65535)
     forward_port_end: int = Field(default=39999, ge=1, le=65535)
     monitoring_allow_from: list[str] = Field(default_factory=list, max_length=20)
@@ -107,7 +104,12 @@ class GatewayInstallOptions(BaseModel):
     @field_validator("snat_address")
     @classmethod
     def _validate_snat_address(cls, value: str) -> str:
-        return str(ipaddress.IPv4Address(value.strip()))
+        try:
+            return str(ipaddress.IPv4Address(value.strip()))
+        except (ipaddress.AddressValueError, ValueError) as exc:
+            raise ValueError(
+                t("gateway.install_snat_invalid", error=str(exc))
+            ) from exc
 
     @field_validator("monitoring_allow_from")
     @classmethod
@@ -118,15 +120,29 @@ class GatewayInstallOptions(BaseModel):
             if not item:
                 continue
             # 單一 IP 或 CIDR 都收；strict=False 讓 192.168.1.5/24 這種寫法也過
-            sources.append(str(ipaddress.ip_network(item, strict=False)))
+            try:
+                sources.append(str(ipaddress.ip_network(item, strict=False)))
+            except (ipaddress.AddressValueError, ValueError) as exc:
+                raise ValueError(
+                    t("gateway.install_monitoring_source_invalid", error=str(exc))
+                ) from exc
         return list(dict.fromkeys(sources))
 
     @model_validator(mode="after")
     def _validate_port_range(self) -> "GatewayInstallOptions":
+        from app.core.config import settings
+
+        if self.listen_port != settings.WIREGUARD_ENDPOINT_PORT:
+            raise ValueError(
+                t(
+                    "gateway.install_listen_port_mismatch",
+                    port=settings.WIREGUARD_ENDPOINT_PORT,
+                )
+            )
         if self.forward_port_start > self.forward_port_end:
-            raise ValueError("forward_port_start must not exceed forward_port_end")
+            raise ValueError(t("gateway.install_forward_range"))
         if self.forward_port_start <= self.listen_port <= self.forward_port_end:
-            raise ValueError("listen_port must not fall inside the forwarding port range")
+            raise ValueError(t("gateway.install_listen_port_in_forward_range"))
         return self
 
 
@@ -182,6 +198,9 @@ class PlatformEntryPublic(BaseModel):
     # 平台網域的 DNS 紀錄由 SkyLab 在 Cloudflare 建立與維護；False＝管理員自己設定
     dns_managed: bool = False
     dns_proxied: bool = False
+    # 儲存時舊的受管 DNS 紀錄刪除失敗時才有：新設定已套用，但舊紀錄仍指著 Gateway，
+    # 需要管理員到 Cloudflare 手動移除。GET 取得設定時一律為 None。
+    dns_cleanup_warning: str | None = None
 
 
 class GatewayCertificateUpdate(BaseModel):
@@ -263,7 +282,6 @@ __all__ = [
     "PlatformEntryUpstreamTestRequest",
     "PlatformEntryUpstreamTest",
     "PlatformEntryStatus",
-    "GatewayService",
     "GatewayInstallState",
     "GatewayInstallOptions",
     "GatewayInstallInterface",
@@ -275,7 +293,5 @@ __all__ = [
     "ServiceConfigWrite",
     "ServiceStatusResult",
     "ServiceActionResult",
-    "GatewayServiceVersionInfo",
-    "GatewayServiceVersionsResult",
     "GatewayWireGuardOverview",
 ]

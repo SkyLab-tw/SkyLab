@@ -25,16 +25,41 @@ function originHint(t, data, readOnly) {
   return readOnly ? t("VMNode.originNoPermission") : undefined;
 }
 
+/* 班級機的主機名是 {班級代碼}-{環境節點序號}-{成員序號}，補加學生的工作與重試的工作
+   會在節點序號與成員序號之間多一段 {j|r} 加 8 位十六進位字元的隨機碼：
+   cls-973465c8-2-j1a2b3c4d-1、cls-973465c8-2-r1a2b3c4d-1。這段隨機碼不是節點或成員序號，
+   要先略過它，剩下的最後兩段才是節點序號加成員序號，同一位學生的多台機器尾段一定不同。
+   拿不到尾段（主機名沒有分段）時回 null，呼叫端退回只寫學生名 */
+function hostnameTail(name) {
+  const parts = String(name ?? "")
+    .split("-")
+    .filter((part) => part && !/^[jr][0-9a-f]{8}$/.test(part));
+  return parts.length > 1 ? parts.slice(-2).join("-") : null;
+}
+
 export default function VMNode({ data, selected }) {
   const { t } = useTranslation("network");
   const statusColor = STATUS_COLOR[data.status] ?? "var(--color-status-neutral)";
   const exposed = data.exposed_count ?? 0;
   const readOnly = data.can_manage === false;
-  /* 同一班的主機名都是 cls-xxxx-1-1，截斷後分不出誰是誰：老師視角主標改學生名，主機名放滑過提示 */
-  const title = data.teaching_class_name && data.owner_name ? data.owner_name : data.name;
+  /* 同一班的主機名都是 cls-xxxx-1-1，截斷後分不出誰是誰：老師視角主標改學生名。
+     但多節點環境裡同一位學生有多台機器，只寫學生名會看到好幾張一模一樣的卡片，
+     分不出哪台是哪台，所以接上主機名尾段當節點辨識，主機名仍放滑過提示。
+     辨識段放最前面：卡片只有約 107px 寬，名稱放前面時尾段會被省略號截掉；
+     放前面時截斷只切到姓名，防火牆狀態不明時右側多了「不明」文字也看得到節點序號 */
+  const studentView = Boolean(data.teaching_class_name && data.owner_name);
+  const tail = studentView ? hostnameTail(data.name) : null;
+  const title = studentView
+    ? tail
+      ? `${tail} · ${data.owner_name}`
+      : data.owner_name
+    : data.name;
   /* 名稱與 IP 都可能被截斷：滑過一律看得到完整內容（老師視角是「學生名 · 主機名」） */
-  const titleHint = title !== data.name ? `${title} · ${data.name}` : title;
+  const titleHint = studentView ? `${data.owner_name} · ${data.name}` : title;
   const meta = data.ip_address ?? `vmid:${data.vmid}`;
+  /* 讀不到防火牆選項或規則時，firewall_enabled 是預設值、不可信：要顯示狀態不明，
+     不能照它畫成防火牆關閉 */
+  const firewallUnknown = data.firewall_read_failed === true;
   /* 群組框內：框標題已寫明班級／類型，徽章只在唯讀（要掛鎖頭）時保留 */
   const showBadge = !data.inGroup || readOnly;
 
@@ -59,7 +84,14 @@ export default function VMNode({ data, selected }) {
         <span className={styles.vmName} title={titleHint}>{title}</span>
         <span className={styles.vmMeta} title={meta}>{meta}</span>
       </div>
-      <MIcon name={data.firewall_enabled ? "security" : "shield"} size={15} />
+      {firewallUnknown ? (
+        <span className={styles.firewallUnknown} title={t("VMNode.firewallUnknownHint")}>
+          <MIcon name="help" size={15} />
+          {t("VMNode.firewallUnknown")}
+        </span>
+      ) : (
+        <MIcon name={data.firewall_enabled ? "security" : "shield"} size={15} />
+      )}
       {/* 有對外開放的機器一眼可辨，不必逐條點線確認暴露面 */}
       {exposed > 0 && (
         <span

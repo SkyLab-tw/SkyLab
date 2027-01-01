@@ -3,7 +3,7 @@
  * 驗證 Web Notifications 封裝的權限閘門、偏好旗標與點擊行為（不依賴瀏覽器）。
  */
 
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   canNotify,
   dismissPrompt,
@@ -13,16 +13,9 @@ import {
   requestPermission,
   setEnabled,
   showNotification,
+  showNotificationAsync,
 } from "./browserNotifications";
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
+import { fakeStorage } from "../testUtils";
 
 /** 可控的 Notification 假物件：記錄建構參數，permission 由測試設定 */
 function fakeNotificationClass({ permission = "default", request } = {}) {
@@ -48,6 +41,10 @@ beforeEach(() => {
   windowMock = { focus: vi.fn() };
   vi.stubGlobal("window", windowMock);
   vi.stubGlobal("document", { hidden: false, hasFocus: () => true });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 describe("不支援 Notification 的環境", () => {
@@ -139,12 +136,133 @@ describe("showNotification", () => {
     expect(onClick).toHaveBeenCalled();
     expect(n.close).toHaveBeenCalled();
   });
+});
 
-  test("偏好關閉時不建立通知", () => {
+describe("建構子丟例外時改用 Service Worker", () => {
+  /** Android 版 Chrome 頁面呼叫建構子會丟 TypeError，但權限仍是 granted */
+  function throwingNotificationClass() {
+    class ThrowingNotification {
+      constructor() {
+        throw new TypeError("Failed to construct 'Notification': ...");
+      }
+    }
+    ThrowingNotification.permission = "granted";
+    ThrowingNotification.requestPermission = vi.fn(() => Promise.resolve("granted"));
+    return ThrowingNotification;
+  }
+
+  test("沒有 Service Worker 時不丟例外，回 null", async () => {
+    windowMock.Notification = throwingNotificationClass();
+    vi.stubGlobal("navigator", {});
+
+    expect(showNotification("x")).toBeNull();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  test("提醒的 data 帶提醒目標，沒帶 url 時改用目前頁面網址", async () => {
+    windowMock.Notification = throwingNotificationClass();
+    windowMock.location = { href: "https://skylab.example/my-resources" };
+    const showViaRegistration = vi.fn(async () => {});
+    vi.stubGlobal("navigator", {
+      serviceWorker: { getRegistration: vi.fn(async () => ({ showNotification: showViaRegistration })) },
+    });
+
+    showNotification("提醒", { data: { kind: "reminder", id: "r1", url: "/classes" } });
+    await vi.waitFor(() => expect(showViaRegistration).toHaveBeenCalledTimes(1));
+    expect(showViaRegistration.mock.calls[0][1].data).toEqual({
+      kind: "reminder",
+      id: "r1",
+      url: "/classes",
+    });
+
+    showNotification("示範", {});
+    await vi.waitFor(() => expect(showViaRegistration).toHaveBeenCalledTimes(2));
+    expect(showViaRegistration.mock.calls[1][1].data).toEqual({
+      url: "https://skylab.example/my-resources",
+    });
+  });
+
+  test("showNotificationAsync 的 Service Worker 退路也帶 data", async () => {
+    windowMock.Notification = throwingNotificationClass();
+    const showViaRegistration = vi.fn(async () => {});
+    vi.stubGlobal("navigator", {
+      serviceWorker: { getRegistration: vi.fn(async () => ({ showNotification: showViaRegistration })) },
+    });
+
+    await expect(showNotificationAsync("提醒", {
+      data: { kind: "reminder", id: "r1", url: "/classes" },
+    })).resolves.toBe(true);
+    expect(showViaRegistration.mock.calls[0][1].data).toEqual({
+      kind: "reminder",
+      id: "r1",
+      url: "/classes",
+    });
+  });
+});
+
+describe("showNotificationAsync", () => {
+  function throwingNotificationClass() {
+    class ThrowingNotification {
+      constructor() {
+        throw new TypeError("Failed to construct 'Notification': ...");
+      }
+    }
+    ThrowingNotification.permission = "granted";
+    ThrowingNotification.requestPermission = vi.fn(() => Promise.resolve("granted"));
+    return ThrowingNotification;
+  }
+
+  test("建構子成功時回 true 並綁上點擊行為", async () => {
     const Fake = fakeNotificationClass({ permission: "granted" });
     windowMock.Notification = Fake;
-    setEnabled(false);
-    expect(showNotification("x")).toBeNull();
+    const onClick = vi.fn();
+
+    await expect(showNotificationAsync("任務完成", { body: "VM 123", onClick })).resolves.toBe(true);
+
+    expect(Fake.instances).toHaveLength(1);
+    Fake.instances[0].onclick({ preventDefault: vi.fn() });
+    expect(onClick).toHaveBeenCalled();
+  });
+
+  test("建構子丟例外但 Service Worker 顯示成功時回 true", async () => {
+    windowMock.Notification = throwingNotificationClass();
+    const showViaRegistration = vi.fn(async () => {});
+    vi.stubGlobal("navigator", {
+      serviceWorker: { getRegistration: vi.fn(async () => ({ showNotification: showViaRegistration })) },
+    });
+
+    await expect(showNotificationAsync("任務完成", { body: "VM 123" })).resolves.toBe(true);
+    expect(showViaRegistration).toHaveBeenCalledTimes(1);
+  });
+
+  test("沒有已註冊的 Service Worker 時回 false，不丟例外", async () => {
+    windowMock.Notification = throwingNotificationClass();
+    vi.stubGlobal("navigator", {
+      serviceWorker: { getRegistration: vi.fn(async () => null) },
+    });
+
+    await expect(showNotificationAsync("x")).resolves.toBe(false);
+  });
+
+  test("Service Worker 顯示失敗時回 false", async () => {
+    windowMock.Notification = throwingNotificationClass();
+    vi.stubGlobal("navigator", {
+      serviceWorker: {
+        getRegistration: vi.fn(async () => ({
+          showNotification: vi.fn(async () => { throw new Error("boom"); }),
+        })),
+      },
+    });
+
+    await expect(showNotificationAsync("x")).resolves.toBe(false);
+  });
+
+  test("權限未授予時回 false，不嘗試建立通知", async () => {
+    const Fake = fakeNotificationClass({ permission: "default" });
+    windowMock.Notification = Fake;
+
+    await expect(showNotificationAsync("x")).resolves.toBe(false);
     expect(Fake.instances).toHaveLength(0);
   });
 });

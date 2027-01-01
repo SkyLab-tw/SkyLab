@@ -59,6 +59,7 @@ description: "內建 AI 助手的設計：邊寫邊送出回答的單一對話�
 - 視窗標題、開啟它的按鈕與欄位標籤用介面上的原文；測試會拿它們比對 zh-TW 語系檔。
 - `constraints` 必須對得上前端真正的驗證規則。
 - 相關頁面必須是目錄裡的路由。
+- 模型只憑拿到的文字挑頁面與流程。使用者常講、標題沒有的說法，要寫進畫面的 `when_to_use`，流程則寫進 `flows.py` 的 `summary`；另外列一份關鍵字不會有作用。`when_to_use` 也會當成頁面按鈕的說明顯示給使用者，所以要寫成通順的句子；意思有變時，`ai_assistant_pages.json` 的英日文要一起改。
 
 ## PVE 工具分頁與截斷
 
@@ -74,7 +75,7 @@ Storage 頁面會先依 `(node, storage)` 排序，讓並列情況穩定。`get_
 | 模型路由 | backend 啟動時自動判斷 | 見 [System AI 模型路由](/zh-TW/guides/deployment#system-ai-模型路由) |
 | 助手行為 | `backend/config/system-ai.json` 的 `assistant` 區塊 | `thinking`、`max_rounds`、`timeout`、`temperature`、`top_p`、`max_tokens` |
 
-`assistant.thinking`（預設 `none`）是助手每次呼叫模型要求的推理強度，兩條路由都適用。只有開／關的模型把 `low`、`medium`、`high` 都當成開；關不掉推理的模型設 `none` 會失敗。思考路由會在 `max_tokens` 上加 8192 token 推理預留。
+`assistant.thinking`（預設 `low`）是助手每次呼叫模型要求的推理強度，兩條路由都適用。只有開／關的模型把 `low`、`medium`、`high` 都當成開；關不掉推理的模型設 `none` 會失敗。模型關不掉推理（例如 gpt-oss）而這裡設 `none` 時，模型能力檢查會回報 `assistant.thinking='none'` 衝突，全部內建 AI 功能都不會送出請求；這類模型至少要設 `low`。思考路由會在 `max_tokens` 上加 8192 token 推理預留。
 
 回答檢查照 `adherence_check` 區塊：關得掉推理的模型關閉推理執行，關不掉的用 `low`，並放寬逾時、加上推理預留。
 

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import styles from "./DomainPage.module.scss";
 import MIcon from "../../../components/MIcon";
@@ -9,12 +10,14 @@ import { useToast } from "../../../hooks/useToast";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import useDialogPresence from "../../../hooks/useDialogPresence";
 import { CloudflareService } from "../../../services/cloudflare";
+import { apiPost } from "../../../services/api";
 import {
   useCloudflareCacheUpdater,
   useCloudflareConfigQuery,
   useCloudflareDnsRecordsQuery,
   useCloudflareZonesQuery,
 } from "../../../queries/cloudflare";
+import { useLoadFailureMessage, useQueryView } from "../../../hooks/useQueryLoadState";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import PasswordInput from "../../../components/PasswordInput/PasswordInput";
 import { formatDateTime, formatShortDateTime } from "../../../utils/formatDate";
@@ -26,7 +29,7 @@ export const DNS_TYPES = ["A", "AAAA", "CNAME", "TXT", "MX", "NS"];
 const PRIORITY_TYPES = new Set(["MX"]);
 const DEFAULT_MX_PRIORITY = 10;
 /* 只有這幾種紀錄能經 Cloudflare 代理（同後端 _PROXIABLE_RECORD_TYPES） */
-const PROXIABLE_TYPES = new Set(["A", "AAAA", "CNAME"]);
+const PROXIABLE_TYPES = new Set(["A", "AAAA", "CNAME", "HTTPS", "SVCB"]);
 
 /** 編輯既有紀錄時，類型不在清單內（例如外部建立的 SRV）也要列出，避免下拉框顯示成別的類型 */
 export function recordTypeOptions(currentType) {
@@ -44,8 +47,9 @@ export function buildRecordBody(form, isEdit) {
     name: form.name.trim(),
     content: form.content.trim(),
     ttl: Number(form.ttl) || 1,
-    proxied: form.proxied,
   };
+  /* 只有可代理的類型才送 proxied：其他類型後端不會採用，送了反而讓表單看起來已生效 */
+  if (PROXIABLE_TYPES.has(form.type)) body.proxied = Boolean(form.proxied);
   const comment = (form.comment ?? "").trim();
   if (isEdit || comment) body.comment = comment;
   if (PRIORITY_TYPES.has(form.type)) {
@@ -63,6 +67,32 @@ export function buildRecordBody(form, isEdit) {
 export function pickSelectedZone(prev, items) {
   const kept = prev ? items.find((z) => z.id === prev.id) : undefined;
   return kept ?? items[0] ?? null;
+}
+
+function normalizeOptional(value) {
+  return typeof value === "string" ? value.trim() || null : value ?? null;
+}
+
+/**
+ * 連線設定表單 → API body。
+ * - account_id 一律送出：後端未送時會把既有值清掉。
+ * - 預設 DNS 目標是一對：只有改過其中一邊時才一併送出兩邊，
+ *   沒改過就完全不送，讓後端保留目前的設定（例如另一位管理員剛改過的）。
+ * - api_token 只在使用者填了新值時送。
+ */
+export function buildConfigBody(form, initial) {
+  const body = { account_id: normalizeOptional(form.account_id) };
+  if (form.api_token?.trim()) body.api_token = form.api_token.trim();
+  const nextType = normalizeOptional(form.default_dns_target_type);
+  const nextValue = normalizeOptional(form.default_dns_target_value);
+  if (
+    nextType !== normalizeOptional(initial?.default_dns_target_type) ||
+    nextValue !== normalizeOptional(initial?.default_dns_target_value)
+  ) {
+    body.default_dns_target_type = nextType;
+    body.default_dns_target_value = nextValue;
+  }
+  return body;
 }
 
 const EMPTY = Object.freeze([]);
@@ -88,12 +118,13 @@ function ModalActions({ loading, onClose }) {
 
 function ConfigModal({ config, loading, closing = false, onClose, onSubmit }) {
   const { t } = useTranslation("system");
-  const [form, setForm] = useState({
+  /* 開窗時的初值快照：送出時只跟它比較有沒有改過預設 DNS 目標 */
+  const [initialForm] = useState(() => ({
     account_id: config?.account_id ?? "",
-    api_token: "",
     default_dns_target_type: config?.default_dns_target_type ?? "",
     default_dns_target_value: config?.default_dns_target_value ?? "",
-  });
+  }));
+  const [form, setForm] = useState({ ...initialForm, api_token: "" });
 
   function set(name, value) {
     setForm((prev) => ({ ...prev, [name]: value }));
@@ -101,13 +132,7 @@ function ConfigModal({ config, loading, closing = false, onClose, onSubmit }) {
 
   function submit(e) {
     e.preventDefault();
-    const body = {
-      account_id: form.account_id.trim() || null,
-      default_dns_target_type: form.default_dns_target_type.trim() || null,
-      default_dns_target_value: form.default_dns_target_value.trim() || null,
-    };
-    if (form.api_token.trim()) body.api_token = form.api_token.trim();
-    onSubmit(body);
+    onSubmit(buildConfigBody(form, initialForm));
   }
 
   /* 外框（遮罩、標題列、Esc、焦點、捲動鎖）交給共用 Modal；儲存中 Esc／點遮罩／× 都不關 */
@@ -287,14 +312,17 @@ function RecordModal({ record, zoneName, loading, closing = false, onClose, onSu
         />
       </label>
 
-      <label className={styles.checkRow}>
-        <input
-          type="checkbox"
-          checked={form.proxied}
-          onChange={(e) => set("proxied", e.target.checked)}
-        />
-        <span>{t("DomainPage.proxiedLabel")}</span>
-      </label>
+      {/* 只有可代理的類型才顯示：TXT／MX／NS 等類型後端不會採用這個選項 */}
+      {PROXIABLE_TYPES.has(form.type) && (
+        <label className={styles.checkRow}>
+          <input
+            type="checkbox"
+            checked={form.proxied}
+            onChange={(e) => set("proxied", e.target.checked)}
+          />
+          <span>{t("DomainPage.proxiedLabel")}</span>
+        </label>
+      )}
 
       {deepSubdomain && (
         <p className={styles.deepSubdomainNote}>
@@ -321,32 +349,70 @@ export default function DomainPage() {
   const [selectedZoneId, setSelectedZoneId] = useState(null);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
+  /* 預設 DNS 目標改過之後仍指向舊目標的受管紀錄筆數；-1 代表無法確認。
+     只在存檔回應帶筆數時顯示，重新套用成功或全數套用完就清掉 */
+  const [staleDnsPrompt, setStaleDnsPrompt] = useState(null);
+  const [reapplying, setReapplying] = useState(false);
+  /* 開連線設定前重抓設定中的狀態：等待期間停用按鈕，避免重複觸發或誤以為沒反應 */
+  const [openingConfig, setOpeningConfig] = useState(false);
   /* 輸入框的字與按 Enter 送出、實際拿去查詢的關鍵字，都記下是哪個 zone 的：
      換 zone（點選，或原本的 zone 在重新載入後不見了）時兩者自動變回空字串 */
   const [searchDraft, setSearchDraft] = useState({ zoneId: null, text: "" });
   const [submittedSearch, setSubmittedSearch] = useState({ zoneId: null, text: "" });
-  const [modal, setModal] = useState(null); // { kind: "config" } | { kind: "record", record? }
+  const [modal, setModal] = useState(null); // { kind: "config", seq } | { kind: "record", record?, seq }
   const modalPresence = useDialogPresence(modal);
   const cloudflareCache = useCloudflareCacheUpdater();
+  const queryClient = useQueryClient();
+  /* 每次開啟紀錄對話框給一個遞增序號當 key：關閉的離場動畫還沒播完就再開另一筆時，
+     presence 會沿用同一個元件實例，表單就殘留前一筆的內容 */
+  const recordModalSeq = useRef(0);
+  /* 連線設定同理：序號只在重抓成功、開窗時才遞增，ConfigModal 以它當 key，
+     關閉動畫還沒播完就重開時才會以重抓後的設定重新初始化 */
+  const configModalSeq = useRef(0);
 
   /* 連線設定、zone 清單、DNS 紀錄走 TanStack Query；原本只在進頁與操作後重抓，不背景輪詢 */
   const configQuery = useCloudflareConfigQuery();
   const config = configQuery.data ?? null;
-  const configError = configQuery.error;
+  const isConfigured = config?.is_configured;
+  /* 讀取失敗（沒資料就失敗）要和「成功讀到、但 is_configured 為 false」分開：
+     前者顯示錯誤與重試，不要把讀不到的設定誤當成尚未連線、讓人用空表單覆寫既有設定 */
+  const configView = useQueryView(configQuery);
+  const configLoadError = configView.error;
+  /* 有快取時重抓失敗也要提示（例如開窗前重抓、或測試連線後的重抓）；錯誤畫面仍用 configView.error */
+  const configLoadFailureMessage = useLoadFailureMessage(
+    configQuery,
+    t("DomainPage.toastLoadConfigFailed"),
+  );
   useEffect(() => {
-    if (configError) toast.error(configError?.message ?? t("DomainPage.toastLoadConfigFailed"));
-  }, [configError, toast, t]);
+    if (configLoadFailureMessage) toast.error(configLoadFailureMessage);
+  }, [configLoadFailureMessage, toast]);
 
   const zonesQuery = useCloudflareZonesQuery(ZONE_PARAMS);
   const zones = zonesQuery.data?.items ?? EMPTY;
-  const loadingZones = zonesQuery.data === undefined && (zonesQuery.isPending || zonesQuery.isFetching);
+  const zonesView = useQueryView(zonesQuery);
+  const loadingZones = zonesView.loading;
   const zonesError = zonesQuery.error;
   useEffect(() => {
-    // 未設定連線時後端會回錯誤，front 只顯示空狀態
-    if (zonesError && zonesError.status !== 400) toast.error(zonesError?.message ?? t("DomainPage.toastLoadZonesFailed"));
-  }, [zonesError, toast, t]);
+    /* 只有尚未設定連線時才不提示；已設定卻讀不到 zone（例如 Token 失效也會回 400）
+       必須顯示錯誤，否則畫面看起來像 zone 全部消失 */
+    if (zonesError && isConfigured) toast.error(zonesError?.message ?? t("DomainPage.toastLoadZonesFailed"));
+  }, [zonesError, isConfigured, toast, t]);
   const selectedZone = pickSelectedZone(selectedZoneId == null ? null : { id: selectedZoneId }, zones);
   const currentZoneId = selectedZone?.id ?? null;
+  /* 刪除請求進行中使用者可能已經換 zone：完成時用 ref 判斷目前還在同一個 zone 才更新關鍵字 */
+  const currentZoneIdRef = useRef(currentZoneId);
+  useEffect(() => {
+    currentZoneIdRef.current = currentZoneId;
+  }, [currentZoneId]);
+  /* 非同步操作完成時要讀「完成當下」的輸入框與視窗狀態，closure 裡的 state 已經過時 */
+  const searchDraftRef = useRef(searchDraft);
+  useEffect(() => {
+    searchDraftRef.current = searchDraft;
+  }, [searchDraft]);
+  const modalRef = useRef(modal);
+  useEffect(() => {
+    modalRef.current = modal;
+  }, [modal]);
   const search = searchDraft.zoneId === currentZoneId ? searchDraft.text : "";
   const recordKeyword = submittedSearch.zoneId === currentZoneId ? submittedSearch.text : "";
   const setSearch = (text) => setSearchDraft({ zoneId: currentZoneId, text });
@@ -359,7 +425,8 @@ export default function DomainPage() {
     search: recordKeyword || undefined,
   });
   const records = recordsQuery.data?.items ?? EMPTY;
-  const loadingRecords = recordsQuery.data === undefined && (recordsQuery.isPending || recordsQuery.isFetching);
+  const recordsView = useQueryView(recordsQuery);
+  const loadingRecords = recordsView.loading;
   const recordsError = recordsQuery.error;
   useEffect(() => {
     if (recordsError) toast.error(recordsError?.message ?? t("DomainPage.toastLoadRecordsFailed"));
@@ -373,32 +440,119 @@ export default function DomainPage() {
     setSubmittedSearch({ zoneId: zone.id, text: "" });
   }
 
+  function openRecordModal(record) {
+    recordModalSeq.current += 1;
+    setModal({ kind: "record", record, seq: recordModalSeq.current });
+  }
+
   /* 按 Enter：關鍵字沒變就重抓，變了換 key 自然會抓 */
   function submitSearch() {
     if (search === recordKeyword) recordsQuery.refetch();
     else setRecordKeyword(search);
   }
 
-  /* 新增／修改／刪除後：用輸入框目前的字重查，並把該 zone 其他關鍵字的快取一起標成過期 */
+  /* 新增／修改／刪除後：用完成當下輸入框的字重查，並把該 zone 其他關鍵字的快取一起標成過期。
+     完成時若已經換到別個 zone，就不要把舊 zone 的關鍵字寫回去覆蓋新 zone 已送出的搜尋；
+     同一個 zone 內若使用者已改關鍵字並按 Enter，也要用新的字，不要寫回操作開始時的舊字 */
   function refreshRecords(zoneId) {
-    setRecordKeyword(search);
+    if (currentZoneIdRef.current === zoneId) {
+      const draft = searchDraftRef.current;
+      setSubmittedSearch({ zoneId, text: draft.zoneId === zoneId ? draft.text : "" });
+    }
     cloudflareCache.invalidateDnsRecords(zoneId);
+  }
+
+  /* 開連線設定前先重抓設定，避免用進頁時的舊快取填表單、把別人改過的值寫回去。
+     重抓失敗就不要開窗：以舊快取填表單、存檔時可能把別人改過的值寫回去。
+     失敗的提示由載入失敗提示處理，這裡只負責不開窗；序號只在重抓成功後才遞增。
+     等待期間若已開了其他視窗（例如 DNS 紀錄），重抓完成後不要把連線設定蓋上去 */
+  async function openConfigModal() {
+    if (openingConfig || modalRef.current) return;
+    setOpeningConfig(true);
+    try {
+      const result = await configQuery.refetch();
+      if (result?.isError) return;
+      if (result?.data === undefined && configQuery.data === undefined) return;
+      if (modalRef.current) return;
+      configModalSeq.current += 1;
+      setModal({ kind: "config", seq: configModalSeq.current });
+    } finally {
+      setOpeningConfig(false);
+    }
   }
 
   async function handleSaveConfig(body) {
     setSaving(true);
+    const previousZoneId = currentZoneId;
     try {
       const updated = await CloudflareService.updateConfig(body);
       cloudflareCache.setConfig(updated);
       toast.success(t("DomainPage.toastConfigSaved"));
       setModal(null);
-      /* 換了 Token 可能是另一個帳號：zone 與紀錄都重抓 */
-      cloudflareCache.invalidateZones();
-      cloudflareCache.invalidateDnsRecords();
+      if ("default_dns_target_type" in body || "default_dns_target_value" in body) {
+        if (updated?.has_default_dns_target === false) {
+          /* 預設目標被清空時沒有新目標可以重新套用：不要提示，否則按了只會
+             得到「請先設定預設 DNS 目標」的錯誤；順便清掉先前的提示 */
+          setStaleDnsPrompt(null);
+        } else {
+          /* 預設目標改了既有紀錄不會自動跟著改：存檔回應帶筆數就提示，
+             回應拿不到筆數（null）時也要提示，因為可能有紀錄還指向舊目標 */
+          setStaleDnsPrompt(
+            updated?.stale_dns_record_count == null
+              ? -1
+              : updated.stale_dns_record_count > 0
+                ? updated.stale_dns_record_count
+                : null,
+          );
+        }
+      }
+      /* 換了 Token 可能是另一個帳號：先等 zone 清單用新 Token 重抓完，選取才會跟著
+         換到新帳號的 zone；在此之前不要讓紀錄失效，否則舊 zone id 會用新 Token 重抓
+         並跳出權限錯誤。舊 zone 不在新清單裡時，把它的紀錄快取整個移除，之後的全域
+         失效不會再把它抓回來；zone 清單重抓失敗時也不讓紀錄失效，錯誤由 zone 面板處理 */
+      let refreshedZones = null;
+      try {
+        refreshedZones = await zonesView.retry();
+      } catch {
+        refreshedZones = null;
+      }
+      if (refreshedZones && !refreshedZones.isError) {
+        const newZoneIds = new Set((refreshedZones.data?.items ?? []).map((zone) => zone.id));
+        if (previousZoneId && !newZoneIds.has(previousZoneId)) {
+          queryClient.removeQueries({ queryKey: ["cloudflare", "dnsRecords", String(previousZoneId)] });
+        }
+        cloudflareCache.invalidateDnsRecords();
+      }
     } catch (err) {
       toast.error(err?.message ?? t("DomainPage.toastSaveConfigFailed"));
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleReapplyDns() {
+    setReapplying(true);
+    try {
+      const result = await apiPost("/api/v1/cloudflare/config/reapply-dns", {});
+      if ((result?.failed_count ?? 0) > 0) {
+        setStaleDnsPrompt(result.failed_count);
+        toast.error(
+          t("DomainPage.toastReapplyDnsPartial", {
+            updated: result.updated_count ?? 0,
+            failed: result.failed_count,
+          }),
+        );
+      } else {
+        setStaleDnsPrompt(null);
+        toast.success(
+          t("DomainPage.toastReapplyDnsSuccess", { count: result?.updated_count ?? 0 }),
+        );
+        cloudflareCache.invalidateDnsRecords();
+      }
+    } catch (err) {
+      toast.error(err?.message ?? t("DomainPage.toastReapplyDnsFailed"));
+    } finally {
+      setReapplying(false);
     }
   }
 
@@ -418,17 +572,18 @@ export default function DomainPage() {
 
   async function handleSaveRecord(body) {
     if (!selectedZone) return;
+    const zoneId = selectedZone.id;
     setSaving(true);
     try {
       if (modal?.record) {
-        await CloudflareService.updateDnsRecord(selectedZone.id, modal.record.id, body);
+        await CloudflareService.updateDnsRecord(zoneId, modal.record.id, body);
         toast.success(t("DomainPage.toastRecordUpdated"));
       } else {
-        await CloudflareService.createDnsRecord(selectedZone.id, body);
+        await CloudflareService.createDnsRecord(zoneId, body);
         toast.success(t("DomainPage.toastRecordCreated"));
       }
       setModal(null);
-      refreshRecords(selectedZone.id);
+      refreshRecords(zoneId);
     } catch (err) {
       toast.error(err?.message ?? t("DomainPage.toastSaveRecordFailed"));
     } finally {
@@ -439,6 +594,7 @@ export default function DomainPage() {
   /* 刪除 DNS 紀錄：共用確認框；送出中 saving 擋住重複點擊 */
   async function handleDeleteRecord(record) {
     if (!selectedZone || !record || saving) return;
+    const zoneId = selectedZone.id;
     const ok = await confirm({
       title: t("DomainPage.deleteRecordTitle"),
       message: t("DomainPage.deleteRecordConfirm", { name: record.name, type: record.type }),
@@ -449,9 +605,9 @@ export default function DomainPage() {
     if (!ok) return;
     setSaving(true);
     try {
-      await CloudflareService.deleteDnsRecord(selectedZone.id, record.id);
+      await CloudflareService.deleteDnsRecord(zoneId, record.id);
       toast.success(t("DomainPage.toastRecordDeleted"));
-      refreshRecords(selectedZone.id);
+      refreshRecords(zoneId);
     } catch (err) {
       toast.error(err?.message ?? t("DomainPage.toastDeleteFailed"));
     } finally {
@@ -459,7 +615,6 @@ export default function DomainPage() {
     }
   }
 
-  const isConfigured = config?.is_configured;
   const accountId = config?.account_id;
   const verifiedAt = config?.last_verified_at;
   /* 32 字元的 Account ID 只留頭尾，完整值與精確時間放滑過提示（連線設定裡也看得到） */
@@ -491,7 +646,7 @@ export default function DomainPage() {
           </button>
           {/* 已連線才在頁首放「連線設定」；還沒連線時下方空狀態那顆就是入口（導覽也改點它） */}
           {isConfigured && (
-            <button type="button" className={styles.btnPrimary} onClick={() => setModal({ kind: "config" })} data-guide="domain-settings-open">
+            <button type="button" className={styles.btnPrimary} onClick={openConfigModal} disabled={openingConfig} data-guide="domain-settings-open">
               <MIcon name="settings" size={16} />
               {t("DomainPage.connectionSettings")}
             </button>
@@ -511,11 +666,31 @@ export default function DomainPage() {
         </div>
       )}
 
-      {!isConfigured && !loadingZones ? (
+      {staleDnsPrompt !== null && (
+        <div className={styles.deepSubdomainNote}>
+          <MIcon name="warning" size={16} />
+          <span>
+            {staleDnsPrompt === -1
+              ? t("DomainPage.staleDnsRecordsUnknownNotice")
+              : t("DomainPage.staleDnsRecordsNotice", { count: staleDnsPrompt })}
+          </span>
+          <button type="button" className={styles.btnSecondary} onClick={handleReapplyDns} disabled={reapplying}>
+            {reapplying ? t("DomainPage.reapplyingDns") : t("DomainPage.reapplyDns")}
+          </button>
+        </div>
+      )}
+
+      {configLoadError ? (
+        <EmptyState
+          icon="error"
+          title={configLoadError?.message ?? t("DomainPage.toastLoadConfigFailed")}
+          action={<button type="button" className={styles.btnSecondary} onClick={() => configView.retry()}><MIcon name="refresh" size={16} />{t("Error.retry", { ns: "common" })}</button>}
+        />
+      ) : !isConfigured && config && !loadingZones ? (
         <EmptyState
           icon="domain"
           title={t("DomainPage.emptyNotConnected")}
-          action={<button type="button" className={styles.btnPrimary} onClick={() => setModal({ kind: "config" })} data-guide="domain-settings-open"><MIcon name="settings" size={16} />{t("DomainPage.connectionSettings")}</button>}
+          action={<button type="button" className={styles.btnPrimary} onClick={openConfigModal} disabled={openingConfig} data-guide="domain-settings-open"><MIcon name="settings" size={16} />{t("DomainPage.connectionSettings")}</button>}
         />
       ) : (
         <div className={styles.workbench}>
@@ -524,6 +699,11 @@ export default function DomainPage() {
             <h2 className={styles.panelTitle}>{t("DomainPage.zonesTitle", { count: zones.length })}</h2>
             {loadingZones ? (
               <LoadingState />
+            ) : zonesView.error ? (
+              <>
+                <p className={styles.panelEmpty}>{zonesView.error?.message ?? t("DomainPage.toastLoadZonesFailed")}</p>
+                <button type="button" className={styles.btnSecondary} onClick={() => zonesView.retry()}><MIcon name="refresh" size={16} />{t("Error.retry", { ns: "common" })}</button>
+              </>
             ) : zones.length === 0 ? (
               <p className={styles.panelEmpty}>{t("DomainPage.noZonesFound")}</p>
             ) : (
@@ -563,7 +743,7 @@ export default function DomainPage() {
               <button
                 type="button"
                 className={styles.btnPrimary}
-                onClick={() => setModal({ kind: "record" })}
+                onClick={() => openRecordModal()}
                 disabled={!selectedZone}
                 data-guide="domain-record-open"
               >
@@ -576,6 +756,11 @@ export default function DomainPage() {
               <p className={styles.panelEmpty}>{t("DomainPage.selectZoneFirst")}</p>
             ) : loadingRecords ? (
               <LoadingState text={t("DomainPage.loadingRecords")} />
+            ) : recordsView.error ? (
+              <>
+                <p className={styles.panelEmpty}>{recordsView.error?.message ?? t("DomainPage.toastLoadRecordsFailed")}</p>
+                <button type="button" className={styles.btnSecondary} onClick={() => recordsView.retry()}><MIcon name="refresh" size={16} />{t("Error.retry", { ns: "common" })}</button>
+              </>
             ) : records.length === 0 ? (
               <p className={styles.panelEmpty}>{t("DomainPage.noRecordsInZone")}</p>
             ) : (
@@ -614,7 +799,7 @@ export default function DomainPage() {
                         type="button"
                         className={styles.actionBtn}
                         title={t("DomainPage.edit")}
-                        onClick={() => setModal({ kind: "record", record: r })}
+                        onClick={() => openRecordModal(r)}
                       >
                         <MIcon name="edit" size={16} />
                       </button>
@@ -638,6 +823,7 @@ export default function DomainPage() {
 
       {modalPresence.item?.kind === "config" && (
         <ConfigModal
+          key={modalPresence.item.seq}
           config={config}
           loading={saving}
           closing={modalPresence.closing}
@@ -647,6 +833,7 @@ export default function DomainPage() {
       )}
       {modalPresence.item?.kind === "record" && (
         <RecordModal
+          key={modalPresence.item.seq}
           record={modalPresence.item.record}
           zoneName={selectedZone?.name ?? ""}
           loading={saving}

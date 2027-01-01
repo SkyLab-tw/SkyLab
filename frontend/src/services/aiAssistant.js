@@ -1,4 +1,6 @@
 import { apiGet, apiPostEventStream } from "./api";
+import i18n from "../i18n";
+import { queryClient } from "../queries/queryClient";
 
 const BASE = "/api/v1/ai/assistant";
 
@@ -75,7 +77,7 @@ export function normalizeAssistantMessages(messages) {
 /* 後端的欄位狀態只收字串與布林，而且有長度上限。頁面回報的值可能是數字（範本 id、核心數）
    或 null，這裡統一轉好，免得整個請求因為一個欄位的型別被 422 擋掉。 */
 function text(value, limit) {
-  return value == null || value === "" ? null : String(value).slice(0, limit);
+  return value == null || value === "" ? null : clipText(value, limit);
 }
 
 function normalizeElementState(raw = {}) {
@@ -105,31 +107,37 @@ function normalizeScreen(screen = {}) {
       .filter((step) => step?.id != null && step?.title)
       .slice(0, MAX_GUIDE_STEPS)
       // 後端對 id 與標題都有長度上限，超過整個請求會被 422 擋掉
-      .map((step) => ({ id: String(step.id).slice(0, 40), title: String(step.title).slice(0, 120) })),
+      .map((step) => ({ id: clipText(step.id, 40), title: clipText(step.title, 120) })),
   };
 }
 
-/** 畫面清單只跟身分有關，一次對話期間不會變，載一次就好。 */
-let surfacesPromise = null;
+/* 畫面清單跟身分有關，但標題依請求語言翻譯：同一身分切換語言要重新向後端要，
+   所以快取依語言分開存。 */
+const surfacesByLanguage = new Map();
 
 export const AiAssistantService = {
   /**
    * 目前身分看得到的畫面清單（id / path / title / purpose / when_to_use / has_fields）。
    * 用來把 react-router 的路徑對應成 surface_id，以及顯示「正在查看哪一頁」。
+   * 不帶語言時用目前介面語言（後端依 Accept-Language 翻譯標題）。
    */
-  surfaces() {
-    if (!surfacesPromise) {
-      surfacesPromise = apiGet(`${BASE}/surfaces`).catch((error) => {
-        surfacesPromise = null; // 失敗不要卡住之後的嘗試
-        throw error;
-      });
+  surfaces(language) {
+    const key = assistantLocale(language ?? i18n?.language);
+    if (!surfacesByLanguage.has(key)) {
+      surfacesByLanguage.set(
+        key,
+        apiGet(`${BASE}/surfaces`).catch((error) => {
+          surfacesByLanguage.delete(key); // 失敗不要卡住之後的嘗試
+          throw error;
+        }),
+      );
     }
-    return surfacesPromise;
+    return surfacesByLanguage.get(key);
   },
 
   /** 登出或換身分時清掉快取，免得看到上一個帳號的畫面清單。 */
   resetSurfaces() {
-    surfacesPromise = null;
+    surfacesByLanguage.clear();
   },
 
   /**
@@ -199,4 +207,14 @@ export function matchSurface(surfaces, path) {
       );
     }) ?? null
   );
+}
+
+/* 切換語言時清掉依語言存的快取，並作廢助手畫面清單的 TanStack Query：
+   那個查詢的 key 帶身分與語言、staleTime 還長達 10 分鐘；用前綴作廢
+   把所有語言的舊查詢一併標記失效，面板才不會繼續顯示切換前語言的標題。 */
+if (typeof i18n?.on === "function") {
+  i18n.on("languageChanged", () => {
+    surfacesByLanguage.clear();
+    queryClient.invalidateQueries({ queryKey: ["aiAssistant", "surfaces"] });
+  });
 }

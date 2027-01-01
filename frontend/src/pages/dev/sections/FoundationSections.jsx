@@ -213,10 +213,10 @@ const Z_LAYERS = [
   { label: "Sticky Header", value: "100", note: "頁面頂部導覽列、本頁頂欄" },
   { label: "Portal 浮層選單", value: "150", note: "components/PowerMenu：portal 到 body、position: fixed" },
   { label: "Dialog／Modal 遮罩", value: "300", note: "components/Modal 的 .overlay" },
-  { label: "Toast／Tooltip", value: "400", note: "sonner Toaster" },
   { label: "AI 助手", value: "$z-ai-assistant", note: "浮在所有一般對話框之上；新遮罩要 @include dialog-overlay-avoid-ai" },
   { label: "畫面型對話框", value: "$z-screen-dialog", note: "VNC、終端機、課堂觀看：AI 讀不到的畫面，直接蓋過助手（Modal layer=\"screen\"）" },
   { label: "導覽 UserGuide", value: "3000–3199", note: "聚光層 3100、示範視窗 3099；保留給 UserGuide" },
+  { label: "Toast", value: "sonner 預設值（最高）", note: "sonner Toaster 的 z-index 高於其他所有層級" },
 ];
 
 export function ZIndexSection() {
@@ -250,7 +250,8 @@ export function ZIndexSection() {
         </Demo>
         <Demo label="疊層示意" wide note="由左到右越上層；數值只是示意，實際層級以上表為準。">
           <div className={styles.zStack} aria-hidden="true">
-            {rows.slice(0, 7).map((row, index) => (
+            {/* 取最後 7 列：示意要收在最上層的 Toast，不把最高層截掉 */}
+            {rows.slice(-7).map((row, index) => (
               <div
                 key={row.label}
                 className={styles.zLayer}

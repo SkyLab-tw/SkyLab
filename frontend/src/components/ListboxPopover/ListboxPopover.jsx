@@ -9,7 +9,7 @@ import styles from "./ListboxPopover.module.scss";
 export const LISTBOX_MIN_WIDTH = 260;
 export const LISTBOX_MAX_WIDTH = 480;
 /** 清單最高這麼高，再多就在清單內捲動；下方空間不夠時會再縮，不會往上蓋住觸發鈕 */
-export const LISTBOX_MAX_HEIGHT = 420;
+export const LISTBOX_MAX_HEIGHT = 480;
 
 const OPTION_SELECTOR = '[role="option"]:not(:disabled)';
 const SELECTED_SELECTOR = `${OPTION_SELECTOR}[aria-selected="true"]`;

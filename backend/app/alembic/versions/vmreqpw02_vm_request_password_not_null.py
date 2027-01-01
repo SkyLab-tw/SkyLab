@@ -1,14 +1,14 @@
-"""vm_requests.password 回到 NOT NULL。
+"""vm_requests.password 可空性由 mrg05 收斂，不在本 revision 處理。
 
-這條 repo 的 migration 從建表起就宣告 password 不能空（a3b7c9d1e2f4），model 也是
-``password: str``；但有 DB 曾被另一個 checkout 裡、沒進 repo 的 migration 放寬成
-nullable，``alembic check`` 因此一直報不一致。把 DB 拉回 repo 說的狀態。
+這支原本把 password 收緊為 NOT NULL，假設 NULL 不該存在。但
+``vmreqpw01`` 已把欄位放寬為可空，且 provision 完成後把申請單上的密碼副本
+清成 NULL 是正常資料；model 現在也是 ``password: str | None``。兩支分屬不同
+分支、套用順序不保證，vmreqpw02 在 mrg05 之前執行時，任何帶 NULL 列的
+資料庫都會因 ``column "password" contains null values`` 升版失敗。
 
-若 DB 裡真的有 NULL 列，Postgres 會直接拒絕（不偷塞空字串——那欄存的是加密後的
-登入密碼，空值沒有意義），請先查明那些列再重跑。
+因此 upgrade 與 downgrade 都不做事：乾淨資料庫與已跑過 vmreqpw02 的資料庫
+最終都由 mrg05 收斂成可空，``alembic check`` 與 model 相符。
 """
-
-from alembic import op
 
 revision = "vmreqpw02_password_not_null"
 down_revision = "cepub02_publication_port_forward"
@@ -17,8 +17,8 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.alter_column("vm_requests", "password", nullable=False)
+    pass
 
 
 def downgrade() -> None:
-    op.alter_column("vm_requests", "password", nullable=True)
+    pass

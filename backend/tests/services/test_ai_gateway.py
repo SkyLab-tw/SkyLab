@@ -19,6 +19,7 @@ from app.models import (
 from app.repositories import user as user_repo
 from app.schemas import AIAPIRequestCreate, AIAPIRequestReview, UserCreate
 from app.services.llm_gateway import ai_gateway_service
+from tests.utils.sqlite import sqlite_engine
 
 
 def _user(db: Session) -> User:
@@ -382,13 +383,8 @@ def test_template_usage_stats_use_the_same_aggregation(db: Session) -> None:
 
 
 def test_sqlite_fallback_buckets_by_viewer_offset() -> None:
-    from sqlalchemy.pool import StaticPool
-    from sqlmodel import SQLModel, create_engine
 
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     user_id = uuid.uuid4()
     at = datetime(2026, 9, 9, 23, 30, tzinfo=UTC)
     with Session(engine) as session:

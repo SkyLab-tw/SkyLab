@@ -1,6 +1,6 @@
 # Firewall
 
-The Firewall page draws your machines as a topology map: every line is a connection the firewall allows, such as a service exposed to the outside, a machine allowed to reach the internet, or two machines allowed to talk. From here you add and remove connections, publish services by URL or external port, and view or edit each machine's own firewall rules. Sidebar: Network → Firewall. Path: `/firewall`.
+The Firewall page draws your machines as a topology map: every line is a connection the firewall allows, such as a service exposed to the outside, a machine allowed to reach the internet, or two machines allowed to talk. From here you add, edit and remove connections, publish services by URL or external port, and view or edit each machine's own firewall rules. Sidebar: Network → Firewall. Path: `/firewall`.
 
 ## Who can use it
 
@@ -82,6 +82,18 @@ To change search engine indexing later, click the line from **Internet** to the 
 
 ![Expose a service to the outside (numbers match the steps above)](/manual-shots/en/firewall/s06.webp)
 
+### Edit a published service
+
+1. Click the line from **Internet** to the machine to open **Connection details**.
+2. Click the edit button beside one of its ports. The dialog opens with that port's current settings.
+3. Change the URL, the external port, or how the service is published, then save. Only that one port's publication changes; the other ports on the line are untouched.
+
+If applying the new settings fails, the platform tries to restore the original service to avoid leaving the port unpublished.
+
+The same edit button appears in the resource detail page's firewall card for a machine you can manage.
+
+![Edit a published service (numbers match the steps above)](/manual-shots/en/firewall/s07.webp)
+
 ### Write a raw firewall rule
 
 1. Choose **Write a rule myself** (or click **Add Rule** in a machine's rules panel, which opens this directly with the machine fixed).
@@ -91,7 +103,9 @@ To change search engine indexing later, click the line from **Internet** to the 
 
 Raw rules are written straight to the machine's Proxmox firewall and do not appear on the map. If you write an inbound allow rule with no source restriction, the dialog suggests **Use "Expose a service" instead**, because only connections created that way are tracked and drawn.
 
-![Write a raw firewall rule (numbers match the steps above)](/manual-shots/en/firewall/s07.webp)
+Users who are not administrators cannot use an outbound allow rule to open a network that an administrator has blocked. If the whole destination lies inside a blocked network, the rule is refused with a message. Any other outbound allow rule is created, but the blocked networks still take precedence: a rule with a blank destination, for example, does not let the machine reach them. If you need to reach a blocked network, contact an administrator; see [Limits and behaviour to know](#limits-and-behaviour-to-know).
+
+![Write a raw firewall rule (numbers match the steps above)](/manual-shots/en/firewall/s08.webp)
 
 ### Manage a machine's rules
 
@@ -99,21 +113,23 @@ Raw rules are written straight to the machine's Proxmox firewall and do not appe
 2. **Firewall Settings** shows the firewall **Status** and the **Default inbound** and **Default outbound** policies.
 3. **Rules** lists every rule in order: position, IN or OUT, action (or **Disabled**), source and destination, protocol and port, and note.
 4. Rules with a lock icon are managed by SkyLab (connections, published services, blocked subnets and other platform rules). Change them through connections and publishing, not here.
-5. For your own raw rules, use the **Enabled** switch to turn a rule off or on, or the delete button to remove it after confirming.
+5. For your own raw rules, use the **Enabled** switch to turn a rule off or on, or the delete button to remove it after confirming. A rule whose note starts with `SkyLab:admin-allow` was made by an administrator, and only an administrator can turn it off or on or delete it.
 6. **Open resource detail (mini topology and published services)** jumps to the machine's detail page.
 
 On a class machine, a student sees "This is a class machine. Rules are view-only here; ask your class teacher to change the firewall." and no buttons.
 
-![Manage a machine's rules (numbers match the steps above)](/manual-shots/en/firewall/s08.webp)
+![Manage a machine's rules (numbers match the steps above)](/manual-shots/en/firewall/s09.webp)
 
 ### Delete a connection
 
 1. Click the line to open **Connection details**.
-2. Click **Delete connection** and confirm with **Delete**. Every port the connection opened is removed.
+2. Click **Delete connection** and confirm with **Delete**. Every port the connection opened is removed. When deleting a connection between two machines, the reverse-direction connection is deleted too, and the confirmation dialog lists its ports (connections managed by an environment template are not affected).
+
+Deleting the line from a machine to the **Internet** stops the machine from initiating outbound connections; only explicitly created machine-to-machine connections (and outbound allow rules you wrote yourself) remain usable. Creating **Let a machine reach the internet** again restores access. Restoring a backup taken while the line still existed does not bring the access back either.
 
 Connections marked **Managed by environment template** belong to a teaching environment and cannot be deleted here.
 
-![Delete a connection (numbers match the steps above)](/manual-shots/en/firewall/s09.webp)
+![Delete a connection (numbers match the steps above)](/manual-shots/en/firewall/s10.webp)
 
 ### Arrange and filter the map
 
@@ -124,14 +140,14 @@ Connections marked **Managed by environment template** belong to a teaching envi
 
 None of these buttons change any firewall rule.
 
-![Arrange and filter the map (numbers match the steps above)](/manual-shots/en/firewall/s10.webp)
+![Arrange and filter the map (numbers match the steps above)](/manual-shots/en/firewall/s11.webp)
 
 ## Fields and options
 
 | Field | Meaning | Notes |
 | --- | --- | --- |
 | Port | A port number from 1 to 65535 | Write a range as `8000:8010` |
-| Protocol | tcp, udp, icmp, icmpv6 or sctp for connections; tcp or udp for external ports | ICMP-type protocols take no port |
+| Protocol | tcp, udp, icmp, icmpv6 or sctp for connections; tcp or udp for external ports; a URL always uses tcp | ICMP-type protocols take no port |
 | Direction (connection) | **One-way** or **Bidirectional** | Only for **Connect two machines** |
 | How to expose it | **URL**, **External port** or **Firewall only** | **URL** only when the administrator has finished the domain and Gateway setup |
 | Enable HTTPS | Serve the URL over HTTPS with the administrator's certificate | On by default |
@@ -144,7 +160,8 @@ None of these buttons change any firewall rule.
 
 - Students cannot change the firewall of class machines, and such machines are left out of the machine lists in the dialog.
 - A connection writes rules on both of its ends, so you need control of both machines.
-- Administrators can set **Default Blocked Subnets / IPs** on the [IP Management](/manual/ip-management) page. They become locked outbound drop rules on every machine, placed before the rule that allows general outbound traffic, so a machine cannot reach those networks even with an outbound connection.
+- Administrators can set **Default Blocked Subnets / IPs** on the [IP Management](/manual/ip-management) page. They become locked outbound drop rules on every machine, placed before the rule that allows general outbound traffic and before the outbound allow rules users write themselves, so a machine cannot reach those networks even with an outbound connection.
+- An administrator can let a single machine reach a blocked network: write a raw outbound allow rule on that machine and enter the address or subnet to open as its destination (a rule with a blank destination opens nothing). The platform places the rule before the blocked networks and starts its note with `SkyLab:admin-allow`. A blocked subnet added later overrides the earlier allow rules it overlaps. To allow the traffic again, delete the rule and add it again; turning it off and on does not bring it back.
 - When the main system IP is set on IP Management, every machine also carries a locked rule that allows SSH (port 22) from the SkyLab host.
 - A URL that is already used by another machine, by the platform's own domain, or by an existing Cloudflare record cannot be published.
 - Published URLs are not indexed by search engines unless their owner turns indexing on, and URLs published before this option existed start with it off. URLs that a course environment creates for students are never indexed. Leaving indexing off only asks search engines not to list the site: anyone with the URL can still open it, so use the firewall to keep a service private. A site that was already listed drops out of search results after the search engine next visits it.
@@ -154,7 +171,19 @@ None of these buttons change any firewall rule.
 
 New user comments cannot begin with `SkyLab:` after surrounding whitespace is trimmed. Existing comments are checked for the reserved marker at the start of the string: recognized platform-managed formats remain protected through their normal management path, while a malformed reserved comment at the start of the string can be updated or deleted by an administrator through the rule APIs, with successful recovery audited. Non-admin resource managers cannot use that recovery path; leading whitespace does not make an existing comment a reserved platform marker.
 
+The comment `SkyLab:admin-allow`, alone or followed by a colon and a note, is written by the platform on the rules administrators add to reach a blocked network. Such a rule is not a locked managed rule and does not count as malformed: administrators can turn it off or on and delete it in the rules panel, and nobody else can change it.
+
 Class and quick-practice network comments use an opaque scope, which is not necessarily a UUID: forms such as `abc`, `c1`, `legacy-scope` and the current eight-character UUID prefix remain recognized managed rules. The regular connection parser does not treat those environment comments as ordinary connections; the topology parser handles them separately.
+
+### Source IP restriction (administrators)
+
+The platform limits a machine to sending packets only from the IP address it was assigned, so that nobody can change the IP inside a machine to pose as the Gateway or as another machine. This is on by default. To turn it off, set `FIREWALL_IPFILTER_ENABLED=false` in the deployment host's `.env` and run `docker compose up -d backend worker`; see the [environment variable reference](/operations/environment). Only the machine's first network card (`net0`) is limited.
+
+- **Machines it applies to**: LXC containers, and VMs that take the assigned address through cloud-init (cloudbase-init on Windows). VMs made from a template marked **Platform can't set password** on the [Templates](/manual/templates) page are not limited.
+- **Machines that already exist**: they are limited the next time they are started from the platform, or when you save the subnet configuration on the [IP Management](/manual/ip-management) page.
+- **Machines the platform cannot confirm**: when it cannot tell whether a VM really uses the assigned address, for example a VM just created from a template that is not registered on the platform, it does not limit the VM, and checks again the next time the VM is started from the platform. If the VM's cloud-init settings in PVE contain the assigned address, a warning with the VMID is also written to the backend log. To limit such a machine anyway, create an IPSet named `ipfilter-net0` in its firewall in PVE and add its IP address.
+- **Machines that need other addresses**: extra addresses on the same card (such as a virtual IP) and packets the machine forwards for others stop working. Add those addresses to the machine's `ipfilter-net0` IPSet in PVE; the platform leaves entries you added in place.
+- **Turning it off**: machines that are already limited stay limited. After you turn the setting off, delete the `ipfilter-net0` IPSet of each machine in PVE; the platform does not create it again.
 
 ## Related
 

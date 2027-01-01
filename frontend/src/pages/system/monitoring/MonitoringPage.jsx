@@ -7,6 +7,7 @@ import DataTable, { DataTableCells } from "../../../components/DataTable/DataTab
 import { baseFeatures } from "../../../components/DataTable/features";
 import { useTableFitContext } from "../../../components/DataTable/TableFitContext";
 import useTableFit from "../../../hooks/useTableFit";
+import ErrorState from "../../../components/ErrorState/ErrorState";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
 import RrdChart from "../../../components/RrdChart/RrdChart";
@@ -95,22 +96,24 @@ function OverviewCard({ title, pct, detail }) {
 }
 
 /** 節點展開後的趨勢圖（每 60 秒輪詢）；固定顯示最近 1 天，時間範圍切換器已移除（2026-09） */
-function NodeTrends({ node }) {
+export function NodeTrends({ node }) {
   const { t } = useTranslation("system");
   const RRD_SERIES = [
     { key: "cpu",    label: "CPU %",    color: "--color-info" },
     { key: "memory", label: t("MonitoringPage.memoryPercentLabel"), color: "--color-success" },
   ];
   const rrdQuery = useNodeRrdQuery(node, NODE_TRENDS_TIMEFRAME, { refetchInterval: NODE_TRENDS_REFRESH_INTERVAL });
-  /* 首次就抓不到時當作沒有趨勢資料（同原本）；背景刷新失敗沿用上一份圖表 */
-  /* 首載失敗看 useLoadError（沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，看 isError 會在背景重試時閃回載入中） */
-  const rrdLoadError = useLoadError(rrdQuery).error;
-  const data = rrdQuery.data !== undefined
-    ? mapNodeRrd(rrdQuery.data)
-    : rrdLoadError ? EMPTY : null;
+  /* 首載失敗顯示錯誤狀態（不能把讀取失敗說成沒有趨勢資料）；背景刷新失敗沿用上一份圖表。
+     首載失敗看 useLoadError（沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，看 isError 會在背景重試時閃回載入中） */
+  const rrdLoad = useLoadError(rrdQuery);
+  const data = rrdQuery.data !== undefined ? mapNodeRrd(rrdQuery.data) : null;
 
   if (data === null) {
-    return <LoadingState text={t("MonitoringPage.loadingTrends")} />;
+    return rrdLoad.error ? (
+      <ErrorState onRetry={() => rrdLoad.retry()} />
+    ) : (
+      <LoadingState text={t("MonitoringPage.loadingTrends")} />
+    );
   }
 
   /* RRD 可能回傳只有時間戳、指標全 null 的點位（節點剛離線／剛加入）：
@@ -147,15 +150,13 @@ export function AlertsCard({ onCountChange }) {
     system: t("MonitoringPage.scopeSystem"),
   };
   const [ackBusy, setAckBusy] = useState(null);
-  /* 30 秒背景刷新、分頁隱藏時暫停。首次就抓不到時當作沒有告警（同原本，不擋住面板）；
-     背景刷新失敗沿用上一份清單 */
+  /* 30 秒背景刷新、分頁隱藏時暫停。首載失敗顯示錯誤狀態（不能把讀取失敗說成沒有告警，
+     角標也不回報 0）；背景刷新失敗沿用上一份清單 */
   const alertsQuery = useAlertsQuery(ACTIVE_ALERTS_PARAMS);
   const monitoringCache = useMonitoringCacheUpdater();
   /* 首載失敗看 useLoadError（沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，看 isError 會在背景重試時閃回載入中） */
-  const alertsLoadError = useLoadError(alertsQuery).error;
-  const alerts = alertsQuery.data !== undefined
-    ? alertsQuery.data ?? EMPTY
-    : alertsLoadError ? EMPTY : null;
+  const alertsLoad = useLoadError(alertsQuery);
+  const alerts = alertsQuery.data !== undefined ? alertsQuery.data ?? EMPTY : null;
 
   /* 分頁角標要顯示筆數，載入後回報給頁面 */
   useEffect(() => {
@@ -186,7 +187,11 @@ export function AlertsCard({ onCountChange }) {
       </div>
 
       {alerts === null ? (
-        <LoadingState />
+        alertsLoad.error ? (
+          <ErrorState onRetry={() => alertsLoad.retry()} />
+        ) : (
+          <LoadingState />
+        )
       ) : alerts.length === 0 ? (
         <EmptyState icon="notifications_off" title={t("MonitoringPage.emptyNoAlerts")} />
       ) : (
@@ -221,6 +226,11 @@ export function AlertsCard({ onCountChange }) {
                       </>
                     )}
                   </div>
+                  {/* 非平台告警的訊息帶有指標以外的資訊（例如疑似挖礦的處置結果、讀不到顯卡須人工確認），
+                      放在第二行顯示，不能只畫成指標用量 */}
+                  {alert.scope !== "system" && alert.message && (
+                    <p className={styles.alertTime}>{alert.message}</p>
+                  )}
                   <p className={styles.alertTime}>
                     {formatDateTime(alert.created_at)}
                     {alert.acknowledged_at && ` · ${t("MonitoringPage.acknowledged")}`}
@@ -358,7 +368,9 @@ function TopVmTable({ title, entries, metric }) {
     features: baseFeatures,
     columns: TOP_VM_COLUMNS[metric],
     data: entries,
-    getRowId: (vm) => String(vm.vmid),
+    /* 多叢集下 vmid 會重複（節點名稱全域唯一），列 id 用節點加 VMID，否則 DataTable 的
+       key 與卡片開合狀態會互相干擾 */
+    getRowId: (vm) => `${vm.node}/${vm.vmid}`,
   });
   const fit = useTableFit(TOP_VM_FIT_COLUMNS);
   return (
@@ -418,7 +430,7 @@ function nodeCardDetails(t) {
 
 /* 卡片：名稱（＋連線名稱）當標題，底下一行在線節點的 CPU、記憶體百分比；
    展開箭頭與 dns 圖示不畫（卡片右上有自己的開合鈕） */
-function NodeNameCell({ node, online, expanded }) {
+function NodeNameCell({ node, online, expanded, onToggle }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
   if (fit.cards) {
@@ -444,10 +456,25 @@ function NodeNameCell({ node, online, expanded }) {
   }
   return (
     <div className={styles.nodeCell}>
-      {/* 離線列沒有展開箭頭，補同寬佔位讓圖示與名稱跟其他列對齊 */}
-      {online
-        ? <MIcon name={expanded ? "expand_more" : "chevron_right"} size={16} />
-        : <span className={styles.chevronSpacer} />}
+      {/* 離線列沒有展開箭頭，補同寬佔位讓圖示與名稱跟其他列對齊。
+          在線列的箭頭是按鈕：鍵盤與螢幕報讀器才能停在這裡展開趨勢圖；點按鈕不冒泡，
+          免得整列的 onClick 再切一次。樣式中和寫在 inline style（本頁沒有圖示按鈕的樣式類別） */}
+      {online ? (
+        <button
+          type="button"
+          style={{ background: "none", border: "none", padding: 0, cursor: "pointer", display: "inline-flex" }}
+          onClick={(event) => {
+            event.stopPropagation();
+            onToggle?.();
+          }}
+          aria-expanded={expanded}
+          aria-label={t("MonitoringPage.expandNodeTrends", { node: node.node })}
+        >
+          <MIcon name={expanded ? "expand_more" : "chevron_right"} size={16} />
+        </button>
+      ) : (
+        <span className={styles.chevronSpacer} />
+      )}
       <MIcon name="dns" size={16} />
       <div className={styles.nodeText}>
         {/* 連線名稱放不下時換到名稱下一行，不撐出欄外 */}
@@ -491,11 +518,16 @@ function NodeStatusCell({ node }) {
   const { t } = useTranslation("system");
   const fit = useTableFitContext();
   const online = node.status === "online";
+  const statusLabel = {
+    online: t("MonitoringPage.online"),
+    offline: t("MonitoringPage.offline"),
+    unknown: t("MonitoringPage.unknown"),
+  }[node.status] ?? node.status;
   const badge = (
     <span
       className={`${styles.badge} ${online ? styles.badge_success : styles.badge_danger}`}
     >
-      {online ? t("MonitoringPage.online") : node.status}
+      {statusLabel}
     </span>
   );
   if (fit.cards) return badge;
@@ -565,7 +597,12 @@ const nodeColumns = columnHelper.columns([
   columnHelper.accessor("node", {
     header: () => <ColTitle name="colNode" />,
     cell: ({ row, rowState }) => (
-      <NodeNameCell node={row.original} online={rowState.online} expanded={rowState.expanded} />
+      <NodeNameCell
+        node={row.original}
+        online={rowState.online}
+        expanded={rowState.expanded}
+        onToggle={rowState.onToggle}
+      />
     ),
     meta: { thClassName: styles.th, tdClassName: styles.td },
   }),
@@ -635,7 +672,14 @@ export default function MonitoringPage() {
 
   /* 系統健康卡與警告面板不依賴 PVE：概況還在載入或 PVE 連不上時照樣顯示——
      PVE 掛掉的當下，正是最需要看平台健康與系統告警的時候 */
-  const ready = !loading && !error && overview != null;
+  /* 有舊資料就沿用：背景重抓失敗（error）只標「資料可能過時」，不把用量卡、節點表與 Top 5 換成錯誤畫面；
+     只有完全沒有資料時才顯示錯誤卡 */
+  const ready = !loading && overview != null;
+  /* 資料新舊與完整度：部分連線讀取失敗時總量偏低，優先標 partial；快取過期或背景重抓失敗時標 stale */
+  const dataNotice = !ready ? null
+    : overview.data_status === "partial" ? t("MonitoringPage.overviewPartial")
+    : overview.data_status === "stale" || error ? t("MonitoringPage.overviewStale")
+    : null;
   const cpuPct = ready && overview.cpu_total > 0 ? (overview.cpu_used / overview.cpu_total) * 100 : 0;
   const memPct = ready && overview.mem_total > 0 ? (overview.mem_used / overview.mem_total) * 100 : 0;
   const diskPct =
@@ -678,52 +722,55 @@ export default function MonitoringPage() {
           <p>{t("MonitoringPage.errorFetchOverview")}</p>
         </div>
       ) : (
-      /* 叢集用量卡片：欄數看內容區寬度（外層是容器查詢的容器），不看視窗寬度 */
-      <div className={styles.statRowContainer}>
-        <div className={styles.statRow} data-guide="monitoring-overview">
-          <OverviewCard
-            title={t("MonitoringPage.cpuUsage")}
-            pct={cpuPct}
-            detail={t("MonitoringPage.coresDetail", { used: overview.cpu_used.toFixed(1), total: overview.cpu_total })}
-          />
-          <OverviewCard
-            title={t("MonitoringPage.memoryUsage")}
-            pct={memPct}
-            detail={`${formatBytes(overview.mem_used)} / ${formatBytes(overview.mem_total)}`}
-          />
-          <OverviewCard
-            title={t("MonitoringPage.diskUsage")}
-            pct={diskPct}
-            detail={`${formatBytes(overview.disk_used)} / ${formatBytes(overview.disk_total)}`}
-          />
-          {/* 運行狀態：三個數字排三欄，不再擠成三行小字（#24） */}
-          <div className={styles.overviewCard}>
-            <div className={styles.statusGrid}>
-              <div>
-                <span>{t("MonitoringPage.nodesOnline")}</span>
-                <strong>
-                  {overview.nodes_online}
-                  <em>/{overview.nodes_total}</em>
-                </strong>
-              </div>
-              <div>
-                <span>{t("MonitoringPage.vmRunning")}</span>
-                <strong>
-                  {overview.vms_running}
-                  <em>/{overview.vms_running + overview.vms_stopped}</em>
-                </strong>
-              </div>
-              <div>
-                <span>{t("MonitoringPage.lxcRunning")}</span>
-                <strong>
-                  {overview.lxc_running}
-                  <em>/{overview.lxc_running + overview.lxc_stopped}</em>
-                </strong>
+        <>
+          {dataNotice && <p className={styles.cardDesc}>{dataNotice}</p>}
+          {/* 叢集用量卡片：欄數看內容區寬度（外層是容器查詢的容器），不看視窗寬度 */}
+          <div className={styles.statRowContainer}>
+            <div className={styles.statRow} data-guide="monitoring-overview">
+              <OverviewCard
+                title={t("MonitoringPage.cpuUsage")}
+                pct={cpuPct}
+                detail={t("MonitoringPage.coresDetail", { used: overview.cpu_used.toFixed(1), total: overview.cpu_total })}
+              />
+              <OverviewCard
+                title={t("MonitoringPage.memoryUsage")}
+                pct={memPct}
+                detail={`${formatBytes(overview.mem_used)} / ${formatBytes(overview.mem_total)}`}
+              />
+              <OverviewCard
+                title={t("MonitoringPage.diskUsage")}
+                pct={diskPct}
+                detail={`${formatBytes(overview.disk_used)} / ${formatBytes(overview.disk_total)}`}
+              />
+              {/* 運行狀態：三個數字排三欄，不再擠成三行小字（#24） */}
+              <div className={styles.overviewCard}>
+                <div className={styles.statusGrid}>
+                  <div>
+                    <span>{t("MonitoringPage.nodesOnline")}</span>
+                    <strong>
+                      {overview.nodes_online}
+                      <em>/{overview.nodes_total}</em>
+                    </strong>
+                  </div>
+                  <div>
+                    <span>{t("MonitoringPage.vmRunning")}</span>
+                    <strong>
+                      {overview.vms_running}
+                      <em>/{overview.vms_running + overview.vms_stopped}</em>
+                    </strong>
+                  </div>
+                  <div>
+                    <span>{t("MonitoringPage.lxcRunning")}</span>
+                    <strong>
+                      {overview.lxc_running}
+                      <em>/{overview.lxc_running + overview.lxc_stopped}</em>
+                    </strong>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      </div>
+        </>
       )}
 
       {/* 警告與挖礦事件收進分頁（#24）；兩個面板保持掛載，輪詢與角標持續更新 */}
@@ -786,13 +833,17 @@ export default function MonitoringPage() {
               );
             }
             const expanded = online && expandedNode === node.node;
+            const toggleExpanded = () => setExpandedNode(expanded ? null : node.node);
             return (
               <Fragment key={row.id}>
                 <tr
                   className={`${styles.tr} ${online ? styles.trClickable : ""}`}
-                  onClick={online ? () => setExpandedNode(expanded ? null : node.node) : undefined}
+                  onClick={online ? toggleExpanded : undefined}
                 >
-                  <DataTableCells row={row} rowState={{ online, expanded }} />
+                  <DataTableCells
+                    row={row}
+                    rowState={{ online, expanded, onToggle: online ? toggleExpanded : undefined }}
+                  />
                 </tr>
                 {expanded && (
                   <tr className={styles.trExpand}>

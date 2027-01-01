@@ -53,6 +53,22 @@ from tests.ai.teacher_judge.helpers import make_session
         ["perl", "-pi", "-e", "s/a/b/", "f"],
         ["ruby", "-rsocket", "main.rb"],
         ["php", "-r", "echo 1;"],
+        # php 長旗標 inline code／載入別的 PHP 檔／開伺服器（短旗標對應寫法）
+        ["php", "--process-begin=if(system(\"id\")){}"],
+        ["php", "--process-code=system('id')"],
+        ["php", "--process-end=system('id')"],
+        ["php", "--process-file=/srv/evil.php"],
+        ["php", "--define=auto_prepend_file=/tmp/x.php", "/srv/a.php"],
+        ["php", "--define", "auto_prepend_file=/tmp/x.php", "/srv/a.php"],
+        ["php", "--php-ini=/etc/php.ini", "/srv/a.php"],
+        ["php", "--server=0.0.0.0:80"],
+        # 直譯器帶值長旗標的值不可被當成腳本
+        ["node", "--title", "/srv/a.js", "/usr/lib/node_modules/npm/bin/npm-cli.js", "install", "x"],
+        ["node", "--experimental_loader=evil", "/srv/a.js"],
+        ["node", "--env-file", "/etc/secret.env", "/srv/a.js"],
+        ["python3", "--unknown-flag", "/home/student/main.py"],
+        ["python3", "--warnings", "ignore", "/home/student/main.py"],
+        ["php", "--unknown-flag", "/srv/a.php"],
         # sed / sort / find / uniq 寫檔或執行
         ["sed", "s/a/b/w /etc/x", "f"],
         ["sed", "s/a/id/e", "f"],
@@ -127,7 +143,21 @@ from tests.ai.teacher_judge.helpers import make_session
         ["openssl", "x509", "-in", "c.pem", "-provider-path=/tmp"],
         ["openssl"],
         ["nc", "-z", "-v", "10.10.0.1", "1-1024"],
+        ["nc", "-zu", "10.0.0.5", "53"],
+        ["nc", "-z", "-P", "localhost", "10.0.0.5", "22"],
+        ["nc", "-z", "-P", "localhost", "localhost", "80"],
         ["nc", "-z", "-x", "10.10.0.1:1080", "localhost", "80"],
+        ["nc", "-z", "localhost", "80", "extra"],
+        ["iptables", "-v", "--append=INPUT", "-j", "DROP"],
+        ["iptables", "-v", "--flush=INPUT"],
+        ["iptables", "-v", "--flus", "INPUT"],
+        ["iptables", "-n", "--insert=INPUT", "-j", "DROP"],
+        ["iptables", "-A", "INPUT", "-j", "DROP"],
+        ["pip3", "list", "--log", "/etc/ld.so.preload"],
+        ["pip3", "list", "--python", "/srv/files/tool"],
+        ["pip3", "list", "--cache-dir", "/tmp/cache"],
+        ["pip3", "list", "--unknown-flag"],
+        ["npm", "list", "--logfile", "/etc/x"],
         ["ncat", "--proxy", "10.10.0.1:1080", "-z", "localhost", "80"],
         ["ping", "-c", "2", "10.10.0.1"],
         ["ping", "-f", "localhost"],
@@ -209,6 +239,79 @@ from tests.ai.teacher_judge.helpers import make_session
         ["git", "config", "--edit"],
         ["git", "config", "set", "user.name", "x"],
         ["git", "config", "edit"],
+        # git config 的寫入旗標可用長旗標縮寫繞過完整名稱比對
+        ["git", "config", "--global", "--unset-a", "user.name"],
+        ["git", "-C", "/srv/project", "config", "--remove-sec", "remote.origin"],
+        ["git", "config", "--unknown-flag", "user.name"],
+        # git remote show 不帶 -n 會連到 remote 的 URL
+        ["git", "-C", "/srv/app", "remote", "show", "http://10.0.0.5:8080/"],
+        ["git", "remote", "show", "origin"],
+        ["git", "remote", "show", "-n", "http://evil.example"],
+        ["git", "remote", "get-url", "http://evil.example"],
+        # 套件工具指定查詢來源會連到任意主機
+        ["pip", "list", "--outdated", "--index-url", "http://10.0.0.5:8080/"],
+        ["pip3", "list", "--extra-index-url", "http://10.0.0.5:8080/"],
+        ["npm", "view", "x", "--registry", "http://10.0.0.5:8080/"],
+        ["npm", "ls", "--registry=http://10.0.0.5:8080/"],
+        # Apache -T 是照常啟動，不是檢查模式
+        ["httpd", "-T"],
+        ["apache2ctl", "-T"],
+        # openssl 的雙橫線與等號寫法
+        ["openssl", "x509", "-in", "c.pem", "--out", "/etc/x"],
+        ["openssl", "x509", "-in", "c.pem", "-out=/etc/x"],
+        ["openssl", "rsa", "--engine", "/tmp/evil.so", "-in", "k.pem"],
+        ["openssl", "x509", "-in", "c.pem", "-CAcreateserial"],
+        ["openssl", "rsa", "--provider-path=/tmp", "-in", "k.pem"],
+        ["openssl", "x509", "--config", "/tmp/x", "-in", "c.pem"],
+        # redis-cli 帶值旗標的值不能被當成命令名稱
+        ["redis-cli", "-D", "get", "flushall"],
+        ["redis-cli", "-X", "get", "flushall"],
+        ["redis-cli", "--tls-ciphers", "x", "get", "flushall"],
+        # redis-cli --askpass 是無值旗標，腳本裡用不到，一律拒絕
+        ["redis-cli", "--askpass", "del", "get", "k"],
+        ["redis-cli", "--askpass", "set", "get", "v"],
+        ["redis-cli", "--askpass", "flushall", "get"],
+        # redis-cli 帶值情形無法確定的旗標不收
+        ["redis-cli", "--unix-socket", "get", "flushall"],
+        ["redis-cli", "--db", "get", "flushall"],
+        ["redis-cli", "--timeout", "get", "flushall"],
+        ["redis-cli", "--type", "get", "flushall"],
+        # openssl -purpose 在 x509 不帶值，下一個旗標不可被當成值跳過
+        ["openssl", "x509", "-in", "/srv/c.pem", "-purpose", "-out", "/etc/passwd"],
+        ["openssl", "x509", "-purpose", "-engine", "/tmp/evil.so", "-in", "/srv/c.pem"],
+        # 套件工具的位置參數不可是 URL 或路徑形式
+        ["npm", "view", "http://10.0.0.5:8080/x.tgz"],
+        ["npm", "view", "git+ssh://10.0.0.5/x"],
+        ["npm", "view", "user/repo"],
+        ["dnf", "list", "--config", "http://10.0.0.5/x"],
+        ["dnf", "list", "--config=/srv/evil.conf"],
+        ["yum", "list", "--config", "/srv/evil.conf"],
+        ["npm", "list", "--userconfig=/srv/evil.conf"],
+        ["npm", "list", "--globalconfig", "/srv/evil.conf"],
+        ["psql", "--hostaddr=127.0.0.1", "-l"],
+        ["psql", "--hostaddr=1.2.3.4", "-l"],
+        ["psql", "--hos=1.2.3.4", "-l"],
+        # psql 不存在的長選項不在白名單內
+        ["psql", "--socket-dir", "-l"],
+        ["psql", "--maintenance-db", "-l"],
+        ["psql", "--no-echo-queries", "-l"],
+        ["psql", "--no-echo-all", "-l"],
+        ["psql", "--no-pager", "-l"],
+        ["psql", "--nulling", "-l"],
+        ["psql", "--record", "-l"],
+        ["psql", "--interactive", "-l"],
+        ["psql", "--no-interactive", "-l"],
+        ["psql", "--no-expanded", "-l"],
+        ["psql", "--no-log-file", "-l"],
+        ["pip", "show", "http://10.0.0.5/x"],
+        ["apt", "list", "http://10.0.0.5/x"],
+        # git config 的修飾旗標不算讀取，兩個位置參數是寫入
+        ["git", "config", "--global", "--null", "user.name", "evil"],
+        ["git", "config", "--global", "--includes", "user.name", "evil"],
+        ["git", "config", "--global", "--show-scope", "user.name", "evil"],
+        ["git", "config", "--global", "--show-origin", "user.name", "evil"],
+        ["git", "config", "--global", "--no-includes", "user.name", "evil"],
+        ["git", "config", "--global", "--name-only", "user.name", "evil"],
         # redis-cli 第一個位置參數才是命令
         ["redis-cli", "set", "k", "v"],
         ["redis-cli", "config", "set", "dir", "/etc"],
@@ -217,6 +320,158 @@ from tests.ai.teacher_judge.helpers import make_session
 )
 def test_command_collector_rejects_allowlist_bypasses(argv: list[str]) -> None:
     assert _command_argv_issue(argv) is not None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        # nft 把整句寫入動作放在同一個 argv 元素，或以換行分隔敘述
+        ["nft", "-n", "flush ruleset"],
+        ["nft", "list", "ruleset\nflush ruleset"],
+        ["nft", "list ruleset\nflush ruleset"],
+        ["nft", "flush", "ruleset"],
+        ["nft", "list", "ruleset", "flush", "ruleset"],
+        ["nft", "list", "ruleset", "{", "flush", "ruleset", "}"],
+        # ruleset 後只允許一個位址族
+        ["nft", "list", "ruleset", "evil"],
+        ["nft", "list", "ruleset", "inet", "extra"],
+        # argv 含換行等控制字元一律拒絕
+        ["cat", "/etc/hosts\ncat /etc/shadow"],
+        ["ls", "a\rb"],
+    ],
+)
+def test_command_collector_rejects_nft_sentence_and_control_chars(
+    argv: list[str],
+) -> None:
+    assert _command_argv_issue(argv) is not None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        # ss -D／--diag 會把 socket 資料寫到檔案；journalctl --cursor-file 會寫 cursor
+        ["ss", "-D", "/etc/passwd"],
+        ["ss", "--diag=/etc/passwd"],
+        ["ss", "--diag", "/etc/passwd"],
+        ["journalctl", "--cursor-file=/etc/x", "-n", "1"],
+        ["journalctl", "--cursor-file", "/etc/x", "-n", "1"],
+        ["journalctl", "--cursor-f=/etc/x", "-n", "1"],
+    ],
+)
+def test_command_collector_rejects_file_writing_network_and_journal_flags(
+    argv: list[str],
+) -> None:
+    assert _command_argv_issue(argv) is not None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        # getopt_long 接受不混淆的長旗標縮寫
+        ["ss", "--kil", "state", "established"],
+        ["ss", "--k", "state", "established"],
+        ["arp", "--del", "10.0.0.1"],
+        ["arp", "--se", "10.0.0.1", "00:11:22:33:44:55"],
+        ["dmesg", "--clea"],
+        ["dmesg", "--read-cle"],
+        ["journalctl", "--rot"],
+        ["journalctl", "--flus"],
+        ["journalctl", "--vac=1s"],
+        ["journalctl", "--vacuum-size=1s"],
+    ],
+)
+def test_command_collector_rejects_long_flag_abbreviations(argv: list[str]) -> None:
+    assert _command_argv_issue(argv) is not None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["sort", "--outp=/etc/passwd", "/tmp/x"],
+        ["sort", "--comp=/tmp/p", "/tmp/x"],
+        ["sort", "--o=/etc/passwd", "/tmp/x"],
+        ["awk", "-o/etc/x", "1", "/etc/hostname"],
+        ["awk", "-d/etc/x", "1", "/etc/hostname"],
+        ["awk", "-p/etc/x", "1", "/etc/hostname"],
+        ["awk", "-D/etc/x", "1", "/etc/hostname"],
+        ["awk", "-v", "f=system", 'BEGIN{@f("id")}', "/etc/hostname"],
+        ["awk", "-v", "f=system", 'BEGIN {@f("id")}', "/etc/hostname"],
+        # gawk 的 -o 長旗標是 --pretty-print（及縮寫），-W 把後面的值當長旗標
+        ["awk", "--pretty-print=/etc/x", "/1/", "/etc/hostname"],
+        ["awk", "--pretty=/etc/x", "/1/", "/etc/hostname"],
+        ["awk", "--pretty-print", "/etc/x", "/1/", "/etc/hostname"],
+        ["awk", "-W", "dump-variables=/etc/x", "/1/", "/etc/hostname"],
+        ["awk", "-W", "pretty-print=/etc/x", "/1/", "/etc/hostname"],
+        ["awk", "-W", "dump-variables", "/1/", "/etc/hostname"],
+        # 間接呼叫可帶命名空間
+        ["awk", "-v", "f=system", 'BEGIN{@awk::f("id")}', "/etc/hostname"],
+        # 白名單外旗標：會執行程式、載入擴充或寫檔
+        ["awk", "-E", "{print}", "/etc/hostname"],
+        ["awk", "--exec", "id", "{print}", "/etc/hostname"],
+        ["awk", "--dump-variables=/etc/x", "{print}", "/etc/hostname"],
+        ["awk", "--output=/etc/x", "{print}", "/etc/hostname"],
+        ["file", "--comp", "magic"],
+        ["file", "--compile=magic"],
+    ],
+)
+def test_command_collector_rejects_sort_awk_file_write_flags(argv: list[str]) -> None:
+    assert _command_argv_issue(argv) is not None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["mysql", "--execute=DROP TABLE t"],
+        ["mysql", "-eDROP TABLE t"],
+        ["mysql", "--exec=DROP TABLE t"],
+        ["mysql", "--execute", "DROP TABLE t"],
+        ["mariadb", "-eDROP TABLE t"],
+        ["mysql", "--init-c=DROP TABLE t"],
+        ["psql", "-c\\! id"],
+        ["psql", "-c\\!id"],
+        ["psql", "--command=\\! id"],
+        ["psql", "--com=select 1"],
+        ["psql", "--file=/tmp/a"],
+        ["psql", "-f/tmp/a"],
+        ["psql", "-oout.txt"],
+        ["psql", "--output=out.txt"],
+        ["redis-cli", "--ev", "return 1", "mykey"],
+        ["redis-cli", "-x"],
+    ],
+)
+def test_command_collector_rejects_db_execution_forms(argv: list[str]) -> None:
+    assert _command_argv_issue(argv) is not None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["iptables", "-S"],
+        ["iptables", "-L", "INPUT"],
+        ["nft", "-n", "list", "ruleset"],
+        ["nft", "list", "table", "inet", "filter"],
+        ["nft", "list", "chain", "inet", "filter", "input"],
+        ["nft", "list", "tables"],
+        ["nft", "list", "chains"],
+        ["nft", "list", "sets"],
+        ["nft", "list", "maps"],
+        ["nft", "list", "counters"],
+        ["nft", "list", "flowtables"],
+        ["nft", "list", "hooks"],
+        ["nft", "list", "ruleset", "inet"],
+        ["nft", "list", "ruleset", "ip"],
+        ["nft", "list", "ruleset", "ip6"],
+        ["nft", "list", "ruleset", "arp"],
+        ["nft", "list", "ruleset", "bridge"],
+        ["nft", "list", "ruleset", "netdev"],
+        ["file", "/etc/hostname"],
+        ["dmesg", "-T"],
+        ["journalctl", "-n", "5", "--no-pager"],
+        ["journalctl", "--cursor=/etc/x", "-n", "1"],
+    ],
+)
+def test_command_collector_still_accepts_read_only_forms(argv: list[str]) -> None:
+    assert _command_argv_issue(argv) is None
 
 
 def test_command_collector_checks_absolute_interpreter_script_location() -> None:
@@ -245,6 +500,13 @@ def test_command_collector_checks_absolute_interpreter_script_location() -> None
         ["find", "/home/student", "-name", "*.py"],
         ["uniq", "-c", "f"],
         ["awk", "-F:", "{print $1}", "/etc/passwd"],
+        ["awk", "-F", ",", "{print $1}", "/etc/passwd"],
+        ["awk", "--field-separator=:", "{print $1}", "/etc/passwd"],
+        ["awk", "--assign", "x=1", "{print $1}", "/etc/passwd"],
+        ["awk", "-v", "x=1", "{print $1}", "/etc/passwd"],
+        ["awk", "-f", "prog.awk", "/etc/hostname"],
+        ["awk", "--file=prog.awk", "/etc/hostname"],
+        ["awk", "--version"],
         ["date", "+%Y-%m-%d"],
         ["date", "-u"],
         ["date", "-Iseconds"],
@@ -298,7 +560,25 @@ def test_command_collector_checks_absolute_interpreter_script_location() -> None
         ["traceroute", "-n", "localhost", "60"],
         ["tracepath", "-n", "::1"],
         ["nc", "-zv", "-w", "2", "localhost", "80"],
+        ["nc", "-zw", "1", "localhost", "80"],
+        ["nc", "-zu", "localhost", "53"],
+        ["nc", "-z", "-u", "localhost", "53"],
+        ["nc", "-zvu", "localhost", "53"],
+        ["nc", "-z", "-s", "127.0.0.1", "localhost", "80"],
         ["nc", "-z", "[::1]", "80"],
+        ["iptables", "-L", "-n", "-v"],
+        ["iptables", "-w", "-L", "-n"],
+        ["iptables", "--wait", "-L", "-n"],
+        ["iptables", "-L", "-n", "-4"],
+        ["iptables", "-V"],
+        ["iptables", "-S", "INPUT"],
+        ["pip3", "list", "--format=json"],
+        ["pip3", "list", "--outdated"],
+        ["node", "--title", "myapp", "/home/student/app/server.mjs"],
+        ["node", "--check", "/home/student/app/server.mjs"],
+        ["python3", "-W", "ignore", "/home/student/main.py"],
+        ["php", "--version"],
+        ["perl", "--version"],
         ["dig", "@127.0.0.1", "-p", "5353", "example.lab", "AXFR"],
         ["dig", "+short", "example.org"],
         ["dig", "-x", "127.0.0.1"],
@@ -311,7 +591,30 @@ def test_command_collector_checks_absolute_interpreter_script_location() -> None
         ["psql", "postgresql://localhost/postgres", "-l"],
         ["psql", "host=localhost dbname=postgres", "-l"],
         ["pg_isready", "-h", "127.0.0.1"],
+        ["psql", "--csv", "-l"],
+        ["psql", "--no-psqlrc", "-l"],
+        ["psql", "--list", "--html"],
+        ["psql", "--field-separator=,", "-l"],
+        ["psql", "--echo-hidden", "-l"],
+        ["psql", "--echo-errors", "-l"],
+        ["psql", "--single-step", "-l"],
+        ["psql", "--single-line", "-l"],
+        ["psql", "--table-attr=x", "-l"],
+        ["psql", "--record-separator=,", "-l"],
+        ["psql", "--record-separator-zero", "-l"],
+        ["mysql", "--no-defaults", "--version"],
+        ["mysql", "--batch", "--version"],
+        ["mysql", "--table", "--version"],
         ["mysql", "--host=127.0.0.1", "--version"],
+        ["mysql", "--auto-rehash", "--version"],
+        ["mysql", "--skip-auto-rehash", "--version"],
+        ["mysql", "--print-defaults"],
+        ["mariadb", "--auto-rehash", "--version"],
+        ["mariadb", "--skip-auto-rehash", "--version"],
+        ["mariadb", "--print-defaults"],
+        ["redis-cli", "--no-raw", "ping"],
+        ["redis-cli", "--csv", "get", "a"],
+        ["redis-cli", "--json", "get", "a"],
         ["ssh-keygen", "-l", "-f", "/etc/ssh/ssh_host_ed25519_key.pub"],
         ["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"],
         # 直譯器執行學生作業檔
@@ -347,13 +650,58 @@ def test_command_collector_checks_absolute_interpreter_script_location() -> None
         ["git", "remote"],
         ["git", "remote", "-v"],
         ["git", "remote", "get-url", "origin"],
-        ["git", "remote", "show", "origin"],
+        ["git", "remote", "show", "-n", "origin"],
         ["git", "config", "--get", "user.name"],
         ["git", "config", "--get-all", "remote.origin.url"],
         ["git", "config", "--list"],
         ["git", "config", "-l"],
         ["git", "config", "user.email"],
         ["git", "config", "--global", "user.email"],
+        ["git", "config", "--show-origin", "--get", "user.name"],
+        ["git", "config", "-f", "/srv/.gitconfig", "user.name"],
+        ["git", "config", "--type", "bool", "core.bare"],
+        ["git", "config", "--global", "--show-origin", "--get", "user.name"],
+        ["git", "config", "--global", "--includes", "user.name"],
+        # 依程式分開的檢查旗標
+        ["nginx", "-T"],
+        ["nginx", "-v"],
+        ["sshd", "-T"],
+        ["sshd", "-t"],
+        ["httpd", "-t"],
+        ["httpd", "-M"],
+        ["httpd", "-S"],
+        ["apache2ctl", "-M"],
+        ["apache2ctl", "-S"],
+        ["apache2ctl", "-t"],
+        # -q 只減少輸出，可搭配檢查旗標
+        ["nginx", "-t", "-q"],
+        ["nginx", "-q", "-t"],
+        ["sshd", "-t", "-q"],
+        # openssl 雙橫線與等號寫法
+        ["openssl", "x509", "-in", "c.pem", "--noout", "--text"],
+        ["openssl", "x509", "-in=c.pem", "-noout"],
+        ["openssl", "verify", "-CAfile=/srv/ca.pem", "/srv/cert.pem"],
+        # openssl 依子命令的只讀旗標
+        ["openssl", "x509", "-in", "/srv/c.pem", "-noout", "-ext", "subjectAltName"],
+        ["openssl", "x509", "-in", "/srv/c.pem", "-checkhost", "example.lab"],
+        ["openssl", "x509", "-in", "/srv/c.pem", "-hash"],
+        ["openssl", "version", "-d"],
+        ["openssl", "verify", "-purpose", "sslserver", "-CAfile", "/srv/ca.pem", "/srv/cert.pem"],
+        ["openssl", "verify", "-verify_hostname", "example.lab", "-CAfile", "/srv/ca.pem", "/srv/cert.pem"],
+        # 套件工具常見的唯讀旗標與 scoped 套件名稱
+        ["pip", "list", "-o"],
+        ["pip", "show", "-f", "flask"],
+        ["pip", "freeze", "-l"],
+        ["pip", "list", "--exclude", "pip"],
+        ["apt", "list", "--manual-installed"],
+        ["pip", "freeze", "--all"],
+        ["npm", "ls", "-g", "--all"],
+        ["dnf", "list", "--installed"],
+        ["npm", "view", "@vue/cli", "version"],
+        # redis-cli 帶值旗標的值不是命令
+        ["redis-cli", "-D", "x", "get", "mykey"],
+        ["redis-cli", "--raw", "info"],
+        ["redis-cli", "-h127.0.0.1", "ping"],
         # redis-cli 只看第一個位置參數
         ["redis-cli", "info", "server"],
         ["redis-cli", "get", "mykey"],
@@ -549,6 +897,15 @@ def _run_fake_target(
         target=_target(**target_extra), script_content="print(1)"
     )
     return client, commands, result
+
+
+def test_cleanup_removes_run_parent_dir_after_vmid_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, commands, _ = _run_fake_target(monkeypatch)
+    cleanup = next(command for command, _timeout in commands if command.startswith("rm -f"))
+    assert "rmdir -- /tmp/campus-cloud-judge/run-1/101 2>/dev/null && " in cleanup
+    assert "rmdir -- /tmp/campus-cloud-judge/run-1 2>/dev/null || true" in cleanup
 
 
 def test_remote_result_read_is_bounded_and_marked_too_large(

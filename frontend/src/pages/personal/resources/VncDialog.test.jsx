@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act, forwardRef, useEffect, useImperativeHandle, useRef } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-const { service, i18n, vnc, toast } = vi.hoisted(() => ({
+const { service, i18n, vnc, toast, classroom } = vi.hoisted(() => ({
+  classroom: { takenOver: false },
   service: { getConsole: vi.fn() },
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
   vnc: { focus: vi.fn(), props: null, rfb: null, autoConnect: true },
@@ -27,31 +27,29 @@ vi.mock("../../../services/resources", () => ({ ResourcesService: service }));
 vi.mock("../../../services/auth", () => ({ AuthStorage: { getAccessToken: () => "token" } }));
 vi.mock("../../../services/recentMachines", () => ({ recordMachineUse: vi.fn() }));
 vi.mock("../../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { id: "u1" } }) }));
-vi.mock("../../../components/Classroom/ClassroomStudentLayer", () => ({ useClassroomTakeover: () => false }));
+vi.mock("../../../components/Classroom/ClassroomStudentLayer", () => ({ useClassroomTakeover: () => classroom.takenOver }));
 vi.mock("../../../components/Classroom/TakeoverOverlay", () => ({ default: () => null }));
 vi.mock("../../../components/Modal/Modal", () => ({ default: ({ children }) => <div>{children}</div> }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => toast }));
 
 import VncDialog from "./VncDialog";
+import { host, root, setupRoot } from "../../../testUtils";
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   vnc.focus.mockReset();
   vnc.props = null;
   vnc.autoConnect = true;
+  classroom.takenOver = false;
+  i18n.i18n.language = "zh-TW";
   vnc.rfb = { _rfbConnectionState: "connected", sendKey: vi.fn() };
   Object.values(toast).forEach((fn) => fn.mockReset());
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 async function renderConnected(consoleInfo = { ticket: "PVEVNC:abc", port: "5900" }) {
   service.getConsole.mockResolvedValue(consoleInfo);
@@ -75,6 +73,40 @@ it("clears the timeout banner when a slow console request finally succeeds", asy
   expect(host.textContent).not.toContain("VncDialog.timeoutError");
 });
 
+it("makes the screen view-only while the teacher has taken over, on the same connection", async () => {
+  await renderConnected();
+  const { url } = vnc.props;
+  expect(vnc.props.viewOnly).toBe(false);
+  expect(ctrlAltDelButton()).not.toBeNull();
+
+  const rerender = () => act(async () => root.render(<VncDialog resource={{ vmid: 105, name: "lab" }} onClose={() => {}} />));
+  classroom.takenOver = true;
+  await rerender();
+  expect(vnc.props.viewOnly).toBe(true);
+  expect(vnc.props.url).toBe(url);
+  expect(ctrlAltDelButton()).toBeNull();
+
+  classroom.takenOver = false;
+  await rerender();
+  expect(vnc.props.viewOnly).toBe(false);
+  expect(vnc.props.url).toBe(url);
+  expect(ctrlAltDelButton()).not.toBeNull();
+});
+
+it("sends the interface language and refetches a ticket when it changes", async () => {
+  await renderConnected();
+  expect(new URL(vnc.props.url).searchParams.get("lang")).toBe("zh-TW");
+
+  service.getConsole.mockClear();
+  i18n.i18n.language = "en";
+  await act(async () => root.render(<VncDialog resource={{ vmid: 105, name: "lab" }} onClose={() => {}} />));
+  await act(async () => {});
+
+  expect(service.getConsole).toHaveBeenCalledTimes(1);
+  expect(new URL(vnc.props.url).searchParams.get("lang")).toBe("en");
+  i18n.i18n.language = "zh-TW";
+});
+
 it("keeps the screen focused when a toolbar button is pressed with the mouse", async () => {
   await renderConnected();
   const mousedown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
@@ -94,11 +126,6 @@ function keydown(target, init) {
   target.dispatchEvent(event);
   return event;
 }
-
-it("keeps browser shortcuts away from the remote screen", async () => {
-  await renderConnected();
-  expect(keydown(host.querySelector('[data-testid="vnc-screen"]'), { key: "f", code: "KeyF", ctrlKey: true }).defaultPrevented).toBe(true);
-});
 
 /* ── 貼上文字（模擬鍵入） ── */
 
@@ -180,17 +207,132 @@ it("shows typing progress on the toolbar button and stops when it is clicked", a
   expect(button.textContent).toContain("VncDialog.pasteText");
 });
 
-it("tells the user to use the shortcut when the browser can't read the clipboard", async () => {
+it("on macOS, Cmd+V hands the paste to a hidden box like Ctrl+Shift+V does elsewhere", async () => {
+  Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+  try {
+    await renderConnected();
+    const screen = host.querySelector('[data-testid="vnc-screen"]');
+    const catcher = host.querySelector('[data-testid="vnc-paste-catcher"]');
+
+    const press = keydown(screen, { key: "v", code: "KeyV", metaKey: true });
+    expect(press.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(catcher);
+
+    await act(async () => catcher.dispatchEvent(pasteEvent("hi")));
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta", code: "MetaLeft" })));
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+
+    /* 開頭的 ControlLeft 是遮蔽鍵的按下，後面才是實際打進去的字 */
+    expect(typedCodes()).toEqual(["ControlLeft", "KeyH", "KeyI"]);
+    /* Meta 還按著時先送 Control 的按下與放開當遮蔽鍵，再放開 Meta，否則機器會打開開始功能表／總覽 */
+    const calls = vnc.rfb.sendKey.mock.calls;
+    const controlDown = calls.findIndex(([keysym, code, down]) => keysym === 0xffe3 && code === "ControlLeft" && down);
+    const metaUp = calls.findIndex(([keysym, code, down]) => keysym === 0xffeb && code === "MetaLeft" && !down);
+    const firstKeyH = calls.findIndex(([, code, down]) => code === "KeyH" && down);
+    expect(controlDown).toBeGreaterThanOrEqual(0);
+    expect(metaUp).toBeGreaterThan(controlDown);
+    expect(metaUp).toBeGreaterThanOrEqual(0);
+    expect(metaUp).toBeLessThan(firstKeyH);
+    expect(calls).toContainEqual([0xffec, "MetaRight", false]);
+  } finally {
+    Object.defineProperty(navigator, "platform", { value: "", configurable: true });
+  }
+});
+
+it("on macOS, releases Meta when no paste arrives before the timeout", async () => {
+  Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+  try {
+    await renderConnected();
+    const screen = host.querySelector('[data-testid="vnc-screen"]');
+    const catcher = host.querySelector('[data-testid="vnc-paste-catcher"]');
+
+    keydown(screen, { key: "v", code: "KeyV", metaKey: true });
+    expect(document.activeElement).toBe(catcher);
+    /* 放開落在接收框上，noVNC 收不到；逾時還焦點時要替機器放開 Meta */
+    await act(async () => catcher.dispatchEvent(new KeyboardEvent("keyup", {
+      bubbles: true, cancelable: true, key: "Meta", code: "MetaLeft",
+    })));
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+
+    expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffeb, "MetaLeft", false);
+    expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffec, "MetaRight", false);
+  } finally {
+    Object.defineProperty(navigator, "platform", { value: "", configurable: true });
+  }
+});
+
+it("releases the modifiers on the machine when no paste arrives before the timeout", async () => {
   await renderConnected();
+  const screen = host.querySelector('[data-testid="vnc-screen"]');
+  const catcher = host.querySelector('[data-testid="vnc-paste-catcher"]');
+
+  keydown(screen, { key: "V", code: "KeyV", ctrlKey: true, shiftKey: true });
+  expect(document.activeElement).toBe(catcher);
+  /* 放開落在接收框上，noVNC 收不到；逾時還焦點時要替機器放開 */
+  await act(async () => catcher.dispatchEvent(new KeyboardEvent("keyup", {
+    bubbles: true, cancelable: true, key: "Control", code: "ControlLeft",
+  })));
+  await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+
+  expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffe3, "ControlLeft", false);
+  expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffe1, "ShiftLeft", false);
+});
+
+it("releases a modifier that was let go while the other was still held when no paste arrives", async () => {
+  await renderConnected();
+  const screen = host.querySelector('[data-testid="vnc-screen"]');
+  const catcher = host.querySelector('[data-testid="vnc-paste-catcher"]');
+
+  keydown(screen, { key: "V", code: "KeyV", ctrlKey: true, shiftKey: true });
+  expect(document.activeElement).toBe(catcher);
+  /* 先放開 Ctrl（還按著 Shift）：這個放開落在接收框上，noVNC 收不到 */
+  await act(async () => catcher.dispatchEvent(new KeyboardEvent("keyup", {
+    bubbles: true, cancelable: true, key: "Control", code: "ControlLeft", shiftKey: true,
+  })));
+  /* 逾時還焦點時還按著 Shift，不能只看「全部放開」就放機器這邊的修飾鍵 */
+  await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+  expect(vnc.rfb.sendKey).not.toHaveBeenCalledWith(0xffe3, "ControlLeft", false);
+
+  /* 最後一顆放開時要把前面落在接收框的那顆也補放開，否則 Ctrl 會卡在機器裡 */
+  await act(async () => window.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", code: "ShiftLeft" })));
+  expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffe3, "ControlLeft", false);
+  expect(vnc.rfb.sendKey).toHaveBeenCalledWith(0xffe1, "ShiftLeft", false);
+});
+
+it("does not start a second clipboard read while one is still pending", async () => {
+  await renderConnected();
+  let resolveRead;
+  const readText = vi.fn(() => new Promise((resolve) => { resolveRead = resolve; }));
+  const original = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", { value: { readText }, configurable: true });
+  try {
+    await act(async () => host.querySelector('[data-testid="vnc-paste-text"]').click());
+    await act(async () => host.querySelector('[data-testid="vnc-paste-text"]').click());
+    expect(readText).toHaveBeenCalledTimes(1);
+    await act(async () => resolveRead("ls"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+  } finally {
+    Object.defineProperty(navigator, "clipboard", { value: original, configurable: true });
+  }
+  expect(typedCodes()).toEqual(["KeyL", "KeyS"]);
+});
+
+it("shows the paste shortcut hint inside the console while fullscreen, where toasts are not visible", async () => {
+  await renderConnected();
+  const originalFullscreen = document.fullscreenElement;
+  Object.defineProperty(document, "fullscreenElement", { value: host, configurable: true });
   const original = navigator.clipboard;
   Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
   try {
     await act(async () => host.querySelector('[data-testid="vnc-paste-text"]').click());
+    expect(host.querySelector('[data-testid="vnc-paste-notice"]')?.textContent).toContain("VncDialog.pasteUseShortcut");
+    expect(toast.info).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(4500); });
+    expect(host.querySelector('[data-testid="vnc-paste-notice"]')).toBeNull();
   } finally {
+    Object.defineProperty(document, "fullscreenElement", { value: originalFullscreen, configurable: true });
     Object.defineProperty(navigator, "clipboard", { value: original, configurable: true });
   }
-  expect(toast.info).toHaveBeenCalledWith("VncDialog.pasteUseShortcut");
-  expect(typedCodes()).toEqual([]);
 });
 
 it("warns instead of typing when nothing on the clipboard can be typed", async () => {

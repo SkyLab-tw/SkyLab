@@ -32,6 +32,9 @@
   --color-text-secondary: #617dc8;
   --color-text-muted: #8291aa;
   --color-text-on-primary: #ffffff;
+  /* 紅底上的文字固定為白：--color-text-on-primary 會隨主色變成深墨色，
+     深墨色對危險紅對比不足，紅底一律用這個變數 */
+  --color-text-on-danger: #ffffff;
 
   /* ----- Borders & dividers ----- */
   --color-border: #e5eaf3;
@@ -169,6 +172,8 @@ body.dark {
   --color-text-secondary: #d9e8ff;
   --color-text-muted: #c6cddc;
   --color-text-on-primary: #ffffff;
+  /* 紅底上的文字固定為白（同淺色模式說明） */
+  --color-text-on-danger: #ffffff;
 
   /* ----- Borders ----- */
   --color-border: #2a3142;

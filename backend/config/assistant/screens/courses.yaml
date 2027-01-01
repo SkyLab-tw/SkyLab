@@ -5,7 +5,7 @@ title: 我的課程
 access: learner
 order: 20
 purpose: 學生修的課程清單；課程就是你所在的班級，老師發布每週內容或班級可以上課後就會出現在這裡。
-when_to_use: 學生想看自己修了哪些課，或要進入某一門課看本週任務。
+when_to_use: 學生想看自己修了哪些課，或要進入某一門課看本週任務、連進課堂機器。
 sections:
   - 課程列表
 features:

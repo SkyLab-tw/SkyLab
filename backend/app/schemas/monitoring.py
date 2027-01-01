@@ -66,6 +66,8 @@ class MonitoringIssue(BaseModel):
     target: str
     node: str | None = None
     vmid: int | None = None
+    # 所屬 PVE 連線；多叢集下 vmid 只有搭配連線才唯一，None = 尚未判定
+    connection_id: int | None = None
     signals: list[MonitoringSignal] = Field(default_factory=list)
 
 

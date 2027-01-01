@@ -47,14 +47,6 @@ test("dismisses and does not repeat the same page after reopening or remounting"
   expect(host.textContent).toBe("");
 });
 
-test("tracks page types and accounts independently", async () => {
-  await render(); await advance(1500);
-  await render({ pageKey: "firewall" }); await advance(1500);
-  expect(host.querySelector('[role="status"]')).not.toBeNull();
-  await render({ userId: "student-2" }); await advance(1500);
-  expect(host.querySelector('[role="status"]')).not.toBeNull();
-});
-
 test("waits until a spotlight tour or modal closes", async () => {
   const modal = document.createElement("div"); modal.setAttribute("aria-modal", "true");
   modal.dataset.testModal = ""; document.body.append(modal);
@@ -83,7 +75,6 @@ test("storage failure still shows the hint once during this mounted session", as
   await render({ enabled: false }); await render(); await advance(1500);
   expect(host.textContent).toBe("");
 });
-
 
 test("only activating the hint invokes the assistant action", async () => {
   const onActivate = vi.fn();

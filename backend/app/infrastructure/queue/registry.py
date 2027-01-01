@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
@@ -25,6 +26,14 @@ from arq.worker import func as arq_func
 from sqlmodel import Session
 
 from app.core.db import engine
+from app.core.i18n import translate
+from app.core.request_context import (
+    DEFAULT_LANGUAGE,
+    SUPPORTED_LANGUAGES,
+    RequestContext,
+    get_request_context,
+    set_request_context,
+)
 from app.models import TaskRecordStatus
 from app.repositories import task_record as task_record_repo
 
@@ -38,6 +47,15 @@ _registry: dict[str, tuple[TaskHandler, int]] = {}
 _keep_result_seconds: dict[str, int | None] = {}
 # 每個任務的 arq max_tries；None 用 worker 預設（1）。會用 Retry 重排的任務要設高。
 _max_tries: dict[str, int | None] = {}
+# REDIS_ENABLED=false 時等待 Retry 重排的 local task id：任務已釋放背景名額、
+# 還沒重新排入，dispatch 的去重要靠這份標記才不會在等待期間失效。
+_local_retry_pending: set[str] = set()
+
+# 取消訊息只存翻譯 key：寫進 TaskRecord.error 顯示給使用者時依入列語言翻譯，
+# 不可寫死中文（finally 已還原 request context，t() 會拿到預設語言）
+_CANCELLED_TIMEOUT_KEY = "jobs.task_cancelled_timeout"
+_CANCELLED_INTERRUPTED_KEY = "jobs.task_cancelled_interrupted"
+_CANCELLED_UNKNOWN_KEY = "jobs.task_cancelled_unknown"
 
 
 def queue_task(
@@ -101,24 +119,74 @@ def report_progress(task_id: uuid.UUID, progress: int) -> None:
         )
 
 
-def _wrap(name: str, handler: TaskHandler) -> WorkerCoroutine:
+def _wrap(
+    name: str,
+    handler: TaskHandler,
+    *,
+    timeout_seconds: int | None = None,
+) -> WorkerCoroutine:
     async def runner(
         ctx: dict[str, Any],  # noqa: ARG001 - arq 固定簽名
         record_id: str,
         payload: dict[str, Any],
+        language: str | None = None,
     ) -> None:
         task_id = uuid.UUID(record_id)
-        await asyncio.to_thread(_mark_running, task_id)
+        started_at = time.monotonic()
         try:
-            result = await handler(task_id, payload)
+            # _mark_running 也在 try 內：等不到執行緒而被 arq 逾時取消時，
+            # 仍要走到下面的收尾把 TaskRecord 標成 failed，不能停在 queued。
+            await asyncio.to_thread(_mark_running, task_id)
+            # 入列時記下的語言設成 request context，handler 裡的 t() 才不會
+            # 永遠用預設語言；跑完（或例外）還原原本的 context，避免污染下一個
+            # 任務。不合法或沒帶語言時用預設語言（舊版入列的任務沒有這個參數）。
+            previous_context = get_request_context()
+            set_request_context(
+                RequestContext(
+                    language=(
+                        language if language in SUPPORTED_LANGUAGES else DEFAULT_LANGUAGE
+                    )
+                )
+            )
+            try:
+                result = await handler(task_id, payload)
+            finally:
+                set_request_context(previous_context)
         except Retry:
             # 稍後重排：不是失敗，TaskRecord 退回 queued 等下一次
             logger.info("queue task '%s' (%s) deferred", name, record_id)
             await asyncio.to_thread(_mark_requeued, task_id)
             raise
+        except asyncio.CancelledError:
+            # arq 逾時與 worker 關機取消都會讓 handler 收到 CancelledError，
+            # 而 CancelledError 的 str() 是空字串，直接寫類別名稱會讓使用者
+            # 無法分辨逾時還是重啟，也不知道 PVE 端的操作可能還在進行。
+            # 依已執行時間和註冊的 timeout 分開說明；不知道 timeout 時用
+            # 涵蓋兩種情況的通用訊息。
+            # finally 已把 request context 還原，t() 會拿到預設語言：改用
+            # translate 依入列時記下的語言翻譯，不合法時用預設語言
+            resolved_language = (
+                language if language in SUPPORTED_LANGUAGES else DEFAULT_LANGUAGE
+            )
+            if timeout_seconds is None:
+                error = translate(_CANCELLED_UNKNOWN_KEY, resolved_language)
+            elif time.monotonic() - started_at >= timeout_seconds:
+                error = translate(_CANCELLED_TIMEOUT_KEY, resolved_language)
+            else:
+                error = translate(_CANCELLED_INTERRUPTED_KEY, resolved_language)
+            logger.warning(
+                "queue task '%s' (%s) cancelled; marking failed", name, record_id
+            )
+            await asyncio.to_thread(
+                _mark_finished,
+                task_id,
+                TaskRecordStatus.failed,
+                error=error,
+            )
+            raise
         except BaseException as exc:
-            # 含 CancelledError：worker 關機時 arq 取消進行中的 task，若不在這裡
-            # 收尾，TaskRecord 會永遠停在 running
+            # worker 關機時 arq 取消進行中的 task，若不在這裡收尾，
+            # TaskRecord 會永遠停在 running
             logger.exception("queue task '%s' (%s) failed", name, record_id)
             await asyncio.to_thread(
                 _mark_finished,
@@ -142,7 +210,7 @@ def registered_functions() -> list[Function]:
     """把所有已註冊 handler 轉為 arq Function 清單（worker 啟動時呼叫）。"""
     return [
         arq_func(
-            _wrap(name, handler),
+            _wrap(name, handler, timeout_seconds=timeout),
             name=name,
             timeout=timeout,
             keep_result=_keep_result_seconds.get(name),
@@ -154,10 +222,62 @@ def registered_functions() -> list[Function]:
 
 
 
+def is_local_retry_pending(local_task_id: str) -> bool:
+    """等待 Retry 重排的本機任務是否還在等待期間（供 dispatch 去重使用）。"""
+    return local_task_id in _local_retry_pending
+
+
+async def _defer_and_resubmit_local_retry(
+    name: str,
+    record_id: str,
+    payload: dict[str, Any],
+    *,
+    local_task_id: str,
+    delay_seconds: float,
+    language: str | None = None,
+) -> None:
+    """等 Retry 的 defer 時間後，重新把任務交給背景 runner。
+
+    等待期間不在背景 runner 的 semaphore 內執行，名額會釋放給其他任務；
+    進行中標記改由 ``_local_retry_pending`` 保留，直到重新排入為止。
+    """
+    try:
+        await asyncio.sleep(delay_seconds)
+    except asyncio.CancelledError:
+        _local_retry_pending.discard(local_task_id)
+        raise
+    from app.infrastructure import worker
+
+    try:
+        submitted_id = worker.submit(
+            run_registered_task_locally(
+                name,
+                record_id,
+                payload,
+                local_task_id=local_task_id,
+                language=language,
+            ),
+            name=name,
+            task_id=local_task_id,
+        )
+    finally:
+        _local_retry_pending.discard(local_task_id)
+    if not submitted_id:
+        logger.error(
+            "local retry for '%s' (%s) could not be resubmitted; "
+            "TaskRecord remains queued",
+            name,
+            record_id,
+        )
+
+
 async def run_registered_task_locally(
     name: str,
     record_id: str,
     payload: dict[str, Any],
+    *,
+    local_task_id: str | None = None,
+    language: str | None = None,
 ) -> None:
     """Run a registered queue task through the same TaskRecord state machine.
 
@@ -168,14 +288,41 @@ async def run_registered_task_locally(
     registered = _registry.get(name)
     if registered is None:
         raise RuntimeError(f"queue task '{name}' is not registered")
-    handler, _ = registered
-    runner = _wrap(name, handler)
+    handler, timeout_seconds = registered
+    runner = _wrap(name, handler, timeout_seconds=timeout_seconds)
+    pending_key = local_task_id or record_id
     while True:
         try:
-            await runner({}, record_id, payload)
+            if timeout_seconds is not None:
+                # 本機路徑也要套用註冊的 timeout，和 arq 路徑一致；逾時會
+                # 取消 runner，_wrap 會把 TaskRecord 標成 failed 並重新拋出，
+                # asyncio.timeout 隨後轉成 TimeoutError，不會誤當成 Retry。
+                async with asyncio.timeout(timeout_seconds):
+                    await runner({}, record_id, payload, language=language)
+            else:
+                await runner({}, record_id, payload, language=language)
             return
         except Retry as retry:
-            # 沒有 arq 幫忙重排：自己等 defer 後再跑一次。任務留在 runner 裡
-            # 算「進行中」，同 job id 的去重在等待期間仍然有效
-            await asyncio.sleep((retry.defer_score or 0) / 1000)
+            delay_seconds = (retry.defer_score or 0) / 1000
+            from app.infrastructure import worker
+
+            if worker.get_runner() is not None:
+                # 有背景 runner 時：先回傳釋放 semaphore，另起一個不佔名額的
+                # 等待工作，時間到再重新排入（同 job id 的進行中標記保留在
+                # _local_retry_pending，dispatch 的去重仍看得到）。
+                _local_retry_pending.add(pending_key)
+                asyncio.create_task(
+                    _defer_and_resubmit_local_retry(
+                        name,
+                        record_id,
+                        payload,
+                        local_task_id=pending_key,
+                        delay_seconds=delay_seconds,
+                        language=language,
+                    )
+                )
+                return
+            # 沒有背景 runner（直接呼叫的測試）：留在同一個 coroutine
+            # 等 defer 後再跑一次。
+            await asyncio.sleep(delay_seconds)
 

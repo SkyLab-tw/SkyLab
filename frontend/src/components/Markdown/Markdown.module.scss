@@ -66,6 +66,8 @@
     background: var(--color-hover);
     font-family: $font-family-mono;
     font-size: 0.88em;
+    /* 行內指令裡連續的空白不能併成一個，照著打才不會打錯 */
+    white-space: break-spaces;
   }
 
   pre {
@@ -84,6 +86,8 @@
       border-radius: 0;
       background: none;
       font-size: inherit;
+      /* 不沿用行內 code 的 break-spaces，程式碼區塊維持不折行、自己橫向捲 */
+      white-space: pre;
     }
   }
 

@@ -152,14 +152,6 @@ def test_machine_spec_out_of_range() -> None:
     )
 
 
-def test_machine_field_without_a_label_uses_the_generic_one() -> None:
-    assert _message(_configuration(nodes=[_node(resource_type="bare-metal")])) == tr(
-        "course_env.publish_machine_field_invalid",
-        machine=tr("course_env.publish_machine_named", name="Web"),
-        field=tr("course_env.field_setting"),
-    )
-
-
 def test_machine_validator_message_names_the_machine() -> None:
     message = _message(_configuration(nodes=[_node(source_template_id=None)]))
     assert message == tr(

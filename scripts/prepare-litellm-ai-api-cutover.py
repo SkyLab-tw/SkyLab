@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
-import json
 import os
 import re
 import shutil
@@ -56,27 +55,50 @@ def validate_endpoint(value: str, *, allow_hostname: bool) -> str:
         raise ValueError("endpoint must be an absolute http:// or https:// URL")
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError("endpoint must not contain credentials, a query string, or a fragment")
-    if parsed.hostname in {"0.0.0.0", "localhost"}:
-        raise ValueError("endpoint cannot use 0.0.0.0 or localhost for a Docker backend")
+    # A trailing dot (localhost.) is the same host, so strip it first.
+    hostname = parsed.hostname.rstrip(".")
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        raise ValueError("endpoint cannot use a loopback hostname for a Docker backend")
     try:
-        address = ipaddress.ip_address(parsed.hostname)
+        address = ipaddress.ip_address(hostname)
     except ValueError:
         safe_hostnames = {"litellm", "host.docker.internal"}
-        if parsed.hostname not in safe_hostnames and not allow_hostname:
+        if hostname not in safe_hostnames and not allow_hostname:
             raise ValueError(
                 "non-local hostname requires --allow-hostname after verifying its private/TLS network boundary"
             )
     else:
-        if not (address.is_private or address.is_loopback):
-            raise ValueError("endpoint IP address must be private or loopback")
+        if address.is_loopback or address.is_unspecified or not address.is_private:
+            raise ValueError(
+                "endpoint IP address must be a non-loopback private address"
+            )
     return value.rstrip("/")
 
 
 def dotenv_value(value: str) -> str:
-    """Produce a Docker Compose-compatible dotenv value without shell interpolation."""
+    """Produce a Docker Compose-compatible dotenv value without interpolation.
+
+    Compose performs ``$NAME``/``${NAME}`` substitution in unquoted and
+    double-quoted dotenv values, but leaves single-quoted values literal.
+    Values that cannot be represented safely in single quotes (a single
+    quote, a backslash, or a line break) are rejected instead of being
+    written in a form that Compose would silently rewrite.  python-dotenv
+    still interpolates ``${...}`` even inside single quotes, so those values
+    are rejected too: the same file is also read through ``dotenv_values``.
+    A backslash is likewise unrepresentable: python-dotenv unescapes
+    backslashes inside single quotes, so a trailing backslash would escape
+    the closing quote and swallow following variables, and a doubled
+    backslash would lose one backslash on read.
+    """
     if re.fullmatch(r"[A-Za-z0-9_./:@+%=,-]+", value):
         return value
-    return json.dumps(value)
+    if "'" in value or "\\" in value or "\n" in value or "\r" in value or "${" in value:
+        raise ValueError(
+            "dotenv value contains a single quote, backslash, line break, "
+            "or ${...} variable reference and cannot be written without "
+            "changing it"
+        )
+    return f"'{value}'"
 
 
 def update_dotenv(

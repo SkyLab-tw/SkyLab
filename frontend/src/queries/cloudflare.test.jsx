@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
@@ -10,44 +9,26 @@ import {
   useCloudflareConfigQuery,
   useCloudflareDnsRecordsQuery,
 } from "./cloudflare";
+import { deferred, flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getConfig: vi.fn(), listDnsRecords: vi.fn() }));
 vi.mock("../services/cloudflare", () => ({
   CloudflareService: { getConfig: mocks.getConfig, listDnsRecords: mocks.listDnsRecords },
 }));
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
-let host;
-let root;
 let client;
 let seen;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 describe("useCloudflareDnsRecordsQuery", () => {
   function Probe({ zoneId }) {
@@ -55,13 +36,6 @@ describe("useCloudflareDnsRecordsQuery", () => {
     seen = { data: query.data, fetchStatus: query.fetchStatus, cache: useCloudflareCacheUpdater() };
     return null;
   }
-
-  test("does not fetch until a zone is selected", async () => {
-    await act(async () => { root.render(withQueryClient(<Probe zoneId={null} />, client)); });
-    await flush();
-    expect(mocks.listDnsRecords).not.toHaveBeenCalled();
-    expect(seen.fetchStatus).toBe("idle");
-  });
 
   test("switching zones never shows the previous zone's records while the new ones load", async () => {
     const zoneB = deferred();

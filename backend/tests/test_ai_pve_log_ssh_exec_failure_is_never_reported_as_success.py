@@ -15,17 +15,41 @@ from app.ai.pve_log.schemas import SSHExecRequest
 
 
 class _SilentStream:
-    """模擬 paramiko ChannelFile：遠端一直沒輸出，recv 撞到 channel timeout。"""
+    """模擬 paramiko channel：遠端一直沒輸出，recv 撞到 channel timeout。
+
+    ``_collect_interleaved`` 經 channel 介面讀取（recv_ready／recv／
+    recv_stderr_ready），不是 stream.read()；逾時要由 recv 拋出。
+    """
 
     def __init__(self) -> None:
         self.channel = self
+        self.closed = False
 
-    def read(self, _size: int = -1) -> bytes:
+    @property
+    def eof_received(self) -> bool:
+        return False
+
+    def recv_ready(self) -> bool:
+        return True
+
+    def recv(self, _nbytes: int) -> bytes:
         # paramiko 拋的是 socket.timeout，也就是 TimeoutError（且 str() 為空字串）
         raise TimeoutError()
 
+    def recv_stderr_ready(self) -> bool:
+        return False
+
+    def recv_stderr(self, _nbytes: int) -> bytes:
+        return b""
+
+    def exit_status_ready(self) -> bool:
+        return False
+
     def recv_exit_status(self) -> int:
         raise AssertionError("讀取逾時後不該再等 exit status")
+
+    def close(self) -> None:
+        self.closed = True
 
 
 def _patch_common(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -38,6 +62,9 @@ def _patch_common(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         outcomes.append(kwargs["outcome"])
 
     monkeypatch.setattr(ssh_exec_module, "_resolve_vm_credentials", fake_resolve)
+    monkeypatch.setattr(
+        ssh_exec_module, "_resolve_guest_ssh_user", lambda _vmid: "root"
+    )
     monkeypatch.setattr(ssh_exec_module, "_log_ssh_audit", fake_audit)
     return outcomes
 
@@ -72,7 +99,8 @@ async def test_silent_command_hitting_channel_timeout_returns_explicit_error(
     )
     assert result.stdout == ""
     assert closed == [True]
-    assert outcomes == ["host=10.0.0.1 timeout"]
+    # 執行前先寫 started，即使逾時仍留得到這次執行的痕跡。
+    assert outcomes == ["host=10.0.0.1 started", "host=10.0.0.1 timeout"]
 
 
 async def test_exception_with_empty_message_still_reports_error(
@@ -93,4 +121,4 @@ async def test_exception_with_empty_message_still_reports_error(
 
     assert result.exit_code == -1
     assert result.error == "TimeoutError"
-    assert outcomes == ["host=10.0.0.1 error:TimeoutError"]
+    assert outcomes == ["host=10.0.0.1 started", "host=10.0.0.1 error:TimeoutError"]

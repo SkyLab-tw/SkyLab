@@ -137,7 +137,7 @@ async function startVnc(s) {
   await s.page.evaluate(VNC_FIX);
   await s.click(row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }), { wait: 400 });
   await s.page.locator('[role="dialog"] canvas').first().waitFor({ timeout: 10000 });
-  await s.page.getByRole("dialog").getByText(s.t("Connected", "已連接"), { exact: true }).waitFor({ timeout: 10000 });
+  await s.page.getByRole("dialog").getByText(s.t("Connected", "已連線"), { exact: true }).waitFor({ timeout: 10000 });
   await s.page.waitForTimeout(1200);
 }
 
@@ -178,7 +178,7 @@ export default {
       // width (the manual says so); the marks are spread over the rows so they do not overlap.
       const n = "ubuntu-desktop";
       const name = await col(s, n, "name");
-      await s.shot(1, [textPart(name.locator("strong")), textPart(name.locator("small").first(), s.t("Virtual Machine (VM)", "虛擬機 (VM)"))], T(s));
+      await s.shot(1, [textPart(name.locator('[data-guide="resource-open-detail"]')), textPart(name.locator("small").first(), s.t("Virtual Machine (VM)", "虛擬機 (VM)"))], T(s));
       await s.shot(2, (await col(s, n, "kind")).locator("span").first(), T(s));
       await s.shot(3, textPart((await col(s, "mysql-team-db", "name")).locator("small").nth(1)), T(s));
       await s.shot(4, await statusBadge(s, n), T(s));
@@ -200,7 +200,7 @@ export default {
     // s04 Enter a machine
     {
       // jupyter-ml-lab's time window ended (shown in s02); here it stands for an ordinary stopped
-      // machine so the picture shows an enabled "Start & Enter".
+      // machine so the picture shows an enabled "Launch".
       mocks(m) {
         m.state.patch = { [BACKUP_VM]: { start_blocked_reason: null, window_end_at: later(30 * D) } };
       },
@@ -212,7 +212,7 @@ export default {
         await s.shot(1, [
           row(s, "flask-blog-lab").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }),
           row(s, "ubuntu-desktop").getByRole("button", { name: s.t("Enter", "進入機器"), exact: true }),
-          row(s, "jupyter-ml-lab").getByRole("button", { name: s.t("Start & Enter", "啟動並進入") }),
+          row(s, "jupyter-ml-lab").getByRole("button", { name: s.t("Launch", "啟動並進入") }),
           row(s, "win11-office").getByRole("button", { name: s.t("Starting…", "正在啟動…") }),
         ], T(s));
         await openTerminal(s);
@@ -244,7 +244,7 @@ export default {
       await s.page.mouse.up();
       await s.page.waitForTimeout(300);
       await s.shot(1, screen);
-      await s.shot(2, [dlg.getByRole("button", { name: s.t("Clear", "清除") }), dlg.getByRole("button", { name: s.t("Reset", "重置") })]);
+      await s.shot(2, [dlg.getByRole("button", { name: s.t("Clear screen", "清除畫面") }), dlg.getByRole("button", { name: s.t("Reset terminal", "重設終端機") })]);
       await s.shot(3, dlg.locator("button").filter({ has: s.page.locator("span", { hasText: /^fullscreen$/ }) }));
       // Reopen with a connection that drops.
       await s.click(dlg.getByRole("button", { name: s.t("Close", "關閉") }), { wait: 500 });

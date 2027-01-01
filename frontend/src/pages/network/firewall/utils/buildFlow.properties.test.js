@@ -314,7 +314,11 @@ describe("labels", () => {
           const mode = portMode(port);
           /* 網址模式一律顯示網域；port 轉發顯示「對外 → 內部」；僅防火牆不會有箭頭 */
           if (mode === PORT_MODE.DOMAIN) expect(text).toBe(port.domain);
-          if (mode === PORT_MODE.FORWARD && port.port) expect(text).toBe(`${port.external_port} → ${port.port}`);
+          if (mode === PORT_MODE.FORWARD && port.port) {
+            const proto = port.protocol ?? "tcp";
+            const suffix = proto.toLowerCase() === "tcp" ? "" : `/${proto}`;
+            expect(text).toBe(`${port.external_port} → ${port.port}${suffix}`);
+          }
           if (mode === PORT_MODE.FIREWALL) expect(text).not.toContain("→");
         },
       ),

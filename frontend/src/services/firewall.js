@@ -6,6 +6,12 @@
 
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut, apiDeleteJson } from "./api";
 
+/**
+ * 會依序查 Cloudflare、寫 PVE 規則再經 SSH 同步 Gateway 的操作，比一般請求的
+ * 15 秒寬；上限低於 nginx /api 的 130 秒，否則前端等不到後端做完就先放棄。
+ */
+export const FIREWALL_GATEWAY_SYNC_TIMEOUT_MS = 120_000;
+
 /** 取得拓撲（節點 + 連線） */
 export function getTopology(options) {
   return apiGet("/api/v1/firewall/topology", options);
@@ -16,7 +22,9 @@ export function getTopology(options) {
  * @param {{ source_vmid: number|null, target_vmid: number|null, ports: PortSpec[], direction?: string }} data
  */
 export function createConnection(data) {
-  return apiPost("/api/v1/firewall/connections", data);
+  return apiPost("/api/v1/firewall/connections", data, {
+    timeoutMs: FIREWALL_GATEWAY_SYNC_TIMEOUT_MS,
+  });
 }
 
 /**
@@ -24,7 +32,10 @@ export function createConnection(data) {
  * @param {{ source_vmid: number|null, target_vmid: number|null, ports?: PortSpec[]|null }} data
  */
 export function deleteConnection(data) {
-  return apiDeleteJson("/api/v1/firewall/connections", data);
+  /* 刪入站連線也要依序清 NAT、反向代理與 DNS 並經 SSH 同步 Gateway，逾時比照發布放寬 */
+  return apiDeleteJson("/api/v1/firewall/connections", data, {
+    timeoutMs: FIREWALL_GATEWAY_SYNC_TIMEOUT_MS,
+  });
 }
 
 /** 儲存節點佈局位置 */
@@ -69,15 +80,22 @@ export function getVmTopology(vmid) {
  * @param {{ port:number, protocol?:string, mode:"domain"|"port_forward"|"firewall_only", domain?:string, enable_https?:boolean, allow_indexing?:boolean, external_port?:number }} data
  */
 export function publishService(vmid, data) {
-  return apiPost(`/api/v1/firewall/${vmid}/services`, data);
+  return apiPost(`/api/v1/firewall/${vmid}/services`, data, {
+    timeoutMs: FIREWALL_GATEWAY_SYNC_TIMEOUT_MS,
+  });
 }
 
 /** 換掉一條服務的發布方式（current: {port, protocol}，replacement 同 publishService） */
 export function replacePublishedService(vmid, current, replacement) {
-  return apiPut(`/api/v1/firewall/${vmid}/services`, { current, replacement });
+  return apiPut(`/api/v1/firewall/${vmid}/services`, { current, replacement }, {
+    timeoutMs: FIREWALL_GATEWAY_SYNC_TIMEOUT_MS,
+  });
 }
 
 /** 切換一條對外網址是否讓搜尋引擎收錄（port 是機器內部 port；網址與 DNS 不動） */
 export function setServiceIndexing(vmid, port, allowIndexing) {
-  return apiPatch(`/api/v1/firewall/${vmid}/services/indexing`, { port, allow_indexing: allowIndexing });
+  /* 切換收錄也要經 SSH 重寫 Gateway 設定，逾時比照發布放寬 */
+  return apiPatch(`/api/v1/firewall/${vmid}/services/indexing`, { port, allow_indexing: allowIndexing }, {
+    timeoutMs: FIREWALL_GATEWAY_SYNC_TIMEOUT_MS,
+  });
 }

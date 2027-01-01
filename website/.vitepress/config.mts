@@ -1,5 +1,6 @@
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { defineConfig, type DefaultTheme, type HeadConfig } from 'vitepress'
 import { languageRedirectScript } from './theme/languagePreference'
 
@@ -33,6 +34,164 @@ function pageUrl(relativePath: string): string {
 function counterpart(relativePath: string, pages: string[]): string | undefined {
   const other = relativePath.startsWith(ZH) ? relativePath.slice(ZH.length) : ZH + relativePath
   return pages.includes(other) ? other : undefined
+}
+
+// ── Language menu guard ──────────────────────────────────────────────────────
+// The default theme builds language-menu links by swapping the locale prefix of
+// the current page (useLangs / normalizeLink) without checking that the other
+// language has the page. Pages that exist in only one language would therefore
+// send readers to a 404. List the URLs the menu would build for such pages so
+// the inline script below can send those clicks to the other language's home
+// page instead, and remember the choice the way theme/languagePreference.ts
+// does for real counterpart switches. The list is computed from the source
+// files, so a new one-language page is covered without another edit here.
+
+/** Every Markdown page VitePress builds, relative to the site root. */
+function collectSourcePages(srcDir: string): string[] {
+  const pages: string[] = []
+  const walk = (dir: string, prefix: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
+      const relative = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) walk(path.join(dir, entry.name), relative)
+      else if (
+        entry.isFile() &&
+        entry.name.endsWith('.md') &&
+        entry.name !== 'README.md' &&
+        entry.name !== 'README.zh-TW.md'
+      ) {
+        pages.push(relative)
+      }
+    }
+  }
+  walk(srcDir, '')
+  return pages
+}
+
+const SOURCE_PAGES = collectSourcePages(
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
+)
+
+/** URLs of pages that do not exist in the other language (the menu's 404 targets). */
+const MISSING_COUNTERPART_URLS = [
+  ...new Set(
+    SOURCE_PAGES.flatMap((page) => {
+      const other = page.startsWith(ZH) ? page.slice(ZH.length) : ZH + page
+      return SOURCE_PAGES.includes(other) ? [] : [pagePath(other)]
+    }),
+  ),
+]
+
+/**
+ * Inline script installed on every page (see `head`). It listens on `window`
+ * in the capture phase, before the app's router registers its own click
+ * handler, so a language-menu click aimed at a missing counterpart can be
+ * stopped (stopImmediatePropagation) and redirected instead of rendering 404.
+ * Clicks to pages that do exist in both languages pass through untouched.
+ */
+function missingCounterpartScript(missing: string[]): string {
+  return `(function(){
+var missing=${JSON.stringify(missing)};
+if(!missing.length)return;
+function normalize(pathname){
+pathname=pathname.replace(/\\.html$/,'');
+if(pathname==='/zh-TW')pathname+='/';
+if(pathname.endsWith('/index'))pathname=pathname.slice(0,-5);
+return pathname;
+}
+window.addEventListener('click',function(event){
+if(event.defaultPrevented)return;
+var link=event.target instanceof Element?event.target.closest('a'):null;
+if(!link)return;
+var href=link.getAttribute('href');
+if(!href)return;
+var url;
+try{url=new URL(href,location.href)}catch(err){return}
+if(url.origin!==location.origin)return;
+var target=normalize(url.pathname);
+if(missing.indexOf(target)<0)return;
+event.preventDefault();
+event.stopImmediatePropagation();
+var home=target.indexOf('/zh-TW/')===0?'/zh-TW/':'/';
+try{localStorage.setItem('skylab.docs.lang',home==='/zh-TW/'?'zh-TW':'en')}catch(err){}
+if(event.button!==0||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey){
+window.open(home+url.search+url.hash,'_blank','noopener');
+}else{
+location.assign(home+url.search+url.hash);
+}
+},true);
+})()`
+}
+
+// ── Generated pages ──────────────────────────────────────────────────────────
+// changelog.md and operations/environment.md (both languages) are written by
+// scripts/generate.mjs and are not in the repo, so a plain :path edit link
+// would 404. The environment page is generated from .env.example, so its edit
+// link points at that file; the changelog is generated from git history, so it
+// gets no edit link at all (see transformPageData). This function must stay
+// self-contained: VitePress serialises themeConfig functions by their source
+// and re-creates them in the browser, where no config-local bindings exist.
+
+function editLinkPattern(page: { filePath?: string; relativePath: string }): string {
+  const filePath = page.filePath || page.relativePath
+  if (filePath.endsWith('operations/environment.md')) {
+    return 'https://github.com/SkyLab-tw/SkyLab/edit/main/.env.example'
+  }
+  return `https://github.com/SkyLab-tw/SkyLab/edit/main/website/${filePath}`
+}
+
+const CHANGELOG_PAGES = new Set(['changelog.md', 'zh-TW/changelog.md'])
+
+// ── Search tokenisation ──────────────────────────────────────────────────────
+// MiniSearch's default tokenise splits only on whitespace and punctuation, so
+// an unpunctuated Chinese sentence becomes a single term and a word in the
+// middle of it can never match a prefix search. Split CJK runs into
+// overlapping two- and three-character terms (a one-character run stays
+// itself) so a query for 延期 matches 申請延期, while Latin words stay whole.
+// The same function tokenises the index and the query, and it must stay
+// self-contained for the same serialisation reason as editLinkPattern.
+
+function searchTokenize(text: string): string[] {
+  const tokens: string[] = []
+  const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+  const word = /[\p{L}\p{N}]/u
+  let cjkRun: string[] = []
+  let wordRun = ''
+  const flushCjk = (): void => {
+    if (!cjkRun.length) return
+    if (cjkRun.length === 1) {
+      tokens.push(cjkRun[0])
+    } else {
+      for (const n of [2, 3]) {
+        if (cjkRun.length < n) continue
+        for (let i = 0; i + n <= cjkRun.length; i++) {
+          tokens.push(cjkRun.slice(i, i + n).join(''))
+        }
+      }
+    }
+    cjkRun = []
+  }
+  const flushWord = (): void => {
+    if (wordRun) {
+      tokens.push(wordRun)
+      wordRun = ''
+    }
+  }
+  for (const ch of text) {
+    if (cjk.test(ch)) {
+      flushWord()
+      cjkRun.push(ch)
+    } else if (word.test(ch)) {
+      flushCjk()
+      wordRun += ch
+    } else {
+      flushCjk()
+      flushWord()
+    }
+  }
+  flushCjk()
+  flushWord()
+  return tokens
 }
 
 // Search results show about 160 Latin characters, or about 80–90 CJK characters.
@@ -324,6 +483,7 @@ export default defineConfig({
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
     ['meta', { name: 'theme-color', content: '#5471bf' }],
+    ['script', {}, missingCounterpartScript(MISSING_COUNTERPART_URLS)],
   ],
   // The sitemap pairs every English page with its 繁體中文 version as hreflang alternates.
   sitemap: {
@@ -337,13 +497,21 @@ export default defineConfig({
   // Pages have no description front matter; use their first paragraph so search results
   // and share cards describe the page instead of repeating the site tagline.
   transformPageData(pageData, { siteConfig }) {
-    if (pageData.frontmatter.description || pageData.isNotFound) return
+    // The changelog is generated from git history, so it has no source file
+    // to edit; hide its edit link (the generated environment page instead
+    // points at .env.example via editLinkPattern).
+    const hideEditLink = CHANGELOG_PAGES.has(pageData.relativePath)
+    const hidden = { frontmatter: { ...pageData.frontmatter, editLink: false } }
+    if (pageData.frontmatter.description || pageData.isNotFound) {
+      return hideEditLink ? hidden : undefined
+    }
     const source = readFileSync(path.join(siteConfig.srcDir, pageData.relativePath), 'utf8')
     // The home pages describe themselves in the hero tagline.
     const text = pageData.frontmatter.hero?.tagline ?? firstParagraph(source)
-    if (!text) return
+    if (!text) return hideEditLink ? hidden : undefined
     const lang = pageData.relativePath.startsWith(ZH) ? 'zh-TW' : 'en'
-    return { description: truncate(text, DESCRIPTION_LENGTH[lang]) }
+    const description = truncate(text, DESCRIPTION_LENGTH[lang])
+    return hideEditLink ? { ...hidden, description } : { description }
   },
   transformHead({ page, pageData, siteConfig, title, description }) {
     if (page === '404.md') return [['meta', { name: 'robots', content: 'noindex' }]]
@@ -416,7 +584,7 @@ export default defineConfig({
           { text: 'Changelog', link: '/changelog' },
         ],
         sidebar: sidebar('en'),
-        editLink: { pattern: `${REPO}/edit/main/website/:path`, text: 'Edit this page on GitHub' },
+        editLink: { pattern: editLinkPattern, text: 'Edit this page on GitHub' },
         lastUpdated: { text: 'Last updated' },
         outline: { level: [2, 3], label: 'On this page' },
         docFooter: { prev: 'Previous', next: 'Next' },
@@ -437,7 +605,7 @@ export default defineConfig({
           { text: '更新紀錄', link: '/zh-TW/changelog' },
         ],
         sidebar: sidebar('zh-TW'),
-        editLink: { pattern: `${REPO}/edit/main/website/:path`, text: '在 GitHub 上編輯此頁' },
+        editLink: { pattern: editLinkPattern, text: '在 GitHub 上編輯此頁' },
         lastUpdated: { text: '最後更新' },
         outline: { level: [2, 3], label: '本頁目錄' },
         docFooter: { prev: '上一頁', next: '下一頁' },
@@ -452,6 +620,35 @@ export default defineConfig({
   themeConfig: {
     logo: '/favicon.svg',
     socialLinks: [{ icon: 'github', link: REPO }],
-    search: { provider: 'local' },
+    search: {
+      provider: 'local',
+      options: {
+        miniSearch: {
+          options: { tokenize: searchTokenize },
+        },
+        locales: {
+          'zh-TW': {
+            translations: {
+              button: { buttonText: '搜尋', buttonAriaLabel: '搜尋' },
+              modal: {
+                displayDetails: '顯示詳細列表',
+                resetButtonTitle: '清除搜尋',
+                backButtonTitle: '關閉搜尋',
+                noResultsText: '找不到符合的結果',
+                footer: {
+                  selectText: '選擇',
+                  selectKeyAriaLabel: 'Enter',
+                  navigateText: '切換結果',
+                  navigateUpKeyAriaLabel: '上箭頭',
+                  navigateDownKeyAriaLabel: '下箭頭',
+                  closeText: '關閉',
+                  closeKeyAriaLabel: 'Escape',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
   },
 })

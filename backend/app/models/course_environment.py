@@ -34,6 +34,19 @@ class CourseEnvironment(Trashable, table=True):
             "usage_scope IN ('course', 'quick_practice', 'both')",
             name="ck_course_environments_usage_scope",
         ),
+        # 前端重送同一份草稿時帶的請求識別：只有未進回收桶的列佔用，
+        # 刪掉的草稿可以馬上用同一個識別碼建新的（還原時若已被新列用掉
+        # 由回收桶還原的唯一約束處理），NULL 代表沒有識別碼、不佔用。
+        sa.Index(
+            "uq_course_environments_owner_draft_request",
+            "owner_id",
+            "draft_request_id",
+            unique=True,
+            postgresql_where=sa.text(
+                "draft_request_id IS NOT NULL AND trashed_at IS NULL"
+            ),
+            sqlite_where=sa.text("draft_request_id IS NOT NULL AND trashed_at IS NULL"),
+        ),
     )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
@@ -44,6 +57,12 @@ class CourseEnvironment(Trashable, table=True):
             nullable=False,
             index=True,
         )
+    )
+    # 前端產生的草稿請求識別（不是主鍵）：重送時以（擁有者、這個值）續寫
+    # 同一份草稿。主鍵仍由伺服器產生；沒有帶識別碼時為 NULL。
+    draft_request_id: uuid.UUID | None = Field(
+        default=None,
+        sa_column=Column(sa.Uuid, nullable=True),
     )
     name: str = Field(max_length=255)
     description: str | None = Field(default=None, max_length=2000)

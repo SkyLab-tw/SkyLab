@@ -1,5 +1,5 @@
 // Manual page: manual/gpu-management.md
-import { endFrame, newFrame, stableTokens } from "../mocks/infra.mjs";
+import { endFrame, newFrame } from "../mocks/infra.mjs";
 
 // n consecutive PCI functions starting at bus:dev.fn (function is 3 bits).
 function vfs(node, bus, startOrd, n) {
@@ -62,7 +62,6 @@ export default {
   page: "gpu-management",
   role: "admin",
   mocks(m) {
-    stableTokens(m);
     m.state.maps = mappings(m);
     m.use([
       ["GET", /^\/api\/v1\/gpu\/mappings$/, () => ({ data: m.state.maps, count: m.state.maps.length })],
@@ -121,9 +120,14 @@ export default {
     // s04 Read capacity and VRAM
     async (s) => {
       await open(s);
+      // Wait for the table rows before marking anything: the first shot taken while
+      // the list is still loading differs too much from the second for finish() to
+      // merge the two steps into one frame.
+      await row(s, "h200-gpu01").waitFor();
       // Stretch each line of the capacity cell 16 px to the left (the text stays put), so a step's
       // number lands beside the line instead of on the "11 / 17" above it.
       await s.page.addStyleTag({ content: 'td[data-guide="gpu-mgmt-capacity"] > div{margin-left:-16px;padding-left:16px}' });
+      await s.settle(400);
       const cap = (id) => row(s, id).locator('td[data-guide="gpu-mgmt-capacity"]');
       await s.shot(1, cap("h200-gpu01").locator("div").nth(1), { crop: area(), scroll: false });
       await s.shot(2, [cap("rtx4090").locator("div").last(), cap("h200-gpu02").locator("div").last()], { crop: area(), scroll: false });

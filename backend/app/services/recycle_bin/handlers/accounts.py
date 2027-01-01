@@ -111,19 +111,37 @@ class UserHandler:
         user = self._trashed(session, item_id)
         return None if user is None else self._entry(user)
 
+    def _lock_and_recheck(self, session: Session, user: User) -> None:
+        """上鎖重新讀取後再確認還在回收桶。
+
+        和刪除、更新共用 user 列鎖，免得和同時進行的帳號修改互相蓋掉。等鎖期間
+        帳號可能已經被另一個請求還原或永久刪除：還原時 ``trash_was_active``
+        已經被清成 None，照舊執行會把帳號寫成停用；永久刪除後照舊執行會把已
+        刪除的帳號以停用狀態重新出現。所以重讀之後還要再檢查一次。
+        """
+        from app.core.i18n import t
+        from app.exceptions import NotFoundError
+
+        session.refresh(user, with_for_update={"key_share": True})
+        if user.trashed_at is None or user.deleted_at is None:
+            raise NotFoundError(t("recycleBin.itemNotFound"))
+
     def restore(self, session: Session, item_id: str, *, actor_id: uuid.UUID) -> None:
         user = self._require(session, item_id)
-        # 和刪除、更新共用 user 列鎖，免得和同時進行的帳號修改互相蓋掉
-        session.refresh(user, with_for_update={"key_share": True})
+        self._lock_and_recheck(session, user)
         user_service.restore_deleted_user(session=session, user=user)
         session.flush()
+
+    def restore_notice(self, session: Session, item_id: str) -> str | None:
+        return None
 
     def purge(
         self, session: Session, item_id: str, *, actor_id: uuid.UUID | None
     ) -> None:
         user = self._require(session, item_id)
+        self._lock_and_recheck(session, user)
         user_id = user.id
-        user_service.forget_deleted_user(session=session, user=user)
+        user_service.forget_deleted_user(session=session, user=user, actor_id=actor_id)
         session.commit()
         # 不能再還原了，頭像檔才刪；先 commit，免得檔案刪了帳號卻還能還原
         avatar_service.delete_avatar_files(user_id)

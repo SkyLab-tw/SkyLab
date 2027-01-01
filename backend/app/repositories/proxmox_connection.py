@@ -129,7 +129,7 @@ def update_connection(
 
     ``updates`` 由 route 以 ``model_dump(exclude_unset=True)`` 取得，所以
     「沒帶這個欄位」與「帶了 None」能分開處理，呼叫端不必回送整份設定：
-    - ``password``：帶 None 表示不換密碼
+    - ``password``：帶 None 或空字串表示不換密碼
     - ``ca_cert``：帶 None 表示不動，帶空字串才是清除
     - ``gateway_ip`` / ``default_node`` / ``backup_storage``：帶 None 或空字串是清空
     - 其餘欄位帶 None 一律忽略（它們沒有「設為 None」的語義）
@@ -145,7 +145,9 @@ def update_connection(
         if field not in _UPDATABLE_FIELDS:
             continue
         if field == "password":
-            if value is not None:
+            # 空字串與 None 相同：不換密碼。與稽核端以真假判斷一致，
+            # 否則空字串會把既有密碼覆寫成空的，稽核卻看不到這次變更。
+            if value:
                 conn.encrypted_password = encrypt_value(str(value))
             continue
         if field == "ca_cert":

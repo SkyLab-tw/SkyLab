@@ -1,4 +1,19 @@
 {
   "error.not_found": "リクエストされたリソースが見つかりません",
-  "error.internal": "エラーが発生しました。もう一度お試しください。このエラーが続く場合は管理者にお問い合わせください。"
+  "error.internal": "エラーが発生しました。もう一度お試しください。このエラーが続く場合は管理者にお問い合わせください。",
+  "validation.missing": "「{field}」は必須項目です",
+  "validation.string_too_short": "「{field}」は{min}文字以上で入力してください",
+  "validation.string_too_long": "「{field}」は{max}文字以内で入力してください",
+  "validation.too_short": "「{field}」は{min}件以上必要です",
+  "validation.too_long": "「{field}」は{max}件以内で入力してください",
+  "validation.greater_than": "「{field}」は{gt}より大きくしてください",
+  "validation.greater_than_equal": "「{field}」は{ge}以上で入力してください",
+  "validation.less_than": "「{field}」は{lt}より小さくしてください",
+  "validation.less_than_equal": "「{field}」は{le}以下で入力してください",
+  "validation.multiple_of": "「{field}」は{multiple_of}の倍数で入力してください",
+  "validation.no_control_characters": "制御文字を含めることはできません",
+  "validation.invalid": "「{field}」の形式が正しくありません",
+  "validation.email": "「{field}」は有効なメールアドレスではありません",
+  "validation.invalid_request": "リクエストの内容が正しくありません",
+  "validation.json_invalid": "リクエストの内容が有効なJSONではありません"
 }

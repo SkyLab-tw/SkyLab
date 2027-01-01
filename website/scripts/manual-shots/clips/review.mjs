@@ -54,6 +54,9 @@ export default {
 
     // The student's side: the approved request is being created, then shows up as a machine.
     m.state.role = "student";
+    // The "no connection app yet?" card covers the top of the table: dismissed before the page loads.
+    const key = `skylab:desktop-client-prompt:${s.m.users[s.m.state.role].id}`;
+    await s.page.addInitScript((k) => localStorage.setItem(k, "1"), key);
     await s.go("/my-resources", { wait: 600 });
     await resourceRow(s).or(s.page.locator("tbody tr", { hasText: HOST })).first().waitFor();
     await rec.moveTo(s.page.locator("tbody tr", { hasText: HOST }).first(), { duration: 800, dx: -120 });

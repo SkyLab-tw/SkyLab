@@ -4,7 +4,6 @@
  * 畫面上的位置可能已經位移：重抓中要停用這兩個操作；確認刪除的視窗開著時清單變了，按確認也不可以照舊位置刪。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
@@ -29,21 +28,9 @@ vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { role: "
 import { firewallKeys } from "../../queries/firewall";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import RulesPanel from "./RulesPanel";
+import { deferred, flush, host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((r) => { resolve = r; });
-  return { promise, resolve };
-}
 
 const SSH = { pos: 0, type: "in", action: "ACCEPT", proto: "tcp", dport: "22", comment: "ssh" };
 const WEB = { pos: 1, type: "in", action: "ACCEPT", proto: "tcp", dport: "80", comment: "web" };
@@ -51,8 +38,6 @@ const WEB = { pos: 1, type: "in", action: "ACCEPT", proto: "tcp", dport: "80", c
 const MANAGED = { pos: 0, type: "in", action: "ACCEPT", source: "10.20.0.12", comment: "SkyLab:conn", is_managed: true };
 const SHIFTED = [MANAGED, { ...SSH, pos: 1 }, { ...WEB, pos: 2 }];
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
@@ -61,16 +46,14 @@ beforeEach(() => {
   toast.success.mockReset();
   confirmState.next = Promise.resolve(true);
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
   fw.getVmOptions.mockResolvedValue({ enable: 1 });
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 const renderPanel = () => act(async () => root.render(withQueryClient(
   <MemoryRouter>

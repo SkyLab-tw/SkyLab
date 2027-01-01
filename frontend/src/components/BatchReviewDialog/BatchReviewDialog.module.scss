@@ -51,17 +51,22 @@
   color: var(--color-text-muted);
 }
 
-.itemName {
+/* 名稱在上、次要文字在下，兩行各自單行截斷：次要文字不再佔右邊 40%，
+   名稱才不會被擠到看不到 VMID */
+.itemTexts {
+  @include flex-column;
+  gap: 2px;
   flex: 1;
   min-width: 0;
+}
+
+.itemName {
   color: var(--color-text-primary);
   font-weight: $font-weight-500;
   @include text-truncate;
 }
 
 .itemSub {
-  flex-shrink: 0;
-  max-width: 40%;
   font-size: $font-size-12;
   @include text-truncate;
 }

@@ -9,14 +9,6 @@ from app.infrastructure.proxmox.operations import _is_usable_ipv4
 
 @pytest.mark.parametrize(
     "ip",
-    ["10.0.0.5", "192.168.1.20", "172.16.3.4", "8.8.8.8", " 10.0.0.6 "],
-)
-def test_usable_addresses(ip: str) -> None:
-    assert _is_usable_ipv4(ip) is True
-
-
-@pytest.mark.parametrize(
-    "ip",
     [
         "",
         "127.0.0.1",

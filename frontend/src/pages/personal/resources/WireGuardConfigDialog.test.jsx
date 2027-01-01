@@ -5,8 +5,7 @@
  * 有設定檔之後啟用、延長、中斷、重新產生、移除。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const { service, toastApi, i18n, keygen, download, confirmApi } = vi.hoisted(() => ({
   /* 參數接在 key 後面，測試才看得到插進去的值 */
@@ -40,6 +39,7 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 import WireGuardConfigDialog from "./WireGuardConfigDialog";
 import { withQueryClient } from "../../../queries/testing";
 import { formatShortDateTime } from "../../../utils/formatDate";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const PUBLIC_KEY = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 const PRIVATE_KEY = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
@@ -77,16 +77,7 @@ const CONFIG = {
 
 const K = (name) => `WireGuardConfigDialog.${name}`;
 
-let host;
-let root;
 let onClose;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function open(...statuses) {
   for (const status of statuses.slice(0, -1)) service.getManualConfig.mockResolvedValueOnce(status);
@@ -122,17 +113,10 @@ async function type(input, value) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   onClose = vi.fn();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("沒有設定檔", () => {
   test("先講這是什麼、一次啟用能用多久", async () => {
@@ -220,6 +204,28 @@ describe("沒有設定檔", () => {
     expect(snippet).toContain("[Peer]");
     expect(snippet).not.toContain("PrivateKey");
     expect(text()).toContain(K("freshOwnTitle"));
+  });
+
+  test("註冊逾時時保留同一對金鑰，再按一次用同一把公鑰重送並下載", async () => {
+    keygen.mockResolvedValue({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY });
+    service.registerManualConfig.mockRejectedValueOnce({ status: 408, timeout: true, message: "逾時" });
+    service.registerManualConfig.mockResolvedValue(CONFIG);
+    await open(UNCONFIGURED, IDLE);
+
+    await click(K("generate"));
+
+    expect(toastApi.error).toHaveBeenCalledWith("逾時");
+    expect(text()).toContain(K("registerUncertain"));
+    expect(keygen).toHaveBeenCalledTimes(1);
+    expect(download).not.toHaveBeenCalled();
+
+    await click(K("generate"));
+
+    /* 重送的是同一把公鑰，沒有再生一對 */
+    expect(keygen).toHaveBeenCalledTimes(1);
+    expect(service.registerManualConfig.mock.calls).toEqual([[PUBLIC_KEY], [PUBLIC_KEY]]);
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(text()).not.toContain(K("registerUncertain"));
   });
 
   test("後端拒絕時顯示它給的原因，可以再試", async () => {
@@ -363,6 +369,110 @@ describe("已經有設定檔", () => {
     await click(K("cancelReplace"));
     expect(text()).not.toContain(K("replaceWarning"));
     expect(text()).toContain(K("statusInactive"));
+  });
+
+  test("重新產生逾時後取消仍保留警告，啟用後警告還在，再產生用同一把金鑰", async () => {
+    keygen.mockResolvedValue({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY });
+    service.registerManualConfig.mockRejectedValueOnce({ status: 408, timeout: true, message: "逾時" });
+    service.registerManualConfig.mockResolvedValue(CONFIG);
+    service.activateManualConfig.mockResolvedValue({ ...CONFIG, config_outdated: false });
+    await open(IDLE);
+    expect(service.getManualConfig).toHaveBeenCalledTimes(1);
+
+    await click(K("regenerate"));
+    await click(K("generate"));
+
+    expect(toastApi.error).toHaveBeenCalledWith("逾時");
+    expect(text()).toContain(K("registerUncertain"));
+    /* 失敗後重讀狀態確認後端有沒有換好金鑰 */
+    expect(service.getManualConfig.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(keygen).toHaveBeenCalledTimes(1);
+
+    await click(K("cancelReplace"));
+    /* 結果不明時取消只收起表單，狀態頁要警告舊檔可能已不能用 */
+    expect(text()).toContain(K("registerUncertainOnStatus"));
+    expect(text()).toContain(K("statusInactive"));
+
+    await click(K("activate"));
+    expect(service.activateManualConfig).toHaveBeenCalledTimes(1);
+    /* 啟用成功也不能蓋掉警告：舊檔可能已經不能用 */
+    expect(text()).toContain(K("registerUncertainOnStatus"));
+
+    await click(K("regenerate"));
+    await click(K("generate"));
+
+    /* 重送同一把公鑰，沒有再生一對；成功後警告消失 */
+    expect(keygen).toHaveBeenCalledTimes(1);
+    expect(service.registerManualConfig.mock.calls).toEqual([[PUBLIC_KEY], [PUBLIC_KEY]]);
+    expect(text()).not.toContain(K("registerUncertainOnStatus"));
+    expect(download).toHaveBeenCalledTimes(1);
+  });
+
+  test("切到用自己的金鑰再切回來仍保留結果不明的金鑰對，用自己的金鑰註冊成功後才清掉", async () => {
+    keygen.mockResolvedValue({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY });
+    service.registerManualConfig.mockRejectedValueOnce({ status: 408, timeout: true, message: "逾時" });
+    service.registerManualConfig.mockResolvedValue(CONFIG);
+    await open(IDLE);
+
+    await click(K("regenerate"));
+    await click(K("generate"));
+    expect(text()).toContain(K("registerUncertain"));
+
+    await click(K("modeOwn"));
+    await click(K("modeGenerate"));
+    expect(text()).toContain(K("registerUncertain"));
+
+    await click(K("generate"));
+    expect(keygen).toHaveBeenCalledTimes(1);
+    expect(service.registerManualConfig.mock.calls).toEqual([[PUBLIC_KEY], [PUBLIC_KEY]]);
+    expect(text()).not.toContain(K("registerUncertain"));
+  });
+
+  test("用自己的金鑰註冊成功後清掉結果不明的警告", async () => {
+    keygen.mockResolvedValue({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY });
+    service.registerManualConfig.mockRejectedValueOnce({ status: 408, timeout: true, message: "逾時" });
+    service.registerManualConfig.mockResolvedValue(CONFIG);
+    await open(IDLE);
+
+    await click(K("regenerate"));
+    await click(K("generate"));
+    expect(text()).toContain(K("registerUncertain"));
+
+    await click(K("modeOwn"));
+    await type(document.body.querySelector("#wg-public-key"), PUBLIC_KEY);
+    await click(K("submitOwn"));
+
+    expect(service.registerManualConfig.mock.calls).toEqual([[PUBLIC_KEY], [PUBLIC_KEY]]);
+    expect(text()).not.toContain(K("registerUncertain"));
+    expect(text()).not.toContain(K("registerUncertainOnStatus"));
+  });
+
+  test("反向代理回 502 時視為結果不明，保留金鑰對並顯示警告", async () => {
+    keygen.mockResolvedValue({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY });
+    service.registerManualConfig.mockRejectedValueOnce({ status: 502, message: "Bad Gateway" });
+    service.registerManualConfig.mockResolvedValue(CONFIG);
+    await open(IDLE);
+
+    await click(K("regenerate"));
+    await click(K("generate"));
+
+    expect(text()).toContain(K("registerUncertain"));
+
+    await click(K("generate"));
+    expect(keygen).toHaveBeenCalledTimes(1);
+    expect(service.registerManualConfig.mock.calls).toEqual([[PUBLIC_KEY], [PUBLIC_KEY]]);
+  });
+
+  test("明確拒絕時不顯示結果不明的警告", async () => {
+    keygen.mockResolvedValue({ privateKey: PRIVATE_KEY, publicKey: PUBLIC_KEY });
+    service.registerManualConfig.mockRejectedValue({ status: 400, message: "Gateway VM 尚未設定" });
+    await open(IDLE);
+
+    await click(K("regenerate"));
+    await click(K("generate"));
+
+    expect(toastApi.error).toHaveBeenCalledWith("Gateway VM 尚未設定");
+    expect(text()).not.toContain(K("registerUncertain"));
   });
 });
 

@@ -16,6 +16,7 @@ import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { useToast } from "../../../hooks/useToast";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
 import LoadingState from "../../../components/LoadingState/LoadingState";
+import ErrorState from "../../../components/ErrorState/ErrorState";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 
 function useColumns() {
@@ -66,7 +67,8 @@ function flattenMappings(mappings) {
       pci: pciPaths.join(", ") || "—",
       mapEntries,
       device_count: m.device_count,
-      capacity_count: m.capacity_count || m.device_count,
+      /* 後端以 capacity_count=0 表示容量不明（不可退回 device_count）；只在舊後端沒帶此欄位時才退回 */
+      capacity_count: m.capacity_count ?? m.device_count,
       used_count: m.used_count,
       available_count: m.available_count,
       total_vram_mb: m.total_vram_mb,
@@ -75,6 +77,8 @@ function flattenMappings(mappings) {
       per_instance_vram_mb: m.per_instance_vram_mb,
       mdev_profile: m.mdev_profile,
       is_sriov: m.is_sriov,
+      has_mdev: m.has_mdev,
+      mdev_status: m.mdev_status,
       vms: mergeVmUsage(m.used_by),
     };
   });
@@ -229,6 +233,16 @@ const GPU_FIT_COLUMNS = Object.freeze([
 /* 卡片點開後列出的欄（沒有詳情頁，原地展開） */
 const GPU_CARD_DETAILS = Object.freeze(["description", "pci", "capacity", "usage"]);
 
+/* 類型以 mdev_status 為準：unknown 不得寫成 Passthrough；只有明確 passthrough 才寫 Passthrough。
+   舊後端沒帶 mdev_status 時以 has_mdev 分 vGPU／Passthrough */
+function gpuTypeKey(item) {
+  if (item.mdev_status === "unknown") return "GpuMgmtPage.typeUnknown";
+  if (item.mdev_status === "passthrough" && item.has_mdev) return "GpuMgmtPage.typeUnknown";
+  if (item.is_sriov) return "GpuMgmtPage.typeSriov";
+  if (item.mdev_status === "mdev" || item.has_mdev) return "GpuMgmtPage.typeVgpu";
+  return "GpuMgmtPage.typePassthrough";
+}
+
 /* 窄版收欄時名稱欄多畫：描述（型號）一行、節點 / PCI 整塊（位址多時的展開鈕照樣能按）。
    卡片只留名稱與類型（圖示也拿掉，手機上讓名稱寬一點），其餘點卡片展開看 */
 function GpuNameCell({ item, rowState }) {
@@ -244,7 +258,7 @@ function GpuNameCell({ item, rowState }) {
       <div className={styles.nameText}>
         <div className={styles.namePrimary}>{item.mapping}</div>
         <div className={styles.nameSub}>
-          {item.is_sriov ? t("GpuMgmtPage.typeSriov") : t("GpuMgmtPage.typePassthrough")}
+          {t(gpuTypeKey(item))}
           {item.mdev_profile ? ` · ${item.mdev_profile}` : ""}
           {item.per_instance_vram_mb > 0
             ? t("GpuMgmtPage.perInstanceVram", { vram: formatVram(item.per_instance_vram_mb) })
@@ -493,7 +507,7 @@ export default function GpuMgmtPage() {
   const queryClient = useQueryClient();
   const mappingsData = mappingsQuery.data;
   const rows = useMemo(() => flattenMappings(mappingsData?.data ?? []), [mappingsData]);
-  /* 只有第一次載入時顯示載入畫面；首載失敗後顯示空清單（與原本相同），輪詢重試時不閃回載入畫面。
+  /* 只有第一次載入時顯示載入畫面；首載失敗顯示錯誤狀態（不是空清單），輪詢重試時維持錯誤狀態不閃回載入畫面。
      沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，所以用 useQueryView（重試期間仍算失敗） */
   const mappingsView = useQueryView(mappingsQuery);
   const loading = mappingsView.loading;
@@ -591,6 +605,8 @@ export default function GpuMgmtPage() {
       <div className={styles.content}>
         {loading ? (
           <LoadingState fullPage />
+        ) : mappingsView.error ? (
+          <ErrorState onRetry={() => mappingsView.retry()} />
         ) : visible.length === 0 ? (
           <EmptyState onClearSearch={filter.trim() ? () => setFilter("") : undefined} />
         ) : (

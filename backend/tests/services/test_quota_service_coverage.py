@@ -9,14 +9,7 @@ import pytest
 
 from app.models import QuotaConfig
 from app.services.resource import quota_service
-
-
-class _Rows:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def all(self) -> list[Any]:
-        return self._rows
+from tests.utils.fake_rows import Rows
 
 
 class _FakeSession:
@@ -28,8 +21,8 @@ class _FakeSession:
     def get(self, _model: Any, _key: Any) -> Any:
         return self.config
 
-    def exec(self, _stmt: Any) -> _Rows:
-        return _Rows(self.rows)
+    def exec(self, _stmt: Any) -> Rows:
+        return Rows(self.rows)
 
     def add(self, obj: Any) -> None:
         self.config = obj

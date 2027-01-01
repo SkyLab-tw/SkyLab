@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import useDragReorder from "./useDragReorder";
+import { host, root, setupRoot } from "../testUtils";
 
 /* 每項高 36、間距 4：第 i 項的中線在 i*40+18 */
 const ROW = 40;
@@ -31,7 +31,6 @@ function List({ initial, disabled = false }) {
   );
 }
 
-let host, root;
 const order = () => [...host.querySelectorAll("[data-drag-key]")].map((el) => el.dataset.dragKey);
 const list = () => host.querySelector('[data-testid="list"]');
 
@@ -46,21 +45,17 @@ async function pointer(target, type, clientY, pointerType = "mouse") {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function rect() {
     const index = [...(this.parentNode?.children ?? [])].indexOf(this);
     return { top: index * ROW, bottom: index * ROW + 36, height: 36, left: 0, right: 100, width: 100, x: 0, y: index * ROW };
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   vi.restoreAllMocks();
 });
+
+setupRoot();
 
 describe("useDragReorder", () => {
   test("拖過下一項的中線就換位，放開後結束拖移", async () => {

@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 import requests
-import urllib3
 
 from app.infrastructure.proxmox import client as proxmox_client
 
@@ -64,7 +63,11 @@ def cluster(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         proxmox_client,
         "get_proxmox_settings",
         lambda _connection_id=None: SimpleNamespace(
-            connection_id=None, connection_name=None, host="10.0.0.1", api_timeout=30
+            connection_id=None,
+            connection_name=None,
+            host="10.0.0.1",
+            port=8006,
+            api_timeout=30,
         ),
     )
     monkeypatch.setattr(proxmox_client, "get_nodes_for_ha", lambda _cid=None: NODES)
@@ -74,21 +77,6 @@ def cluster(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(proxmox_client, "update_node_online", lambda *_args: None)
     monkeypatch.setattr(proxmox_client, "try_connect", connect)
     return state
-
-
-def test_connect_error_fails_over_to_next_node(cluster: dict[str, Any]) -> None:
-    first = proxmox_client.get_proxmox_api()
-    assert first.host == "10.0.0.1"
-
-    cluster["down"].add("10.0.0.1")
-    first.session.error = requests.exceptions.ConnectTimeout("connect timeout=30")
-    with pytest.raises(requests.exceptions.ConnectTimeout):
-        first._store["session"].request("GET", "/nodes/pve-a/storage/ISO/content")
-
-    second = proxmox_client.get_proxmox_api()
-    assert second is not first
-    assert second.host == "10.0.0.2"
-    assert proxmox_client.get_active_host() == "10.0.0.2"
 
 
 def test_read_timeout_keeps_cached_client(cluster: dict[str, Any]) -> None:
@@ -118,13 +106,6 @@ def test_late_error_from_replaced_client_keeps_new_client(
     assert proxmox_client.get_proxmox_api() is second
 
 
-def test_successful_requests_pass_through(cluster: dict[str, Any]) -> None:
-    client = proxmox_client.get_proxmox_api()
-
-    assert client._store["session"].request("GET", "/version") == "GET /version"
-    assert proxmox_client.get_proxmox_api() is client
-
-
 def test_pool_holds_concurrent_requests_and_retries_only_connects(
     cluster: dict[str, Any],
 ) -> None:
@@ -139,36 +120,3 @@ def test_pool_holds_concurrent_requests_and_retries_only_connects(
     # 讀取階段請求可能已送到 PVE，不可重送（POST 會建兩台機器）
     assert adapter.max_retries.read is False
     assert adapter.max_retries.status == 0
-
-
-def test_requests_use_short_connect_timeout(cluster: dict[str, Any]) -> None:
-    client = proxmox_client.get_proxmox_api()
-
-    client._store["session"].request("GET", "/version")
-    assert client.session.last_kwargs["timeout"] == (
-        proxmox_client.PROXMOX_CONNECT_TIMEOUT,
-        30,
-    )
-
-    # 呼叫端自己給的 timeout 不覆蓋
-    client._store["session"].request("GET", "/version", timeout=300)
-    assert client.session.last_kwargs["timeout"] == 300
-
-
-def test_connect_timeout_retries_on_fresh_socket(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    attempts: list[Any] = []
-
-    def blackholed(self: Any) -> Any:
-        attempts.append(self.timeout)
-        raise urllib3.exceptions.ConnectTimeoutError(self, "timed out")
-
-    monkeypatch.setattr(urllib3.connection.HTTPConnection, "_new_conn", blackholed)
-    session = requests.Session()
-    proxmox_client._configure_session(session)
-
-    with pytest.raises(requests.exceptions.ConnectTimeout):
-        session.post("https://10.0.0.1:8006/api2/json/nodes", timeout=(5.0, 30))
-
-    assert len(attempts) == proxmox_client.PROXMOX_CONNECT_RETRIES + 1

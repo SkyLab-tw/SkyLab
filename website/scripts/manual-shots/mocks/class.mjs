@@ -423,9 +423,15 @@ export function installClasses(m, opts = {}) {
 
     // AI assistant
     // Every question goes to the single assistant endpoint; cards (pages, flow, plan) are optional.
-    ["POST", /^\/api\/v1\/ai\/assistant\/chat$/, () => ({ __delay: 400, __body: {
-      request_id: "mock-assistant-1", reply: aiAnswer(), pages: [], flow: null, plan: null, spotlight: null, choices: [], degraded: false,
-    } })],
+    // The endpoint streams Server-Sent Events and the frontend only uses the final event,
+    // so answer with an SSE stream instead of a plain JSON body.
+    ["POST", /^\/api\/v1\/ai\/assistant\/chat$/, () => ({
+      __delay: 400,
+      __contentType: "text/event-stream",
+      __text: `event: final\ndata: ${JSON.stringify({
+        request_id: "mock-assistant-1", reply: aiAnswer(), pages: [], flow: null, plan: null, spotlight: null, choices: [], degraded: false,
+      })}\n\n`,
+    })],
   ]);
 
   function aiAnswer() {

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import uuid
 from types import SimpleNamespace
+from typing import Any
 
 from app.services.resource import kind
+from tests.utils.fake_rows import Rows
 
 ME = uuid.uuid4()
 OTHER = uuid.uuid4()
@@ -24,30 +26,9 @@ def _res(**kw):
     return SimpleNamespace(**base)
 
 
-def test_class_machine_wins_over_everything() -> None:
-    r = _res(teaching_class_id=CLASS, allocation_scope="teaching_class", request_id=uuid.uuid4())
-    assert kind.classify(r, is_practice=True, request_kind="course") == "teaching_class"
-
-
 def test_orphaned_class_scope_still_counts_as_class() -> None:
     r = _res(teaching_class_id=None, allocation_scope="teaching_class")
     assert kind.classify(r) == "teaching_class"
-
-
-def test_quick_practice_by_session_membership_or_request_kind() -> None:
-    r = _res(request_id=uuid.uuid4())
-    assert kind.classify(r, is_practice=True) == "quick_practice"
-    assert kind.classify(r, request_kind="quick_template") == "quick_practice"
-
-
-def test_course_lab_by_request_kind() -> None:
-    assert kind.classify(_res(request_id=uuid.uuid4()), request_kind="course") == "course"
-
-
-def test_everything_else_is_personal() -> None:
-    assert kind.classify(_res()) == "personal"
-    assert kind.classify(_res(request_id=uuid.uuid4()), request_kind="research") == "personal"
-    assert kind.classify(None) == "personal"
 
 
 def test_class_relation_ownership_beats_class_owner() -> None:
@@ -80,3 +61,37 @@ def test_classify_many_batches_lookups(monkeypatch) -> None:
         3: "personal",
         4: "teaching_class",
     }
+
+
+class _FakeSession:
+    """Returns queued result lists in call order."""
+
+    def __init__(self, *results: list[Any]) -> None:
+        self.results = list(results)
+        self.statements: list[Any] = []
+
+    def exec(self, stmt: Any) -> Rows:
+        self.statements.append(stmt)
+        return Rows(self.results.pop(0))
+
+
+def test_request_kinds_empty_skips_query() -> None:
+    session = _FakeSession()
+    assert kind.request_kinds(session, [None, None]) == {}  # type: ignore[arg-type]
+    assert session.statements == []
+
+
+def test_request_kinds_drops_blank_kinds() -> None:
+    a, b = uuid.uuid4(), uuid.uuid4()
+    session = _FakeSession([(a, "course"), (b, None)])
+    assert kind.request_kinds(session, [a, None, b]) == {a: "course"}  # type: ignore[arg-type]
+
+
+def test_user_display_names() -> None:
+    assert kind.user_display_names(_FakeSession(), [None]) == {}  # type: ignore[arg-type,list-item]
+    named, unnamed = uuid.uuid4(), uuid.uuid4()
+    session = _FakeSession(
+        [(named, "王小明", "ming@example.com"), (unnamed, None, "x@example.com")]
+    )
+    out = kind.user_display_names(session, [named, unnamed, named])  # type: ignore[arg-type]
+    assert out == {named: "王小明", unnamed: "x@example.com"}

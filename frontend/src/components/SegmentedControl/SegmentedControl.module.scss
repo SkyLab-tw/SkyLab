@@ -73,7 +73,8 @@
 
   .segmentBtn {
     flex: 1 1 0;
-    min-width: 0;
+    /* 不設 min-width: 0：各段不縮到比內容還窄，放不下時整組真的溢出，
+       layout effect 才量得到、收成下拉（否則文字會向兩側溢出蓋到隔壁段） */
     justify-content: center;
   }
 }

@@ -7,7 +7,7 @@ import uuid
 from sqlmodel import Session
 
 from app.core.i18n import t
-from app.exceptions import NotFoundError
+from app.exceptions import ConflictError, NotFoundError
 from app.models import TemplateAttachment, VMTemplate, VMTemplateStatus
 from app.models.trash import get_with_trashed
 from app.services.recycle_bin.core import TrashKind
@@ -27,6 +27,10 @@ class TemplateHandler(RowTrashHandler[VMTemplate]):
     def check_restore(self, session: Session, row: VMTemplate) -> None:
         if row.status == VMTemplateStatus.deleted:
             raise NotFoundError(t("recycleBin.itemNotFound"))
+        if template_service._has_active_task(
+            session, row.id, (template_service.TASK_DELETE,)
+        ):
+            raise ConflictError(t("template.deleteInProgress"))
 
     def hard_delete(
         self, session: Session, row: VMTemplate, *, actor_id: uuid.UUID | None

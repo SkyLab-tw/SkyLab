@@ -3,13 +3,16 @@
 
 資格判定在 ``snapshot_cleanup_policy`` 純函式。每 tick 至多掃
 ``SNAPSHOT_CLEANUP_BATCH_SIZE`` 台，以 module-level vmid 游標輪替，
-掃完一輪歸零重來。刪除後寫 audit log 並 email 通知 VM 擁有者
+掃完一輪歸零重來；刪除數與總耗時各有上限，達到上限就停在本台、
+下輪重掃這台，避免逐一等 PVE 刪除拖住整個排程迴圈。刪除後寫
+audit log 並 email 通知 VM 擁有者
 （email 失敗吞掉，絕不使排程 task 崩潰）。
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -29,6 +32,12 @@ from app.utils import send_email
 logger = logging.getLogger(__name__)
 
 SNAPSHOT_CLEANUP_BATCH_SIZE = 20
+# 每 tick 最多刪幾個快照：刪一個要等 PVE 任務跑完才回來，
+# 不設上限時積壓多時會把排程迴圈（開機、關機、刪除佇列…）整個拖住。
+SNAPSHOT_CLEANUP_MAX_DELETIONS_PER_TICK = 20
+# 每 tick 的總耗時上限：單次刪除最長可等租約上限（300 秒），
+# 只看刪除數仍擋不住儲存卡住的情況，所以到時間就停在本台、下輪繼續。
+SNAPSHOT_CLEANUP_TIME_BUDGET_SECONDS = 120.0
 
 
 class _ScanCursor:
@@ -42,6 +51,10 @@ _cursor = _ScanCursor()
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _monotonic_now() -> float:
+    return time.monotonic()
 
 
 def _get_config(session: Session) -> Any:
@@ -66,28 +79,25 @@ def _list_scan_batch(session: Session, cursor: int, limit: int) -> list[Resource
 
 
 def _closed_mining_snapshots(session: Session, vmid: int) -> dict[str, datetime]:
-    """該 vmid 已結案事件的 {存證快照名: 結案時間}；查詢失敗回空 dict。
+    """該 vmid 已結案事件的 {存證快照名: 結案時間}。
 
     只在該機器真的有 ``mining-*`` 快照時才查（多數機器沒有，省掉一次查詢）。
+    查詢失敗時例外往上拋，由呼叫端的 per-machine except 做 rollback 並
+    記 ERROR，這台這一輪整台略過：吞掉例外回空 dict 會讓主 session 的
+    交易留在中止狀態，後面的刪除與稽核寫入接著失敗，快照在 PVE 上刪掉
+    卻沒有稽核也沒有通知。
     """
-    try:
-        rows = session.exec(
-            select(MiningIncident).where(
-                MiningIncident.vmid == vmid,
-                MiningIncident.status.in_(  # type: ignore[attr-defined]
-                    (
-                        MiningIncidentStatus.dismissed,
-                        MiningIncidentStatus.banned,
-                    )
-                ),
-            )
-        ).all()
-    except Exception:
-        logger.warning(
-            "Failed to load mining incidents for vmid=%s; evidence snapshots kept",
-            vmid,
+    rows = session.exec(
+        select(MiningIncident).where(
+            MiningIncident.vmid == vmid,
+            MiningIncident.status.in_(  # type: ignore[attr-defined]
+                (
+                    MiningIncidentStatus.dismissed,
+                    MiningIncidentStatus.banned,
+                )
+            ),
         )
-        return {}
+    ).all()
     closed: dict[str, datetime] = {}
     for incident in rows:
         if not incident.snapshot_name:
@@ -147,8 +157,10 @@ def _audit_and_notify(
             html_content=body + "<p>skylab-init 初始快照不受影響。</p>",
         )
     except Exception:
-        logger.warning(
-            "Failed to send snapshot cleanup email for vmid=%s", resource.vmid
+        logger.exception(
+            "Failed to send snapshot cleanup email for vmid=%s to %s",
+            resource.vmid,
+            user.email,
         )
 
 
@@ -157,6 +169,7 @@ def process_snapshot_cleanup() -> int:
     try:
         deleted = 0
         now = _utc_now()
+        started_at = _monotonic_now()
         from app.core.db import engine
 
         with Session(engine) as session:
@@ -169,29 +182,44 @@ def process_snapshot_cleanup() -> int:
             if not batch:
                 _reset_cursor()
                 return 0
-            _cursor.vmid = int(batch[-1].vmid)
+            # commit()/rollback() 會讓 batch 裡的 ORM 物件過期，之後再讀
+            # resource.vmid 可能拋 ObjectDeletedError（該列已被別的行程刪掉），
+            # 所以先把 vmid 存成純值，迴圈內用 session.get 重讀，查不到就跳過。
+            batch_vmids = [int(resource.vmid) for resource in batch]
             pve_map = proxmox_service.list_all_resources_by_vmid()
 
-            for resource in batch:
-                pve_info = pve_map.get(resource.vmid)
-                if pve_info is None:
-                    continue
-                node = str(pve_info.get("node") or "")
-                rtype: Literal["qemu", "lxc"] = (
-                    "lxc" if str(pve_info.get("type") or "") == "lxc" else "qemu"
-                )
+            for vmid in batch_vmids:
+                if (
+                    deleted >= SNAPSHOT_CLEANUP_MAX_DELETIONS_PER_TICK
+                    or _monotonic_now() - started_at
+                    >= SNAPSHOT_CLEANUP_TIME_BUDGET_SECONDS
+                ):
+                    break
                 try:
-                    snapshots = proxmox_service.list_snapshots(
-                        node, resource.vmid, rtype
+                    resource = session.get(Resource, vmid, populate_existing=True)
+                    if resource is None:
+                        _cursor.vmid = vmid
+                        continue
+                    pve_info = pve_map.get(vmid)
+                    if pve_info is None:
+                        _cursor.vmid = vmid
+                        continue
+                    node = str(pve_info.get("node") or "")
+                    rtype: Literal["qemu", "lxc"] = (
+                        "lxc" if str(pve_info.get("type") or "") == "lxc" else "qemu"
                     )
+                    snapshots = proxmox_service.list_snapshots(node, vmid, rtype)
+                    # 先查結案事件再刪任何快照：查詢失敗就整台略過，
+                    # 不可刪掉一般快照後才發現交易已中止、寫不了稽核與通知。
                     closed_incidents: dict[str, datetime] | None = None
+                    if any(
+                        str(snap.get("name") or "").startswith(MINING_SNAPSHOT_PREFIX)
+                        for snap in snapshots
+                    ):
+                        closed_incidents = _closed_mining_snapshots(session, vmid)
+                    cap_hit = False
                     for snap in snapshots:
                         snap_name = str(snap.get("name") or "")
-                        if snap_name.startswith(MINING_SNAPSHOT_PREFIX):
-                            if closed_incidents is None:
-                                closed_incidents = _closed_mining_snapshots(
-                                    session, resource.vmid
-                                )
                         if not is_cleanup_eligible(
                             name=snap.get("name"),
                             snaptime=snap.get("snaptime"),
@@ -200,17 +228,24 @@ def process_snapshot_cleanup() -> int:
                             mining_closed_at=(closed_incidents or {}).get(snap_name),
                         ):
                             continue
+                        if (
+                            deleted >= SNAPSHOT_CLEANUP_MAX_DELETIONS_PER_TICK
+                            or _monotonic_now() - started_at
+                            >= SNAPSHOT_CLEANUP_TIME_BUDGET_SECONDS
+                        ):
+                            cap_hit = True
+                            break
                         with operation_lease_service.lease(
                             session,
-                            resource.vmid,
+                            vmid,
                             "snapshot_cleanup",
                             ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
                         ):
                             operation_lease_service.ensure_current_owner(
-                                session, resource.vmid
+                                session, vmid
                             )
                             proxmox_service.delete_snapshot(
-                                node, resource.vmid, rtype, str(snap.get("name"))
+                                node, vmid, rtype, str(snap.get("name"))
                             )
                         is_evidence = snap_name.startswith(MINING_SNAPSHOT_PREFIX)
                         _audit_and_notify(
@@ -226,12 +261,20 @@ def process_snapshot_cleanup() -> int:
                         )
                         deleted += 1
                         session.commit()
+                    if cap_hit:
+                        # 這台還沒掃完，游標停在上一台，下輪重掃這台。
+                        break
+                    _cursor.vmid = vmid
                 except Exception:
                     session.rollback()
-                    logger.exception(
-                        "Snapshot cleanup failed for vmid=%s", resource.vmid
-                    )
+                    logger.exception("Snapshot cleanup failed for vmid=%s", vmid)
+                    # 單台失敗也要推進游標，壞掉的那台下一次繞回來再試；
+                    # 否則 vmid 最大的那台持續失敗時，後續每輪都只掃它，
+                    # 其他機器的快照永遠不會再被掃到。
+                    _cursor.vmid = vmid
         return deleted
     except Exception:
+        # 整輪失敗要往上拋給排程 runner 記成失敗；吞掉回 0 會讓系統健康
+        # 把停擺的清理記成成功。逐台機器的隔離仍在迴圈內的 try／except。
         logger.exception("process_snapshot_cleanup failed")
-        return 0
+        raise

@@ -45,6 +45,7 @@ export function TotpSection() {
       <div className={styles.totpCell}>
         <TotpEnrollment
           key={state}
+          autoFocus={false}
           service={TOTP_SERVICES[state]}
           onConfirmed={() => toast.success("示範：兩步驟驗證已啟用（假服務）")}
           onCancel={() => toast.info("示範：取消")}

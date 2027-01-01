@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, col, func, select
 
@@ -112,7 +113,18 @@ def test_auth_model_and_quota_rejections_write_no_rows(
     db: Session,
     upstream: dict[str, Any],  # noqa: F811
     model_limits: None,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 緩衝寫入要等 1 秒或滿 100 筆才落 DB，單純比列數抓不到經緩衝的入帳；
+    # 直接攔住 RejectionBuffer.add，三個拒絕都不能呼叫它。
+    buffered: list[dict[str, Any]] = []
+
+    def _record_add(self: usage_batch.RejectionBuffer, row: dict[str, Any]) -> bool:
+        buffered.append(row)
+        return True
+
+    monkeypatch.setattr(usage_batch.RejectionBuffer, "add", _record_add)
+
     api_key, _credential_id, _headers = _issue_ai_api_key(
         client=client,
         db=db,
@@ -132,4 +144,5 @@ def test_auth_model_and_quota_rejections_write_no_rows(
         assert call() == status
         assert _http_count(status) == count + 1
 
+    assert buffered == []
     assert _total_rows(db) == before

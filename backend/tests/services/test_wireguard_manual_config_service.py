@@ -9,13 +9,12 @@ from __future__ import annotations
 import base64
 import re
 import uuid
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.core.i18n import t, translate
 from app.exceptions import ConflictError, NotFoundError
@@ -33,14 +32,6 @@ TARGET = WireGuardConnectionTarget(
 
 def _public_key(seed: int = 1) -> str:
     return base64.b64encode(bytes([seed]) * 32).decode("ascii")
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 @pytest.fixture()

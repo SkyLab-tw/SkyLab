@@ -15,6 +15,7 @@ const BUILD_MS = 1600;
 const REVIEW_MS = 1200; // 規格申請等管理員核准（示意，實際由管理員在「申請審核」按）
 const REBOOT_MS = 1400; // 套用新規格：關機、改規格、開機
 const EXPIRE_STEP_MS = 800;
+const RECYCLE_MS = 900; // 回收消散動畫（Games.module.scss 的 px-dissolve）播完才切到 empty
 
 /**
  * 第 1 關：一台機器的一生，照實際系統的流程：
@@ -22,45 +23,37 @@ const EXPIRE_STEP_MS = 800;
  *   快照：資源詳情的「快照」分頁按「建立快照」；
  *   調整規格：送出申請 → 管理員核准 → 自己按「套用新規格」（關機、改規格、開機），不用重灌；
  *   到期回收：不是按鈕，是排程自動做——到期前寄信、到期關機、寬限 7 天後回收（這裡用「快轉到到期日」示範）。
- * 四個步驟都做過就過關；上方的步驟列跟著亮。
- * preview：示意畫面，停在「建好、快照過、加過規格」的樣子。
+ * 四個步驟做過，上方的步驟列跟著亮。
  * onEvent：created／snapshot／resized／recycled（章魚導覽用）。
  */
-export default function LifecycleGame({ onWin, onEvent, preview = false }) {
+export default function LifecycleGame({ onEvent }) {
   const emit = useEmit(onEvent);
   const { t } = useTranslation("pixel");
   const { t: tl } = useTranslation("landing");
   const steps = tl("lifecycle.steps", { returnObjects: true });
   const templates = STATS.templates;
   const [tpl, setTpl] = useState(templates[0].name);
-  const [phase, setPhase] = useState(preview ? "running" : "empty"); // empty | building | running | expiring
+  const [phase, setPhase] = useState("empty"); // empty | building | running | expiring | recycling
   const [power, setPower] = useState("on"); // on | rebooting | off
   const [resize, setResize] = useState("idle"); // idle | pending | approved
-  const [spec, setSpec] = useState(preview ? 1 : 0);
-  const [snaps, setSnaps] = useState(preview ? ["snap-01"] : []);
-  const [log, setLog] = useState(() =>
-    preview
-      ? [
-          t("lifecycle.log.resized", SPECS[1]),
-          t("lifecycle.log.snap", { name: "snap-01" }),
-          t("lifecycle.log.created", { tpl: templates[0].name, vm: "vm-2481", ...SPECS[0] }),
-        ]
-      : [],
-  );
-  const [done, setDone] = useState(() => new Set(preview ? [0, 1, 2] : []));
+  const [spec, setSpec] = useState(0);
+  const [snaps, setSnaps] = useState([]);
+  const [log, setLog] = useState([]);
+  const [done, setDone] = useState(() => new Set());
   const [vmNo, setVmNo] = useState(2481);
   const timers = useRef([]);
+  const snapSeq = useRef(0); // 快照編號的遞增序號（只顯示最近四張，編號不能用顯示陣列的長度算）
+  const resizeTimer = useRef(null); // 等管理員核准的計時器；快轉到到期日時要取消
   const vm = `vm-${vmNo}`;
 
   useEffect(() => () => timers.current.forEach(window.clearTimeout), []);
-  const later = (ms, fn) => timers.current.push(window.setTimeout(fn, ms));
+  const later = (ms, fn) => {
+    const id = window.setTimeout(fn, ms);
+    timers.current.push(id);
+    return id;
+  };
 
-  const mark = (step) =>
-    setDone((prev) => {
-      const next = new Set(prev).add(step);
-      if (next.size === 4 && prev.size < 4) onWin?.();
-      return next;
-    });
+  const mark = (step) => setDone((prev) => new Set(prev).add(step));
   const push = (line) => setLog((prev) => [line, ...prev].slice(0, 4));
 
   const create = () => {
@@ -69,6 +62,7 @@ export default function LifecycleGame({ onWin, onEvent, preview = false }) {
     setResize("idle");
     setSpec(0);
     setSnaps([]);
+    snapSeq.current = 0;
     later(BUILD_MS, () => {
       setPhase("running");
       push(t("lifecycle.log.created", { tpl, vm, ...SPECS[0] }));
@@ -77,7 +71,8 @@ export default function LifecycleGame({ onWin, onEvent, preview = false }) {
     });
   };
   const snapshot = () => {
-    const name = `snap-${String(snaps.length + 1).padStart(2, "0")}`;
+    snapSeq.current += 1;
+    const name = `snap-${String(snapSeq.current).padStart(2, "0")}`;
     setSnaps((prev) => [...prev, name].slice(-4));
     push(t("lifecycle.log.snap", { name }));
     mark(1);
@@ -87,7 +82,8 @@ export default function LifecycleGame({ onWin, onEvent, preview = false }) {
   const askResize = () => {
     setResize("pending");
     push(t("lifecycle.log.asked", next));
-    later(REVIEW_MS, () => {
+    resizeTimer.current = later(REVIEW_MS, () => {
+      resizeTimer.current = null;
       setResize("approved");
       push(t("lifecycle.log.approved"));
     });
@@ -104,6 +100,11 @@ export default function LifecycleGame({ onWin, onEvent, preview = false }) {
     });
   };
   const fastForward = () => {
+    // 等核准中的計時器不能在到期關機之後還觸發，取消它
+    if (resizeTimer.current !== null) {
+      window.clearTimeout(resizeTimer.current);
+      resizeTimer.current = null;
+    }
     setPhase("expiring");
     setResize("idle");
     push(t("lifecycle.log.mail", { vm }));
@@ -112,6 +113,9 @@ export default function LifecycleGame({ onWin, onEvent, preview = false }) {
       push(t("lifecycle.log.off", { vm }));
     });
     later(EXPIRE_STEP_MS * 2, () => {
+      setPhase("recycling");
+    });
+    later(EXPIRE_STEP_MS * 2 + RECYCLE_MS, () => {
       push(t("lifecycle.log.recycled", { vm }));
       mark(3);
       emit("recycled");
@@ -183,7 +187,7 @@ export default function LifecycleGame({ onWin, onEvent, preview = false }) {
                   </button>
                 )}
                 <button type="button" className={styles.btnGhost} onClick={fastForward} disabled={!running} data-act="recycled">
-                  {phase === "expiring" ? t("lifecycle.expiring") : t("lifecycle.recycle")}
+                  {phase === "expiring" || phase === "recycling" ? t("lifecycle.expiring") : t("lifecycle.recycle")}
                 </button>
               </>
             )}

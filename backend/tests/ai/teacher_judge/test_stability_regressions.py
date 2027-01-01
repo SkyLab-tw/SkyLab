@@ -197,7 +197,10 @@ async def test_teacher_instruction_reaches_attachment_extraction_and_each_row(mo
     instruction = "只檢查第二部分，Python 版本以 3.12 為準"
     captured = []
 
-    async def extract(payload, timeout=60.0):
+    empty_flags = []
+
+    async def extract(payload, timeout=60.0, *, allow_empty_content=False):
+        empty_flags.append(allow_empty_content)
         assert instruction in payload["messages"][-1]["content"]
         return json.dumps({"items": [{"title": "Python version"}]}), {"completion_tokens": 10}
 
@@ -212,6 +215,8 @@ async def test_teacher_instruction_reaches_attachment_extraction_and_each_row(mo
         teacher_message=instruction, rubric_context="{}", attachment_context="Old document",
     )
     assert captured == [instruction]
+    # 附件拆解需要 JSON 回覆，空回覆必須觸發修正，不可放行。
+    assert empty_flags == [False]
     assert result.item_results[0]["status"] == "needs_information"
 
 
@@ -266,6 +271,9 @@ def test_artifact_generation_does_not_write_back_an_older_source_snapshot(monkey
 def test_plan_that_cannot_return_all_step_identities_fails_before_execution():
     analysis = _analysis({"type": "file_stat", "path": "/tmp/student.txt"}, {"type": "exists", "expected": True})
     step = analysis.items[0].check_steps[0]
-    analysis.items[0].check_steps = [step.model_copy(update={"id": f"check-{index}"}) for index in range(500)]
+    # file_stat 沒有等待時限，預算只有每步驟 5 秒預留加 30 秒餘裕：
+    # 170 步預算 880 秒，未超過 900 秒上限，但結果文字上限已低於 64，
+    # 仍無法把每個步驟的身份完整回傳。
+    analysis.items[0].check_steps = [step.model_copy(update={"id": f"check-{index}"}) for index in range(170)]
     with pytest.raises(CheckPlanContractError, match="檢查步驟過多"):
         compile_check_plan(analysis, target_node_key="web")

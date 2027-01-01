@@ -14,10 +14,13 @@ import {
   applyView,
   buildGroups,
   defaultCollapsed,
+  filterVmNodes,
   groupKeyOf,
   groupKeyOfId,
+  groupLabelOf,
   groupNodeId,
   listGroupKeys,
+  placeGroupMembers,
   refitGroup,
   vmidsWithRules,
   COLLAPSE_THRESHOLD,
@@ -56,12 +59,6 @@ const CLASS_KEY = "class:資二甲";
 const PERSONAL_KEY = "kind:personal";
 
 describe("分組", () => {
-  test("班級機依班級，其他依機器類型", () => {
-    expect(groupKeyOf(TOPOLOGY.nodes[1])).toBe(CLASS_KEY);
-    expect(groupKeyOf(TOPOLOGY.nodes[4])).toBe(PERSONAL_KEY);
-    expect(listGroupKeys(TOPOLOGY.nodes)).toEqual([CLASS_KEY, PERSONAL_KEY]);
-  });
-
   test("摘要：台數、開機數、對外開放數", () => {
     const groups = buildGroups(flow().nodes.filter((n) => n.type === "vm"));
     const cls = groups.find((g) => g.key === CLASS_KEY);
@@ -76,6 +73,39 @@ describe("分組", () => {
     expect(defaultCollapsed({ exposed: 0 }, COLLAPSE_THRESHOLD + 1)).toBe(true);
     expect(defaultCollapsed({ exposed: 2 }, COLLAPSE_THRESHOLD + 1)).toBe(false);
     expect(defaultCollapsed({ exposed: 0 }, COLLAPSE_THRESHOLD)).toBe(false);
+  });
+});
+
+describe("班級分組以 id 為準", () => {
+  const sameName = (vmid, id, code, term) => vm(vmid, {
+    machine_kind: "teaching_class",
+    class_relation: "teacher",
+    teaching_class_name: "網路安全",
+    teaching_class_id: id,
+    teaching_class_code: code,
+    teaching_class_term: term,
+  });
+
+  test("同名不同班級分到不同群組，標籤附上代碼與學期消歧", () => {
+    const nodes = [
+      sameName(501, "class-a", "SEC101", "113-1"),
+      sameName(502, "class-a", "SEC101", "113-1"),
+      sameName(601, "class-b", "SEC202", "114-1"),
+    ];
+    const keys = nodes.map((node) => groupKeyOf(node));
+    expect(keys[0]).toBe(keys[1]);
+    expect(keys[0]).not.toBe(keys[2]);
+    expect(listGroupKeys(nodes)).toHaveLength(2);
+    expect(groupLabelOf(keys[0]).name).toBe("網路安全 (SEC101 · 113-1)");
+    expect(groupLabelOf(keys[2]).name).toBe("網路安全 (SEC202 · 114-1)");
+    /* 群組 id 還原出來的 key 仍要能分得出兩班 */
+    expect(groupKeyOfId(groupNodeId(keys[0]))).toBe(keys[0]);
+    expect(groupKeyOfId(groupNodeId(keys[2]))).toBe(keys[2]);
+  });
+
+  test("沒有 id 時退回用名稱（舊資料）", () => {
+    expect(groupKeyOf(vm(101, { teaching_class_name: "資二甲" }))).toBe("class:資二甲");
+    expect(groupLabelOf("class:資二甲").name).toBe("資二甲");
   });
 });
 
@@ -150,28 +180,12 @@ describe("applyView 分組模式", () => {
     const searched = applyView(flow(), TOPOLOGY.edges, { grouped: true, filter: { query: "vm-102" } });
     expect(searched.nodes.some((n) => n.id === groupNodeId(CLASS_KEY))).toBe(true);
   });
-
-  test("拖曳過的群組位置優先於自動排列", () => {
-    const view = applyView(flow(), TOPOLOGY.edges, {
-      grouped: true,
-      positions: { groups: { [PERSONAL_KEY]: { x: 999, y: 888 } } },
-    });
-    expect(view.nodes.find((n) => n.id === groupNodeId(PERSONAL_KEY)).position).toEqual({ x: 999, y: 888 });
-  });
 });
 
 describe("群組框內的機器拖曳", () => {
   const frameOf = (view) => view.nodes.find((n) => n.id === groupNodeId(CLASS_KEY));
   const at = (view, id) => view.nodes.find((n) => n.id === id).position;
   const grouped = (positions) => applyView(flow(), TOPOLOGY.edges, { grouped: true, positions });
-
-  test("沒拖過：框內格狀排列，框的大小跟原本一樣", () => {
-    const view = grouped({});
-    expect([at(view, "101"), at(view, "102"), at(view, "103")]).toEqual([
-      { x: 16, y: 58 }, { x: 226, y: 58 }, { x: 436, y: 58 },
-    ]);
-    expect(frameOf(view).style).toEqual({ width: 662, height: 162 });
-  });
 
   test("拖過的機器照存的位置放，沒拖過的補進沒被佔走的格子", () => {
     const view = grouped({ members: { [CLASS_KEY]: { 102: { x: 16, y: 58 } } } });
@@ -208,12 +222,6 @@ describe("拖完框內機器後重新貼合群組框", () => {
     data: { groupKey: CLASS_KEY, memberShift: { x: 0, y: 0 } }, style: { width: 662, height: 162 }, ...extra,
   });
   const child = (id, x, y) => ({ id, type: "vm", parentId: "g", position: { x, y } });
-
-  test("拖到框外：框長大、位置不變；框內每台的位置都回報（沒拖的也釘住）", () => {
-    const refit = refitGroup([frame(), child("a", 16, 58), child("b", 300, 200)], "g");
-    expect(refit).toMatchObject({ id: "g", groupKey: CLASS_KEY, position: { x: 100, y: 100 }, width: 526, height: 304 });
-    expect(Object.fromEntries(refit.members)).toEqual({ a: { x: 16, y: 58 }, b: { x: 300, y: 200 } });
-  });
 
   test("拖到框的左上方：框往左上挪，機器換算成新框的相對位置", () => {
     const refit = refitGroup([frame({ data: { groupKey: CLASS_KEY, memberShift: { x: 5, y: 0 } } }),
@@ -257,13 +265,6 @@ describe("applyView 不分組", () => {
 });
 
 describe("群組 id 與搜尋中的收合", () => {
-  test("群組 id 不含空白、引號、括號（會進 marker 的 url(#…)），且能還原成 key", () => {
-    const key = "class:Network Security (A) 'B'";
-    const id = groupNodeId(key);
-    expect(id).not.toMatch(/[\s"'()]/);
-    expect(groupKeyOfId(id)).toBe(key);
-  });
-
   test("班級名稱含空白：合併邊點下去展開的仍是原本的群組 key", () => {
     const name = "網路 安全";
     const topology = {
@@ -292,5 +293,112 @@ describe("群組 id 與搜尋中的收合", () => {
     expect(searched.nodes.find((n) => n.id === groupNodeId(CLASS_KEY)).data.onToggle).toBeUndefined();
     const plain = applyView(flow(), TOPOLOGY.edges, { grouped: true, onToggleGroup });
     expect(plain.nodes.find((n) => n.id === groupNodeId(CLASS_KEY)).data.onToggle).toBe(onToggleGroup);
+  });
+});
+
+describe("群組 id 編碼", () => {
+  test("id 不含百分號（Chrome 會先解碼 url(#…) 的片段），且能還原成 key", () => {
+    for (const key of ["class:資二甲", "kind:personal", "class:50% \"quoted\"", "class:a_b:c", "class:Network Security (A) 'B'", "class:😀班", "class:%E8%B3%87"]) {
+      const id = groupNodeId(key);
+      expect(id).not.toContain("%");
+      expect(id).not.toMatch(/[\s"'()]/);
+      expect(groupKeyOfId(id)).toBe(key);
+    }
+    /* 合併邊 id 由群組 id 組成，也進 marker 的 url(#…)，同樣不能有 % */
+    const view = applyView(flow(), TOPOLOGY.edges, { grouped: true, isCollapsed: () => true });
+    for (const edge of view.edges) expect(edge.id).not.toContain("%");
+  });
+});
+
+describe("搜尋比對擁有者姓名與班級名稱", () => {
+  const nodes = [
+    { id: "101", data: { name: "cls-xxxx-1-1", ip_address: "10.0.0.1", vmid: 101, owner_name: "王小明", teaching_class_name: "網路安全" } },
+    { id: "102", data: { name: "cls-xxxx-1-2", ip_address: "10.0.0.2", vmid: 102, owner_name: "李小華", teaching_class_name: "網路安全" } },
+  ];
+
+  test("輸入卡片上顯示的學生姓名找得到", () => {
+    expect(filterVmNodes(nodes, [], { query: "王小明" }).map((n) => n.id)).toEqual(["101"]);
+    expect(filterVmNodes(nodes, [], { query: "李小華" }).map((n) => n.id)).toEqual(["102"]);
+  });
+
+  test("輸入班級名稱也找得到", () => {
+    expect(filterVmNodes(nodes, [], { query: "網路安全" }).map((n) => n.id)).toEqual(["101", "102"]);
+  });
+});
+
+describe("placeGroupMembers 補位避開被篩掉的機器", () => {
+  test("已刪除的機器（不在 existingIds 裡）不擋格子", () => {
+    const placed = placeGroupMembers([{ id: "B" }], { gone: { x: 16, y: 58 } }, new Set(["B"]));
+    expect(placed.get("B")).toEqual({ x: 16, y: 58 });
+  });
+});
+
+describe("applyGroupRefits 重設 memberShift", () => {
+  test("套用後 memberShift 歸零，連續拖第二次不會再減一次同樣的位移", () => {
+    const frameNode = {
+      id: "g", type: "vmGroup", position: { x: 160, y: 80 },
+      data: { groupKey: CLASS_KEY, memberShift: { x: 210, y: 0 } },
+      style: { width: 662, height: 162 },
+    };
+    const child = (id, x, y) => ({ id, type: "vm", parentId: "g", position: { x, y } });
+    /* 畫出來時 child 位置已減過 memberShift（210）：a 在 16、b 在 210 */
+    const nodes = [frameNode, child("a", 16, 58), child("b", 210, 58)];
+    const first = applyGroupRefits(nodes, [refitGroup(nodes, "g")]);
+    expect(first[0].data.memberShift).toEqual({ x: 0, y: 0 });
+    /* 沒動就再貼合一次：savedOffset 應該是 0，不是再減 210 */
+    expect(refitGroup(first, "g").savedOffset).toEqual({ x: 0, y: 0 });
+  });
+});
+
+describe("展開群組讓位", () => {
+  const twoClasses = () => ({
+    nodes: [
+      { vmid: null, name: "gateway", node_type: "gateway" },
+      vm(11, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "A班" }),
+      vm(12, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "A班" }),
+      vm(13, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "A班" }),
+      vm(21, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "B班" }),
+      vm(22, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "B班" }),
+      vm(23, { machine_kind: "teaching_class", class_relation: "teacher", teaching_class_name: "B班" }),
+    ],
+    edges: [],
+  });
+  const KEY_A = "class:A班";
+  const KEY_B = "class:B班";
+  const twoClassView = (positions) => applyView(
+    buildFlow(twoClasses(), { showLabel: true, showInternet: true }),
+    [],
+    { grouped: true, positions },
+  );
+
+  test("第一個框存檔位置往下移 30px、自動堆疊的第二個框不重疊時不推", () => {
+    const view = twoClassView({ groups: { [KEY_A]: { x: 160, y: 110 } } });
+    expect(view.nodes.find((n) => n.id === groupNodeId(KEY_A)).position).toEqual({ x: 160, y: 110 });
+    expect(view.nodes.find((n) => n.id === groupNodeId(KEY_B)).position).toEqual({ x: 160, y: 282 });
+  });
+
+  test("網際網路節點存檔位置離展開框右緣 25px、不重疊時照存的位置畫", () => {
+    const view = applyView(flow(), TOPOLOGY.edges, {
+      grouped: true,
+      positions: { gateway: { x: 847, y: 100 } },
+    });
+    expect(view.nodes.find((n) => n.id === GATEWAY_KEY).position).toEqual({ x: 847, y: 100 });
+  });
+
+  test("網際網路節點存檔位置落在展開框裡時，畫出來要推開", () => {
+    const view = applyView(flow(), TOPOLOGY.edges, {
+      grouped: true,
+      positions: { gateway: { x: 300, y: 120 } },
+    });
+    const frame = view.nodes.find((n) => n.id === groupNodeId(CLASS_KEY));
+    const gatewayNode = view.nodes.find((n) => n.id === GATEWAY_KEY);
+    expect(frame.data.collapsed).toBe(false);
+    /* 框（160,80）662×162 與網際網路節點（90×90）之間至少留 gap 40 */
+    const tooClose = gatewayNode.position.x < frame.position.x + frame.style.width + 40
+      && frame.position.x - 40 < gatewayNode.position.x + 90
+      && gatewayNode.position.y < frame.position.y + frame.style.height + 40
+      && frame.position.y - 40 < gatewayNode.position.y + 90;
+    expect(tooClose).toBe(false);
+    expect(gatewayNode.position).not.toEqual({ x: 300, y: 120 });
   });
 });

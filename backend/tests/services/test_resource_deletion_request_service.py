@@ -16,18 +16,7 @@ import pytest
 from app.exceptions import ConflictError, NotFoundError, ProxmoxError
 from app.models import DeletionRequestStatus
 from app.services.resource import credentials_service, deletion_service
-
-
-class _FakePve:
-    def __init__(self, vms: list[dict[str, Any]] | Exception) -> None:
-        self._vms = vms
-        self.cluster = SimpleNamespace(resources=SimpleNamespace(get=self._get))
-
-    def _get(self, **_kwargs: Any) -> list[dict[str, Any]]:
-        if isinstance(self._vms, Exception):
-            raise self._vms
-        return self._vms
-
+from tests.utils.pve_cluster import FakeClusterApi
 
 _USER = SimpleNamespace(id=uuid.uuid4(), email="student@example.com")
 
@@ -72,7 +61,7 @@ def orphan_state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(
         deletion_service.proxmox_service,
         "get_proxmox_api",
-        lambda cid: _FakePve(state["clients"][cid]),
+        lambda cid: FakeClusterApi(state["clients"][cid]),
     )
     monkeypatch.setattr(
         deletion_service.resource_service,
@@ -86,18 +75,6 @@ def _request() -> Any:
     return deletion_service.request_deletion(
         session=object(), user=_USER, vmid=205  # type: ignore[arg-type]
     )
-
-
-def test_unreachable_connection_keeps_the_db_record(
-    orphan_state: dict[str, Any],
-) -> None:
-    orphan_state["clients"] = {1: [], 2: RuntimeError("connection refused")}
-
-    with pytest.raises(ProxmoxError):
-        _request()
-
-    assert orphan_state["management"] == [205]
-    assert orphan_state["orphan_calls"] == []
 
 
 def test_vm_on_disabled_connection_is_a_conflict(

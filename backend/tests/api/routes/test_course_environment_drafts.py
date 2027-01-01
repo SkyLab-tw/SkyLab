@@ -5,12 +5,26 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from sqlmodel import Session
 
 from app.api.routes import course_environments as routes
 from app.exceptions import BadRequestError
-from app.models import CourseEnvironment, CourseEnvironmentVersion
+from app.models import (
+    AuditLog,
+    CourseEnvironment,
+    CourseEnvironmentEdge,
+    CourseEnvironmentFile,
+    CourseEnvironmentNode,
+    CourseEnvironmentPublication,
+    CourseEnvironmentVersion,
+    QuickPracticeSession,
+    TeachingClass,
+    User,
+    VMTemplate,
+)
 from app.schemas.course_environment import EnvironmentDraftIn, EnvironmentNodeIn
 from app.services.course_environment import environment_service
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture(autouse=True)
@@ -32,7 +46,9 @@ def workspace(monkeypatch):
     monkeypatch.setattr(
         environment_service, "get_environment", lambda *args: environment
     )
-    monkeypatch.setattr(environment_service, "latest_version", lambda *args: version)
+    monkeypatch.setattr(
+        environment_service, "latest_version", lambda *args, **kwargs: version
+    )
     monkeypatch.setattr(
         environment_service, "serialize_version", lambda *args: {"id": environment.id}
     )
@@ -155,55 +171,58 @@ def test_publish_records_the_peer_policy_from_the_draft(workspace, monkeypatch):
     assert version.peer_policy == "segment"
 
 
-def test_a_draft_without_a_policy_publishes_as_explicit(workspace, monkeypatch):
-    """舊草稿沒有這個欄位：預設隔離，寧可少開也不要把整段網路打通。"""
-    user, environment, version, session = workspace
-    node = dict(
-        node_key="web",
-        source_type="custom",
-        custom_image_ref="local:vztmpl/debian.tar.zst",
-        name="web",
-        role="server",
-        resource_type="lxc",
-        cpu=1,
-        memory_mb=1024,
-        disk_gb=8,
+_DRAFT_TABLES = [
+    User.__table__,  # type: ignore[attr-defined]
+    VMTemplate.__table__,  # type: ignore[attr-defined]
+    CourseEnvironment.__table__,  # type: ignore[attr-defined]
+    CourseEnvironmentVersion.__table__,  # type: ignore[attr-defined]
+    CourseEnvironmentNode.__table__,  # type: ignore[attr-defined]
+    CourseEnvironmentEdge.__table__,  # type: ignore[attr-defined]
+    CourseEnvironmentPublication.__table__,  # type: ignore[attr-defined]
+    CourseEnvironmentFile.__table__,  # type: ignore[attr-defined]
+    TeachingClass.__table__,  # type: ignore[attr-defined]
+    QuickPracticeSession.__table__,  # type: ignore[attr-defined]
+    AuditLog.__table__,  # type: ignore[attr-defined]
+]
+
+
+@pytest.fixture
+def draft_db():
+    # 記憶體 SQLite 走真的查詢：重試去重靠 draft_request_id 查表，
+    # 用 Mock 固定 session.get 查得到既有列驗證不到這條路徑。
+    engine = sqlite_engine(tables=_DRAFT_TABLES)
+    with Session(engine) as session:
+        yield session
+
+
+def test_retry_creation_by_environment_id_checks_access(draft_db, monkeypatch):
+    # 用環境主鍵重送（續寫既有草稿）時，路由要經過 get_environment
+    # 的權限檢查才能存檔。
+    user = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
+    created = routes.create_environment_draft(
+        EnvironmentDraftIn(
+            configuration={"name": "First"}, editor={}, draft_id=uuid.uuid4()
+        ),
+        draft_db,
+        user,
     )
-    version.peer_policy = "segment"
-    version.draft_data = EnvironmentDraftIn(
-        configuration={"name": "Old", "nodes": [node]}, editor={}
-    ).model_dump(mode="json")
-    monkeypatch.setattr(environment_service, "replace_nodes", Mock())
-    monkeypatch.setattr(environment_service, "is_admin", lambda _: False)
+    original_get_environment = environment_service.get_environment
+    checked: list[tuple] = []
+
+    def recording_get_environment(session, current_user, environment_id):
+        checked.append((session, current_user, environment_id))
+        return original_get_environment(session, current_user, environment_id)
+
     monkeypatch.setattr(
-        environment_service.quick_practice,
-        "nodes_for_version",
-        lambda *args, **kwargs: [EnvironmentNodeIn(**node)],
+        environment_service, "get_environment", recording_get_environment
     )
-    monkeypatch.setattr(environment_service, "list_edges", lambda *args: [])
-    monkeypatch.setattr(
-        environment_service.course_publication_service,
-        "list_for_version",
-        lambda *args, **kwargs: [],
+    result = routes.create_environment_draft(
+        EnvironmentDraftIn(
+            configuration={"name": "Second"}, editor={}, draft_id=created["id"]
+        ),
+        draft_db,
+        user,
     )
-
-    routes.publish_environment(environment.id, session, user)
-
-    assert version.peer_policy == "explicit"
-
-
-def test_retry_creation_reuses_id_and_checks_access(workspace, monkeypatch):
-    user, environment, version, session = workspace
-    session.get.return_value = environment
-    access = Mock(return_value=environment)
-    monkeypatch.setattr(environment_service, "get_environment", access)
-    body = EnvironmentDraftIn(
-        configuration={}, editor={}, draft_id=environment.id
-    )
-    routes.create_environment_draft(body, session, user)
-    access.assert_called_once_with(session, user, environment.id)
-    assert all(
-        not isinstance(call.args[0], CourseEnvironmentVersion)
-        or call.args[0] is version
-        for call in session.add.call_args_list
-    )
+    assert checked == [(draft_db, user, created["id"])]
+    assert result["id"] == created["id"]
+    assert result["draft_data"]["configuration"] == {"name": "Second"}

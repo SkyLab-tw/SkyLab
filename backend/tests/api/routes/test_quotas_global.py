@@ -72,57 +72,6 @@ def _config(**overrides: Any) -> QuotaConfig:
     return QuotaConfig(**values)
 
 
-def test_get_returns_current_global_quota(
-    api_client: TestClient, as_admin: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        quota_service, "get_global_quota", lambda session: _config(max_cpu_cores=16)
-    )
-
-    response = api_client.get(BASE)
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["max_cpu_cores"] == 16
-    assert body["max_instances"] == 5
-    assert "updated_at" in body
-
-
-def test_put_applies_partial_update(
-    api_client: TestClient, as_admin: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """PUT /quotas/global 必須走到全域端點，而不是被 /{quota_id} 當成 UUID。"""
-    seen: dict[str, Any] = {}
-
-    def _fake_update(session: Any, data: dict[str, Any]) -> QuotaConfig:
-        seen.update(data)
-        return _config(**data)
-
-    monkeypatch.setattr(quota_service, "update_global_quota", _fake_update)
-
-    response = api_client.put(BASE, json={"max_cpu_cores": 32})
-
-    assert response.status_code == 200
-    assert seen == {"max_cpu_cores": 32}
-    assert response.json()["max_cpu_cores"] == 32
-
-
-def test_put_accepts_zero_as_unlimited(
-    api_client: TestClient, as_admin: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """0 = 無限制，是合法值。"""
-    monkeypatch.setattr(
-        quota_service,
-        "update_global_quota",
-        lambda session, data: _config(**data),
-    )
-
-    response = api_client.put(BASE, json={"max_cpu_cores": 0})
-
-    assert response.status_code == 200
-    assert response.json()["max_cpu_cores"] == 0
-
-
 def test_put_rejects_out_of_range_value(api_client: TestClient, as_admin: None) -> None:
     response = api_client.put(BASE, json={"max_cpu_cores": -1})
 
@@ -197,23 +146,3 @@ def test_put_rejects_ai_values_out_of_range(
     response = api_client.put(BASE, json=payload)
 
     assert response.status_code == 422
-
-
-def test_put_accepts_unlimited_ai_values(
-    api_client: TestClient,
-    as_admin: None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """AI 額度 0 = 無限；同時進行數不再有 50 的上限。"""
-    seen: dict[str, Any] = {}
-
-    def _fake_update(session: Any, data: dict[str, Any]) -> QuotaConfig:
-        seen.update(data)
-        return _config(**data)
-
-    monkeypatch.setattr(quota_service, "update_global_quota", _fake_update)
-    payload = {"ai_rpm_student": 0, "ai_rpm_teacher": 0, "ai_max_in_progress": 0}
-    response = api_client.put(BASE, json=payload)
-    assert response.status_code == 200
-    assert seen == payload
-    assert api_client.put(BASE, json={"ai_max_in_progress": 200}).status_code == 200

@@ -9,7 +9,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeAll, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
 
 import ClassCreateDialog from "./ClassCreateDialog";
 import { TeachingClassesService } from "../../../services/teachingClasses";
@@ -17,6 +17,16 @@ import i18n from "../../../i18n";
 
 // en／ja 語系檔用到才載入；這裡要檢查三語都有 key，先全部載入
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
+
+/* 固定現在時間：夾具的結束日是 2027-01-10，實際日期過去後會被「已經結束」的檢查擋下。
+   只假造 Date，計時器仍用真的。 */
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 8, 7, 12, 0) });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 /* i18n.t 找不到 key 時回傳 key 本身，比對 t(key) 抓不到漏翻；先確認三個語系都有 */
 const tt = (key, options) => {
@@ -59,7 +69,7 @@ async function flush() {
 }
 
 function mount(props = {}) {
-  const handlers = { onClose: vi.fn(), onCreated: vi.fn(), onUpdated: vi.fn() };
+  const handlers = { onClose: vi.fn(), onUpdated: vi.fn() };
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -93,16 +103,10 @@ function setValue(element, value) {
   });
 }
 
-test("shows one row for each of the class's weekly slots", () => {
-  const view = mount({ item: classItem() });
-
-  expect(view.rows().map((row) => row.querySelector("select").value)).toEqual(["1", "3"]);
-  expect([...view.rows()[0].querySelectorAll('input[type="time"]')].map((input) => input.value)).toEqual(["13:10", "16:00"]);
-});
-
 test("saves the edited slots with their ids so their meetings keep their content", async () => {
   const saved = { id: "c1" };
   const update = vi.spyOn(TeachingClassesService, "update").mockResolvedValue(saved);
+  const create = vi.spyOn(TeachingClassesService, "create").mockResolvedValue({ id: "c2" });
   const view = mount({ item: classItem() });
 
   setValue(view.rows()[1].querySelector("select"), "4");
@@ -114,21 +118,9 @@ test("saves the edited slots with their ids so their meetings keep their content
       { id: "s-thu", weekday: 4, start_time: "09:10", end_time: "12:00" },
     ],
   }));
+  // 這個對話框只編輯既有班級，不走建立班級的路徑
+  expect(create).not.toHaveBeenCalled();
   expect(view.onUpdated).toHaveBeenCalledWith(saved);
-});
-
-test("a class can gain a third weekly slot", async () => {
-  const update = vi.spyOn(TeachingClassesService, "update").mockResolvedValue({ id: "c1" });
-  const view = mount({ item: classItem() });
-
-  const add = [...view.slotField().querySelectorAll("button")].find((button) => button.textContent.includes(tt("ScheduleSlotsField.addSlot")));
-  act(() => add.click());
-  await view.submit();
-
-  const { slots } = update.mock.calls[0][1];
-  expect(slots).toHaveLength(3);
-  // 新增的時段沒有 id；排在下一個還沒有課的星期（週五）
-  expect(slots[2]).toEqual({ weekday: 4, start_time: "09:10", end_time: "12:00" });
 });
 
 test("does not save a schedule that cannot work, and points at the slots", async () => {
@@ -145,28 +137,13 @@ test("does not save a schedule that cannot work, and points at the slots", async
   expect(view.slotField().contains(document.activeElement)).toBe(true);
 });
 
-test("shows the server's reason when the change would drop meetings that have content", async () => {
-  const reason = "這樣調整會少掉已經有內容的課次（2026-09-10）。";
-  vi.spyOn(TeachingClassesService, "update").mockRejectedValue(new Error(reason));
+test("shows the generic save failure when the rejection has no message", async () => {
+  vi.spyOn(TeachingClassesService, "update").mockRejectedValue({});
   const view = mount({ item: classItem() });
 
   await view.submit();
 
-  expect(document.body.textContent).toContain(reason);
+  const alert = [...document.body.querySelectorAll('[role="alert"]')].find((element) => element.textContent.includes(tt("ClassCreateDialog.saveFailed")));
+  expect(alert).toBeTruthy();
   expect(view.onUpdated).not.toHaveBeenCalled();
-});
-
-test("creating a class sends its weekly slots", async () => {
-  const create = vi.spyOn(TeachingClassesService, "create").mockResolvedValue({ id: "c2" });
-  const view = mount();
-  setValue(document.body.querySelector("form input"), "Linux 實務");
-
-  await view.submit();
-
-  // 新班級預設一個時段：下週一 13:10–16:00
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({
-    name: "Linux 實務",
-    slots: [{ weekday: 0, start_time: "13:10", end_time: "16:00" }],
-  }));
-  expect(view.onCreated).toHaveBeenCalledWith({ id: "c2" });
 });

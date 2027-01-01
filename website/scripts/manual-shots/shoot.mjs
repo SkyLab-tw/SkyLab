@@ -16,7 +16,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { LANGS, SHOTS_DIR, WEBSITE, parsePage } from "./lib/manual.mjs";
-import { debugShot, launchBrowser, runSection, startServer } from "./lib/run.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -33,14 +32,50 @@ const flag = (name) => {
   args.splice(i, 1);
   return true;
 };
+// --section is validated before anything is cleaned up or started: a missing
+// value must not fall back to "all sections", and a non-numeric value must not
+// silently match nothing and exit 0.
+const SECTION_USAGE = "Usage: node scripts/manual-shots/shoot.mjs [--dist <dir>] [--lang en|zh-TW] [--section 2,5] [--verbose] [--with-notice] [page ...]";
+const failSection = (message) => {
+  console.error(`${message}\n${SECTION_USAGE}`);
+  process.exit(1);
+};
+let onlySections = null;
+const sectionIndex = args.indexOf("--section");
+if (sectionIndex >= 0) {
+  const raw = args[sectionIndex + 1];
+  if (raw === undefined || raw.startsWith("--")) {
+    failSection("--section requires a value (1-based section numbers, comma-separated), e.g. --section 2,5");
+  }
+  args.splice(sectionIndex, 2);
+  const parts = raw.split(",");
+  if (parts.some((part) => !/^\d+$/.test(part.trim()) || Number(part.trim()) <= 0)) {
+    failSection(`--section "${raw}" is invalid: use 1-based section numbers (positive integers), comma-separated, e.g. --section 2,5`);
+  }
+  onlySections = [...new Set(parts.map((part) => Number(part.trim())))];
+}
 const dist = path.resolve(WEBSITE, opt("--dist") ?? "../frontend/dist");
 const verbose = flag("--verbose");
 const withNotice = flag("--with-notice");
 const langs = opt("--lang")?.split(",") ?? LANGS;
-const onlySections = opt("--section")?.split(",").map(Number) ?? null;
 const pages = args.length
   ? args
   : fs.readdirSync(path.join(HERE, "scenes")).filter((f) => f.endsWith(".mjs")).map((f) => f.slice(0, -4)).sort();
+
+// A --section number is valid if any selected page has it. Check this before
+// cleaning up or starting a server, so a typo shoots (and overwrites) nothing.
+if (onlySections) {
+  const available = new Set();
+  for (const page of pages) {
+    const scene = (await import(pathToFileURL(path.join(HERE, "scenes", `${page}.mjs`)).href)).default;
+    for (let n = 1; n <= scene.sections.length; n++) available.add(n);
+  }
+  const unknown = onlySections.filter((n) => !available.has(n));
+  if (unknown.length) {
+    console.error(`--section ${unknown.join(", ")}: no such section in ${pages.join(", ")}`);
+    process.exit(1);
+  }
+}
 
 // Pictures used to be one per step (s01-1.webp); drop any left over.
 for (const lang of LANGS) {
@@ -50,6 +85,8 @@ for (const lang of LANGS) {
   }
 }
 
+// Deferred import: run.mjs needs playwright-core (website deps), so a static import would fail before --section validation in frontend-only CI.
+const { debugShot, launchBrowser, runSection, startServer } = await import("./lib/run.mjs");
 const server = await startServer(dist);
 // One browser per UI language (see launchBrowser), started when first needed.
 const browsers = {};

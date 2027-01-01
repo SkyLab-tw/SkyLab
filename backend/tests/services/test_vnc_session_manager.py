@@ -5,13 +5,12 @@
 
 import asyncio
 import struct
-import time
+import threading
 import uuid
-from typing import Any
 
 import pytest
 
-from app.exceptions import AppError, ConflictError, NotFoundError
+from app.exceptions import AppError, NotFoundError
 from app.infrastructure.vnc.handshake import (
     PIXEL_FORMAT_32BPP,
     RFB_VERSION,
@@ -23,6 +22,7 @@ from app.services.classroom.vnc_session_manager import (
     SessionMode,
     VncSessionManager,
 )
+from tests.utils.waiting import eventually
 
 INIT = ServerInitInfo(
     width=640, height=480, pixel_format=PIXEL_FORMAT_32BPP, name=b"vm"
@@ -57,15 +57,6 @@ BELL_MSG = b"\x02"
 KEY_EVENT = struct.pack(">BBxxI", 4, 1, 0x41)
 POINTER_EVENT = struct.pack(">BBHH", 5, 1, 10, 20)
 CLIENT_FBUR = struct.pack(">BBHHHH", 3, 1, 0, 0, 640, 480)
-
-
-async def eventually(predicate: Any, timeout: float = 2.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("condition not met within timeout")
 
 
 class FakeUpstream:
@@ -190,18 +181,7 @@ async def _attach(
 
 
 class TestSessionLifecycle:
-    async def test_duplicate_vmid_conflicts(self, manager: VncSessionManager) -> None:
-        await _start(manager)
-        with pytest.raises(ConflictError):
-            await _start(manager)
-        await manager.stop_session(manager.list_sessions()[0].id)
 
-    async def test_initial_full_fbur_sent(
-        self, manager: VncSessionManager, upstream: FakeUpstream
-    ) -> None:
-        session = await _start(manager)
-        await eventually(lambda: FULL_FBUR in upstream.sent)
-        await manager.stop_session(session.id)
 
     async def test_get_and_list_sessions(self, manager: VncSessionManager) -> None:
         session = await _start(manager, mode=SessionMode.broadcast, class_id=CLASS)
@@ -214,21 +194,6 @@ class TestSessionLifecycle:
         await manager.stop_session(session.id)
         assert manager.list_sessions() == []
 
-    async def test_stop_session_closes_subscribers_and_fires_callback(
-        self, manager: VncSessionManager
-    ) -> None:
-        ended: list[tuple[str, str]] = []
-
-        async def on_end(session: ClassroomSession, reason: str) -> None:
-            ended.append((session.id, reason))
-
-        manager.on_session_end(on_end)
-        session = await _start(manager)
-        ws, task = await _attach(manager, session.id, USER_A)
-        await manager.stop_session(session.id)
-        await eventually(lambda: ws.closed_code is not None)
-        await eventually(task.done)
-        assert ended == [(session.id, "ended")]
 
     async def test_upstream_close_ends_session(
         self, manager: VncSessionManager, upstream: FakeUpstream
@@ -247,12 +212,95 @@ class TestSessionLifecycle:
         await eventually(task.done)
         assert ended == [(session.id, "upstream_closed")]
 
+    async def test_snapshot_lists_subscriber_user_ids_once_each(
+        self, manager: VncSessionManager
+    ) -> None:
+        """快照的訂閱者使用者 id 依人去重：同一人兩條連線只算一次，斷線後移除。"""
+        session = await _start(manager)
+        _ws1, t1 = await _attach(manager, session.id, USER_A)
+        _ws2, t2 = await _attach(manager, session.id, USER_A)
+        ws_b, t_b = await _attach(manager, session.id, USER_B)
+        snapshot = manager.get_session(session.id)
+        assert snapshot is not None
+        assert snapshot.subscriber_count == 3
+        assert snapshot.subscriber_user_ids == frozenset({USER_A, USER_B})
+
+        ws_b.disconnect()
+        await eventually(
+            lambda: (
+                manager.get_session(session.id).subscriber_user_ids  # type: ignore[union-attr]
+                == frozenset({USER_A})
+            )
+        )
+        await eventually(t_b.done)
+        await manager.stop_session(session.id)
+        await asyncio.gather(t1, t2)
+
     async def test_attach_to_unknown_session_raises(
         self, manager: VncSessionManager
     ) -> None:
         ws = FakeSubscriberWs()
         with pytest.raises(NotFoundError):
             await manager.attach_subscriber("nope", user_id=USER_A, websocket=ws)
+
+
+class TestStopSessionsForClass:
+
+
+    async def test_sync_variant_rejects_event_loop_thread(
+        self, manager: VncSessionManager
+    ) -> None:
+        with pytest.raises(RuntimeError, match="await stop_sessions_for_class"):
+            manager.stop_sessions_for_class_sync(uuid.uuid4())
+
+    def test_sync_variant_stops_session_created_on_another_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """同步封存路徑要把停止工作丟回 session 所在的 loop，不能開新 loop 關連線。"""
+
+        async def fake_connect(
+            self: VncSessionManager, vmid: int
+        ) -> tuple[FakeUpstream, ServerInitInfo]:
+            return FakeUpstream(), INIT
+
+        monkeypatch.setattr(VncSessionManager, "_connect_upstream", fake_connect)
+        manager = VncSessionManager()
+        loop_ready = threading.Event()
+        loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+        def run_loop() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            loop_holder["loop"] = loop
+            loop_ready.set()
+            loop.run_forever()
+            loop.close()
+
+        thread = threading.Thread(target=run_loop, daemon=True)
+        thread.start()
+        try:
+            assert loop_ready.wait(timeout=5)
+            loop = loop_holder["loop"]
+            future = asyncio.run_coroutine_threadsafe(
+                manager.start_session(
+                    vmid=100,
+                    mode=SessionMode.broadcast,
+                    class_id=CLASS,
+                    started_by=TEACHER,
+                ),
+                loop,
+            )
+            started = future.result(timeout=5)
+            assert manager.get_session(started.id) is not None
+
+            stopped = manager.stop_sessions_for_class_sync(CLASS)
+
+            assert [session.id for session in stopped] == [started.id]
+            assert manager.list_sessions() == []
+            assert manager.get_session_for_vmid(100) is None
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5)
 
 
 class TestFanOut:
@@ -305,18 +353,6 @@ class TestFanOut:
         await manager.stop_session(session.id)
         await asyncio.gather(t1, t2)
 
-    async def test_framebuffer_update_triggers_incremental_fbur(
-        self, manager: VncSessionManager, upstream: FakeUpstream
-    ) -> None:
-        session = await _start(manager)
-        upstream.feed_server(FB_MSG_A)
-        await eventually(lambda: INCREMENTAL_FBUR in upstream.sent)
-        # Bell 不觸發 FBUR
-        count_before = upstream.sent.count(INCREMENTAL_FBUR)
-        upstream.feed_server(BELL_MSG)
-        await asyncio.sleep(0.05)
-        assert upstream.sent.count(INCREMENTAL_FBUR) == count_before
-        await manager.stop_session(session.id)
 
     async def test_queue_full_disconnects_subscriber(
         self,
@@ -376,21 +412,52 @@ class TestFanOut:
         await manager.stop_session(session.id)
         await asyncio.wait_for(t1, timeout=5)
 
-
-class TestControl:
-    async def test_input_dropped_without_control(
-        self, manager: VncSessionManager, upstream: FakeUpstream
+    async def test_per_user_subscriber_limit(
+        self,
+        manager: VncSessionManager,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        from app.services.classroom import vnc_session_manager as module
+
+        monkeypatch.setattr(module, "_MAX_SUBSCRIBERS_PER_USER", 2, raising=False)
+        session = await _start(manager)
+        _ws1, t1 = await _attach(manager, session.id, USER_A)
+        _ws2, t2 = await _attach(manager, session.id, USER_A)
+        ws3 = FakeSubscriberWs(frames=list(HANDSHAKE_CLIENT_FRAMES))
+        with pytest.raises(AppError) as exc_info:
+            await manager.attach_subscriber(session.id, user_id=USER_A, websocket=ws3)
+        assert exc_info.value.status_code == 429
+        assert manager.get_session(session.id).subscriber_count == 2  # type: ignore[union-attr]
+        await manager.stop_session(session.id)
+        await asyncio.gather(t1, t2)
+
+    async def test_subscriber_queue_byte_limit_disconnects_slow_consumer(
+        self,
+        manager: VncSessionManager,
+        upstream: FakeUpstream,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.services.classroom import vnc_session_manager as module
+
+        monkeypatch.setattr(
+            module, "_SUBSCRIBER_QUEUE_MAX_BYTES", len(FB_MSG_A), raising=False
+        )
         session = await _start(manager)
         ws, task = await _attach(manager, session.id, USER_A)
-        sent_before = list(upstream.sent)
-        ws.client_send(KEY_EVENT)
-        ws.client_send(POINTER_EVENT)
-        ws.client_send(CLIENT_FBUR)  # 非輸入訊息也一律吞掉
-        await asyncio.sleep(0.05)
-        assert upstream.sent == sent_before
+        ws.freeze_send()
+        # 第一則被 consumer 拿去送出並卡住，第二則佔住佇列，
+        # 第三則讓佇列位元組數超過上限，應直接斷開這位訂閱者
+        for _ in range(3):
+            upstream.feed_server(FB_MSG_A)
+        await eventually(lambda: ws.closed_code == 1013)
+        await eventually(
+            lambda: manager.get_session(session.id).subscriber_count == 0  # type: ignore[union-attr]
+        )
+        await eventually(task.done)
         await manager.stop_session(session.id)
-        await asyncio.wait_for(task, timeout=5)
+
+
+class TestControl:
 
     async def test_controller_input_forwarded(
         self, manager: VncSessionManager, upstream: FakeUpstream

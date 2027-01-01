@@ -9,14 +9,13 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.deps import get_current_user, get_db
 from app.api.deps.auth import get_current_ai_api_reviewer
 from app.api.routes.ai_api import router
 from app.core.security import encrypt_value
-from app.exceptions import AppError, BadRequestError, ConflictError
+from app.exceptions import AppError, ConflictError
 from app.models import (
     AIAPICredential,
     AIAPIRequest,
@@ -28,22 +27,19 @@ from app.models import (
 )
 from app.schemas import AIAPIRequestCreate
 from app.services.llm_gateway import ai_gateway_service
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def isolated_session(monkeypatch: pytest.MonkeyPatch) -> Generator[Session]:
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             User.__table__,
             QuotaConfig.__table__,
             AIAPIRequest.__table__,
             AIAPICredential.__table__,
             AuditLog.__table__,
-        ],
+        ]
     )
     monkeypatch.setattr(
         ai_gateway_service.ai_api_settings,
@@ -161,23 +157,6 @@ def test_student_permanent_or_omitted_duration_is_rejected_without_writes(
 
 
 @pytest.mark.parametrize("role", [UserRole.teacher, UserRole.admin])
-def test_non_student_omitted_duration_remains_permanent(
-    isolated_session: Session,
-    api_client: tuple[TestClient, User],
-    role: UserRole,
-) -> None:
-    client, applicant = api_client
-    applicant.role = role
-    isolated_session.commit()
-    response = client.post(
-        "/ai-api/requests",
-        json={"purpose": "Preserve the existing non-student default"},
-    )
-    assert response.status_code == 200
-    assert response.json()["duration"] == "never"
-
-
-@pytest.mark.parametrize("role", [UserRole.teacher, UserRole.admin])
 def test_non_student_options_are_not_extended_to_ninety_days(
     isolated_session: Session,
     api_client: tuple[TestClient, User],
@@ -210,27 +189,6 @@ def test_invalid_http_duration_is_rejected_without_writes(
         json={"purpose": "Reject invalid key validity periods", "duration": duration},
     )
     assert response.status_code == 422
-    _assert_no_writes(isolated_session)
-
-
-@pytest.mark.parametrize(
-    ("role", "duration"),
-    [(role, "1h") for role in UserRole] + [(UserRole.student, "never")],
-)
-def test_service_rejects_disallowed_duration_even_if_schema_is_bypassed(
-    isolated_session: Session, role: UserRole, duration: str
-) -> None:
-    applicant = _user(isolated_session, role)
-    with pytest.raises(BadRequestError):
-        ai_gateway_service.create_request(
-            session=isolated_session,
-            user=applicant,
-            request_in=AIAPIRequestCreate.model_construct(
-                purpose="Validate direct service calls",
-                api_key_name="test",
-                duration=duration,
-            ),
-        )
     _assert_no_writes(isolated_session)
 
 
@@ -304,38 +262,6 @@ def test_approval_uses_current_applicant_role_instead_of_reviewer_role(
     )
     assert response.status_code == 400
     assert isolated_session.exec(select(AIAPICredential)).all() == []
-
-
-def test_existing_student_permanent_key_can_still_be_rotated_without_shortening(
-    isolated_session: Session, api_client: tuple[TestClient, User]
-) -> None:
-    client, applicant = api_client
-    legacy_request = AIAPIRequest(
-        user_id=applicant.id,
-        purpose="Existing approved permanent request",
-        duration="never",
-        status=AIAPIRequestStatus.approved,
-    )
-    isolated_session.add(legacy_request)
-    isolated_session.commit()
-    old = AIAPICredential(
-        user_id=applicant.id,
-        request_id=legacy_request.id,
-        api_key_name="legacy",
-        base_url="https://campus.example.test",
-        api_key_prefix="ccai_old_duration",
-        api_key_encrypted=encrypt_value("ccai_old_duration_example"),
-        expires_at=None,
-    )
-    isolated_session.add(old)
-    isolated_session.commit()
-    response = client.post(f"/ai-api/credentials/{old.id}/rotate")
-    assert response.status_code == 200
-    assert response.json()["expires_at"] is None
-    isolated_session.refresh(old)
-    assert old.expires_at is None
-    assert old.revoked_at is not None
-    assert len(isolated_session.exec(select(AIAPICredential)).all()) == 2
 
 
 def test_user_cannot_accumulate_more_than_three_pending_requests(

@@ -20,13 +20,28 @@ import { useMySpecChangeRequestsQuery, useSpecChangeRequestCacheUpdater } from "
 import { focusInvalidField } from "../../../../../utils/focusField";
 import { canTeachUser, isAdminUser } from "../../../../../utils/roles";
 import { browserTimeZone } from "../../../../../utils/timeZone";
+import { codePointLength } from "../../../../../utils/passwordChars";
 import { AUTO_STOP_REASON_KEYS, effectiveExpiryIso, formatDate, formatDateTime, isExpiryFromWindow, localDateIso } from "../lifecycleFormat";
+import { formatExpiryDate } from "../../../../../utils/formatDate";
 
-/* 延長申請的日期下限跟後端一樣以 UTC 日期比較，不走 lifecycleFormat 的本地時區拆解 */
+/* 延長申請的下限要同時晚於當地的今天與 UTC 的今天：
+   後端以 UTC 的今天比較，只取當地明天會在 UTC 以西被拒絕；
+   只取 UTC 的明天又會在台灣清晨算出當地今天，核准時已過期。
+   取兩者較晚的那天，送出的日期兩邊都算未來 */
 function tomorrowIso() {
   const d = new Date();
   d.setDate(d.getDate() + 1);
   return d.toISOString().slice(0, 10);
+}
+
+/* 延期申請上限：後端以送出的瀏覽器時區今天比較，日期超過今天起 366 天就退回。
+   取 UTC 與當地今天加 366 天較早的那天，送出的日期兩邊都算在一年內 */
+function extensionMaxIso() {
+  const utc = new Date();
+  utc.setUTCDate(utc.getUTCDate() + 366);
+  const local = new Date();
+  local.setDate(local.getDate() + 366);
+  return [utc.toISOString().slice(0, 10), localDateIso(local)].sort().at(0);
 }
 
 /* 管理員調整帶著瀏覽器時區送出，後端以他當地的今天比較，下限也用當地的明天 */
@@ -40,18 +55,27 @@ function localTomorrowIso() {
 function ExtendModal({ resource, allowNoExpiry, closing, loading, onClose, onSubmit }) {
   const { t } = useTranslation("personal");
   const currentExpiry = effectiveExpiryIso(resource);
-  const minDate = currentExpiry && currentExpiry >= tomorrowIso()
+  const earliest = [tomorrowIso(), localTomorrowIso()].sort().at(-1);
+  const minDate = currentExpiry && currentExpiry >= earliest
     ? new Date(new Date(currentExpiry).getTime() + 86400000).toISOString().slice(0, 10)
-    : tomorrowIso();
+    : earliest;
+  /* 目前到期已超過一年上限時，任何晚於它的日期都已超過上限：留著 max 會讓
+     min 晚於 max，欄位反而不能用，所以這種情況不設上限，維持原本的選法 */
+  const maxDate = extensionMaxIso();
+  const effectiveMax = minDate <= maxDate ? maxDate : undefined;
   const [date, setDate] = useState(minDate);
   const [noExpiry, setNoExpiry] = useState(false);
   const [reason, setReason] = useState("");
   const [reasonInvalid, setReasonInvalid] = useState(false);
   const reasonRef = useRef(null);
+  /* 期限來自核准使用時段時截止在當地那天結束，不適用到期日 00:00 UTC 的時刻；
+     日期清空時 formatExpiryDate 回 null，也不顯示 */
+  const cutoffTitle = isExpiryFromWindow(resource) ? null : formatExpiryDate(date)?.title ?? null;
 
   function submit(e) {
     e.preventDefault();
-    if (reason.trim().length < 10) {
+    /* 後端以 code point 計長度：表情符號在 UTF-16 算兩個字，不能用 length */
+    if (codePointLength(reason.trim()) < 10) {
       setReasonInvalid(true);
       focusInvalidField(reasonRef.current);
       return;
@@ -92,8 +116,9 @@ function ExtendModal({ resource, allowNoExpiry, closing, loading, onClose, onSub
       ) : (
         <div className={styles.field}>
           <label htmlFor="ext-date">{t("LifecycleCard.newExpiryLabel")}</label>
-          <input id="ext-date" type="date" min={minDate} value={date} onChange={(e) => setDate(e.target.value)} required />
+          <input id="ext-date" type="date" min={minDate} max={effectiveMax} value={date} onChange={(e) => setDate(e.target.value)} required />
           <span className={styles.fieldHint}>{t("LifecycleCard.newExpiryHint")}</span>
+          {cutoffTitle && <span className={styles.fieldHint}>{cutoffTitle}</span>}
         </div>
       )}
       <div className={`${styles.field} ${reasonInvalid ? styles.fieldInvalid : ""}`}>
@@ -124,6 +149,9 @@ function AdjustExpiryModal({ resource, closing, loading, onClose, onSubmit }) {
   const [date, setDate] = useState(currentExpiry ?? minDate);
   const [noExpiry, setNoExpiry] = useState(!currentExpiry);
   const dirty = noExpiry ? Boolean(currentExpiry) : date !== currentExpiry;
+  /* 期限來自核准使用時段時截止在當地那天結束，不適用到期日 00:00 UTC 的時刻；
+     日期清空時 formatExpiryDate 回 null，也不顯示 */
+  const cutoffTitle = isExpiryFromWindow(resource) ? null : formatExpiryDate(date)?.title ?? null;
 
   function submit(e) {
     e.preventDefault();
@@ -162,6 +190,7 @@ function AdjustExpiryModal({ resource, closing, loading, onClose, onSubmit }) {
           <label htmlFor="adj-date">{t("LifecycleCard.expiryLabel")}</label>
           <input id="adj-date" type="date" min={minDate} value={date} onChange={(e) => setDate(e.target.value)} required />
           <span className={styles.fieldHint}>{t("LifecycleCard.adjustDateHint")}</span>
+          {cutoffTitle && <span className={styles.fieldHint}>{cutoffTitle}</span>}
         </div>
       )}
     </Modal>
@@ -196,11 +225,14 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
     waitingRequestRef.current = openRequestId;
   }, [openRequestId, onChanged]);
 
-  /* request 是 { requested_expiry_date, reason } 或 { requested_no_expiry: true, reason } */
+  /* request 是 { requested_expiry_date, reason } 或 { requested_no_expiry: true, reason }。
+     選的日期是申請人當地的那一天，帶著瀏覽器時區送出，後端才不會以 UTC 計 */
   async function handleSubmit(request) {
     setBusy(true);
     try {
-      await SpecChangeRequestsService.create({ vmid, change_type: "expiry", ...request });
+      await SpecChangeRequestsService.create({
+        vmid, change_type: "expiry", ...request, timezone: browserTimeZone(),
+      });
       setShowExtend(false);
       toast.success(t(request.requested_no_expiry
         ? "LifecycleCard.noExpiryRequestSubmitted"
@@ -271,6 +303,10 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
   const idleHours = resource?.idle_since
     ? Math.max(0, Math.floor((Date.now() - new Date(resource.idle_since).getTime()) / 3_600_000))
     : null;
+  /* 預定刪除是未來的時間＝從資源回收桶還原時給的寬限，還沒排進刪除佇列，這之前延期就留得住；
+     排進佇列時記的是當下，看到時已經是過去 */
+  const deletionUpcoming = Boolean(resource?.scheduled_deletion_at)
+    && new Date(resource.scheduled_deletion_at).getTime() > Date.now();
   /* 每一格都是空值（無期限、無自動關機、無預定刪除、也不顯示閒置）時，四格「無」改成一句話 */
   const nothingScheduled = !currentExpiry
     && !resource?.auto_stop_at
@@ -386,7 +422,11 @@ export default function LifecycleCard({ vmid, resource, canManage, onChanged }) 
             <span className={styles.factValue}>
               {formatDateTime(resource?.scheduled_deletion_at, lang) ?? t("LifecycleCard.none")}
             </span>
-            {resource?.scheduled_deletion_at && <span className={styles.mutedText}>{t("LifecycleCard.deletionHint")}</span>}
+            {resource?.scheduled_deletion_at && (
+              <span className={styles.mutedText}>
+                {t(deletionUpcoming ? "LifecycleCard.deletionUpcomingHint" : "LifecycleCard.deletionHint")}
+              </span>
+            )}
           </div>
         </div>
         )}

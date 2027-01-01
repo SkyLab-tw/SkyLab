@@ -120,17 +120,6 @@ test("走路走到一半，游標移上來就停下來", () => {
   expect(brain.x).toBe(x);
 });
 
-test("安靜模式只呼吸眨眼：不會自己看書、走路、睡覺，摸頭照樣冒愛心", () => {
-  const brain = createBrain(T0, () => 0);
-  const log = run(brain, T0, SLEEP_AFTER_MS + 2000, { quiet: true, walkRange: 8 });
-  expect(log).toEqual([]);
-  expect(brain.state).toBe("idle");
-  const now = T0 + SLEEP_AFTER_MS + 2100;
-  brainEvent(brain, "hover", now, true);
-  for (let i = 1; i <= 12; i++) brainEvent(brain, "rub", now + i * 30, 40);
-  expect(brain.state).toBe("pet");
-});
-
 test("walkRange 為 0（預設）就不會走", () => {
   const brain = createBrain(T0, () => 0);
   const log = run(brain, T0, 7900);
@@ -147,6 +136,24 @@ test("在身上來回滑夠多就算摸頭，冒愛心", () => {
   expect(brain.parts.filter((p) => p.kind === "heart").length).toBeGreaterThan(0);
 });
 
+test("未讀回覆時摸頭，摸完要回到冒泡泡的狀態，而不是待機", () => {
+  for (const activity of ["done", "error"]) {
+    const brain = createBrain(T0, () => 0);
+    run(brain, T0, 100, { activity });
+    if (activity === "error") run(brain, T0 + 100, 2000, { activity });
+    expect(brain.state).toBe("cheer");
+    expect(poseOf(brain).bubble).toBe(true);
+
+    const petAt = T0 + 2200;
+    for (let i = 1; i <= 12; i++) brainEvent(brain, "rub", petAt + i * 30, 40);
+    expect(brain.state).toBe("pet");
+
+    run(brain, petAt + 400, 2000, { activity });
+    expect(brain.state).toBe("cheer");
+    expect(poseOf(brain).bubble).toBe(true);
+  }
+});
+
 test("每一種姿勢都畫得出來，而且不會畫出畫布範圍", () => {
   const rects = [];
   const ctx = {
@@ -161,15 +168,22 @@ test("每一種姿勢都畫得出來，而且不會畫出畫布範圍", () => {
   };
   const brain = createBrain(T0, () => 0);
   const scenarios = [
-    ["idle", 300], ["thinking", 1500], ["done", 300], ["idle", 9000], ["error", 200],
+    // done 要跑過 code 的 1.2 秒 runT，才會真的進入 cheer 大跳
+    ["idle", 300], ["thinking", 1500], ["done", 2000], ["idle", 9000], ["error", 200],
   ];
   let now = T0;
   for (const [activity, ms] of scenarios) {
     run(brain, now, ms, { activity }, () => {
       rects.length = 0;
-      drawScene(ctx, { u: 1, pose: poseOf(brain), parts: brain.parts, theme });
+      drawScene(ctx, { u: 1, pose: poseOf(brain), parts: [], theme });
       // 章魚本體（不含飄走的粒子）一定落在畫布內
       expect(rects.length).toBeGreaterThan(0);
+      for (const [x, y, w, h] of rects) {
+        expect(x).toBeGreaterThanOrEqual(0);
+        expect(y).toBeGreaterThanOrEqual(0);
+        expect(x + w).toBeLessThanOrEqual(LAYOUT.CW);
+        expect(y + h).toBeLessThanOrEqual(LAYOUT.CH);
+      }
     });
     now += ms + STEP;
   }

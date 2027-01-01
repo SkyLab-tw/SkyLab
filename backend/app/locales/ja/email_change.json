@@ -7,5 +7,9 @@
   "user.emailChangeMailSubject": "{project_name} - 新しいメールアドレスの確認",
   "user.emailChangeMailBody": "{project_name} の新しいメールアドレスを確認してください。",
   "user.emailChangeMailLink": "メールアドレスを確認する",
-  "user.emailChangeMailExpiry": "このリンクは1時間で期限切れになります。"
+  "user.emailChangeMailExpiry": "このリンクは1時間で期限切れになります。",
+  "user.emailChangeRequestedSubject": "{project_name} - メールアドレス変更の申請通知",
+  "user.emailChangeRequestedBody": "あなたのログイン情報を使用して、サインイン用メールアドレスを {new_email} に変更する申請がありました。本人ではない場合は、すぐにパスワードを変更し、管理者へ連絡してください。",
+  "user.emailChangeCompletedSubject": "{project_name} - メールアドレスが変更されました",
+  "user.emailChangeCompletedBody": "サインイン用メールアドレスが {new_email} に変更されました。本人ではない場合は、すぐに管理者へ連絡してください。"
 }

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -17,11 +19,15 @@ def _reset_client_state():
 
 
 class _FakeTaskLog:
+    """模擬 PVE：不帶 start／limit 時預設從第 0 行取 50 行。"""
+
     def __init__(self, entries):
         self._entries = entries
 
-    def get(self):
-        return self._entries
+    def get(self, start=0, limit=50):
+        if limit is None:
+            return self._entries[start:]
+        return self._entries[start : start + limit]
 
 
 class _FakeTaskStatus:
@@ -101,7 +107,7 @@ def test_failed_probe_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
         proxmox_client,
         "get_proxmox_settings",
         lambda _connection_id=None: SimpleNamespace(
-            connection_id=None, connection_name=None, host="10.0.0.1"
+            connection_id=None, connection_name=None, host="10.0.0.1", port=8006
         ),
     )
     monkeypatch.setattr(proxmox_client, "get_nodes_for_ha", lambda _cid=None: nodes)
@@ -112,10 +118,15 @@ def test_failed_probe_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(proxmox_client, "update_node_online", lambda *_args: None)
 
-    with pytest.raises(ProxmoxError):
+    with pytest.raises(ProxmoxError) as exc_info:
         proxmox_client.get_proxmox_api()
-    with pytest.raises(ProxmoxError, match="temporarily unavailable"):
+    # 對外訊息不含節點名稱與內網 IP（細節只寫日誌）
+    assert "10.0.0.1" not in str(exc_info.value)
+    assert "10.0.0.2" not in str(exc_info.value)
+    with pytest.raises(ProxmoxError) as retry_exc:
         proxmox_client.get_proxmox_api()
+    assert "10.0.0.1" not in str(retry_exc.value)
+    assert "10.0.0.2" not in str(retry_exc.value)
 
     assert pinged == ["10.0.0.1", "10.0.0.2"]
 
@@ -123,16 +134,174 @@ def test_failed_probe_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_concurrent_callers_share_one_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_client = object()
     probes = 0
+    probe_started = threading.Event()
+    release_probe = threading.Event()
 
     def connect(_connection_id=None):
         nonlocal probes
         probes += 1
+        probe_started.set()
+        # 停在探測中，讓第二個呼叫端真的必須等待第一個探測完成；
+        # 若 connect 立刻回傳，第二個呼叫端只會命中已寫入的快取，
+        # 根本走不到 connecting／connection_event 的等待分支。
+        assert release_probe.wait(timeout=10)
         return fake_client, "pve-a"
 
     monkeypatch.setattr(proxmox_client, "_connect_proxmox", connect)
+    monkeypatch.setattr(
+        proxmox_client,
+        "get_proxmox_settings",
+        lambda _connection_id=None: SimpleNamespace(
+            host="pve-a",
+            port=8006,
+            user="root@pam",
+            password="pw1",
+            verify_ssl=False,
+            ca_cert=None,
+            api_timeout=30,
+            connection_id=None,
+            connection_name=None,
+        ),
+    )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(executor.map(lambda _i: proxmox_client.get_proxmox_api(), range(2)))
+        first = executor.submit(proxmox_client.get_proxmox_api)
+        assert probe_started.wait(timeout=5)
+        second = executor.submit(proxmox_client.get_proxmox_api)
+        try:
+            # 給第二個呼叫端時間進入等待：探測還在進行中，兩個呼叫端
+            # 都不該完成，且只允許一次探測。
+            time.sleep(0.3)
+            assert not first.done()
+            assert not second.done()
+            assert probes == 1
+        finally:
+            release_probe.set()
+        results = [first.result(timeout=5), second.result(timeout=5)]
 
     assert results == [fake_client, fake_client]
     assert probes == 1
+
+
+def test_cached_client_is_rebuilt_when_password_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = SimpleNamespace(
+        host="10.0.0.1",
+        port=8006,
+        user="root@pam",
+        password="pw1",
+        verify_ssl=False,
+        ca_cert=None,
+        api_timeout=30,
+        connection_id=1,
+        connection_name="lab",
+    )
+    probes = 0
+
+    def connect(_connection_id=None):
+        nonlocal probes
+        probes += 1
+        return object(), current.host
+
+    monkeypatch.setattr(
+        proxmox_client, "get_proxmox_settings", lambda _cid=None: current
+    )
+    monkeypatch.setattr(proxmox_client, "_connect_proxmox", connect)
+
+    first = proxmox_client.get_proxmox_api()
+    current.password = "pw2"
+    assert proxmox_client.get_proxmox_api() is not first
+    assert probes == 2
+
+
+def test_probe_not_started_when_settings_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """取不到設定就不能建立沒有指紋的快取 client：探測不應開始，失敗要快取。"""
+    connect_calls: list[object] = []
+
+    def connect(_connection_id=None):
+        connect_calls.append(_connection_id)
+        return object(), "A"
+
+    def get_settings(_connection_id=None):
+        raise RuntimeError("Proxmox 尚未設定")
+
+    monkeypatch.setattr(proxmox_client, "get_proxmox_settings", get_settings)
+    monkeypatch.setattr(proxmox_client, "_connect_proxmox", connect)
+
+    with pytest.raises(RuntimeError):
+        proxmox_client.get_proxmox_api(1)
+    assert connect_calls == []
+
+    with pytest.raises(ProxmoxError):
+        proxmox_client.get_proxmox_api(1)
+    assert connect_calls == []
+
+
+def test_get_active_host_returns_current_host_when_settings_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current = SimpleNamespace(
+        host="A",
+        port=8006,
+        user="root@pam",
+        password="pw1",
+        verify_ssl=False,
+        ca_cert=None,
+        api_timeout=30,
+        connection_id=1,
+        connection_name="lab",
+    )
+
+    def connect(_connection_id=None):
+        # active_host 是探測到的節點，與設定裡的 host 不一定相同
+        return object(), "10.0.0.1"
+
+    monkeypatch.setattr(
+        proxmox_client, "get_proxmox_settings", lambda _cid=None: current
+    )
+    monkeypatch.setattr(proxmox_client, "_connect_proxmox", connect)
+
+    proxmox_client.get_proxmox_api(1)
+    assert proxmox_client.get_active_host(1) == "10.0.0.1"
+
+    current.host = "B"
+    assert proxmox_client.get_active_host(1) == "B"
+
+
+def test_fast_path_returns_local_client_when_cache_is_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """無鎖快速路徑只讀一次 state.client：中途被丟掉也不能回傳 None。"""
+    fake = object()
+    current = SimpleNamespace(
+        host="10.0.0.1",
+        port=8006,
+        user="root@pam",
+        password="pw1",
+        verify_ssl=False,
+        ca_cert=None,
+        api_timeout=30,
+        connection_id=1,
+        connection_name="lab",
+    )
+
+    class _RacyState:
+        def __init__(self) -> None:
+            self._reads = 0
+            self.created_at = proxmox_client.time.monotonic()
+            self.settings_fingerprint = proxmox_client._settings_fingerprint(current)
+
+        @property
+        def client(self):  # type: ignore[no-untyped-def]
+            self._reads += 1
+            # 第一次讀到 client，之後模擬另一執行緒已把它丟掉
+            return fake if self._reads == 1 else None
+
+    monkeypatch.setattr(proxmox_client, "_get_state", lambda _key: _RacyState())
+    monkeypatch.setattr(
+        proxmox_client, "get_proxmox_settings", lambda _cid=None: current
+    )
+    assert proxmox_client.get_proxmox_api() is fake

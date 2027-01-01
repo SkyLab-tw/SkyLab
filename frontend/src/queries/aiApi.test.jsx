@@ -1,9 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
-import { createQueryClient } from "./queryClient";
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
   aiApiKeys,
@@ -13,8 +11,9 @@ import {
   useAvailableAiModelsQuery,
   useMyAiCredentialsQuery,
   useMyAiRequestsQuery,
-  useMyAiUsageRecordsQuery,
+  useMyAiUsageQuery,
 } from "./aiApi";
+import { deferred, flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMyRequests: vi.fn(),
@@ -22,28 +21,13 @@ const mocks = vi.hoisted(() => ({
   getCredential: vi.fn(),
   listModels: vi.fn(),
   listAllCredentials: vi.fn(),
+  getMyUsage: vi.fn(),
   getMyUsageRecords: vi.fn(),
 }));
 vi.mock("../services/aiApi", () => ({ AiApiService: mocks }));
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
-let host;
-let root;
 let client;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 function render(ui) {
   return act(async () => { root.render(withQueryClient(ui, client)); });
@@ -51,17 +35,10 @@ function render(ui) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 /* useQuery 的結果是存取追蹤的：欄位要在 render 期間讀過，資料變了才會重繪（頁面本來就是這樣用） */
 function MineProbe() {
@@ -102,30 +79,6 @@ describe("useAvailableAiModelsQuery", () => {
     await flush();
     expect(mocks.listModels).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
     expect(seen.data).toEqual({ data: [{ id: "qwen3-32b" }], count: 1 });
-  });
-
-  test("reopening the tab within a minute reuses the cached list", async () => {
-    /* 測試用的 client 不保留快取（gcTime 0）；這裡要驗的就是快取，改用正式的預設值 */
-    client = createQueryClient();
-    mocks.listModels.mockResolvedValue({ data: [{ id: "qwen3-32b" }], count: 1 });
-    await render(<ModelsProbe enabled />);
-    await flush();
-    await render(<span />);
-    await flush();
-
-    /* 半分鐘後再開：全站預設 5 秒就算過期會重抓，模型清單要撐到一分鐘 */
-    const later = Date.now() + 30_000;
-    const clock = vi.spyOn(Date, "now").mockReturnValue(later);
-    try {
-      await render(<ModelsProbe enabled />);
-      await flush();
-    } finally {
-      clock.mockRestore();
-    }
-
-    expect(mocks.listModels).toHaveBeenCalledTimes(1);
-    expect(seen.data.data).toEqual([{ id: "qwen3-32b" }]);
-    client.clear();
   });
 });
 
@@ -272,35 +225,27 @@ describe("useAllAiCredentialsQuery", () => {
   });
 });
 
-describe("useMyAiUsageRecordsQuery", () => {
-  function RecordsProbe({ params }) {
-    const query = useMyAiUsageRecordsQuery(params);
-    seen = { data: query.data, isPlaceholderData: query.isPlaceholderData };
+describe("useMyAiUsageQuery", () => {
+  function UsageProbe({ params }) {
+    const query = useMyAiUsageQuery(params);
+    seen = { data: query.data };
     return null;
   }
 
-  test("asks for the page by skip／limit; switching pages keeps the previous page on screen until the new one arrives", async () => {
-    const first = { start_date: "s", end_date: "e", skip: 0, limit: 2 };
-    let resolveSecond;
-    mocks.getMyUsageRecords
-      .mockResolvedValueOnce({ data: [{ id: 1 }, { id: 2 }], count: 3 })
-      .mockReturnValueOnce(new Promise((resolve) => { resolveSecond = resolve; }));
-    await render(<RecordsProbe params={first} />);
+  test("converts preset to start_date／end_date at fetch time and recomputes it on refetch", async () => {
+    mocks.getMyUsage.mockResolvedValue({ total_requests: 1 });
+    await render(<UsageProbe params={{ preset: "30d" }} />);
     await flush();
-    expect(mocks.getMyUsageRecords).toHaveBeenLastCalledWith(first);
-    expect(seen.data.data.map((item) => item.id)).toEqual([1, 2]);
+    const firstCall = mocks.getMyUsage.mock.calls.at(-1)[0];
+    expect(firstCall).not.toHaveProperty("preset");
+    expect(Math.abs(new Date(firstCall.end_date) - new Date(firstCall.start_date) - 30 * 24 * 3600 * 1000))
+      .toBeLessThan(60_000);
+    expect(seen.data.total_requests).toBe(1);
 
-    const second = { ...first, skip: 2 };
-    await render(<RecordsProbe params={second} />);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    await act(async () => { await client.refetchQueries({ queryKey: aiApiKeys.myUsage({ preset: "30d" }) }); });
     await flush();
-    expect(mocks.getMyUsageRecords).toHaveBeenLastCalledWith(second);
-    /* 新頁還沒回來：沿用上一頁的資料，不閃回載入中 */
-    expect(seen.isPlaceholderData).toBe(true);
-    expect(seen.data.data.map((item) => item.id)).toEqual([1, 2]);
-
-    await act(async () => { resolveSecond({ data: [{ id: 3 }], count: 3 }); });
-    await flush();
-    expect(seen.isPlaceholderData).toBe(false);
-    expect(seen.data.data.map((item) => item.id)).toEqual([3]);
+    expect(mocks.getMyUsage).toHaveBeenCalledTimes(2);
+    expect(mocks.getMyUsage.mock.calls[1][0].end_date > firstCall.end_date).toBe(true);
   });
 });

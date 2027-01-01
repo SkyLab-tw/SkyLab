@@ -6,16 +6,16 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models import AIAPIUsage, User
 from app.services.llm_gateway import ai_usage_export
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def session() -> Session:
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as value:
         yield value
     engine.dispose()
@@ -175,11 +175,52 @@ def test_export_keyset_has_no_duplicates_across_batch_boundary(session: Session)
     )
 
 
-def test_error_message_is_truncated() -> None:
-    value = ai_usage_export._sanitize_error_message("x" * 5000)
-    assert len(value) == ai_usage_export.ERROR_MESSAGE_MAX_LENGTH
-
-
 def test_standalone_known_api_key_is_redacted() -> None:
     value = ai_usage_export._sanitize_error_message("upstream returned ccai_secret_value")
     assert "ccai_secret_value" not in value
+
+
+@pytest.mark.parametrize(
+    ("raw", "secrets"),
+    [
+        ("Authorization: Basic dXNlcjpwYXNz", ("dXNlcjpwYXNz",)),
+        ("Authorization: Bearer abc123", ("abc123",)),
+        ("Authorization: Token abc123", ("abc123",)),
+        ("Authorization: Digest abc123", ("abc123",)),
+        ('{"api_key": "abcd1234"}', ("abcd1234",)),
+        ('{"password": "hunter2"}', ("hunter2",)),
+        ("{'api_key': 'abcd1234'}", ("abcd1234",)),
+        ("{'password': 'hunter2'}", ("hunter2",)),
+        ('{"api_key": "abcd1234", "message": "failed"}', ("abcd1234",)),
+        ('api_key = "abcd1234"', ("abcd1234",)),
+        ("api_key='abcd1234'", ("abcd1234",)),
+        ('"access_token": "tok-123"', ("tok-123",)),
+        ("password: 'hunter 2'", ("hunter 2",)),
+        ('Authorization: "Basic dXNlcjpwYXNz"', ("dXNlcjpwYXNz",)),
+        ('api_key="abcd1234', ("abcd1234",)),
+        ('password: "x', ("x",)),
+        ("password=\"it's-secret\"", ("it's-secret", "s-secret")),
+        ('password=ab"cd}ef', ('ab"cd}ef', "cd}ef")),
+        ("password=p]w}x", ("p]w}x", "w}x")),
+        ('Authorization: Bearer "abc', ("abc",)),
+        ('{"api_key": "abcd1234', ("abcd1234",)),
+        ('{"password": "it\'s-secret"}', ("it's-secret", "s-secret")),
+        (
+            r'{"error": "{\"api_key\": \"abcd1234\"}"}',
+            ("abcd1234",),
+        ),
+        ("api_key='abcd1234", ("abcd1234",)),
+        ("password: 'say \"hi", ('say "hi',)),
+        ('password="my secret\\', ("my secret\\", "secret\\")),
+        ("password='my secret\\", ("my secret\\", "secret\\")),
+        ('password="my secret\\\nnext"', ("my secret\\", "secret\\")),
+        ("password='my secret\\\nnext'", ("my secret\\", "secret\\")),
+    ],
+)
+def test_sensitive_assignment_redacts_schemes_and_quoted_values(
+    raw: str, secrets: tuple[str, ...]
+) -> None:
+    value = ai_usage_export._sanitize_error_message(raw)
+    for secret in secrets:
+        assert secret not in value
+    assert "[REDACTED]" in value

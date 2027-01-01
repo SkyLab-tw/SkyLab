@@ -21,7 +21,10 @@ from app.ai.utils import strip_think_tags
 from app.core.i18n import t
 from app.infrastructure.ai import VLLMRequestProfile
 from app.infrastructure.ai.teacher_judge import client as teacher_judge_client
-from app.infrastructure.ai.vllm_client import VLLMEmptyContentError
+from app.infrastructure.ai.vllm_client import (
+    VLLMEmptyContentError,
+    VLLMTruncatedError,
+)
 
 __all__ = [
     "MAX_CHAT_COMPLETION_TOKENS",
@@ -39,6 +42,33 @@ logger = logging.getLogger(__name__)
 
 
 MAX_CHAT_COMPLETION_TOKENS = 16_384
+
+
+def sampling_extras() -> dict[str, Any]:
+    """``min_p``／``presence_penalty`` from the teacher_judge vLLM section.
+
+    Prefer the settings properties; fall back to the raw ``section.vllm``
+    values for test doubles that only provide a section. When neither is
+    available the keys are omitted rather than guessed.
+    """
+    extras: dict[str, Any] = {}
+    min_p = getattr(settings, "VLLM_MIN_P", None)
+    if min_p is None:
+        min_p = getattr(
+            getattr(getattr(settings, "section", None), "vllm", None), "min_p", None
+        )
+    if min_p is not None:
+        extras["min_p"] = float(min_p)
+    presence_penalty = getattr(settings, "VLLM_PRESENCE_PENALTY", None)
+    if presence_penalty is None:
+        presence_penalty = getattr(
+            getattr(getattr(settings, "section", None), "vllm", None),
+            "presence_penalty",
+            None,
+        )
+    if presence_penalty is not None:
+        extras["presence_penalty"] = float(presence_penalty)
+    return extras
 
 
 def merge_vllm_metrics(first: VLLMMetrics, second: VLLMMetrics) -> VLLMMetrics:
@@ -140,16 +170,26 @@ async def _request_vllm_with_retry(
 
 
 async def call_vllm_message(
-    payload: dict[str, Any], timeout: float = 120.0
+    payload: dict[str, Any],
+    timeout: float = 120.0,
+    *,
+    allow_empty_content: bool = False,
 ) -> tuple[dict[str, Any], VLLMMetrics]:
-    """Call vLLM chat/completions and preserve structured assistant data."""
+    """Call vLLM chat/completions and preserve structured assistant data.
+
+    ``allow_empty_content`` is for callers whose contract treats an empty
+    reply as a successful "nothing to keep" answer (the conversation
+    summary): return it once, without asking for a corrective reply that
+    would be mistaken for the requested content.
+    """
     url = f"{settings.VLLM_BASE_URL}/chat/completions"
     started = perf_counter()
 
     logger.debug("Calling vLLM API: %s", url)
 
+    failed_usage: dict[str, Any] = {}
+    round_metrics: VLLMMetrics | None = None
     try:
-        failed_usage: dict[str, Any] = {}
         request = payload
         for attempt in range(2):
             remaining = timeout - (perf_counter() - started)
@@ -163,6 +203,23 @@ async def call_vllm_message(
                 )
                 break
             except VLLMEmptyContentError as exc:
+                if allow_empty_content:
+                    # The caller explicitly accepts "" as a complete answer;
+                    # preserve its usage and return it instead of asking for
+                    # a corrective reply in a different format.
+                    data = {
+                        "model": payload.get("model"),
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                }
+                            }
+                        ],
+                        "usage": exc.usage,
+                    }
+                    break
                 # No tool call was returned or executed. Correct only this generation;
                 # never replay earlier tools or silently treat an empty reply as success.
                 used = exc.usage.get("completion_tokens")
@@ -219,9 +276,23 @@ async def call_vllm_message(
             tps,
         )
 
+        metrics = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "elapsed_seconds": round(elapsed, 3),
+            "tokens_per_second": round(tps, 2),
+            "usage_reported": usage_reported,
+            "response_model": str(data.get("model") or "")[:255] or None,
+        }
+        round_metrics = cast("VLLMMetrics", metrics)
         choice = data["choices"][0]
         if choice.get("finish_reason") == "length":
-            raise ValueError("Model output was truncated before completion")
+            # The usage above was already spent; keep it on the exception
+            # (via round_metrics) instead of discarding it with the reply.
+            raise VLLMTruncatedError(
+                "Model output was truncated before completion", usage=usage
+            )
         message = choice.get("message") or {}
         if not isinstance(message, dict):
             raise ValueError("Model response message was not an object")
@@ -232,16 +303,7 @@ async def call_vllm_message(
             **message,
             "content": strip_think_tags(content) if isinstance(content, str) else None,
         }
-        metrics = {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-            "elapsed_seconds": round(elapsed, 3),
-            "tokens_per_second": round(tps, 2),
-            "usage_reported": usage_reported,
-            "response_model": str(data.get("model") or "")[:255] or None,
-        }
-        return message, cast("VLLMMetrics", metrics)
+        return message, round_metrics
     except httpx.TimeoutException as exc:
         logger.error("vLLM API timeout after %ss", timeout)
         raise HTTPException(status_code=504, detail=t("service.vllm_timeout")) from exc
@@ -251,18 +313,92 @@ async def call_vllm_message(
         raise HTTPException(
             status_code=502, detail=t("service.vllm_error_status", status=status)
         ) from exc
+    except VLLMTruncatedError as exc:
+        # Truncation is distinguishable from a generic upstream failure:
+        # the caller (the tool loop) can keep already-staged proposals and
+        # ask for smaller batches instead of discarding the whole turn.
+        # The generation's usage is still spent, so carry it on the
+        # exception for the loop to fold into the run total.
+        metrics_to_attach = round_metrics
+        if metrics_to_attach is None:
+            usage = getattr(exc, "usage", None)
+            if isinstance(usage, dict) and (usage or failed_usage):
+                elapsed = max(perf_counter() - started, 0.0)
+                prompt_tokens = int(usage.get("prompt_tokens") or 0) + int(
+                    failed_usage.get("prompt_tokens") or 0
+                )
+                completion_tokens = int(usage.get("completion_tokens") or 0) + int(
+                    failed_usage.get("completion_tokens") or 0
+                )
+                metrics_to_attach = cast(
+                    "VLLMMetrics",
+                    {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
+                        "elapsed_seconds": round(elapsed, 3),
+                        "tokens_per_second": (
+                            round(completion_tokens / elapsed, 2)
+                            if elapsed > 0
+                            else 0.0
+                        ),
+                        "usage_reported": bool(usage or failed_usage),
+                        "response_model": None,
+                    },
+                )
+        if metrics_to_attach is not None:
+            exc.metrics = metrics_to_attach  # type: ignore[attr-defined]
+        raise
     except Exception as exc:
         logger.error("vLLM API call failed: %s", exc, exc_info=True)
-        raise HTTPException(
+        http_exc = HTTPException(
             status_code=502, detail=t("service.vllm_call_failed", exc=exc)
-        ) from exc
+        )
+        metrics_to_attach = round_metrics
+        if metrics_to_attach is None:
+            # Profile errors (empty content, invalid tool arguments, ...)
+            # carry the usage of the generation that was rejected; combine
+            # it with any earlier corrective attempt instead of dropping it.
+            usage = getattr(exc, "usage", None)
+            if isinstance(usage, dict) and (usage or failed_usage):
+                elapsed = max(perf_counter() - started, 0.0)
+                prompt_tokens = int(usage.get("prompt_tokens") or 0) + int(
+                    failed_usage.get("prompt_tokens") or 0
+                )
+                completion_tokens = int(usage.get("completion_tokens") or 0) + int(
+                    failed_usage.get("completion_tokens") or 0
+                )
+                metrics_to_attach = cast(
+                    "VLLMMetrics",
+                    {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
+                        "elapsed_seconds": round(elapsed, 3),
+                        "tokens_per_second": (
+                            round(completion_tokens / elapsed, 2)
+                            if elapsed > 0
+                            else 0.0
+                        ),
+                        "usage_reported": bool(usage or failed_usage),
+                        "response_model": None,
+                    },
+                )
+        if metrics_to_attach is not None:
+            http_exc.metrics = metrics_to_attach  # type: ignore[attr-defined]
+        raise http_exc from exc
 
 
 async def call_vllm(
-    payload: dict[str, Any], timeout: float = 120.0
+    payload: dict[str, Any],
+    timeout: float = 120.0,
+    *,
+    allow_empty_content: bool = False,
 ) -> tuple[str, VLLMMetrics]:
     """Call vLLM chat/completions and return text for non-agent callers."""
-    message, metrics = await call_vllm_message(payload, timeout=timeout)
+    message, metrics = await call_vllm_message(
+        payload, timeout=timeout, allow_empty_content=allow_empty_content
+    )
     message = assistant_message(message)
     content = message.get("content") or ""
     return str(content), metrics

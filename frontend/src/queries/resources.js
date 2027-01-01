@@ -18,13 +18,36 @@ export const resourceKeys = Object.freeze({
   mySessionStatuses: ["resources", "mySessionStatuses"],
 });
 
-/** 快速練習 session 失敗不拖垮機器清單（與原頁面相同） */
-async function fetchMyResources({ signal }) {
-  const [resources, sessions] = await Promise.all([
-    ResourcesService.list({ signal }),
-    QuickPracticeService.listMySessions({ signal }).catch(() => []),
-  ]);
-  return { resources: resources ?? [], sessions: sessions ?? [] };
+/**
+ * 機器清單與快速練習 session 分開處理失敗：session 端點失敗時不拖垮機器清單，
+ * 但也不把失敗換成空陣列寫進快取。背景刷新時沿用上一次成功的 sessions，
+ * 並標記 sessionsFailed、記錄錯誤，讓頁面知道這份 sessions 可能是舊的；
+ * 首次載入還沒有舊資料時 sessions 為 []。
+ */
+async function fetchResourcesAndSessions({ signal, loadResources, loadSessions, previousSessions }) {
+  const sessionOutcome = (async () => {
+    try {
+      return { sessions: (await loadSessions({ signal })) ?? [] };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      console.error("Quick-practice sessions failed to load; keeping previous sessions", error);
+      return { error };
+    }
+  })();
+  const [resources, outcome] = await Promise.all([loadResources({ signal }), sessionOutcome]);
+  if (outcome.error) {
+    return { resources: resources ?? [], sessions: previousSessions ?? [], sessionsFailed: true };
+  }
+  return { resources: resources ?? [], sessions: outcome.sessions, sessionsFailed: false };
+}
+
+async function fetchMyResources({ signal, previousSessions }) {
+  return fetchResourcesAndSessions({
+    signal,
+    loadResources: ({ signal: s }) => ResourcesService.list({ signal: s }),
+    loadSessions: ({ signal: s }) => QuickPracticeService.listMySessions({ signal: s }),
+    previousSessions,
+  });
 }
 
 /** 機器清單的輪詢間隔：開機中最快，其次是開通中，平常 30 秒 */
@@ -38,33 +61,46 @@ export function resourcePollInterval(data) {
 /**
  * 我的機器的 query 設定（key＋queryFn）。hook 與「事件處理裡要當下最新清單」的
  * `queryClient.fetchQuery(myResourcesQueryOptions())` 共用，快取格式只寫在這裡。
+ * `getPreviousSessions` 傳回快取裡上一份成功的 sessions（session 端點失敗時沿用）；
+ * 不給時（例如直接 `queryClient.fetchQuery`）沒有舊資料可沿用，失敗時 sessions 為 []。
  */
-export function myResourcesQueryOptions() {
-  return { queryKey: resourceKeys.mine, queryFn: fetchMyResources };
+export function myResourcesQueryOptions(getPreviousSessions) {
+  return {
+    queryKey: resourceKeys.mine,
+    queryFn: ({ signal }) =>
+      fetchMyResources({ signal, previousSessions: getPreviousSessions?.() }),
+  };
 }
 
 /** 我的機器＋我的快速練習 session（一次抓齊，背景 30 秒刷新、開機中 5 秒） */
 export function useMyResourcesQuery({ enabled = true } = {}) {
+  const queryClient = useQueryClient();
   return useQuery({
-    ...myResourcesQueryOptions(),
+    ...myResourcesQueryOptions(() => queryClient.getQueryData(resourceKeys.mine)?.sessions),
     enabled,
     refetchInterval: (query) => resourcePollInterval(query.state.data),
   });
 }
 
 /** 管理員：全部機器＋全部快速練習 session（資源管理頁） */
-async function fetchAllResources({ signal }) {
-  const [resources, sessions] = await Promise.all([
-    ResourcesService.listAll({ signal }),
-    QuickPracticeService.listAllSessions({ signal }).catch(() => []),
-  ]);
-  return { resources: resources ?? [], sessions: sessions ?? [] };
+async function fetchAllResources({ signal, previousSessions }) {
+  return fetchResourcesAndSessions({
+    signal,
+    loadResources: ({ signal: s }) => ResourcesService.listAll({ signal: s }),
+    loadSessions: ({ signal: s }) => QuickPracticeService.listAllSessions({ signal: s }),
+    previousSessions,
+  });
 }
 
 export function useAllResourcesQuery({ enabled = true } = {}) {
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: resourceKeys.everyone,
-    queryFn: fetchAllResources,
+    queryFn: ({ signal }) =>
+      fetchAllResources({
+        signal,
+        previousSessions: queryClient.getQueryData(resourceKeys.everyone)?.sessions,
+      }),
     enabled,
     refetchInterval: (query) => resourcePollInterval(query.state.data),
   });

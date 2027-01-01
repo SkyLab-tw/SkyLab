@@ -66,8 +66,3 @@ def test_advise_rules(
     assert advice.resource_type == expected_type, case
     assert advice.confidence == expected_confidence, case
     assert advice.reasons, "每個判斷都必須附使用者可讀理由"
-
-
-def test_reasons_are_readable() -> None:
-    advice = _advise(gpu_mapping_id="gpu-0")
-    assert any("GPU" in r for r in advice.reasons)

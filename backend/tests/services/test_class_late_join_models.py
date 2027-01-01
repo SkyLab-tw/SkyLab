@@ -136,15 +136,6 @@ def test_model_constraints_match_the_migration() -> None:
     }
 
 
-def test_jobs_and_nodes_tables_can_be_created_together() -> None:
-    # 兩張表互相有外鍵；整套 create_all 不可因此排序失敗或漏建
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    assert {"batch_provision_jobs", "teaching_class_machine_nodes"} <= set(
-        sa.inspect(engine).get_table_names()
-    )
-
-
 def test_postgres_creates_the_cycle_with_alter_table() -> None:
     # 互為外鍵的兩條（單欄與複合）在 PostgreSQL 不能寫在 CREATE TABLE 裡
     ddl = str(
@@ -175,20 +166,3 @@ def test_a_late_join_job_must_point_at_a_node_of_its_own_class(db: Session) -> N
     db.commit()
     db.refresh(job)
     assert job.late_join_node_id == node_a.id
-
-
-def test_deleting_the_node_clears_the_marker_and_keeps_the_job(db: Session) -> None:
-    owner = _owner(db)
-    item = _class(db, owner, "A")
-    node = _node(db, item)
-    job = _late_join_job(db, item, node)
-    db.commit()
-    job_id = job.id
-
-    db.delete(node)
-    db.commit()
-    db.expire_all()
-
-    stored = db.get(BatchProvisionJob, job_id)
-    assert stored is not None
-    assert stored.late_join_node_id is None

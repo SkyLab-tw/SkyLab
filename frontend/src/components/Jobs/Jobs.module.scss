@@ -1,14 +1,6 @@
 @use "../../assets/styles/variables" as *;
 @use "../../assets/styles/mixins" as *;
 
-/* ── 共用 ── */
-
-.toneMuted   { color: var(--color-text-muted); }
-.toneInfo    { color: var(--color-info); }
-.toneSuccess { color: var(--color-success); }
-.toneDanger  { color: var(--color-danger); }
-.tonePending { color: var(--color-pending); }
-
 /* ── 側欄按鈕 ── */
 /* 尺寸與間距對齊 Sidebar.module.scss 的 .navItem，讓它跟語言／使用者同一列感 */
 
@@ -62,7 +54,7 @@
   padding: 0 5px;
   border-radius: $radius-pill;
   background: var(--color-danger);
-  color: var(--color-text-on-primary);
+  color: var(--color-text-on-danger);
   font-size: 11px;
   font-weight: $font-weight-700;
   line-height: 18px;
@@ -527,15 +519,10 @@
   overflow-wrap: anywhere;
 }
 
-.dialogOutput {
-  height: 280px;
-  overflow: auto;
-  padding: $spacing-16;
-  border-radius: $radius-8;
-  background: #101420;
-  color: #e6ebf5;
-  font-size: $font-size-12;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
+/* 色調放最後：.statusBadge 與 .dialogFieldLabel 各自設定 color，權重相同時後定義者勝出，
+   色調規則在前面會被蓋掉，狀態徽章與「錯誤」標籤就拿不到色調 */
+.toneMuted   { color: var(--color-text-muted); }
+.toneInfo    { color: var(--color-info); }
+.toneSuccess { color: var(--color-success); }
+.toneDanger  { color: var(--color-danger); }
+.tonePending { color: var(--color-pending); }

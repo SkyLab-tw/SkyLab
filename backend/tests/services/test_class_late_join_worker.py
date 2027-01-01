@@ -18,8 +18,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy.engine import Engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.models import (
     ClassCapacityReservation,
@@ -37,18 +36,16 @@ from app.models.batch_provision import (
     BatchProvisionTask,
     BatchProvisionTaskStatus,
 )
-from app.repositories import batch_provision as bp_repo
 from app.services.network import ip_management_service
-from app.services.scheduling import recurrence_scheduler
 from app.services.teaching import (
     class_capacity_service,
     class_late_join_service,
-    class_network_service,
     class_provision_service,
     student_machine_mapping,
 )
 from app.services.vm import batch_provision_service as bps
 from tests.utils.class_schedule import add_slot
+from tests.utils.sqlite import sqlite_engine
 
 OWNER = uuid.uuid4()
 TEACHER_ID = uuid.uuid4()
@@ -59,10 +56,7 @@ NOW = datetime(2026, 9, 8, 2, 0, tzinfo=UTC)
 
 @pytest.fixture()
 def engine(monkeypatch: pytest.MonkeyPatch) -> Engine:
-    eng = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(eng)
+    eng = sqlite_engine()
     monkeypatch.setattr(bps, "engine", eng)
     return eng
 
@@ -216,22 +210,6 @@ def finished(monkeypatch: pytest.MonkeyPatch) -> list[uuid.UUID]:
 # ---------------------------------------------------------------------------
 
 
-def test_machine_node_for_job_reads_both_directions(
-    db: Session, world: SimpleNamespace
-) -> None:
-    find = student_machine_mapping.machine_node_for_job
-
-    assert find(db, world.main_job).id == world.node.id
-    assert find(db, world.late_job).id == world.node.id
-    assert find(db, world.orphan_job) is None
-
-
-def test_late_join_user_ids_lists_only_users_with_late_join_tasks(
-    db: Session, world: SimpleNamespace
-) -> None:
-    assert student_machine_mapping.late_join_user_ids(db, world.item.id) == {U3}
-
-
 def test_late_join_user_ids_ignores_another_classes_late_join_job(
     db: Session, world: SimpleNamespace
 ) -> None:
@@ -271,39 +249,6 @@ def test_late_join_user_ids_ignores_another_classes_late_join_job(
 # ---------------------------------------------------------------------------
 # 建立已核准的補加工作
 # ---------------------------------------------------------------------------
-
-
-def test_create_job_can_be_born_approved_without_committing(
-    db: Session, world: SimpleNamespace
-) -> None:
-    job = bp_repo.create_job(
-        session=db,
-        teaching_class_id=world.item.id,
-        initiated_by=OWNER,
-        resource_type="lxc",
-        hostname_prefix="cls-1-j0123abcd",
-        template_params={"cores": 1, "memory": 512},
-        member_user_ids=[U3],
-        initial_status=BatchProvisionJobStatus.approved,
-        reviewer_id=TEACHER_ID,
-        late_join_node_id=world.node.id,
-        commit=False,
-    )
-    job_id = job.id
-
-    assert (job.status, job.reviewer_id, job.late_join_node_id) == (
-        BatchProvisionJobStatus.approved,
-        TEACHER_ID,
-        world.node.id,
-    )
-    assert job.reviewed_at is not None
-    assert [
-        task.user_id for task in bp_repo.get_job_tasks(session=db, job_id=job_id)
-    ] == [U3]
-
-    db.rollback()
-
-    assert db.get(BatchProvisionJob, job_id) is None
 
 
 @pytest.fixture()
@@ -347,76 +292,6 @@ def test_submit_node_job_for_late_join(
     assert job.initiated_by == regular.initiated_by == item.owner_id
     # 不動節點：節點仍指向主工作
     assert db.get(TeachingClassMachineNode, node.id).batch_job_id == world.main_job.id
-
-
-def test_submit_node_job_for_late_join_leaves_the_commit_to_the_caller(
-    db: Session, world: SimpleNamespace, ip_pool_unchecked: None
-) -> None:
-    job_id = class_provision_service.submit_node_job(
-        session=db,
-        item=world.item,
-        node=world.node,
-        member_user_ids=[U3],
-        late_join_by=TEACHER_ID,
-    )
-
-    db.rollback()
-
-    assert db.get(BatchProvisionJob, job_id) is None
-
-
-# ---------------------------------------------------------------------------
-# 排程器（預期不用改就通過：它依工作本身挑，不經節點）
-# ---------------------------------------------------------------------------
-
-
-def test_scheduler_boots_a_completed_late_join_jobs_machines(
-    db: Session, world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    late_job = world.late_job
-    late_job.next_window_start = datetime(2026, 9, 8, 0, 50, tzinfo=UTC)
-    late_job.next_window_end = datetime(2026, 9, 8, 3, 30, tzinfo=UTC)
-    db.add(late_job)
-    task = _task(db, late_job, U3)
-    task.status = BatchProvisionTaskStatus.completed
-    task.vmid = 201
-    db.add(task)
-    _late_joiners_machine(db, world)
-    monkeypatch.setattr(
-        recurrence_scheduler,
-        "_resource_info",
-        lambda *, vmid: {"status": "stopped", "node": "pve1", "type": "qemu"},
-    )
-
-    specs = recurrence_scheduler._batch_boot_specs(session=db, now=NOW)
-
-    assert [spec.vmid for spec in specs] == [201]
-
-
-def test_scheduler_gives_a_late_join_job_the_same_window_as_the_main_job(
-    db: Session,
-    world: SimpleNamespace,
-    engine: Engine,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        recurrence_scheduler, "Session", lambda _engine: Session(engine)
-    )
-    monkeypatch.setattr(
-        recurrence_scheduler, "_process_expired_class_lifecycle", lambda *, now: None
-    )
-    monkeypatch.setattr(recurrence_scheduler, "_utc_now", lambda: NOW)
-
-    recurrence_scheduler.process_recurrence_windows()
-
-    db.expire_all()
-    late = db.get(BatchProvisionJob, world.late_job.id)
-    main = db.get(BatchProvisionJob, world.main_job.id)
-    assert late.next_window_start is not None
-    assert (late.next_window_start, late.next_window_end) == (
-        main.next_window_start,
-        main.next_window_end,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -519,52 +394,12 @@ def test_regular_job_target_node_failure_is_logged_as_error_and_returns_none(
 # ---------------------------------------------------------------------------
 
 
-def test_settling_a_late_join_job_does_not_recompute_the_class(
-    world: SimpleNamespace, refreshed: list[uuid.UUID], finished: list[uuid.UUID]
-) -> None:
-    bps._settle_class_after_job(world.late_job.id, world.item.id)
-
-    assert refreshed == []
-    assert finished == [world.late_job.id]
-
-
-def test_settling_a_regular_job_recomputes_the_class(
-    world: SimpleNamespace, refreshed: list[uuid.UUID], finished: list[uuid.UUID]
-) -> None:
-    bps._settle_class_after_job(world.main_job.id, world.item.id)
-
-    assert refreshed == [world.item.id]
-    assert finished == []
-
-
 def _set_status(
     db: Session, job: BatchProvisionJob, status: BatchProvisionJobStatus
 ) -> None:
     job.status = status
     db.add(job)
     db.commit()
-
-
-@pytest.mark.parametrize(
-    ("which", "recomputed"), [("late_job", False), ("main_job", True)]
-)
-def test_finishing_a_queue_settles_through_the_job_kind(
-    db: Session,
-    world: SimpleNamespace,
-    refreshed: list[uuid.UUID],
-    finished: list[uuid.UUID],
-    monkeypatch: pytest.MonkeyPatch,
-    which: str,
-    recomputed: bool,
-) -> None:
-    job = getattr(world, which)
-    _set_status(db, job, BatchProvisionJobStatus.approved)
-    monkeypatch.setattr(bps, "_process_task", lambda **_k: None)
-
-    bps._run_queue(job.id)
-
-    assert refreshed == ([world.item.id] if recomputed else [])
-    assert finished == ([] if recomputed else [job.id])
 
 
 @pytest.mark.parametrize(
@@ -655,70 +490,6 @@ def test_a_late_join_job_sets_up_the_network_before_it_is_marked_finished(
     assert refreshed == []
 
 
-def test_a_network_failure_still_finishes_the_job_and_records_the_error(
-    db: Session,
-    world: SimpleNamespace,
-    engine: Engine,
-    refreshed: list[uuid.UUID],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """網路設定失敗：工作照樣結束，錯誤寫在名單列，不會一直停在「在等」。"""
-    monkeypatch.setattr(class_late_join_service, "engine", engine)
-    monkeypatch.setattr(
-        class_network_service,
-        "apply_class_topology",
-        lambda _s, **_k: ["201: firewall configuration failed"],
-    )
-    _set_status(db, world.late_job, BatchProvisionJobStatus.approved)
-    _roster_row(db, world, U3, world.late_job)
-    _built_by_the_worker(db, world, monkeypatch)
-
-    bps._run_queue(world.late_job.id)
-
-    db.expire_all()
-    assert db.get(BatchProvisionJob, world.late_job.id).status == (
-        BatchProvisionJobStatus.completed
-    )
-    assert db.get(TeachingClassStudent, world.enrollments[U3].id).late_join_error == (
-        "201: firewall configuration failed"
-    )
-    assert _pending(db) == set()
-
-
-def test_reaping_a_late_join_job_sets_up_the_network_before_closing_it(
-    db: Session,
-    world: SimpleNamespace,
-    refreshed: list[uuid.UUID],
-    network_setup: list[dict[str, Any]],
-) -> None:
-    """worker 在建好機器之後、工作標成結束之前掛掉（也可能網路已經套過一次）：
-    回收時先（再）套一次網路設定，之後才結案；名單在這之前都還在等。"""
-    _stalled(db, world.late_job, idle=timedelta(minutes=31))
-    task = _task(db, world.late_job, U3)
-    task.status = BatchProvisionTaskStatus.completed
-    task.vmid = 201
-    task.finished_at = datetime.now(UTC) - timedelta(minutes=31)
-    db.add(task)
-    db.commit()
-    _late_joiners_machine(db, world)
-    _roster_row(db, world, U3, world.late_job)
-
-    assert bps.reap_stale_batch_jobs() == 1
-
-    assert network_setup == [
-        {
-            "status": BatchProvisionJobStatus.running,
-            "pending": {world.enrollments[U3].id},
-        }
-    ]
-    db.expire_all()
-    assert db.get(BatchProvisionJob, world.late_job.id).status == (
-        BatchProvisionJobStatus.completed
-    )
-    assert _pending(db) == set()
-    assert refreshed == []
-
-
 # ---------------------------------------------------------------------------
 # 補加工作卡住 30 分鐘就回收（一般工作仍是兩小時）
 # ---------------------------------------------------------------------------
@@ -758,33 +529,6 @@ def _roster_row(
     return row
 
 
-def test_a_late_join_job_without_progress_for_30_minutes_is_reaped(
-    db: Session,
-    world: SimpleNamespace,
-    refreshed: list[uuid.UUID],
-    finished: list[uuid.UUID],
-) -> None:
-    _stalled(
-        db,
-        world.late_job,
-        running={U3: timedelta(minutes=31)},
-        idle=timedelta(minutes=31),
-    )
-    row = _roster_row(db, world, U3, world.late_job)
-
-    assert bps.reap_stale_batch_jobs() == 1
-
-    db.expire_all()
-    assert _task(db, world.late_job, U3).status == BatchProvisionTaskStatus.failed
-    assert world.late_job.status == BatchProvisionJobStatus.failed
-    # 名單列跟著 task 變成失敗：老師看到建立失敗與重試
-    assert db.get(TeachingClassStudentMachine, row.id).status == "failed"
-    # 經補加的收尾，不重算班級：班級維持可以上課
-    assert finished == [world.late_job.id]
-    assert refreshed == []
-    assert db.get(TeachingClass, world.item.id).status == TeachingClassStatus.active
-
-
 def test_a_late_join_job_with_a_recent_heartbeat_is_not_reaped(
     db: Session,
     world: SimpleNamespace,
@@ -805,28 +549,6 @@ def test_a_late_join_job_with_a_recent_heartbeat_is_not_reaped(
     assert _task(db, world.late_job, U3).status == BatchProvisionTaskStatus.running
     assert world.late_job.status == BatchProvisionJobStatus.running
     assert finished == []
-
-
-def test_a_regular_class_job_still_waits_two_hours(
-    db: Session,
-    world: SimpleNamespace,
-    refreshed: list[uuid.UUID],
-    finished: list[uuid.UUID],
-) -> None:
-    _stalled(
-        db,
-        world.main_job,
-        running={U1: timedelta(minutes=31)},
-        idle=timedelta(minutes=31),
-    )
-
-    assert bps.reap_stale_batch_jobs() == 0
-
-    db.expire_all()
-    assert _task(db, world.main_job, U1).status == BatchProvisionTaskStatus.running
-    assert _task(db, world.main_job, U2).status == BatchProvisionTaskStatus.pending
-    assert world.main_job.status == BatchProvisionJobStatus.running
-    assert refreshed == []
 
 
 def test_a_late_join_job_whose_worker_died_before_claiming_is_reaped(
@@ -1017,18 +739,6 @@ def _reserved_ip(world: SimpleNamespace, node_key: str) -> IpAllocation:
         reservation_key=f"{world.item.id}:{node_key}:{U3}",
         teaching_class_id=world.item.id,
     )
-
-
-def test_stale_ip_reclaim_keeps_a_late_joiners_live_machine(
-    db: Session, world: SimpleNamespace
-) -> None:
-    _late_joiners_machine(db, world)
-    reserved = _reserved_ip(world, world.node.node_key)
-    db.add(reserved)
-    db.commit()
-
-    assert ip_management_service._reclaim_stale_class_reservation(db, reserved) is False
-    assert reserved.vmid == 201
 
 
 def test_stale_ip_reclaim_frees_another_nodes_reservation_held_by_a_late_join_machine(

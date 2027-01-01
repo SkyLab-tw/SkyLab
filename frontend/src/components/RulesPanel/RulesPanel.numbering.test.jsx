@@ -5,7 +5,6 @@
  * 同一條規則在兩頁編號不同（一頁寫 #0、一頁寫第 1 條）。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
@@ -36,36 +35,25 @@ vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { role: "
 
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import RulesPanel from "./RulesPanel";
+import { flush, host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const RULES = [
   { pos: 0, type: "in", action: "ACCEPT", enable: 1, comment: "ssh" },
   { pos: 1, type: "in", action: "DROP", enable: 1, comment: "web" },
 ];
 
-let host;
-let root;
-
 beforeEach(() => {
   Object.values(fw).forEach((fn) => fn.mockReset());
   confirmCalls.length = 0;
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 test("規則從 #1 開始編號；刪除確認講同一個號碼，送給後端的仍是 0 起算的位置", async () => {
   fw.getVmRules.mockResolvedValue(RULES);

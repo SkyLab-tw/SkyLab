@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import FeedbackAttachments from "./FeedbackAttachments";
 import { withQueryClient } from "../../../queries/testing";
 import { FeedbackService } from "../../../services/feedback";
+import { host, root, setupRoot } from "../../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...(await importOriginal()),
@@ -13,8 +13,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
   }),
 }));
 
-let host;
-let root;
 let attachment;
 
 const ATTACHMENTS = [
@@ -46,17 +44,13 @@ beforeEach(() => {
   let seq = 0;
   URL.createObjectURL = vi.fn(() => `blob:attachment-${(seq += 1)}`);
   URL.revokeObjectURL = vi.fn();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   vi.restoreAllMocks();
 });
+
+setupRoot();
 
 test("沒有附圖的回饋不畫任何東西，也不發請求", async () => {
   await render([]);

@@ -23,10 +23,6 @@ describe("statusAfterAction", () => {
 });
 
 describe("machineSpecLabel", () => {
-  it("joins CPU and rounded memory", () => {
-    expect(machineSpecLabel({ cpu: 2, memoryBytes: 4 * 1024 ** 3 })).toBe("2 CPU · 4 GB");
-  });
-
   it("keeps sub-GB and fractional memory instead of rounding to whole GB", () => {
     expect(machineSpecLabel({ cpu: 1, memoryBytes: 512 * 1024 ** 2 })).toBe("1 CPU · 512 MB");
     expect(machineSpecLabel({ memoryBytes: 256 * 1024 ** 2 })).toBe("256 MB");

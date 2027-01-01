@@ -34,8 +34,8 @@
   },
   "workflow": {
     "title": "Request, review, auto-provision",
-    "desc": "Students submit a request; review, capacity checks and provisioning take over automatically.",
-    "steps": ["Student submits", "Teacher/admin reviews", "Scheduler provisions"],
+    "desc": "Students submit a request; an administrator reviews it, then capacity checks and provisioning take over automatically.",
+    "steps": ["Student submits", "Admin reviews", "Scheduler provisions"],
     "capacity": "Lease-slot capacity"
   },
   "classroom": {

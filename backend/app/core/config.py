@@ -1,6 +1,8 @@
+import logging
 import secrets
 import warnings
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from pydantic import (
     AnyUrl,
@@ -9,10 +11,13 @@ from pydantic import (
     HttpUrl,
     PostgresDsn,
     computed_field,
+    field_validator,
     model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing_extensions import Self
+
+logger = logging.getLogger(__name__)
 
 
 def parse_cors(v: Any) -> list[str] | str:
@@ -48,6 +53,9 @@ class Settings(BaseSettings):
     FRONTEND_HOST: str = "http://127.0.0.1:5173"
     # External URL for the desktop client installer (e.g. GitHub Releases asset).
     # When set, /desktop-client/download redirects here instead of serving a local file.
+    # Set either value to "local" to serve a matching file from static/downloads/
+    # instead: an empty value is ignored (env_ignore_empty), so it cannot be
+    # used to switch to a local file.
     DESKTOP_CLIENT_DOWNLOAD_URL: str = (
         "https://github.com/SkyLab-tw/SkyLab-Connect/"
         "releases/latest/download/SkyLab-Connect-Setup.exe"
@@ -56,6 +64,14 @@ class Settings(BaseSettings):
         "https://github.com/SkyLab-tw/SkyLab-Connect/"
         "releases/latest/download/SkyLab-Connect-mac-universal.dmg"
     )
+
+    @field_validator("DESKTOP_CLIENT_DOWNLOAD_URL", "DESKTOP_CLIENT_MAC_DOWNLOAD_URL")
+    @classmethod
+    def _desktop_download_url_local(cls, value: str) -> str:
+        if isinstance(value, str) and value.strip().lower() == "local":
+            return ""
+        return value
+
     # Desktop VPN control plane. The public endpoint host falls back to the
     # configured Gateway VM host when left empty.
     WIREGUARD_ENDPOINT_HOST: str = ""
@@ -71,7 +87,11 @@ class Settings(BaseSettings):
     # Local/test convenience for switching accounts on one physical device.
     # Production should keep this disabled so public keys remain account-bound.
     WIREGUARD_ALLOW_INACTIVE_PEER_TRANSFER: bool = False
-    ENVIRONMENT: Literal["local", "staging", "production"] = "local"
+    # Required on purpose: silently defaulting to "local" would relax
+    # the default-secret checks (warn instead of failing startup), let
+    # Redis failures fail open, and expose /docs in a deployment that
+    # merely forgot to set this variable.
+    ENVIRONMENT: Literal["local", "staging", "production"]
     ENABLE_SIGNUP: bool = True
 
     # Logging
@@ -114,6 +134,14 @@ class Settings(BaseSettings):
     # 顯卡調整需要換節點時，離線搬移（含複製本機磁碟）最多等幾秒；逾時當成失敗，
     # PVE 端的搬移任務不會被取消
     GPU_MIGRATE_TIMEOUT_SECONDS: float = 7200.0
+    # 時間隨磁碟大小而定的 PVE 任務（複製、建立 LXC、快照回滾、擴充磁碟）最多等幾秒。
+    # 逾時不會取消 PVE 端的任務；半途而廢的新機器等任務結束後由平台自動刪除。
+    # 刪除機器最多等 20 分鐘、建立與刪除快照 5 分鐘，不受這個值放寬
+    PVE_LONG_TASK_TIMEOUT_SECONDS: float = 14400.0
+
+    # 每台機器只能用平台配發的 IP 送封包（PVE 的 ipfilter-net0 ipset），防止改 IP 冒用
+    # Gateway 或別人的機器。只套在 IP 由平台寫進去的機器；關掉不會移除已經建好的限制
+    FIREWALL_IPFILTER_ENABLED: bool = True
 
     BACKEND_CORS_ORIGINS: Annotated[
         list[AnyUrl] | str, BeforeValidator(parse_cors)
@@ -157,10 +185,16 @@ class Settings(BaseSettings):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def SQLALCHEMY_DATABASE_URI(self) -> PostgresDsn:
+        # Percent-encode the userinfo first: PostgresDsn.build leaves
+        # "/", "#", "?" and "%" raw, so a password like "ab/cd#1" makes
+        # the URL unparseable and "a%41b" decodes to "aAb". quote(safe="")
+        # encodes every delimiter; build then keeps the %XX sequences.
         return PostgresDsn.build(
             scheme="postgresql+psycopg",
-            username=self.POSTGRES_USER,
-            password=self.POSTGRES_PASSWORD,
+            username=quote(self.POSTGRES_USER, safe=""),
+            password=quote(self.POSTGRES_PASSWORD, safe="")
+            if self.POSTGRES_PASSWORD
+            else None,
             host=self.POSTGRES_SERVER,
             port=self.POSTGRES_PORT,
             path=self.POSTGRES_DB,
@@ -174,6 +208,17 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: str | None = None
     EMAILS_FROM_EMAIL: EmailStr | None = None
     EMAILS_FROM_NAME: str | None = None
+    # SMTP over STARTTLS／SMTP_SSL 一律驗證伺服器憑證與主機名稱。郵件伺服器
+    # 用校內私有 CA 簽發時，把該 CA 的 PEM 檔路徑設在這裡；留空＝系統信任庫。
+    SMTP_CA_CERT_FILE: str | None = None
+
+    @model_validator(mode="after")
+    def _smtp_tls_and_ssl_are_exclusive(self) -> Self:
+        if self.SMTP_TLS and self.SMTP_SSL:
+            raise ValueError(
+                "SMTP_TLS and SMTP_SSL are mutually exclusive; enable only one of them."
+            )
+        return self
 
     @model_validator(mode="after")
     def _set_default_emails_from(self) -> Self:
@@ -186,7 +231,20 @@ class Settings(BaseSettings):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def emails_enabled(self) -> bool:
+        # MailCatcher 只供本機開發：非 local 環境沿用範本的 mailcatcher
+        # 視同未設定真正的郵件伺服器，不可誤判為已啟用寄信。
+        if self.ENVIRONMENT != "local" and self.SMTP_HOST == "mailcatcher":
+            return False
         return bool(self.SMTP_HOST and self.EMAILS_FROM_EMAIL)
+
+    @model_validator(mode="after")
+    def _warn_mailcatcher_outside_local(self) -> Self:
+        if self.ENVIRONMENT != "local" and self.SMTP_HOST == "mailcatcher":
+            logger.warning(
+                "SMTP_HOST is set to mailcatcher outside the local environment; "
+                "outgoing mail is disabled. Set a real SMTP server to send mail."
+            )
+        return self
 
     EMAIL_TEST_USER: EmailStr = "test@example.com"
     FIRST_SUPERUSER: EmailStr

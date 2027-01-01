@@ -34,6 +34,12 @@ function unavailableReason(resource) {
   if (resource.start_blocked_reason === "window_not_started") {
     return { icon: "event", key: "windowNotStarted" };
   }
+  if (resource.start_blocked_reason === "expired") {
+    return { icon: "event_busy", key: "expired" };
+  }
+  if (resource.start_blocked_reason === "class_inactive") {
+    return { icon: "event_busy", key: "classInactive" };
+  }
   if (resource.status === "starting") return { icon: "hourglass_top", key: "starting" };
   if (resource.status !== "running") return { icon: "power_settings_new", key: "notRunning" };
   return null;
@@ -54,7 +60,7 @@ export default function ScreenTab({ vmid }) {
   });
   const resource = resourceQuery.data ?? null;
   const { error } = useLoadError(resourceQuery);
-  const cache = useResourceDetailCacheUpdater();
+  const detailCache = useResourceDetailCacheUpdater();
   const toast = useToast();
   const [powering, setPowering] = useState(false);
   const abortRef = useRef(null);
@@ -69,9 +75,18 @@ export default function ScreenTab({ vmid }) {
     try {
       const ready = await ensureMachineRunning(vmid, {
         signal: controller.signal,
-        onStarting: (current) => cache.update({ ...current, status: "starting" }),
+        onStarting: (current) => {
+          void detailCache.update({ ...current, status: "starting" }, { signal: controller.signal });
+        },
       });
-      if (!controller.signal.aborted && ready) cache.update(ready);
+      if (!controller.signal.aborted && ready) {
+        await detailCache.update(ready, { signal: controller.signal });
+        /* 等不到 running 也要講：狀態回到未執行時按鈕會默默變回「開機」；
+           還在 starting 時畫面已有「機器正在開機」，不用再提示 */
+        if (!controller.signal.aborted && ready.status !== "running" && ready.status !== "starting") {
+          toast.info(t("ScreenTab.launchStillStarting"));
+        }
+      }
     } catch (err) {
       if (!controller.signal.aborted) toast.error(err?.message ?? t("ScreenTab.powerOnFailed"));
     } finally {

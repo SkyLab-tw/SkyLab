@@ -37,8 +37,6 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
-from app.ai.teacher_judge import attachment_itemwise
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_ROOT = REPO_ROOT / "backend"
 REPORT_DIR = REPO_ROOT / "test-results" / "teacher-judge-live"
@@ -54,11 +52,15 @@ RATE_LIMIT_WAIT_SECONDS = 65
 # 且伺服器端記錄不得出現工具輪數用盡。
 MAX_CHAT_MODEL_REQUESTS = 3
 TOOL_BUDGET_LOG_MARKER = "tool round budget"
+# 只認上游真的回 429 的錯誤記錄；成功記錄的 token 數或速度也可能含 429 字串。
+RATE_LIMIT_LOG_MARKERS = ("vLLM API returned status 429", "429 Too Many Requests")
 
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 # Backend settings resolve their env file relative to the working directory.
 os.chdir(BACKEND_ROOT)
+
+from app.ai.teacher_judge import attachment_itemwise  # noqa: E402
 
 STOP_CLAIM_PATTERN = re.compile(r"已建立|已新增|已整理成提案|已把.{0,40}整理成提案")
 HEADER_PATTERN = re.compile(r"^已建立 (\d+) 項提案")
@@ -426,13 +428,20 @@ def select_cases(case_ids: list[str], tags: list[str]) -> list[Case]:
     unknown = [case_id for case_id in case_ids if case_id not in CASES_BY_ID]
     if unknown:
         raise SystemExit(f"未知的 case：{unknown}；可用：{list(CASES_BY_ID)}")
+    known_tags = sorted({tag for case in CASES for tag in case.tags})
+    unknown_tags = [tag for tag in tags if tag not in known_tags]
+    if unknown_tags:
+        raise SystemExit(f"未知的 tag：{unknown_tags}；可用：{known_tags}")
     if not case_ids and not tags:
         return list(CASES)
-    return [
+    selected = [
         case
         for case in CASES
         if case.case_id in case_ids or any(tag in case.tags for tag in tags)
     ]
+    if not selected:
+        raise SystemExit("沒有選到任何 case，請檢查 --case 與 --tag")
+    return selected
 
 
 def evaluate_rounds(
@@ -485,6 +494,10 @@ def _public_proposal(proposal: list[dict[str, Any]] | None) -> list[dict[str, An
         }
         for item in proposal or []
     ]
+
+
+def _was_rate_limited(lines: list[str]) -> bool:
+    return any(marker in line for line in lines for marker in RATE_LIMIT_LOG_MARKERS)
 
 
 async def run_round(case: Case, round_no: int, service: Any) -> dict[str, Any]:
@@ -579,7 +592,12 @@ async def run_round(case: Case, round_no: int, service: Any) -> dict[str, Any]:
         metrics = getattr(result, "metrics", None)
         record["metrics"] = dict(metrics) if isinstance(metrics, dict) else str(metrics)
     except Exception as exc:  # noqa: BLE001 - 實打要記錄任何失敗，不中斷其他 case
-        record["error"] = f"{type(exc).__name__}: {exc}"[:500]
+        # 先遮蔽再截斷：先截斷的話金鑰剛好被切成兩半，遮蔽就找不回完整金鑰、留下片段。
+        from app.ai.system_config import system_ai_env
+
+        record["error"] = _redact_secrets(
+            f"{type(exc).__name__}: {exc}", [system_ai_env.vllm_api_key]
+        )[:500]
     finally:
         chat_transport.call_vllm_message = original_call
         teacher_logger.removeHandler(capture)
@@ -589,7 +607,7 @@ async def run_round(case: Case, round_no: int, service: Any) -> dict[str, Any]:
         TOOL_BUDGET_LOG_MARKER in line for line in capture.lines
     )
     record["elapsed_seconds"] = round(time.perf_counter() - started, 2)
-    record["rate_limited"] = any("429" in line for line in capture.lines)
+    record["rate_limited"] = _was_rate_limited(capture.lines)
     record["server_log"] = capture.lines[-30:]
     return record
 
@@ -612,10 +630,32 @@ async def _warm_up_model() -> None:
     await warm_up(system_ai_env.vllm_model_name.strip(), base_url=system_ai_env.vllm_base_url, api_key=system_ai_env.vllm_api_key)
 
 
+def _build_report(
+    cases: list[Case],
+    rounds: int,
+    results: list[dict[str, Any]],
+    endpoint: dict[str, str],
+    *,
+    interrupted: bool = False,
+    complete: bool = True,
+) -> dict[str, Any]:
+    return {
+        "report_version": REPORT_VERSION,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "endpoint": endpoint,
+        "rounds": rounds,
+        "cases_run": [case.case_id for case in cases],
+        "results": list(results),
+        "interrupted": interrupted,
+        "complete": complete,
+    }
+
+
 async def run_live(
     cases: list[Case],
     pause_seconds: float = ROUND_PAUSE_SECONDS,
     rounds: int = ROUNDS,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     from app.ai.teacher_judge import service
     from app.infrastructure.ai import close_ai_clients
@@ -623,6 +663,7 @@ async def run_live(
     endpoint = _effective_endpoint()
     results: list[dict[str, Any]] = []
     first = True
+    interrupted = False
     try:
         await _warm_up_model()
         for case in cases:
@@ -632,6 +673,7 @@ async def run_live(
                 first = False
                 record = await run_round(case, round_no, service)
                 if record.get("rate_limited"):
+                    first_attempt = record
                     print(  # noqa: T201
                         f"{case.case_id} 第 {round_no} 輪被上游 429 限流，"
                         f"等待 {RATE_LIMIT_WAIT_SECONDS}s 後重試一次",
@@ -640,25 +682,34 @@ async def run_live(
                     await asyncio.sleep(RATE_LIMIT_WAIT_SECONDS if pause_seconds else 0)
                     record = await run_round(case, round_no, service)
                     record["retried_after_429"] = True
+                    record["first_attempt"] = first_attempt
                     if record.get("rate_limited") and not record.get("error"):
                         record["error"] = "上游 429 限流，重試後仍被限流"
                 results.append(record)
+                if on_progress is not None:
+                    on_progress(
+                        _build_report(
+                            cases, rounds, results, endpoint, complete=False
+                        )
+                    )
                 state = "ERROR" if record.get("error") else case.summary(record)
                 print(  # noqa: T201
                     f"{case.case_id} 第 {round_no}/{rounds} 輪 {state} "
                     f"{record['elapsed_seconds']}s",
                     flush=True,
                 )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        interrupted = True
     finally:
         await close_ai_clients()
-    return {
-        "report_version": REPORT_VERSION,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "endpoint": endpoint,
-        "rounds": rounds,
-        "cases_run": [case.case_id for case in cases],
-        "results": results,
-    }
+    return _build_report(
+        cases,
+        rounds,
+        results,
+        endpoint,
+        interrupted=interrupted,
+        complete=not interrupted,
+    )
 
 
 # ---------------------------------------------------------------- 報告
@@ -711,6 +762,13 @@ def render_log(report: dict[str, Any]) -> str:
         if record.get("server_log"):
             lines.append("--- 伺服器端記錄 ---")
             lines += record["server_log"]
+        if record.get("first_attempt"):
+            first_attempt = record["first_attempt"]
+            lines += [
+                "--- 第一次嘗試（429 限流，重試結果如上） ---",
+                f"例外：{first_attempt.get('error') or '無'}",
+                str(first_attempt.get("reply") or ""),
+            ]
         lines.append(
             "自動判定：" + ("符合" if not failures and not record.get("error") else "不符 → " + "；".join(failures))
         )
@@ -718,10 +776,34 @@ def render_log(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def write_report(report: dict[str, Any]) -> None:
+def _redact_secrets(value: Any, hidden: list[str]) -> Any:
+    """遞迴遮蔽報告：已知金鑰原值換成 <redacted>；空字串不取代（否則會插滿字串）。"""
+    if isinstance(value, str):
+        for secret in hidden:
+            if secret:
+                value = value.replace(secret, "<redacted>")
+        return value
+    if isinstance(value, list):
+        return [_redact_secrets(item, hidden) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_secrets(item, hidden) for key, item in value.items()}
+    return value
+
+
+def write_report(report: dict[str, Any]) -> dict[str, Any]:
+    from app.ai.system_config import system_ai_env
+
+    # 寫 JSON 與 render_log 之前先遮蔽，否則例外訊息或 app.ai 日誌帶出的金鑰會原樣落檔。
+    # 只遮蔽寫出的副本，不改呼叫端手上的 report；回傳遮蔽後的副本供主控台判定使用。
+    report = _redact_secrets(report, [system_ai_env.vllm_api_key])
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
-    REPORT_JSON.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    REPORT_LOG.write_text(render_log(report), encoding="utf-8")
+    json_tmp = REPORT_JSON.with_name(f"{REPORT_JSON.name}.tmp")
+    log_tmp = REPORT_LOG.with_name(f"{REPORT_LOG.name}.tmp")
+    json_tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    log_tmp.write_text(render_log(report), encoding="utf-8")
+    os.replace(json_tmp, REPORT_JSON)
+    os.replace(log_tmp, REPORT_LOG)
+    return report
 
 
 def check_report(report: dict[str, Any]) -> int:
@@ -734,6 +816,9 @@ def check_report(report: dict[str, Any]) -> int:
     print(f"{'case':<14}{'預期':<48}{'各輪實際':<44}結果")  # noqa: T201
     exit_code = 0
     details: list[str] = []
+    if report.get("interrupted") or ("complete" in report and not report["complete"]):
+        exit_code = 1
+        details.append("執行被中斷，報告不完整")
     rounds = int(report.get("rounds") or ROUNDS)
     for case_id in ran:
         case = CASES_BY_ID[case_id]
@@ -789,10 +874,17 @@ def main(argv: list[str] | None = None) -> int:
     if not args.live:
         list_cases(cases)
         return 0
-    report = asyncio.run(run_live(cases, args.pause, args.rounds))
-    write_report(report)
+    try:
+        report = asyncio.run(
+            run_live(cases, args.pause, args.rounds, on_progress=write_report)
+        )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        print("執行被中斷，已完成輪次已寫入報告", file=sys.stderr)  # noqa: T201
+        return 1
+    # 用遮蔽後的副本判定：evaluate_rounds 會把 error 原文印到主控台，未遮蔽會洩漏金鑰。
+    written = write_report(report)
     print(f"已寫入 {REPORT_JSON} 與 {REPORT_LOG}")  # noqa: T201
-    return check_report(report)
+    return check_report(written)
 
 
 if __name__ == "__main__":

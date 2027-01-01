@@ -6,6 +6,12 @@ import { apiDelete, apiGet, apiPut } from "./api";
  */
 export const SUBNET_CHANGED_EVENT = "skylab:subnet-changed";
 
+/**
+ * 存子網設定後後端會逐台把額外封鎖網段同步到每台機器，機器一多就超過一般
+ * 請求的 15 秒；上限低於 nginx /api 的 130 秒。
+ */
+export const SUBNET_UPSERT_TIMEOUT_MS = 120_000;
+
 /** 只在請求成功後通知；失敗時錯誤原樣往外拋。 */
 function notifySubnetChanged(res) {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(SUBNET_CHANGED_EVENT));
@@ -25,7 +31,9 @@ export const IpManagementService = {
    * `errors` 不是空的代表設定存好了、但有機器沒套用成功。
    */
   upsertSubnet(body) {
-    return apiPut("/api/v1/ip-management/subnet", body).then(notifySubnetChanged);
+    return apiPut("/api/v1/ip-management/subnet", body, {
+      timeoutMs: SUBNET_UPSERT_TIMEOUT_MS,
+    }).then(notifySubnetChanged);
   },
 
   /** 刪除子網設定 */

@@ -3,6 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { flush } from "../../../../testUtils";
 
 const courses = {
   listClasses: vi.fn(),
@@ -34,13 +35,6 @@ const { courseKeys } = await import("../../../../queries/courses");
 
 let host, root, client;
 function Location() { return <output>{useLocation().pathname}</output>; }
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 async function render(path) {
   client = createTestQueryClient();
   await act(async () => root.render(withQueryClient(
@@ -78,6 +72,15 @@ it("shows the load-failure notice when only the course list fails", async () => 
   courses.listClasses.mockRejectedValue(new Error("500"));
   await render("/courses/1");
   expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
+});
+
+it("shows the load-failure notice instead of empty states when weekly tasks fail", async () => {
+  courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
+  courses.getWeeklyTasks.mockRejectedValue(new Error("500"));
+  await render("/courses/class-1");
+  expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
+  expect(host.textContent).not.toContain("StudentCoursePage.emptyNoTasksTitle");
+  expect(host.textContent).not.toContain("StudentCoursePage.thisWeekNone");
 });
 
 it("shows not-found for a course id that is not in my classes, without loading another course", async () => {
@@ -156,6 +159,29 @@ it("checks a week off in place without reloading the course", async () => {
   expect(host.querySelector('[data-guide="home-tasks"] input[type="checkbox"]').checked).toBe(true);
 });
 
+it("does not expand a week row when checking it off, and the week button is not an expander", async () => {
+  courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
+  courses.getAiAssignments.mockResolvedValue([{
+    id: "assignment-1", teaching_class_week_id: "week-1", items: [],
+    completion: { completed: false },
+  }]);
+  courses.getWeeklyTasks.mockResolvedValue([{
+    id: "week-1", week_number: 1, title: "Backup week", session_date: "2026-09-09", checkpoints: [], files: [],
+  }]);
+  courses.updateAssignmentCompletion.mockResolvedValue({ completed: true });
+  await render("/courses/class-1");
+
+  const checkbox = host.querySelector('[data-guide="home-tasks"] input[type="checkbox"]');
+  await act(async () => checkbox.click());
+  await flush();
+
+  expect(courses.updateAssignmentCompletion).toHaveBeenCalledWith("class-1", "assignment-1", true);
+  expect(host.querySelector('[id^="assignment-detail-"]')).toBeNull();
+  const weekButton = [...host.querySelectorAll("button")].find((button) => button.textContent.includes("Backup week"));
+  expect(weekButton.getAttribute("aria-expanded")).toBeNull();
+  expect(weekButton.getAttribute("aria-controls")).toBeNull();
+});
+
 it("marks only the items that wait for the teacher, not every AI-checkable item", async () => {
   courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
   courses.getAiAssignments.mockResolvedValue([{
@@ -178,6 +204,31 @@ it("marks only the items that wait for the teacher, not every AI-checkable item"
   expect(items.map((item) => item.querySelector('[class*="aiCheckBadge"]')?.textContent ?? null)).toEqual([
     null, null, "how_to_regStudentCoursePage.detectableManual",
   ]);
+});
+
+it("picks this week's class by the class time zone from the schedule", async () => {
+  /* 東京 9/30 00:30、台北 9/29 23:30：課表回傳 Asia/Tokyo 時，本週應是 9/30 那一次，
+     不是用台北日曆日停在 9/23 那一次。開啟本週導向本週那一課的 id，拿來驗證選到的課次 */
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-09-29T15:30:00Z"));
+  try {
+    courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
+    courses.listSchedule.mockResolvedValue([{
+      id: "class-1", timezone: "Asia/Tokyo", state: "upcoming",
+      start_at: "2026-09-30T00:00:00Z", end_at: "2026-09-30T02:00:00Z",
+    }]);
+    courses.getWeeklyTasks.mockResolvedValue([
+      { id: "week-prev", week_number: 1, title: "Previous topic", session_date: "2026-09-23", start_time: "09:00:00", end_time: "11:00:00", checkpoints: [], files: [] },
+      { id: "week-tokyo-today", week_number: 2, title: "Tokyo today topic", session_date: "2026-09-30", start_time: "09:00:00", end_time: "11:00:00", checkpoints: [], files: [] },
+    ]);
+    await render("/courses/class-1");
+    const openThisWeek = [...host.querySelectorAll("button")]
+      .find((button) => button.textContent.includes("StudentCoursePage.openThisWeek"));
+    await act(async () => openThisWeek.click());
+    expect(host.querySelector("output").textContent).toBe("/courses/class-1/weeks/week-tokyo-today");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("shows the guide demo course without calling the course APIs", async () => {

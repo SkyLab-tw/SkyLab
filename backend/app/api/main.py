@@ -22,7 +22,6 @@ from app.api.routes import (
     mining_incidents,
     monitoring,
     policies,
-    private,
     proxmox_config,
     push,
     quick_practice,
@@ -47,7 +46,6 @@ from app.api.routes import (
     vm_requests,
     wireguard,
 )
-from app.core.config import settings
 
 api_router = APIRouter()
 api_router.include_router(login.router)
@@ -94,7 +92,3 @@ api_router.include_router(desktop_client.router)
 api_router.include_router(wireguard.router)
 api_router.include_router(policies.router)
 api_router.include_router(feedback.router)
-
-
-if settings.ENVIRONMENT == "local":
-    api_router.include_router(private.router)

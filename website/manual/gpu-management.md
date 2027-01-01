@@ -23,7 +23,7 @@ Administrators only. The page lives in the administrator settings sidebar, and t
 
 ### Read a mapping row
 
-1. **Mapping**: the mapping name users choose in the request form. The small text below says **SR-IOV** or **Passthrough**; for vGPU it also shows the mdev profile and the VRAM each instance gets, for example "(4 GB each)".
+1. **Mapping**: the mapping name users choose in the request form. The small text below says **SR-IOV**, **Passthrough**, **vGPU**, or **Type unknown**. vGPU is an mdev card that does not use SR-IOV, splitting one card across multiple VMs; when PVE's mdev lookup fails and the type cannot be determined, it shows **Type unknown**. For vGPU it also shows the mdev profile and the VRAM each instance gets, for example "(4 GB each)".
 2. **Description**: the description set in PVE.
 3. **Node / PCI**: each node with the PCI addresses in this mapping.
 4. **Available / Total**: how many instances can still be assigned, out of the total capacity.
@@ -60,7 +60,7 @@ Administrators only. The page lives in the administrator settings sidebar, and t
 | Field | Meaning | Notes |
 | --- | --- | --- |
 | Mapping | Name of the PVE PCI resource mapping | Shown to users in the GPU choice of the request form |
-| SR-IOV / Passthrough | How the GPU is shared | SR-IOV splits a card into VFs; passthrough gives a whole device to one VM |
+| SR-IOV / Passthrough / vGPU / Type unknown | How the GPU is shared | SR-IOV splits a card into VFs; passthrough gives a whole device to one VM; vGPU is an mdev card that does not use SR-IOV, splitting one card across multiple VMs; Type unknown means PVE's mdev lookup failed, so the type cannot be determined |
 | mdev profile | vGPU profile of the mapping | With per-instance VRAM when known |
 | Available / Total | Free instances / total capacity | SR-IOV total may be lower than the VF count |
 | VMs In Use | VMs whose configuration uses this mapping | Green dot = running |

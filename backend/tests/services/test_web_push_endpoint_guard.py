@@ -19,12 +19,23 @@ from app.services.notification.web_push_service import EndpointVerdict
 class _FakeSession:
     def __init__(self) -> None:
         self.added: list[Any] = []
+        self.updates: list[dict[str, Any]] = []
 
     def add(self, obj: Any) -> None:
         self.added.append(obj)
 
     def commit(self) -> None:
         pass
+
+    def rollback(self) -> None:
+        pass
+
+    def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            self.updates.append(dict(statement.compile().params))
+        except Exception:
+            self.updates.append({})
+        return SimpleNamespace(rowcount=1)
 
 
 def _subscription(endpoint: str, **overrides: Any) -> PushSubscription:
@@ -282,12 +293,18 @@ def test_unresolved_endpoint_is_skipped_and_counted_as_failure(
 ) -> None:
     monkeypatch.setattr(socket, "getaddrinfo", _failing_resolver)
     sub = _subscription("https://fcm.googleapis.com/fcm/send/abc")
-    report = _send(sub)
+    session = _FakeSession()
+    report = web_push_service.send_messages(
+        session=session,  # type: ignore[arg-type]
+        subscriptions=[sub],
+        message_for_language=push_test_message("zh-TW"),
+    )
     assert webpush_calls == []
     assert report.sent == 0
     assert report.removed == 0
     assert removed_ids == []
-    assert sub.failure_count == 1
+    assert len(session.updates) == 1
+    assert session.updates[0]["failure_count"] == 1
 
 
 def test_public_endpoint_is_sent(

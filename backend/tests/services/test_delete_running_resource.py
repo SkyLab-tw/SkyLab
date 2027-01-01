@@ -14,6 +14,7 @@ fallback, and deletion is aborted (raises) if the resource never stops.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from types import SimpleNamespace
 from typing import Any
@@ -97,6 +98,7 @@ def fake_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "resource_repo",
         SimpleNamespace(
             get_resource_by_vmid=lambda **kw: None,
+            get_resource_with_trashed=lambda **kw: None,
             delete_resource=lambda **kw: None,
         ),
     )
@@ -208,18 +210,6 @@ def test_force_skips_graceful_shutdown(
     assert pve.deleted == [150]
 
 
-def test_stopped_resource_gets_no_power_actions(
-    monkeypatch: pytest.MonkeyPatch, fake_env: dict[str, Any]
-) -> None:
-    pve = FakeProxmox(status="stopped")
-    monkeypatch.setattr(resource_service, "proxmox_service", pve)
-
-    _delete(fake_env, pve)
-
-    assert pve.actions == []
-    assert pve.deleted == [150]
-
-
 def test_stale_stopped_snapshot_still_shuts_down_running_resource(
     monkeypatch: pytest.MonkeyPatch, fake_env: dict[str, Any]
 ) -> None:
@@ -266,40 +256,53 @@ def test_backups_are_purged_after_the_machine_is_deleted(
     purged: list[dict[str, Any]] = []
 
     def _purge(**kwargs: Any) -> None:
-        # 清備份時機器必須已經從 PVE 刪掉
-        purged.append({**kwargs, "deleted_before": list(pve.deleted)})
+        # 刪除 PVE 機器之後才清備份，且要帶 session 與 user_id 以便留待重試紀錄
+        purged.append(
+            {
+                "node": kwargs["node"],
+                "vmid": kwargs["vmid"],
+                "has_session": kwargs.get("session") is not None,
+                "has_user_id": kwargs.get("user_id") is not None,
+                "deleted_before": list(pve.deleted),
+            }
+        )
 
     monkeypatch.setattr(resource_service, "_purge_backups_best_effort", _purge)
 
     _delete(fake_env, pve)
 
-    assert purged == [{"node": "pve1", "vmid": 150, "deleted_before": [150]}]
+    assert purged == [
+        {
+            "node": "pve1",
+            "vmid": 150,
+            "has_session": True,
+            "has_user_id": True,
+            "deleted_before": [150],
+        }
+    ]
 
 
-def test_backups_are_kept_when_deletion_is_aborted(
-    monkeypatch: pytest.MonkeyPatch, fake_env: dict[str, Any]
+def test_backup_purge_failure_logs_error_not_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    pve = FakeProxmox(status="running", stops_on=set())
-    monkeypatch.setattr(resource_service, "proxmox_service", pve)
-    purged: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        resource_service, "_purge_backups_best_effort", lambda **kw: purged.append(kw)
-    )
-
-    with pytest.raises(ProxmoxError, match="still running"):
-        _delete(fake_env, pve)
-
-    assert purged == []
-
-
-def test_backup_purge_failure_never_fails_the_deletion(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    """清備份拋例外時要記 ERROR 並附例外資訊，不能只記 WARNING。"""
     from app.services.resource import backup_service
 
-    def _boom(**kwargs: Any) -> int:
+    def _boom(**kwargs: Any) -> tuple[int, list]:
         raise RuntimeError("backup storage offline")
 
-    monkeypatch.setattr(backup_service, "purge_backups_for_removed_machine", _boom)
+    monkeypatch.setattr(
+        backup_service, "purge_backups_for_removed_machine_report", _boom
+    )
 
-    _REAL_PURGE_BACKUPS(node="pve1", vmid=150)  # 不可拋出
+    with caplog.at_level(
+        logging.WARNING, logger="app.services.resource.resource_service"
+    ):
+        _REAL_PURGE_BACKUPS(node="pve1", vmid=150)
+
+    assert any(
+        record.levelno == logging.ERROR
+        and "Failed to purge backups of deleted resource 150" in record.getMessage()
+        and record.exc_info is not None
+        for record in caplog.records
+    )

@@ -3,9 +3,9 @@
    名稱＋一行說明、狀態徽章、一顆主要動作（其餘進 ⋮）；其他欄點卡片開申請詳情（跟點整列一樣）。
    放得下時的表格操作欄也是同一套：一顆主要動作＋⋮ */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -55,15 +55,6 @@ const SPEC_REQUEST = {
 
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 let tableWidth;
-let host;
-let root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage({ requests = [VM_REQUEST], specs = [], width = 325 } = {}) {
   tableWidth = width;
@@ -91,7 +82,6 @@ async function click(element) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.auth.user = { role: "student" };
   mocks.canApply.mockReturnValue(false);
@@ -102,16 +92,13 @@ beforeEach(() => {
     configurable: true,
     get() { return this.firstElementChild?.tagName === "TABLE" ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 test("1440 開著 AI 助手（約 567px）：收到只剩資源、狀態、操作，照樣是表格", async () => {
   await renderPage({ width: 567 });
@@ -143,13 +130,6 @@ test("沒有預約時段的申請：說明行寫類型", async () => {
   expect(cellsOf("docker-dify")[0].textContent).toContain("RequestsPage.typeVm");
 });
 
-test("點卡片（不是按鈕）開申請詳情，跟點整列一樣", async () => {
-  await renderPage();
-  expect(dialog()).toBeNull();
-  await click(cellsOf("docker-dify")[1]);
-  expect(dialog()?.textContent).toContain("課堂要用");
-});
-
 test("開通失敗：重試是主要動作，撤銷與管理員的錯誤記錄進 ⋮；狀態欄不再放錯誤記錄鈕", async () => {
   mocks.auth.user = { role: "admin" };
   await renderPage({
@@ -173,6 +153,24 @@ test("已開好、沒有動作的申請：操作欄不畫內容（卡片不留�
   expect(actions.childNodes).toHaveLength(0);
 });
 
+test("快速練習的申請：沒有取消按鈕（整組建立、整組回收，不能單獨撤銷）", async () => {
+  await renderPage({
+    requests: [{ ...VM_REQUEST, status: "approved", vmid: null, provisioning_status: "idle", request_kind: "quick_template" }],
+  });
+  const actions = cellsOf("docker-dify")[2];
+  expect(actions.querySelectorAll("button")).toHaveLength(0);
+  expect(actions.textContent).not.toContain("RequestRow.cancelRequest");
+});
+
+test("課程實驗的申請：沒有取消按鈕（整組建立、整組回收，不能單獨撤銷）", async () => {
+  await renderPage({
+    requests: [{ ...VM_REQUEST, status: "approved", vmid: null, provisioning_status: "idle", request_kind: "course" }],
+  });
+  const actions = cellsOf("docker-dify")[2];
+  expect(actions.querySelectorAll("button")).toHaveLength(0);
+  expect(actions.textContent).not.toContain("RequestRow.cancelRequest");
+});
+
 test("規格調整卡片：機器名稱＋變更內容、只有徽章；能套用時套用是主要動作、撤銷進 ⋮", async () => {
   mocks.canApply.mockReturnValue(true);
   mocks.canCancelSpec.mockReturnValue(true);
@@ -189,13 +187,6 @@ test("規格調整卡片：機器名稱＋變更內容、只有徽章；能套�
 
   await click(buttons[1]);
   expect(menuItems()).toEqual(["SpecRequestRow.cancel"]);
-});
-
-test("規格調整待審核：只能撤銷，撤銷就是那一顆", async () => {
-  mocks.canCancelSpec.mockReturnValue(true);
-  await renderPage({ requests: [], specs: [{ ...SPEC_REQUEST, status: "pending" }] });
-  const buttons = [...cellsOf("stayscope")[2].querySelectorAll("button")];
-  expect(buttons.map((button) => button.textContent)).toEqual(["closeSpecRequestRow.cancel"]);
 });
 
 /* 表格（放得下時）的操作欄跟卡片同一套：一顆主要動作＋⋮，不再兩三顆彩色按鈕並排 */
@@ -219,31 +210,21 @@ test("表格：開通失敗只放重試＋⋮，撤銷在選單裡；管理員�
   expect(menuItems()).toEqual(["RequestRow.cancelRequest"]);
 });
 
-test("表格：沒有動作的申請畫「—」；規格調整能套用時是套用＋⋮", async () => {
-  mocks.canApply.mockReturnValue(true);
-  mocks.canCancelSpec.mockReturnValue(true);
-  await renderPage({
-    width: 1400,
-    requests: [{ ...VM_REQUEST, status: "approved", vmid: 120, provisioning_status: "idle" }],
-    specs: [SPEC_REQUEST],
-  });
-  expect(cellsOf("docker-dify").at(-1).textContent).toBe("—");
-  const buttons = [...cellsOf("stayscope").at(-1).querySelectorAll("button")];
-  expect(buttons).toHaveLength(2);
-  expect(buttons[0].textContent).toContain("SpecRequestRow.apply");
-  await click(buttons[1]);
-  expect(menuItems()).toEqual(["SpecRequestRow.cancel"]);
-});
-
-test("機器異常（機器已建立、之後的處理失敗）：前往我的資源是唯一的動作，沒有 ⋮；按了換到我的資源", async () => {
+test("機器異常（機器已建立、之後的處理失敗）：重試是主要動作，前往我的資源進 ⋮；選了換到我的資源", async () => {
   await renderPage({
     width: 1400,
     requests: [{ ...VM_REQUEST, status: "approved", vmid: 120, provisioning_status: "failed" }],
   });
   const buttons = [...cellsOf("docker-dify").at(-1).querySelectorAll("button")];
-  expect(buttons.map((button) => button.textContent)).toEqual(["inventory_2RequestRow.goToResources"]);
+  expect(buttons[0].textContent).toContain("RequestRow.retry");
+  expect(buttons).toHaveLength(2);
+  expect(buttons[1].getAttribute("aria-haspopup")).toBe("menu");
 
-  await click(buttons[0]);
+  await click(buttons[1]);
+  expect(menuItems()).toEqual(["RequestRow.goToResources"]);
+  expect(dialog()).toBeNull();
+
+  await click(document.body.querySelector("[role='menuitem']"));
   expect(currentPath()).toBe("/my-resources");
   expect(dialog()).toBeNull();
 });

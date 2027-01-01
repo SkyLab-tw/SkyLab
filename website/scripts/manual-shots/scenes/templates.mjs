@@ -29,6 +29,25 @@ const dialog = (s) => s.page.getByRole("dialog");
 const confirmDlg = (s) => s.page.getByRole("alertdialog");
 const field = (s, id) => dialog(s).locator(`#${id}`).locator("xpath=..");
 
+// Crop from the top of the page down to the bottom of the sixth list row, so
+// the cut lands on a row boundary instead of through the failed row's second
+// error line. An open menu that reaches further down is included whole.
+async function listBand(s) {
+  const b = await s.page.locator("tbody tr").nth(5).boundingBox();
+  if (!b) throw new Error("listBand: sixth template row not visible");
+  let bottom = b.y + b.height;
+  const mb = await rowMenu(s).boundingBox().catch(() => null);
+  if (mb) bottom = Math.max(bottom, mb.y + mb.height + 16);
+  return { crop: { ...MAIN, height: Math.min(bottom - MAIN.y, 900 - MAIN.y) }, scroll: false };
+}
+
+// The "no connection app yet?" card covers the top of the table on /my-resources:
+// dismissed before the page loads, the same way my-resources.mjs does it.
+async function dismissDesktopPrompt(s) {
+  const key = `skylab:desktop-client-prompt:${s.m.users[s.m.state.role].id}`;
+  await s.page.addInitScript((k) => localStorage.setItem(k, "1"), key);
+}
+
 const DOCKER = ["Docker Lab (Ubuntu 24.04)", "Docker 實驗環境（Ubuntu 24.04）"];
 const K8S = ["Kubernetes Lab", "Kubernetes 實驗環境"];
 const MYSQL = ["MySQL 8.4 Lab", "MySQL 8.4 實驗環境"];
@@ -107,7 +126,7 @@ export default {
       await goTemplates(s);
       await openMenu(s, "CUDA 12.6");
       await frame(s);
-      await s.shot(1, [tplRow(s, "CUDA 12.6").locator('[data-guide="templates-status"] span'), item(s, "Clone", "克隆開通")], band(500));
+      await s.shot(1, [tplRow(s, "CUDA 12.6").locator('[data-guide="templates-status"] span'), item(s, "Clone", "克隆開通")], await listBand(s));
       await s.click(item(s, "Clone", "克隆開通"), { wait: 1000 });
       const d = dialog(s);
       await s.fill(d.locator("#clone-hostname"), "yolo-train");
@@ -135,7 +154,7 @@ export default {
       await goTemplates(s);
       await openMenu(s, "Ubuntu 24.04 Desktop");
       await frame(s);
-      await s.shot(1, item(s, "Edit / Visibility", "編輯 / 可見範圍"), band(500));
+      await s.shot(1, item(s, "Edit / Visibility", "編輯 / 可見範圍"), await listBand(s));
       await s.click(item(s, "Edit / Visibility", "編輯 / 可見範圍"), { wait: 900 });
       const d = dialog(s);
       await frame(s);
@@ -152,7 +171,7 @@ export default {
       await goTemplates(s);
       await openMenu(s, "Ubuntu 24.04 Desktop");
       await frame(s);
-      await s.shot(1, item(s, "Manual (2)", "使用手冊（2）"), band(500));
+      await s.shot(1, item(s, "Manual (2)", "使用手冊（2）"), await listBand(s));
       await s.click(item(s, "Manual (2)", "使用手冊（2）"), { wait: 900 });
       await frame(s);
       await s.shot(2, await dialog(s).getByRole("button", { name: s.t("Download", "下載") }).all());
@@ -167,10 +186,11 @@ export default {
         ];
       },
       run: async (s) => {
+        await dismissDesktopPrompt(s);
         await goTemplates(s);
         await openMenu(s, s.t(...DOCKER));
         await frame(s);
-        await s.shot(1, item(s, "Start Update Cycle", "開始更新循環"), band(500));
+        await s.shot(1, item(s, "Start Update Cycle", "開始更新循環"), await listBand(s));
         await s.go("/my-resources", { wait: 1200 });
         const staging = s.page.locator('tr[data-guide="resource-card"]', { hasText: "tpl-9102-edit" }).first();
         await staging.evaluate((el) => el.scrollIntoView({ block: "center" }));

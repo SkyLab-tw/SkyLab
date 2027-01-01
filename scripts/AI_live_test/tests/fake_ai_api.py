@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+from ai_api_live.probe import LONG_PROMPT
 
 POINT_SCALE = 1000
 WINDOW = 60.0
@@ -268,6 +270,94 @@ class FakeProxy:
         return httpx.MockTransport(self.handler)
 
 
+@dataclass
+class _QueueTicket:
+    key_value: str
+    arrival: int
+    released: asyncio.Event = field(default_factory=asyncio.Event)
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class QueuingProxy(FakeProxy):
+    """單席位真的會排隊的假代理：放行後才開始生成，一次只處理一個。
+
+    ``admit``（扣點、in_progress 加一）與排隊分開：請求先被
+    ``admit`` 計入 in_progress，再等放行，仿照後端 in_progress 在
+    AdmissionQueue 之前加一。新連線先睡一段隨機延遲再進 admit，
+    模擬連線建立抖動：到達順序不保證等於送出順序。
+
+    ``order`` 為 ``"fifo"`` 時依到達順序放行；為 ``"round_robin"``
+    時優先放行「該 key 還沒有被放行過」的請求，再放行各 key 的
+    第二個、第三個，仿照公平排隊。
+    """
+
+    def __init__(
+        self,
+        *,
+        order: str = "fifo",
+        service_delay: float = 0.4,
+        connection_jitter: float = 0.02,
+        seed: int = 1,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        if order not in {"fifo", "round_robin"}:
+            raise ValueError(f"unknown queue order: {order}")
+        self.order = order
+        self.service_delay = service_delay
+        self.connection_jitter = connection_jitter
+        self._rng = random.Random(seed)
+        self._pending: list[_QueueTicket] = []
+        self._arrival_counter = 0
+        self._served: dict[str, int] = {}
+        self._wakeup = asyncio.Event()
+        self._worker: asyncio.Task[None] | None = None
+        # 生成時間由放行後開始算，不用 FakeProxy 的 generation_delay。
+        self.generation_delay = service_delay
+
+    async def chat(
+        self, request: httpx.Request, account: FakeAccount
+    ) -> httpx.Response:
+        if self.connection_jitter:
+            await asyncio.sleep(self._rng.uniform(0, self.connection_jitter))
+        payload, rejection = await self.admit(request, account)
+        if rejection is not None:
+            return rejection
+        key_value = request.headers.get("authorization", "").removeprefix("Bearer ")
+        ticket = _QueueTicket(key_value, self._arrival_counter)
+        self._arrival_counter += 1
+        self._pending.append(ticket)
+        self._wakeup.set()
+        if self._worker is None:
+            self._worker = asyncio.create_task(self._serve())
+        await ticket.released.wait()
+        try:
+            return await self.generate(payload, account)
+        finally:
+            ticket.done.set()
+
+    async def _serve(self) -> None:
+        while True:
+            if not self._pending:
+                self._wakeup.clear()
+                await self._wakeup.wait()
+                continue
+            if self.order == "fifo":
+                ticket = self._pending.pop(0)
+            else:
+                ticket = min(
+                    self._pending,
+                    key=lambda item: (
+                        self._served.get(item.key_value, 0),
+                        item.arrival,
+                    ),
+                )
+                self._pending.remove(ticket)
+            self._served[ticket.key_value] = self._served.get(ticket.key_value, 0) + 1
+            ticket.released.set()
+            await ticket.done.wait()
+
+
 def _sse(event: dict[str, Any]) -> bytes:
     return b"data: " + json.dumps(event).encode() + b"\n\n"
 
@@ -312,6 +402,7 @@ class KeepaliveProxy(FakeProxy):
         interval: float = 0.15,
         total: float = 0.9,
         calibration_tokens: int = 64,
+        calibration_delay_repeats: dict[str, int] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -320,6 +411,10 @@ class KeepaliveProxy(FakeProxy):
         self.interval = interval
         self.total = total
         self.calibration_tokens = calibration_tokens
+        # 每個模型每個校準 token 執行幾次 0.001 秒的 sleep；用次數而不是
+        # 不同的 sleep 秒數，避免 Windows 上 asyncio.sleep 的最小時間單位
+        # 把 0.001 與 0.005 都取整成同一個間隔，量不到速度差。
+        self.calibration_delay_repeats = calibration_delay_repeats or {}
 
     async def chat(
         self, request: httpx.Request, account: FakeAccount
@@ -336,7 +431,7 @@ class KeepaliveProxy(FakeProxy):
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream"},
-                stream=Body(self._calibration(account)),
+                stream=Body(self._calibration(account, payload.get("model"))),
             )
         if payload.get("stream"):
             return await self._stream(account)
@@ -346,10 +441,16 @@ class KeepaliveProxy(FakeProxy):
         if "leak_in_progress" not in self.bugs:
             account.in_progress -= 1
 
-    async def _calibration(self, account: FakeAccount):
+    async def _calibration(self, account: FakeAccount, model: Any = None):
         try:
+            repeats = (
+                max(1, self.calibration_delay_repeats.get(model, 1))
+                if isinstance(model, str)
+                else 1
+            )
             for _ in range(self.calibration_tokens):
-                await asyncio.sleep(0.001)
+                for _ in range(repeats):
+                    await asyncio.sleep(0.001)
                 yield token_event()
             yield finish_event("length")
             yield b"data: [DONE]\n\n"
@@ -442,9 +543,14 @@ class KeepaliveProxy(FakeProxy):
 
 
 class FullProxy(KeepaliveProxy):
-    """端到端用：先照 FakeProxy 的額度與佇列規則放行，再依 max_tokens 分流。
+    """端到端用：先照 FakeProxy 的額度與佇列規則放行，再依 prompt 分流。
 
-    max_tokens == 256 是校準、>= 100 或 prompt 很長是長生成（縮時情境），其餘是一般短請求。
+    短請求一律用預設的短 prompt；校準、長生成與長 prompt 用
+    ``LONG_PROMPT`` 或「hello 」重複的長 prompt。不可依校準量到的
+    ``max_tokens`` 分流：Windows 上 ``asyncio.sleep(0.001)`` 實際約
+    15 毫秒，校準速度只剩約 64 tokens/秒，換算出的 max_tokens 約 50，
+    依門檻分流會把本該走縮時保活情境的長請求誤送去短生成。
+    ``serve`` 內再依 ``max_tokens == 256`` 分出校準與長生成。
     """
 
     async def chat(
@@ -453,11 +559,10 @@ class FullProxy(KeepaliveProxy):
         payload, rejection = await self.admit(request, account)
         if rejection is not None:
             return rejection
-        tokens = payload.get("max_tokens")
-        content = str(payload.get("messages", [{}])[0].get("content", ""))
-        if (isinstance(tokens, int) and (tokens == 256 or tokens >= 300)) or len(
-            content
-        ) > 200:
+        messages = payload.get("messages")
+        first = messages[0] if isinstance(messages, list) and messages else {}
+        content = str(first.get("content", "")) if isinstance(first, dict) else ""
+        if LONG_PROMPT in content or "hello " in content:
             self.active -= 1  # 長生成不計入「同時處理」，只由 in_progress 追蹤
             return await self.serve(payload, account)
         return await self.generate(payload, account)

@@ -10,7 +10,8 @@ import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import EmptyState from "../../../components/EmptyState/EmptyState";
 import ErrorState from "../../../components/ErrorState/ErrorState";
 import { useToast } from "../../../hooks/useToast";
-import { useQueryView } from "../../../hooks/useQueryLoadState";
+import { useLoadFailureMessage, useQueryView } from "../../../hooks/useQueryLoadState";
+import { useUnsavedChangesOptional } from "../../../contexts/UnsavedChangesContext";
 import { GatewayService } from "../../../services/gateway";
 import {
   useGatewayCacheUpdater,
@@ -21,6 +22,7 @@ import {
   useWireGuardOverviewQuery,
 } from "../../../queries/gateway";
 import PageHeader from "../../../components/PageHeader/PageHeader";
+import { copyText } from "../../../utils/copyText";
 import Tabs from "../../../components/Tabs/Tabs";
 
 /* 日誌變化快，比站上預設的 30 秒更新得勤；每次重抓只是一次短暫的 SSH journalctl */
@@ -73,7 +75,7 @@ function formatBytes(value) {
 }
 
 /* ── 連線設定 Tab ───────────────────────────────────── */
-function ConnectionTab({ config, onConfigChange }) {
+function ConnectionTab({ config, onConfigChange, onDirtyChange }) {
   const { t } = useTranslation("system");
   const toast = useToast();
   const confirm = useConfirm();
@@ -97,6 +99,12 @@ function ConnectionTab({ config, onConfigChange }) {
       ssh_user: config?.ssh_user ?? "root",
     });
   }, [config, formDirty]);
+
+  /* 把 dirty 回報給 GatewayPage，讓分頁切換與跳離頁面都能攔截未寫入的修改 */
+  useEffect(() => {
+    onDirtyChange?.(formDirty);
+  }, [formDirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   function set(name, value) {
     setFormDirty(true);
@@ -176,12 +184,14 @@ function ConnectionTab({ config, onConfigChange }) {
     }
   }
 
-  function copyPublicKey() {
+  async function copyPublicKey() {
     if (!config?.public_key) return;
-    navigator.clipboard.writeText(config.public_key).then(
-      () => toast.success(t("GatewayPage.toastPublicKeyCopied")),
-      () => toast.error(t("GatewayPage.toastCopyFailed")),
-    );
+    /* copyText 在沒有 Clipboard API 或寫入失敗時走舊式複製，兩種都失敗才提示 */
+    if (await copyText(config.public_key)) {
+      toast.success(t("GatewayPage.toastPublicKeyCopied"));
+    } else {
+      toast.error(t("GatewayPage.toastCopyFailed"));
+    }
   }
 
   return (
@@ -218,6 +228,7 @@ function ConnectionTab({ config, onConfigChange }) {
               onChange={(e) => set("host", e.target.value)}
               placeholder={t("GatewayPage.hostPlaceholder")}
               required
+              disabled={saving}
             />
           </label>
           <label className={styles.field}>
@@ -228,6 +239,7 @@ function ConnectionTab({ config, onConfigChange }) {
               max={65535}
               value={form.ssh_port}
               onChange={(e) => set("ssh_port", e.target.value)}
+              disabled={saving}
             />
           </label>
           <label className={styles.field}>
@@ -236,6 +248,7 @@ function ConnectionTab({ config, onConfigChange }) {
               value={form.ssh_user}
               onChange={(e) => set("ssh_user", e.target.value)}
               placeholder="root"
+              disabled={saving}
             />
           </label>
         </div>
@@ -275,6 +288,11 @@ function serviceActions(t, { reload = false } = {}) {
   ];
   if (reload) actions.push({ action: "reload", label: t("GatewayPage.actionReload"), icon: "refresh" });
   return actions;
+}
+
+/* 提示訊息要顯示按鈕上的翻譯標籤，不要把 API 用的動作代碼（start／stop…）直接插進句子 */
+function actionLabel(t, action, { reload = false } = {}) {
+  return serviceActions(t, { reload }).find((item) => item.action === action)?.label ?? action;
 }
 
 /* 服務狀態徽章：status 為 null 代表查不到狀態 */
@@ -340,25 +358,31 @@ function ServiceTab({ service, gatewayReady, host, onDirtyChange, onGoToConnecti
   const status = statusQuery.isError ? null : statusQuery.data ?? null;
   const configQuery = useGatewayServiceConfigQuery(service, { enabled: gatewayReady });
   const { logs, pending: logsPending, refetch: refreshLogs } = useLiveLogs(service, gatewayReady);
-  /* 設定檔重抓中（進分頁時的重抓、重新載入）也算載入中：不能讓人在快取的舊內容上開始編輯，
-     寫回去時蓋掉 Gateway 上較新的設定 */
+  /* 只有還沒有任何資料時才顯示載入中；重抓期間保留畫面上的內容與編輯器，
+     否則狀態或設定檔從沒讀成功時，操作後重抓會把整個分頁換成轉圈、編輯器的游標與復原紀錄一併消失（見 useQueryView）。
+     例外是進分頁後第一次抓取：快取裡的舊內容不能讓人開始編輯，寫回去時會蓋掉 Gateway 上較新的設定，
+     所以這段期間也要顯示載入中；這個條件只在第一次抓取成立，服務操作後的重抓不會卸載編輯器 */
+  const statusView = useQueryView(statusQuery);
+  const configView = useQueryView(configQuery);
   const loading = gatewayReady
-    && (statusQuery.isPending || configQuery.isPending || configQuery.isFetching || logsPending);
+    && (statusView.loading || configView.loading
+      || (configQuery.isFetching && !configQuery.isFetchedAfterMount)
+      || logsPending);
 
   /* 讀取失敗不可與「檔案是空的」混為一談，否則空白編輯器會顯示「已同步」，寫入時直接覆蓋遠端設定檔：
-     失敗時編輯器清空並鎖住寫入，只留重新載入 */
-  const configLoadFailed = configQuery.isError;
+     失敗時鎖住寫入（loadFailed），只留重新載入；編輯器裡既有的文字保留，不因重抓失敗而清空 */
+  const configLoadFailed = configQuery.isError || Boolean(configView.error);
   const serverContent = configLoadFailed ? "" : configQuery.data?.content ?? "";
   const serverVersion = configLoadFailed ? configQuery.errorUpdatedAt : configQuery.dataUpdatedAt;
-  /* 編輯中的文字與它所根據的那份內容；每抓回一份新內容就換進編輯器，但有未寫入的修改時不蓋掉
-     （讀取失敗一律清空，跟原本一樣） */
+  /* 編輯中的文字與它所根據的那份內容；每抓回一份新內容就換進編輯器，但有未寫入的修改時不蓋掉，
+     讀取失敗時也不蓋掉（背景重抓失敗不該清掉還沒寫入的修改） */
   const [editor, setEditor] = useState({ text: serverContent, saved: serverContent });
   const configText = editor.text;
   const savedText = editor.saved;
   useEffect(() => {
     if (!serverVersion) return;
     setEditor((prev) => (
-      !configLoadFailed && prev.text !== prev.saved ? prev : { text: serverContent, saved: serverContent }
+      configLoadFailed || prev.text !== prev.saved ? prev : { text: serverContent, saved: serverContent }
     ));
   }, [serverVersion, serverContent, configLoadFailed]);
   /* 每次讀取失敗提示一次；重抓中先不提示（換分頁回來時快取裡上一次的失敗不再跳一次） */
@@ -371,10 +395,10 @@ function ServiceTab({ service, gatewayReady, host, onDirtyChange, onGoToConnecti
   const dirty = configText !== savedText;
   const setConfigText = (text) => setEditor((prev) => ({ ...prev, text }));
 
-  /* 編輯器的「重新載入」：三份一起重抓 */
+  /* 編輯器的「重新載入」：三份一起重抓；設定檔走 retry()，從沒讀成功時回到載入中，不會先畫出未鎖住的空白編輯器 */
   function fetchAll() {
     statusQuery.refetch();
-    configQuery.refetch();
+    configView.retry();
     refreshLogs();
   }
 
@@ -384,27 +408,27 @@ function ServiceTab({ service, gatewayReady, host, onDirtyChange, onGoToConnecti
   }, [dirty, onDirtyChange]);
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
-  // dirty 時擋瀏覽器重新整理 / 關閉
-  useEffect(() => {
-    if (!dirty) return undefined;
-    const handler = (e) => {
-      e.preventDefault();
-      e.returnValue = "";
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [dirty]);
+  /* 重整／關閉分頁由全站守衛的 beforeunload 攔截（dirty 已回報給 GatewayPage），這裡不用再掛一份 */
 
   async function handleAction(action) {
+    const label = actionLabel(t, action, { reload: true });
     setActing(action);
     try {
       const res = await GatewayService.controlService(service, action);
-      if (res.success) toast.success(t("GatewayPage.toastServiceActionSuccess", { service, action }));
-      else toast.error(res.output || t("GatewayPage.toastServiceActionFailed", { service, action }));
+      if (res.success) toast.success(t("GatewayPage.toastServiceActionSuccess", { service, action: label }));
+      else toast.error(res.output || t("GatewayPage.toastServiceActionFailed", { service, action: label }));
       await statusQuery.refetch();
       refreshLogs();
     } catch (err) {
-      toast.error(err?.message ?? t("GatewayPage.toastActionFailed", { action }));
+      /* 後端服務控制允許的時間比前端逾時長，失敗時也重抓狀態與日誌，
+         否則畫面停在舊狀態；逾時時後端可能仍在做完動作 */
+      if (err?.timeout || err?.status === 408) {
+        toast.error(t("GatewayPage.toastActionTimeout", { action: label }));
+      } else {
+        toast.error(err?.message ?? t("GatewayPage.toastActionFailed", { action: label }));
+      }
+      await statusQuery.refetch();
+      refreshLogs();
     } finally {
       setActing(null);
     }
@@ -510,18 +534,27 @@ function WireGuardTab({ gatewayReady, onGoToConnection }) {
   }
 
   async function handleAction(action) {
+    const label = actionLabel(t, action);
     setActing(action);
     try {
       const result = await GatewayService.controlService("wireguard", action);
       if (result.success) {
-        toast.success(t("GatewayPage.toastServiceActionSuccess", { service: "WireGuard", action }));
+        toast.success(t("GatewayPage.toastServiceActionSuccess", { service: "WireGuard", action: label }));
       } else {
-        toast.error(result.output || t("GatewayPage.toastServiceActionFailed", { service: "WireGuard", action }));
+        toast.error(result.output || t("GatewayPage.toastServiceActionFailed", { service: "WireGuard", action: label }));
       }
       await Promise.all([overviewQuery.refetch(), statusQuery.refetch()]);
       refreshLogs();
     } catch (err) {
-      toast.error(err?.message ?? t("GatewayPage.toastActionFailed", { action }));
+      /* 後端服務控制允許的時間比前端逾時長，失敗時也重抓摘要、狀態與日誌，
+         否則畫面停在舊狀態；逾時時後端可能仍在做完動作 */
+      if (err?.timeout || err?.status === 408) {
+        toast.error(t("GatewayPage.toastActionTimeout", { action: label }));
+      } else {
+        toast.error(err?.message ?? t("GatewayPage.toastActionFailed", { action: label }));
+      }
+      await Promise.all([overviewQuery.refetch(), statusQuery.refetch()]);
+      refreshLogs();
     } finally {
       setActing(null);
     }
@@ -647,12 +680,14 @@ export default function GatewayPage() {
   /* Gateway 連線設定走 TanStack Query（不輪詢、不因切回分頁重抓）；
      連線分頁的表單編輯中不跟著換（ConnectionTab 自己判斷） */
   const configQuery = useGatewayConfigQuery();
+  /* 載入失敗不能當成「尚未設定」：沒有資料就失敗時顯示帶重試的錯誤畫面，不要畫出空白表單讓人誤按產生金鑰覆蓋既有私鑰 */
+  const configView = useQueryView(configQuery);
   const config = configQuery.data ?? null;
-  const loading = configQuery.data === undefined && (configQuery.isPending || configQuery.isFetching);
-  const loadError = configQuery.error;
+  /* 提示依訊息字串觸發，同一串失敗只提示一次（見 useLoadFailureMessage） */
+  const configFailedMessage = useLoadFailureMessage(configQuery, t("GatewayPage.toastLoadConfigFailed"));
   useEffect(() => {
-    if (loadError) toast.error(loadError?.message ?? t("GatewayPage.toastLoadConfigFailed"));
-  }, [loadError, toast, t]);
+    if (configFailedMessage) toast.error(configFailedMessage);
+  }, [configFailedMessage, toast]);
   const setConfig = (next) => gatewayCache.setConfig(next);
 
   const TABS = [
@@ -664,9 +699,14 @@ export default function GatewayPage() {
     { key: "wireguard",   label: t("GatewayPage.tabWireGuard"),     icon: "vpn_lock" },
   ];
 
+  /* dirty 同時回報給全站守衛：分頁切換看 dirtyRef，側欄、站內連結與重整／關閉看守衛。
+     沒有 Provider 時（單獨渲染）安靜略過，頁面卸載時清掉守衛的登記 */
+  const unsavedChanges = useUnsavedChangesOptional();
   const handleDirtyChange = useCallback((dirty) => {
     dirtyRef.current = dirty;
-  }, []);
+    unsavedChanges?.setDirty(dirty);
+  }, [unsavedChanges]);
+  useEffect(() => () => unsavedChanges?.setDirty(false), [unsavedChanges]);
 
   async function handleTabSelect(key) {
     if (key === activeTab) return;
@@ -702,10 +742,12 @@ export default function GatewayPage() {
 
 
       <div className={styles.content} data-guide="gateway-content">
-        {loading ? (
+        {configView.loading ? (
           <LoadingState fullPage text={t("GatewayPage.loadingConfig")} />
+        ) : configView.error ? (
+          <ErrorState onRetry={() => configView.retry()} />
         ) : activeTab === "connection" ? (
-          <ConnectionTab config={config} onConfigChange={setConfig} />
+          <ConnectionTab config={config} onConfigChange={setConfig} onDirtyChange={handleDirtyChange} />
         ) : activeTab === "install" ? (
           <GatewayInstallTab gatewayReady={Boolean(config?.is_configured)} onGoToConnection={() => handleTabSelect("connection")} />
         ) : activeTab === "certificate" ? (

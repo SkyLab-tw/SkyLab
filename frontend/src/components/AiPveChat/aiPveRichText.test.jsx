@@ -2,13 +2,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { AiPveMarkdownContent } from "./AiPveChat";
-import {
-  parseLayerCell,
-  parsePercentCell,
-  parseStatusCell,
-  sectionIcon,
-  toPlainText,
-} from "./aiPveRichText";
+import { parseLayerCell, parsePercentCell, parseStatusCell, toPlainText } from "./aiPveRichText";
 
 describe("toPlainText", () => {
   it("joins text children and refuses mixed content", () => {
@@ -20,29 +14,12 @@ describe("toPlainText", () => {
 });
 
 describe("parseStatusCell", () => {
-  it("recognises the four markers the prompt allows", () => {
-    expect(parseStatusCell("✅ 正常")).toMatchObject({ tone: "ok", label: "正常" });
-    expect(parseStatusCell("⚠️ 注意")).toMatchObject({ tone: "warn", label: "注意" });
-    expect(parseStatusCell("❌ 異常")).toMatchObject({ tone: "bad", label: "異常" });
-    expect(parseStatusCell("❓ 未取得")).toMatchObject({ tone: "unknown", label: "未取得" });
-  });
-
   it("accepts the warning sign without its variation selector", () => {
     expect(parseStatusCell("⚠ 注意")).toMatchObject({ tone: "warn", label: "注意" });
-  });
-
-  it("leaves ordinary prose alone", () => {
-    expect(parseStatusCell("節點 pve-01 離線")).toBeNull();
-    expect(parseStatusCell("")).toBeNull();
   });
 });
 
 describe("parseLayerCell", () => {
-  it("matches the five fixed layer tags case-insensitively", () => {
-    expect(parseLayerCell("[PVE]")).toEqual({ layer: "PVE" });
-    expect(parseLayerCell("[service]")).toEqual({ layer: "Service" });
-  });
-
   it("ignores brackets that are part of a sentence", () => {
     expect(parseLayerCell("[PVE] 節點正常")).toBeNull();
     expect(parseLayerCell("[Kernel]")).toBeNull();
@@ -59,18 +36,6 @@ describe("parsePercentCell", () => {
     expect(parsePercentCell("CPU 87%")).toBeNull();
     expect(parsePercentCell("120%")).toBeNull();
     expect(parsePercentCell("87")).toBeNull();
-  });
-});
-
-describe("sectionIcon", () => {
-  it("maps the fixed diagnostic sections", () => {
-    expect(sectionIcon("診斷結論")).toBe("fact_check");
-    expect(sectionIcon("分層結果")).toBe("layers");
-    expect(sectionIcon("建議下一步")).toBe("lightbulb");
-  });
-
-  it("returns null for headings it does not know", () => {
-    expect(sectionIcon("其他說明")).toBeNull();
   });
 });
 

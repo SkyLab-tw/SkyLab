@@ -43,7 +43,9 @@ class UserUpdate(BaseModel):
     # AI API 每分鐘點數的個人覆寫（0 = 無限）；傳 null 清除（回到角色預設）
     ai_rpm_override: int | None = Field(default=None, ge=0, le=1000)
     # AI API 同時進行數的個人覆寫（0 = 無限）；傳 null 清除（回到全域預設）
-    ai_max_in_progress_override: int | None = Field(default=None, ge=0)
+    ai_max_in_progress_override: int | None = Field(
+        default=None, ge=0, le=2147483647
+    )
 
 
 class UserUpdateMe(BaseModel):
@@ -56,6 +58,10 @@ class UserUpdateMe(BaseModel):
 
 class EmailChangeRequest(BaseModel):
     email: EmailStr = Field(max_length=255)
+    # 換信箱等於換登入帳號與密碼重設收件地址：必須驗目前密碼，
+    # 已啟用兩步驟驗證的帳號還要驗驗證碼（欄位選填，服務端強制）
+    current_password: str | None = Field(default=None, min_length=1, max_length=128)
+    totp_code: str | None = Field(default=None, min_length=6, max_length=16)
 
 
 class EmailChangeConfirm(BaseModel):

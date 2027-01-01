@@ -135,6 +135,15 @@ def test_parse_libpq_hostspec_rejects_ambiguous_uri(value: str) -> None:
         ["psql", "postgresql:///db?service=remote"],
         ["mysql", "--defaults-file=/tmp/my.cnf", "--version"],
         ["mysql", "--defaults-extra-file=/tmp/my.cnf", "--version"],
+        # 長選項縮寫（getopt_long 前綴）等同完整寫法，不可繞過主機檢查
+        ["pg_isready", "--hos=10.0.0.5", "-p", "5432"],
+        ["psql", "--hos=10.0.0.5", "-l"],
+        ["psql", "--hos", "10.0.0.5", "-l"],
+        ["mysql", "--hos=10.0.0.5"],
+        ["mysql", "--defaults-fil=/tmp/my.cnf", "--version"],
+        ["psql", "--comm=select 1"],
+        ["psql", "--unknown-option", "-l"],
+        ["redis-cli", "--hos=10.0.0.5", "ping"],
     ],
 )
 def test_db_host_policy_rejects_remote_and_indirect_host_sources(

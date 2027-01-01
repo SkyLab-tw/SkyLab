@@ -40,6 +40,9 @@ class _FakeSession:
     def commit(self) -> None:
         self.commits += 1
 
+    def rollback(self) -> None:
+        self.rollbacks = getattr(self, "rollbacks", 0) + 1
+
     def refresh(self, _obj: Any) -> None:
         return None
 
@@ -110,6 +113,30 @@ def test_create_user_quota_duplicate_is_409(
             actor_id=ACTOR_ID,
         )
     assert session.commits == 0
+
+
+def test_create_user_quota_concurrent_insert_is_409(
+    audit_calls: list[dict[str, Any]],
+) -> None:
+    """兩個請求同時建立同一使用者的配額：後到的撞唯一約束應回 409。"""
+    from sqlalchemy.exc import IntegrityError
+
+    user_id = uuid.uuid4()
+
+    class _RaceLosingSession(_FakeSession):
+        def commit(self) -> None:
+            # 先到的請求已 commit：重查時看得到既有配額
+            self.exec_rows = [_quota(user_id=user_id)]
+            raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+
+    session = _RaceLosingSession({User: SimpleNamespace(id=user_id)})
+    with pytest.raises(ConflictError):
+        quota_service.create_user_quota(
+            session,  # type: ignore[arg-type]
+            ResourceQuotaCreate(user_id=user_id),
+            actor_id=ACTOR_ID,
+        )
+    assert session.rollbacks == 1
 
 
 def test_create_user_quota_audits_in_same_commit(

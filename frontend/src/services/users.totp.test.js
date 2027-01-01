@@ -5,15 +5,7 @@
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { UsersService } from "./users";
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
+import { fakeStorage } from "../testUtils";
 
 const jsonRes = (body, status = 200) => ({
   ok: status >= 200 && status < 300,

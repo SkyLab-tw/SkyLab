@@ -4,7 +4,9 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import AdminPage from "./AdminPage";
-import { withQueryClient } from "../../../queries/testing";
+import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { userKeys } from "../../../queries/users";
+import { setNativeValue as setInputValue } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -68,12 +70,6 @@ function domainInput() {
   return dialog().querySelector("#admin-student-email-domain");
 }
 
-/* React 只認原生 setter 設的值，再送一個 input 事件 */
-function setInputValue(input, value) {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-}
-
 async function renderAndOpen() {
   await act(async () => { root.render(withQueryClient(<AdminPage />)); });
   await flush();
@@ -85,7 +81,7 @@ async function renderAndOpen() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  mocks.listAll.mockResolvedValue([]);
+  mocks.listAll.mockResolvedValue({ data: [], count: 0, truncated: false });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [] });
   mocks.saveRegistrationPolicy.mockImplementation(async (payload) => payload);
   window.localStorage.clear();
@@ -213,6 +209,39 @@ describe("AdminPage registration settings dialog", () => {
     expect(mocks.saveRegistrationPolicy).toHaveBeenLastCalledWith(
       expect.objectContaining({ student_email_domain: null }),
     );
+  });
+
+  test("saving only the domain keeps a policy change that arrived while the dialog was open", async () => {
+    mocks.getRegistrationPolicy.mockResolvedValue({
+      signup_enabled: true, approval_required: false, google_signup_enabled: false,
+      student_email_domain: "old.edu.tw",
+    });
+    const client = createTestQueryClient();
+    await act(async () => { root.render(withQueryClient(<AdminPage />, client)); });
+    await flush();
+    await act(async () => { openButton().click(); });
+    await flush();
+    expect(dialog()).toBeTruthy();
+
+    /* 別的管理員關掉信箱註冊，背景刷新把新政策帶回來；草稿仍是舊的快照 */
+    mocks.getRegistrationPolicy.mockResolvedValue({
+      signup_enabled: false, approval_required: false, google_signup_enabled: false,
+      student_email_domain: "old.edu.tw",
+    });
+    await act(async () => { await client.invalidateQueries({ queryKey: userKeys.registrationPolicy }); });
+    await flush();
+    expect(policyCheckbox("AdminPage.signupEnabled").checked).toBe(true);
+
+    await act(async () => { setInputValue(domainInput(), "new.edu.tw"); });
+    await act(async () => { saveButton().click(); });
+    await flush();
+
+    expect(mocks.saveRegistrationPolicy).toHaveBeenCalledTimes(1);
+    expect(mocks.saveRegistrationPolicy).toHaveBeenCalledWith({
+      signup_enabled: false, approval_required: false, google_signup_enabled: false,
+      student_email_domain: "new.edu.tw",
+    });
+    await waitForClose();
   });
 
   test("a failed save keeps the dialog and the draft", async () => {

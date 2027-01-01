@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
 import { RecycleBinService } from "../services/recycleBin";
 import { runBatch } from "../utils/runBatch";
+import { useRestoreNoticeToast } from "./useRestoreNoticeToast";
 import { useToast } from "./useToast";
 
 /* 帶「復原」鈕的提示停久一點：使用者要讀完再決定，滑鼠停在上面時 sonner 會暫停倒數 */
@@ -25,6 +26,7 @@ export function useTrashedToast() {
   const { t } = useTranslation("common");
   const queryClient = useQueryClient();
   const toast = useToast();
+  const { showNotice, showSummary } = useRestoreNoticeToast();
 
   return useCallback(({ items, name, onRestored }) => {
     const count = items.length;
@@ -34,7 +36,14 @@ export function useTrashedToast() {
     async function undo() {
       /* 逐筆依序還原（回收桶沒有批量 API）；一筆失敗不影響其他筆 */
       const res = await runBatch(items, (item) => RecycleBinService.restore(item.kind, item.id), { concurrency: 1 });
-      if (res.failed === 0) {
+      /* 還原的機器已到期或快到期（回應帶 notice）：不申請延期會被永久刪除，一定要說。
+         只有一筆時那句話取代「已還原」；多筆時另外說是哪幾台，先跳這則、結果疊在上面。
+         批量沒有名稱，用 VMID 指出是哪台（只有機器會帶 notice，它的 id 就是 VMID） */
+      const noticed = res.results.filter((result) => result.ok && result.value?.notice);
+      if (count > 1) showSummary(noticed.map(({ item }) => `VMID ${item.id}`));
+      if (count === 1 && noticed.length) {
+        showNotice(noticed[0].value.notice);
+      } else if (res.failed === 0) {
         toast.success(single ? t("TrashToast.restored", { name }) : t("TrashToast.restoredCount", { count }));
       } else {
         const reason = res.results.find((result) => !result.ok)?.error?.message ?? t("Error.generic");
@@ -52,5 +61,5 @@ export function useTrashedToast() {
       duration: UNDO_TOAST_DURATION,
       action: { label: t("TrashToast.undo"), onClick: () => { undo(); } },
     });
-  }, [t, queryClient, toast]);
+  }, [t, queryClient, toast, showNotice, showSummary]);
 }

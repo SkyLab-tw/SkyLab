@@ -15,6 +15,9 @@ KEEPALIVE_AFTER_SECONDS = 30.0
 KEEPALIVE_INTERVAL_SECONDS = 15.0
 # 佇列上限 Q = floor(1.65 * C)
 QUEUE_FACTOR = 1.65
+# 保活檢查 max_tokens 的預設上限：要涵蓋 full 的 330 秒生成
+# （以每秒 30 個 token 估算約 12870 個），低於此值時檢查會全部 SKIP
+DEFAULT_LONG_TOKENS_CAP = 16384
 
 
 def parse_model_numbers(text: str, *, label: str) -> dict[str, int]:
@@ -66,10 +69,13 @@ class HealthOptions:
     model: str | None = None
     long_model: str | None = None
     queue_model: str | None = None
+    # 平台不限速的模型（models.json 的 litellm.rpm 為 false），只有明確指定才測；
+    # status 的每人上限為不限（limit 為 None）不代表平台不限速，不可自動挑選。
+    unlimited_model: str | None = None
     capacity: Mapping[str, int] = field(default_factory=dict)
     seats: Mapping[str, int] = field(default_factory=dict)
     long_seconds: float = 45.0
-    long_tokens_cap: int = 4096
+    long_tokens_cap: int = DEFAULT_LONG_TOKENS_CAP
     prompt_tokens: int | None = None
     keepalive_after: float = KEEPALIVE_AFTER_SECONDS
     keepalive_interval: float = KEEPALIVE_INTERVAL_SECONDS

@@ -7,7 +7,6 @@
 
 import logging
 import uuid
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlmodel import Session, select
@@ -19,9 +18,14 @@ from app.core.authorizers import (
 )
 from app.core.i18n import t
 from app.exceptions import NotFoundError, PermissionDeniedError
-from app.models import Resource, TeachingClass, TeachingClassStatus
+from app.models import (
+    QuickPracticeSessionMachine,
+    Resource,
+    TeachingClass,
+    TeachingClassStatus,
+    VMRequest,
+)
 from app.repositories import resource as resource_repo
-from app.services.governance.lifecycle_policy import expiry_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -126,9 +130,7 @@ def require_resource_console_access(*, session: Session, user: Any, vmid: int) -
     # practice policy; personal request windows do not apply to it.
     if resource.teaching_class_id:
         return
-    if resource.expiry_date and datetime.now(UTC) >= expiry_datetime(resource.expiry_date):
-        raise PermissionDeniedError(t("resource_access.no_permission"))
-
+    # 到期日與核准時段由 start_window_state 統一判斷（與開機檢查同一份）。
     from app.services.resource.resource_service import start_window_state
 
     reason, _, _ = start_window_state(
@@ -161,6 +163,52 @@ def require_resource_management(
     if resource.allocation_scope == "teaching_class":
         raise PermissionDeniedError(t("resource_access.teaching_class_scope_lost"))
     require_resource_access(user, resource.user_id)
+
+
+def _is_quick_practice_resource(*, session: Session, resource: Any) -> bool:
+    """這台機器是不是快速練習機（與 ``resource.kind.classify`` 同一套判定）。
+
+    班級機優先（有班級歸屬就不算快速練習）；其餘看申請單
+    ``request_kind == "quick_template"``，或申請單出現在
+    ``QuickPracticeSessionMachine``。沒有 ``request_id`` 的機器不是。
+    """
+    if resource is None:
+        return False
+    if getattr(resource, "teaching_class_id", None) or getattr(
+        resource, "allocation_scope", None
+    ) == "teaching_class":
+        return False
+    request_id = getattr(resource, "request_id", None)
+    if request_id is None:
+        return False
+    request = session.get(VMRequest, request_id)
+    if request is not None and getattr(request, "request_kind", None) == "quick_template":
+        return True
+    return (
+        session.exec(
+            select(QuickPracticeSessionMachine.vm_request_id).where(
+                QuickPracticeSessionMachine.vm_request_id == request_id
+            )
+        ).first()
+        is not None
+    )
+
+
+def require_firewall_management(*, session: Session, user: Any, vmid: int) -> None:
+    """防火牆寫入專用的存取檢查：一般管理權之外，快速練習機一律拒絕。
+
+    拓撲（``get_topology``／``_mark_manageable_nodes``）把快速練習機標成
+    ``can_manage=False``，連管理員也一樣；防火牆的連線、規則、對外服務與
+    反向代理寫入端點都要走這裡，否則擁有者照樣能把練習機對外發布或改掉
+    環境原本的網路隔離。``require_resource_management`` 是一般管理權，
+    憑證、快照、刪除等非防火牆操作不因此受限，仍走那一份。
+    """
+    require_resource_management(session=session, user=user, vmid=vmid)
+    resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
+    if _is_quick_practice_resource(session=session, resource=resource):
+        raise PermissionDeniedError(
+            t("resource_access.quick_practice_firewall_forbidden")
+        )
 
 
 def list_teaching_class_ids_owned_by(
@@ -227,6 +275,7 @@ __all__ = [
     "list_reachable_resources",
     "list_reachable_vmids",
     "list_teaching_class_ids_owned_by",
+    "require_firewall_management",
     "require_resource_management",
     "require_resource_console_access",
     "require_resource_ownership",

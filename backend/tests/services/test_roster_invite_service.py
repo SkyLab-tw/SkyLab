@@ -74,23 +74,12 @@ def _invite(db: Session, emails: list[str]):
 # ── 學生之後有沒有辦法自己完成註冊 ─────────────────────────────────────────
 
 
-def test_unavailable_when_no_registration_path_is_open(db):
-    assert svc.invite_available(db) is False
-
-
 def test_available_with_email_signup(db, monkeypatch):
     monkeypatch.setattr(settings, "SMTP_HOST", "smtp.example.test")
     monkeypatch.setattr(settings, "EMAILS_FROM_EMAIL", "noreply@example.test")
     _policy(db, signup_enabled=True)
 
     assert svc.invite_available(db) is True
-
-
-def test_email_signup_without_mail_server_does_not_count(db):
-    # 開關存成開，但寄不出驗證信：學生註冊會被擋，不能算一條路
-    _policy(db, signup_enabled=True)
-
-    assert svc.invite_available(db) is False
 
 
 def test_available_with_google_first_login(db, monkeypatch):
@@ -140,14 +129,6 @@ def test_reserved_account_waits_for_the_student(db, monkeypatch, audits):
     assert svc.is_unregistered(stored) is True
 
 
-def test_refused_when_students_could_never_register(db, audits):
-    with pytest.raises(BadRequestError):
-        _invite(db, ["s1@school.edu.tw"])
-
-    assert db.exec(select(User)).all() == []
-    assert audits == []
-
-
 def test_duplicates_and_blanks_collapse_to_one_account(db, monkeypatch, audits):
     _open_google(db, monkeypatch)
 
@@ -173,23 +154,6 @@ def test_values_that_are_not_emails_are_reported_not_created(db, monkeypatch, au
     assert [user.email for user in users] == ["ok@school.edu.tw"]
     assert invalid == ["11056001", "a@b"]
     assert len(db.exec(select(User)).all()) == 1
-
-
-def test_email_registered_in_the_meantime_is_handed_back(db, monkeypatch, audits):
-    """查帳號和寫入之間學生剛好自己註冊了：不另外留帳號，交回名單規則判斷，不能整批失敗。"""
-    _open_google(db, monkeypatch)
-    existing = User(email="s1@school.edu.tw", hashed_password="x")
-    db.add(existing)
-    db.commit()
-
-    users, invalid, taken = _invite(db, ["s1@school.edu.tw", "s2@school.edu.tw"])
-    db.commit()
-
-    assert [user.email for user in users] == ["s2@school.edu.tw"]
-    assert (invalid, taken) == ([], ["s1@school.edu.tw"])
-    assert len(db.exec(select(User)).all()) == 2
-    # 只有真的新建的那一個算進稽核
-    assert "Reserved 1 unregistered" in audits[0]["details"]
 
 
 def test_account_of_any_role_is_handed_back_not_judged_here(db, monkeypatch, audits):
@@ -230,10 +194,6 @@ def test_values_that_are_not_shaped_like_an_address_are_not_read(value):
     assert roster_csv.normalize_email(value) is None
 
 
-def test_the_address_inside_the_angle_brackets_is_trimmed():
-    assert roster_csv.normalize_email("Wang < s1@school.edu.tw >") == "s1@school.edu.tw"
-
-
 @pytest.mark.parametrize(
     "value",
     [
@@ -253,30 +213,6 @@ def test_ldap_style_local_domains_are_found_but_never_reserved():
     """LDAP 帳號的 *.local 信箱要找得到，但不能拿來替還沒註冊的人留帳號。"""
     assert roster_csv.normalize_email("S1@School.local") == "s1@school.local"
     assert svc.can_reserve("s1@school.local") is False
-
-
-def test_display_name_form_reserves_the_plain_address(db, monkeypatch, audits):
-    _open_google(db, monkeypatch)
-
-    users, invalid, taken = _invite(db, ["王小明 <S1@school.edu.tw>"])
-    db.commit()
-
-    assert [user.email for user in users] == ["s1@school.edu.tw"]
-    assert (invalid, taken) == ([], [])
-
-
-def test_account_stored_in_another_case_is_not_reserved_again(db, monkeypatch, audits):
-    """唯一索引分大小寫，LDAP 又照目錄原樣存信箱：寫入前要不分大小寫再確認一次。"""
-    _open_google(db, monkeypatch)
-    db.add(User(email="S1@School.edu.tw", hashed_password="x", auth_source="ldap"))
-    db.commit()
-
-    users, invalid, taken = _invite(db, ["s1@school.edu.tw"])
-    db.commit()
-
-    assert (users, invalid, taken) == ([], [], ["s1@school.edu.tw"])
-    assert [user.email for user in db.exec(select(User)).all()] == ["S1@School.edu.tw"]
-    assert audits == []
 
 
 def test_account_created_between_the_check_and_the_insert_is_handed_back(

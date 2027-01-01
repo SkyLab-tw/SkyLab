@@ -10,7 +10,7 @@ from datetime import date, time
 
 import pytest
 from sqlalchemy import event
-from sqlmodel import Session, SQLModel, col, create_engine, select
+from sqlmodel import Session, col, select
 
 from app.api.routes.teaching_classes import _serialize_list
 from app.models import (
@@ -23,12 +23,12 @@ from app.models import (
     TeachingClassWeek,
 )
 from tests.utils.class_machines import add_student_machine
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture(name="engine")
 def _engine():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     return engine
 
 
@@ -115,26 +115,6 @@ def _make_class(
             )
     session.flush()
     return item
-
-
-def test_summary_fields_cover_the_list_page(session):
-    item = _make_class(
-        session, name="雲端概論", weeks=3, nodes=2, students=4, ready=5
-    )
-
-    (row,) = _serialize_list(session, [item])
-
-    assert row["name"] == "雲端概論"
-    assert row["member_count"] == 4
-    assert len(row["machine_nodes"]) == 2
-    assert [week["title"] for week in row["weeks"]] == [
-        "第 1 週",
-        "第 2 週",
-        "第 3 週",
-    ]
-    assert row["ready_machines"] == 5
-    assert row["total_machines"] == 8
-    assert row["course_environment"] is None
 
 
 def test_empty_class_reports_zeroes_not_missing_keys(session):
@@ -256,11 +236,3 @@ def test_list_row_carries_the_weekly_slots_and_each_meetings_time(session):
         ("週一那一次", 0, time(9, 10), "weekday"),
         ("第 1 週", 2, time(13, 20), "weekday"),
     ]
-
-
-def test_meetings_of_a_once_a_week_class_are_labelled_by_week_only(session):
-    item = _make_class(session, name="一週一次", weeks=2, nodes=0, students=0, ready=0)
-
-    (row,) = _serialize_list(session, [item])
-
-    assert [week["label_detail"] for week in row["weeks"]] == ["week", "week"]

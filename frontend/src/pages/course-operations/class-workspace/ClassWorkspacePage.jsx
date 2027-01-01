@@ -15,13 +15,14 @@ import ClassroomWatchDialog from "../../../components/Classroom/ClassroomWatchDi
 import TerminalDialog from "../../personal/resources/TerminalDialog";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { useAuth } from "../../../contexts/AuthContext";
+import { useUnsavedChangesOptional } from "../../../contexts/UnsavedChangesContext";
 import { useToast } from "../../../hooks/useToast";
 import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useLoadError, useQueryView } from "../../../hooks/useQueryLoadState";
 import useRouteMessageToast from "../../../hooks/useRouteMessageToast";
 import { ClassroomService } from "../../../services/classroom";
 import { courseNodeHasUsableSource } from "../../../services/courseEnvironments";
-import { ResourcesService } from "../../../services/resources";
+import { batchOutcomeCounts, ResourcesService, withBatchUnknownNotice } from "../../../services/resources";
 import { TeachingClassesService } from "../../../services/teachingClasses";
 import { useClassBroadcastSourcesQuery, useClassroomCacheUpdater, useClassroomSessionsQuery } from "../../../queries/classroom";
 import { usePublishedCourseEnvironmentsQuery } from "../../../queries/courseEnvironments";
@@ -69,6 +70,7 @@ import ClassWorkflowStepper from "./ClassWorkflowStepper";
 import { CLASS_WORKFLOW_TABS as TABS, POST_ACTIVE_TABS } from "./classWorkflowTabs";
 import { uploadSequentially } from "../../../utils/uploadSequentially";
 import { mergeUnsavedWeekEdits } from "./weeklyEdits";
+import { runWeeklyWrite, useWeeklyWrites, WEEKLY_SAVE } from "./weeklyWriteQueue";
 import { classSubtitle, isWeekVisible, parseStudentEmails, visibleWeekCount, weekFilesPayload } from "../classWeeks";
 import { environmentSpecs } from "../nodeSpecs";
 import { INTERNET_KEY } from "../../../components/ConnectionDialog/intents";
@@ -582,13 +584,13 @@ export function Students({ item, isAdmin, onRefresh }) {
       })}</div> : <EmptyState icon="group_add" title={t("ClassWorkspacePage.emptyStudentsTitle")} action={!locked && <button type="button" className={styles.btnPrimary} disabled={busy} onClick={() => setShowAdd(true)}><MIcon name="person_add" size={16} />{t("ClassWorkspacePage.addStudentsBtn")}</button>} />}
     </section>
 
-    {addDialog.open && <Modal bare size="md" className={`${styles.createDialog} ${styles.studentDialog}`} closing={addDialog.closing} onClose={() => setShowAdd(false)} busy={busy} aria-labelledby="add-student-title"><header className={styles.createDialogHeader}><h2 id="add-student-title">{t("ClassWorkspacePage.addStudentsBtn")}</h2><button type="button" className={styles.iconBtn} aria-label={t("ClassWorkspacePage.closeAriaLabel")} onClick={() => setShowAdd(false)}><MIcon name="close" size={19} /></button></header><form onSubmit={add}><div className={styles.studentDialogBody}>
+    {addDialog.open && <Modal bare size="md" className={`${styles.createDialog} ${styles.studentDialog}`} closing={addDialog.closing} onClose={() => setShowAdd(false)} busy={busy} aria-labelledby="add-student-title"><header className={styles.createDialogHeader}><h2 id="add-student-title">{t("ClassWorkspacePage.addStudentsBtn")}</h2><button type="button" className={styles.iconBtn} aria-label={t("ClassWorkspacePage.closeAriaLabel")} disabled={busy} onClick={() => setShowAdd(false)}><MIcon name="close" size={19} /></button></header><form onSubmit={add}><div className={styles.studentDialogBody}>
       {/* 可以上課的班級：加入就立刻建機、不經審核、不能移除，送出前先講清楚 */}
       {lateJoinOpen && <p id={lateJoinNoteId} className={styles.dialogWarnNotice}><MIcon name="warning" size={16} /><span>{t("ClassWorkspacePage.lateJoinDialogNote")}</span></p>}
       <label className={styles.field}><span>{t("ClassWorkspacePage.emailFieldLabel")}</span><textarea ref={emailsInputRef} className={emailsInvalid ? styles.fieldInvalid : undefined} aria-describedby={lateJoinOpen ? lateJoinNoteId : undefined} rows={6} value={emails} onChange={(event) => { setEmails(event.target.value); setEmailsInvalid(false); }} placeholder="student01@example.edu&#10;student02@example.edu" autoFocus /></label>
       {/* 先加入還沒註冊的信箱只在準備中的班級提供 */}
       {!lateJoinOpen && <UnregisteredInvite className={styles.studentDialogInvite} emails={inviteEmails} busy={busy} onInvite={inviteUnregistered} />}
-    </div><footer className={styles.createDialogFooter}><button type="button" className={styles.btnSecondary} onClick={() => setShowAdd(false)}>{t("ClassWorkspacePage.cancelBtn")}</button><button type="submit" className={styles.btnPrimary} disabled={busy}>{busy ? t("ClassWorkspacePage.addingLabel") : t(lateJoinOpen ? "ClassWorkspacePage.lateJoinSubmitBtn" : "ClassWorkspacePage.addStudentsBtn")}</button></footer></form></Modal>}
+    </div><footer className={styles.createDialogFooter}><button type="button" className={styles.btnSecondary} disabled={busy} onClick={() => setShowAdd(false)}>{t("ClassWorkspacePage.cancelBtn")}</button><button type="submit" className={styles.btnPrimary} disabled={busy}>{busy ? t("ClassWorkspacePage.addingLabel") : t(lateJoinOpen ? "ClassWorkspacePage.lateJoinSubmitBtn" : "ClassWorkspacePage.addStudentsBtn")}</button></footer></form></Modal>}
     {groupImportDialog.open && <GroupImportDialog closing={groupImportDialog.closing} busy={busy} onClose={() => setShowGroupImport(false)} onImport={importGroup} />}
   </div>;
 }
@@ -598,8 +600,10 @@ export function WeeklyContent({ item, onRefresh }) {
   const toast = useToast();
   const trashedToast = useTrashedToast();
   const [weeks, setWeeks] = useState(item.weeks);
-  const [saving, setSaving] = useState(false);
-  const [uploadingWeek, setUploadingWeek] = useState("");
+  /* 這個班級還沒做完的上傳、刪除與儲存（依序一次一個）。不放元件狀態：切分頁會卸載這裡，
+     切回來時還在傳的檔案要看得到、也要擋住儲存，否則送出的清單會漏掉它 */
+  const pendingWrites = useWeeklyWrites(item.id);
+  const saving = pendingWrites.includes(WEEKLY_SAVE);
   /* 還沒填主題就按「發布」的那週：主題欄亮紅框，開始打字就解除 */
   const [titleMissingWeek, setTitleMissingWeek] = useState("");
   const titleInputRefs = useRef({});
@@ -608,11 +612,25 @@ export function WeeklyContent({ item, onRefresh }) {
   /* 有還沒儲存的修改時，重抓回來的班級資料（審核／建機中每 3 秒一次）只更新檔案等
      伺服器欄位，不蓋掉老師正在打的主題、機器與發布狀態；按儲存成功後才整份換回伺服器版本 */
   const unsavedRef = useRef(false);
+  const [hasUnsaved, setHasUnsaved] = useState(false);
+  /* 每次手改都加一：儲存回來時拿來比對送出當下的版本，儲存途中又改過就不清未存狀態 */
+  const editVersionRef = useRef(0);
+  /* 未存修改註冊到跳離守衛：切分頁、側欄與重新整理都會先確認。單獨渲染時沒有
+     Provider 就略過（與 FeedbackCard 相同做法） */
+  const unsavedChanges = useUnsavedChangesOptional();
+  const setDirty = unsavedChanges?.setDirty;
+  useEffect(() => {
+    if (!setDirty) return undefined;
+    setDirty(hasUnsaved);
+    return () => setDirty(false);
+  }, [hasUnsaved, setDirty]);
   useEffect(() => {
     setWeeks((current) => (unsavedRef.current ? mergeUnsavedWeekEdits(item.weeks, current) : item.weeks));
   }, [item.weeks]);
   function update(id, key, value) {
+    editVersionRef.current += 1;
     unsavedRef.current = true;
+    setHasUnsaved(true);
     setWeeks((rows) => rows.map((row) => row.id === id ? { ...row, [key]: value } : row));
   }
   /* 沒填主題就按「發布」：不反灰擋掉（使用者會以為壞了），改成告訴他缺什麼——
@@ -627,47 +645,64 @@ export function WeeklyContent({ item, onRefresh }) {
     }
     update(week.id, "status", value);
   }
-  function mergeUploadedFiles(result) {
+  /* 上傳、刪除教材回來的整個班級：併進畫面，也寫進班級快取。只改畫面的話，切到別的分頁再回來
+     （這裡卸載再掛載）會從快取拿到寫入前的教材清單，接著按儲存，後端就把剛上傳的檔案移進回收桶。
+     還沒儲存的主題與發布狀態不受影響（unsavedRef） */
+  async function applyFileChange(result) {
     setWeeks((current) => mergeUnsavedWeekEdits(normalizeClass(result).weeks, current));
+    await onRefresh(result);
   }
   async function upload(weekId, fileList) {
     const files = Array.from(fileList ?? []);
     if (!files.length) return;
-    setUploadingWeek(weekId);
-    try {
-      /* 每傳完一個就併進畫面：後面的檔案失敗時，前面已存到伺服器的檔案仍要出現在清單上，
-         否則接著按「儲存每週內容」送出的檔案清單會漏掉它，後端就把它刪了 */
-      const { failed, lastError } = await uploadSequentially(files, async (file) => {
-        mergeUploadedFiles(await TeachingClassesService.uploadWeekFile(item.id, weekId, file));
-      });
-      const done = files.length - failed.length;
-      if (!failed.length) toast.success(t("ClassWorkspacePage.uploadedFilesCount", { count: done }));
-      else if (files.length === 1) toast.error(lastError?.message ?? t("Error.generic", { ns: "common" }));
-      else toast.error(t("CourseTemplateEditorPage.filesUploadPartialFail", { files: joinList(failed) }));
-    } finally { setUploadingWeek(""); }
+    /* 每傳完一個就併進畫面與快取：後面的檔案失敗時，前面已存到伺服器的檔案仍要出現在清單上，
+       否則接著按「儲存每週內容」送出的檔案清單會漏掉它，後端就把它刪了 */
+    const { failed, lastError } = await runWeeklyWrite(item.id, weekId, () => uploadSequentially(files, async (file) => {
+      await applyFileChange(await TeachingClassesService.uploadWeekFile(item.id, weekId, file));
+    }));
+    const done = files.length - failed.length;
+    if (!failed.length) toast.success(t("ClassWorkspacePage.uploadedFilesCount", { count: done }));
+    else if (files.length === 1) toast.error(lastError?.message ?? t("Error.generic", { ns: "common" }));
+    else toast.error(t("CourseTemplateEditorPage.filesUploadPartialFail", { files: joinList(failed) }));
   }
   async function removeFile(weekId, file) {
     if (!file.id) return;
-    setUploadingWeek(weekId);
     try {
-      mergeUploadedFiles(await TeachingClassesService.deleteWeekFile(item.id, weekId, file.id));
+      await runWeeklyWrite(item.id, weekId, async () => {
+        await applyFileChange(await TeachingClassesService.deleteWeekFile(item.id, weekId, file.id));
+      });
       /* 沒有確認框：檔案移到資源回收桶，提示上可以直接復原（復原後重抓班級，檔案回到這一週） */
       trashedToast({ items: [{ kind: "class_week_file", id: file.id }], name: file.filename });
     }
     catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.removeFileFailed")); }
-    finally { setUploadingWeek(""); }
   }
   async function save() {
-    setSaving(true);
+    /* 已發布的週次主題被清空後仍停在發布：送出前擋下，做法跟切到發布時一樣 */
+    const missingTopicWeek = weeks.find((week) => isWeekVisible(week) && !week.title.trim());
+    if (missingTopicWeek) {
+      setTitleMissingWeek(missingTopicWeek.id);
+      focusInvalidField(titleInputRefs.current[missingTopicWeek.id]);
+      toast.info(t("ClassWorkspacePage.publishNeedsTopicHint"));
+      return;
+    }
+    const versionAtSave = editVersionRef.current;
+    // 教材只送已上傳檔案的 id：storage_key 由後端自己查，不再由前端帶
+    // 第幾週、哪個時段、哪一天由課表決定，這裡改不了；只用課次的 id 指定是哪一列。
+    // 這頁沒有選目標機器的欄位，原本設的照樣送回（不送會被清成「全部機器」）
+    const payload = weeks.map((week) => ({ id: week.id, title: week.title.trim(), target_node_key: week.target_node_key ?? null, status: week.status, files: weekFilesPayload(week.files) }));
     try {
-      // 教材只送已上傳檔案的 id：storage_key 由後端自己查，不再由前端帶
-      // 第幾週、哪個時段、哪一天由課表決定，這裡改不了；只用課次的 id 指定是哪一列。
-      // 這頁沒有選目標機器的欄位，原本設的照樣送回（不送會被清成「全部機器」）
-      const result = await TeachingClassesService.replaceWeeks(item.id, weeks.map((week) => ({ id: week.id, title: week.title.trim(), target_node_key: week.target_node_key ?? null, status: week.status, files: weekFilesPayload(week.files) })));
-      unsavedRef.current = false;
-      onRefresh(result); toast.success(t("ClassWorkspacePage.weeklySavedMsg"));
+      await runWeeklyWrite(item.id, WEEKLY_SAVE, async () => {
+        const result = await TeachingClassesService.replaceWeeks(item.id, payload);
+        /* 儲存途中又改過時，未存狀態保留：onRefresh 寫回快取後，effect 會把
+           這批新修改疊回伺服器版本，不會被送出時的版本蓋掉 */
+        if (editVersionRef.current === versionAtSave) {
+          unsavedRef.current = false;
+          setHasUnsaved(false);
+        }
+        await onRefresh(result);
+      });
+      toast.success(t("ClassWorkspacePage.weeklySavedMsg"));
     } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.saveFailed")); }
-    finally { setSaving(false); }
   }
   /* 一週一次的班級每列就是一週；一週好幾次時一列是一次上課，數量要說「次」 */
   const inWeeks = countedInWeeks(weeks);
@@ -684,6 +719,7 @@ export function WeeklyContent({ item, onRefresh }) {
               ref={(node) => { titleInputRefs.current[week.id] = node; }}
               className={`${styles.weekTitleInput} ${titleMissingWeek === week.id ? styles.fieldInvalid : ""}`}
               aria-invalid={titleMissingWeek === week.id}
+              maxLength={255}
               value={week.title}
               onChange={(event) => {
                 update(week.id, "title", event.target.value);
@@ -692,8 +728,8 @@ export function WeeklyContent({ item, onRefresh }) {
               placeholder={t("ClassWorkspacePage.topicPlaceholder")}
             />
             <div className={styles.weekFileList} data-guide="class-weekly-files">
-              {week.files.map((file) => <span className={styles.weekFileChip} key={file.id ?? file.filename}><MIcon name="description" size={15} /><b>{file.filename}</b>{file.id && <button type="button" disabled={uploadingWeek === week.id} aria-label={t("ClassWorkspacePage.removeFileAria", { filename: file.filename })} onClick={() => removeFile(week.id, file)}><MIcon name="close" size={14} /></button>}</span>)}
-              <FileDropzone compact multiple title={t("common:FileDropzone.titleShort")} uploading={uploadingWeek === week.id} onFiles={(files) => upload(week.id, files)} />
+              {week.files.map((file) => <span className={styles.weekFileChip} key={file.id ?? file.filename}><MIcon name="description" size={15} /><b>{file.filename}</b>{file.id && <button type="button" disabled={pendingWrites.includes(week.id)} aria-label={t("ClassWorkspacePage.removeFileAria", { filename: file.filename })} onClick={() => removeFile(week.id, file)}><MIcon name="close" size={14} /></button>}</span>)}
+              <FileDropzone compact multiple title={t("common:FileDropzone.titleShort")} uploading={pendingWrites.includes(week.id)} onFiles={(files) => upload(week.id, files)} />
             </div>
             {/* 草稿｜發布 二選一：兩個選項都看得到，這週目前是哪個就亮哪個。
                 沒填主題時「發布」看起來淡一點但點得下去，點了由 setWeekStatus 說明缺什麼 */}
@@ -716,7 +752,7 @@ export function WeeklyContent({ item, onRefresh }) {
           </article>;
         })}
       </div>
-      <div className={styles.actionFooter} data-guide="class-weekly-save"><button type="button" className={styles.btnPrimary} disabled={saving || Boolean(uploadingWeek)} onClick={save}><MIcon name="save" size={16} />{saving ? t("ClassWorkspacePage.savingLabel") : t("ClassWorkspacePage.saveWeeklyBtn")}</button></div>
+      <div className={styles.actionFooter} data-guide="class-weekly-save"><button type="button" className={styles.btnPrimary} disabled={pendingWrites.length > 0} onClick={save}><MIcon name="save" size={16} />{saving ? t("ClassWorkspacePage.savingLabel") : t("ClassWorkspacePage.saveWeeklyBtn")}</button></div>
     </section>
   </div>;
 }
@@ -902,10 +938,10 @@ function TopologyPreview({ item }) {
       deleteKeyCode={null}
       fitView
       /* 自動置中最多放大到 1 倍：機器少時才不會被放到 1.5 倍、字比編輯器大一圈；手動仍可拉近 */
-      fitViewOptions={{ padding: 0.2, maxZoom: 1 }}
+      fitViewOptions={{ padding: "8.33%", maxZoom: 1 }}
       minZoom={0.5}
       maxZoom={1.5}
-      colorMode={theme}
+      forceColorMode={theme}
       proOptions={{ hideAttribution: true }}
     >
       <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
@@ -938,10 +974,13 @@ function TopologyPreview({ item }) {
   </div>;
 }
 
-function Machines({ item, templates, template, onRefresh, onTemplate, createdTemplateId }) {
+export function Machines({ item, templates, template, onRefresh, onTemplate, createdTemplateId, templatesLoading = false, templatesError = null, onRetryTemplates }) {
   const { t } = useTranslation("teaching");
   const navigate = useNavigate();
   const toast = useToast();
+  const [choosing, setChoosing] = useState(false);
+  /* state 要等重渲染才看得到，連點在同一個 tick 內仍會送出兩次；ref 同步寫入先擋住重複送出 */
+  const choosingRef = useRef(false);
   const createdNoticeShown = useRef(false);
   useEffect(() => {
     if (!createdTemplateId || createdNoticeShown.current) return;
@@ -950,15 +989,23 @@ function Machines({ item, templates, template, onRefresh, onTemplate, createdTem
   }, [createdTemplateId, toast, t]);
   const locked = item.status !== "planning";
   async function choose(candidate) {
+    if (choosingRef.current) return;
     const invalidNode = candidate.nodes.find((node) => !courseNodeHasUsableSource(node));
     if (invalidNode) {
       toast.error(t("ClassWorkspacePage.unboundSourceMsg", { name: invalidNode.name, sourceLabel: invalidNode.sourceType === "custom" ? t("ClassWorkspacePage.baseImageLabel") : t("ClassWorkspacePage.machineTemplateLabel") }));
       return;
     }
+    choosingRef.current = true;
+    setChoosing(true);
     try {
       const result = await TeachingClassesService.selectCourse(item.id, candidate.versionId);
       onTemplate(candidate.id); onRefresh(result);
-    } catch (error) { toast.error(error?.message ?? t("ClassWorkspacePage.applyEnvFailed")); }
+    } catch (error) {
+      toast.error(error?.message ?? t("ClassWorkspacePage.applyEnvFailed"));
+    }
+    /* 成功與失敗都要解除停用：放在 try/catch 之後，catch 裡不可提早 return */
+    choosingRef.current = false;
+    setChoosing(false);
   }
   // 鎖定後不該再擺一份選不了的清單：直接呈現已套用的環境與它的拓撲。
   if (locked) {
@@ -987,8 +1034,10 @@ function Machines({ item, templates, template, onRefresh, onTemplate, createdTem
   return <div className={styles.stack}>
     <section className={styles.card} data-guide="class-machines-choose">
       <div className={styles.cardHeader}><div><h2>{t("ClassWorkspacePage.chooseEnvTitle")}</h2><p>{t("ClassWorkspacePage.chooseEnvDesc")}</p></div><div className={styles.pageActions} data-guide="class-machines-create"><button type="button" className={styles.btnSecondary} onClick={() => navigate(`/course-template-management/new?returnTo=${encodeURIComponent(`/class-management/${item.id}/machines`)}`)}><MIcon name="add" size={16} />{t("ClassWorkspacePage.createNewEnvBtn")}</button></div></div>
-      <div className={styles.envChoices}>{templates.map((candidate) => <EnvironmentChoice key={candidate.versionId} candidate={candidate} selected={template?.id === candidate.id} suggested={String(candidate.id) === String(createdTemplateId)} onSelect={() => choose(candidate)} />)}</div>
-      {!templates.length && <div className={styles.emptyState}><p>{t("ClassWorkspacePage.noPublishedEnvNote")}</p></div>}
+      {templatesLoading ? <LoadingState text={t("ClassWorkspacePage.loadingPublishedEnvs")} /> : templatesError ? <EmptyState icon="error_outline" title={templatesError} action={onRetryTemplates ? <button type="button" className={styles.btnSecondary} onClick={() => onRetryTemplates()}><MIcon name="refresh" size={16} />{t("Error.retry", { ns: "common" })}</button> : undefined} /> : <>
+        <div className={styles.envChoices}>{templates.map((candidate) => <EnvironmentChoice key={candidate.versionId} candidate={candidate} selected={template?.id === candidate.id} suggested={String(candidate.id) === String(createdTemplateId)} disabled={choosing} onSelect={() => choose(candidate)} />)}</div>
+        {!templates.length && <div className={styles.emptyState}><p>{t("ClassWorkspacePage.noPublishedEnvNote")}</p></div>}
+      </>}
     </section>
     {item.nodes.length > 0 && <section className={styles.card}>
       <div className={styles.cardHeader}>
@@ -1086,7 +1135,7 @@ function HeatAttention({ cells, nodeName, nodeType, onWatch, watching }) {
   </section>;
 }
 
-export function StudentMachines({ item }) {
+export function StudentMachines({ item, currentUserId }) {
   const { t } = useTranslation("teaching");
   const toast = useToast();
   const [selectedNodeId, setSelectedNodeId] = useState(() => String(item.nodes[0]?.id ?? ""));
@@ -1099,9 +1148,12 @@ export function StudentMachines({ item }) {
   const usageStatus = usageQuery.data !== undefined
     ? (usageQuery.isError ? "error" : "ready")
     : usageLoadError ? "error" : "loading";
-  /* 可拿來廣播的機器；讀不到就當作沒有（與原本相同，不提示） */
+  /* 可拿來廣播的機器；讀不到時顯示讀取失敗與重試，不把失敗當成沒有可直播的機器 */
   const sourcesQuery = useClassBroadcastSourcesQuery(item.id);
   const sources = sourcesQuery.data ?? EMPTY;
+  const sourcesLoad = useLoadError(sourcesQuery);
+  const sourcesFailed = Boolean(sourcesLoad.error) && !sources.length;
+  const sourcesLoading = sourcesQuery.data === undefined && !sourcesLoad.error;
   const [watch, setWatch] = useState(null);
   const [terminal, setTerminal] = useState(null);
   const [watching, setWatching] = useState(false);
@@ -1109,6 +1161,7 @@ export function StudentMachines({ item }) {
   const [broadcast, setBroadcast] = useState(null);
   const [power, setPower] = useState(null);
   const confirm = useConfirm();
+  const classCache = useTeachingClassCacheUpdater();
   const classVmids = useMemo(
     () => [...item.students, ...(item.instructorMachine ? [item.instructorMachine] : [])]
       .flatMap((member) => member.machines.map((machine) => machine.vmid).filter(Boolean)),
@@ -1158,12 +1211,33 @@ export function StudentMachines({ item }) {
     && (sessionsQuery.isFetchedAfterMount || !sessionsQuery.isStale);
   const sessions = sessionsFresh ? sessionsQuery.data : null;
   const broadcastRestoredForRef = useRef(null);
+  /* 廣播是從哪一次清單抓回來的基準：只有在廣播開始或找回之後、成功抓回更新的
+     清單裡沒有這則廣播時，才能判定伺服器已結束它。重抓失敗時 TanStack 會留著
+     舊清單（dataUpdatedAt 與陣列參考都不變），不能拿舊清單清掉正在進行的廣播 */
+  const broadcastBaselineRef = useRef(null);
   useEffect(() => {
     if (!Array.isArray(sessions) || broadcastRestoredForRef.current === item.id) return;
     broadcastRestoredForRef.current = item.id;
     const live = sessions.find((session) => session.mode === "broadcast" && String(session.class_id) === String(item.id));
-    if (live) setBroadcast((current) => current ?? live);
+    if (live) {
+      broadcastBaselineRef.current = { updatedAt: sessionsQuery.dataUpdatedAt, data: sessions };
+      setBroadcast((current) => current ?? live);
+    }
   }, [sessions, item.id]);
+
+  /* sessions 是在廣播開始或找回之後成功抓回的更新清單、且本地記得的廣播已不在
+     其中時，代表伺服器已結束它：清掉本地狀態，讓來源選單回來，不必靠重新整理
+     才看得出廣播已結束 */
+  useEffect(() => {
+    if (!Array.isArray(sessions) || !broadcast) return;
+    if (sessions.some((session) => String(session.id) === String(broadcast.id))) return;
+    const baseline = broadcastBaselineRef.current;
+    if (!baseline) return;
+    if (sessionsQuery.status !== "success" || sessionsQuery.isStale) return;
+    if (sessionsQuery.dataUpdatedAt <= baseline.updatedAt && sessions === baseline.data) return;
+    broadcastBaselineRef.current = null;
+    setBroadcast(null);
+  }, [sessions, broadcast, sessionsQuery.status, sessionsQuery.isStale, sessionsQuery.dataUpdatedAt]);
 
   useEffect(() => {
     if (!item.nodes.some((node) => String(node.id) === selectedNodeId)) {
@@ -1188,6 +1262,7 @@ export function StudentMachines({ item }) {
       setWatch({
         sessionId: session.id,
         title: `${student.full_name || student.email} · ${machineName}`,
+        controllerUserId: session.controller_user_id ?? null,
       });
     } catch (error) {
       toast.error(error?.message ?? t("ClassWorkspacePage.openWatchFailed"));
@@ -1206,6 +1281,9 @@ export function StudentMachines({ item }) {
     setBroadcasting(true);
     try {
       const session = await ClassroomService.createSession({ vmid: Number(vmid), mode: "broadcast", class_id: item.id });
+      /* 基準記成開始廣播當下的清單：開始後重抓失敗留著的舊清單不算數，
+         只有之後成功抓回的新清單缺了這則廣播才清掉本地狀態 */
+      broadcastBaselineRef.current = { updatedAt: sessionsQuery.dataUpdatedAt, data: sessionsQuery.data };
       setBroadcast(session);
       classroomCache.invalidateSessions();
       toast.success(t("ClassWorkspacePage.broadcastStartedMsg"));
@@ -1221,10 +1299,19 @@ export function StudentMachines({ item }) {
     setBroadcasting(true);
     try {
       await ClassroomService.stopSession(broadcast.id);
+      broadcastBaselineRef.current = null;
       setBroadcast(null);
       classroomCache.invalidateSessions();
       toast.success(t("ClassWorkspacePage.broadcastEndedMsg"));
     } catch (error) {
+      /* 伺服器已結束這個 session 時 stop 會回 404，視為已結束而非失敗 */
+      if (error?.status === 404) {
+        broadcastBaselineRef.current = null;
+        setBroadcast(null);
+        classroomCache.invalidateSessions();
+        toast.success(t("ClassWorkspacePage.broadcastAlreadyEndedMsg"));
+        return;
+      }
       toast.error(error?.message ?? t("ClassWorkspacePage.stopBroadcastFailed"));
     } finally {
       setBroadcasting(false);
@@ -1249,9 +1336,19 @@ export function StudentMachines({ item }) {
       const result = await ResourcesService.batchActionInChunks(classVmids, action, {
         onProgress: ({ done, total }) => setPower({ action, done, total }),
       });
-      // 操作回饋一律走 toast：部分失敗用 warning，全部成功用 success
-      if (result.failed) toast.warning(t("ClassWorkspacePage.classPowerPartialMsg", { label, succeeded: result.succeeded, failed: result.failed }));
-      else toast.success(t("ClassWorkspacePage.classPowerDoneMsg", { label, count: result.succeeded }));
+      const counts = batchOutcomeCounts(result);
+      // 結果未知不是失敗：用 warning 說明仍在處理並立刻重抓狀態，失敗台數只算真正失敗的
+      if (counts.unknown > 0) {
+        const base = counts.failed > 0
+          ? t("ClassWorkspacePage.classPowerPartialMsg", { label, succeeded: counts.succeeded, failed: counts.failed })
+          : t("ClassWorkspacePage.classPowerDoneMsg", { label, count: counts.succeeded });
+        toast.warning(withBatchUnknownNotice(t, base, counts.unknown));
+        await classCache.invalidate(item.id);
+      } else if (counts.failed) {
+        toast.warning(t("ClassWorkspacePage.classPowerPartialMsg", { label, succeeded: counts.succeeded, failed: counts.failed }));
+      } else {
+        toast.success(t("ClassWorkspacePage.classPowerDoneMsg", { label, count: counts.succeeded }));
+      }
     } finally {
       setPower(null);
     }
@@ -1285,7 +1382,7 @@ export function StudentMachines({ item }) {
         <span className={usageStatus === "error" ? styles.failedBadge : styles.liveBadge}><MIcon name={usageStatus === "error" ? "sync_problem" : "sensors"} size={15} />{badgeText}</span>
       </div>
 
-      <div className={styles.broadcastTools} data-guide="class-progress-broadcast"><MIcon name="sensors" size={18} /><strong>{t("ClassWorkspacePage.broadcastDemoLabel")}</strong><div className={styles.broadcastControls}>{broadcast ? <><span>{t("ClassWorkspacePage.broadcastInProgress")}</span><button type="button" className={styles.btnSecondary} disabled={broadcasting} onClick={stopBroadcast}>{t("ClassWorkspacePage.stopBroadcastBtn")}</button></> : <select disabled={broadcasting || !sources.length} defaultValue="" onChange={(event) => { startBroadcast(event.target.value); event.target.value = ""; }}><option value="">{sources.length ? t("ClassWorkspacePage.selectRunningVmOption") : t("ClassWorkspacePage.noBroadcastVmOption")}</option>{sources.map((source) => <option key={source.vmid} value={source.vmid}>{source.name || t("ClassWorkspacePage.vmFallbackName", { vmid: source.vmid })}</option>)}</select>}</div></div>
+      <div className={styles.broadcastTools} data-guide="class-progress-broadcast"><MIcon name="sensors" size={18} /><strong>{t("ClassWorkspacePage.broadcastDemoLabel")}</strong><div className={styles.broadcastControls}>{broadcast ? <><span>{t("ClassWorkspacePage.broadcastInProgress")}</span><button type="button" className={styles.btnSecondary} disabled={broadcasting} onClick={stopBroadcast}>{t("ClassWorkspacePage.stopBroadcastBtn")}</button></> : <><select disabled={broadcasting || !sources.length} defaultValue="" onChange={(event) => { startBroadcast(event.target.value); event.target.value = ""; }}><option value="">{sourcesFailed ? t("ClassWorkspacePage.broadcastSourcesLoadFailedOption") : sources.length ? t("ClassWorkspacePage.selectRunningVmOption") : sourcesLoading ? t("ClassWorkspacePage.broadcastSourcesLoadingOption") : t("ClassWorkspacePage.noBroadcastVmOption")}</option>{sources.map((source) => <option key={source.vmid} value={source.vmid}>{source.name || t("ClassWorkspacePage.vmFallbackName", { vmid: source.vmid })}</option>)}</select>{sourcesFailed && <button type="button" className={styles.btnSecondary} onClick={() => sourcesLoad.retry()}><MIcon name="refresh" size={16} />{t("Error.retry", { ns: "common" })}</button>}</>}</div></div>
       <div className={styles.broadcastTools} data-guide="class-progress-power"><MIcon name="power_settings_new" size={18} /><strong>{t("ClassWorkspacePage.classPowerLabel", { count: classVmids.length })}</strong><div className={styles.broadcastControls}><button type="button" className={styles.btnSecondary} disabled={!!power || !classVmids.length || item.status !== "active"} onClick={() => runClassPower("start")}><MIcon name="play_arrow" size={16} />{t("ClassWorkspacePage.classPowerStartBtn")}</button><button type="button" className={styles.btnDangerOutline} disabled={!!power || !classVmids.length || item.status !== "active"} onClick={() => runClassPower("shutdown")}><MIcon name="power_settings_new" size={16} />{t("ClassWorkspacePage.classPowerShutdownBtn")}</button>{power ? <span>{t("ClassWorkspacePage.classPowerProgress", { done: power.done, total: power.total })}</span> : <span>{t("ClassWorkspacePage.classPowerHint")}</span>}</div></div>
 
       <div className={styles.heatmapToolbar} data-guide="class-progress-toolbar">
@@ -1353,15 +1450,16 @@ export function StudentMachines({ item }) {
         </div>
       </> : <EmptyState icon="grid_view" title={selectedNode ? t("ClassWorkspacePage.noStudentsInClassTitle") : t("ClassWorkspacePage.noClassroomMachinesTitle")} />}
     </section>
-    {watch && <ClassroomWatchDialog sessionId={watch.sessionId} title={watch.title} canControl onClose={closeWatch} />}
+    {watch && <ClassroomWatchDialog sessionId={watch.sessionId} title={watch.title} canControl controllerUserId={watch.controllerUserId} currentUserId={currentUserId} onClose={closeWatch} />}
     {terminal && <TerminalDialog resource={terminal} onClose={() => setTerminal(null)} />}
   </div>;
 }
 
-function LockedFeature({ section }) {
+export function LockedFeature({ section, status }) {
   const { t } = useTranslation("teaching");
   const label = section === "ai" ? t("ClassWorkspacePage.tabAiLabel") : section === "classroom" ? t("ClassWorkspacePage.tabClassroomLabel") : t("ClassWorkspacePage.studentMachinesLabel");
-  return <section className={styles.lockedFeature} data-guide="class-locked"><span><MIcon name="lock" size={22} /></span><div><h2>{t("ClassWorkspacePage.notYetAvailableTitle", { label })}</h2><p>{t("ClassWorkspacePage.lockedFeatureDesc")}</p></div></section>;
+  const archived = status === "archived";
+  return <section className={styles.lockedFeature} data-guide="class-locked"><span><MIcon name="lock" size={22} /></span><div><h2>{t(archived ? "ClassWorkspacePage.archivedFeatureTitle" : "ClassWorkspacePage.notYetAvailableTitle", { label })}</h2><p>{t(archived ? "ClassWorkspacePage.archivedFeatureDesc" : "ClassWorkspacePage.lockedFeatureDesc")}</p></div></section>;
 }
 
 export default function ClassWorkspacePage() {
@@ -1374,6 +1472,18 @@ export default function ClassWorkspacePage() {
   /* 管理員補加學生不受上限限制（實際限制由後端把關） */
   const { user } = useAuth();
   const isAdmin = isAdminUser(user);
+  /* 每週內容有未存修改時，切分頁與返回都先確認（單獨渲染時沒有 Provider 就直接導頁） */
+  const unsavedChanges = useUnsavedChangesOptional();
+  const confirmLeave = unsavedChanges?.confirmLeave;
+  async function selectTab(key) {
+    if (key === tab) return;
+    if (confirmLeave && !(await confirmLeave())) return;
+    navigate(`/class-management/${classId}/${key}`);
+  }
+  async function goBack() {
+    if (confirmLeave && !(await confirmLeave())) return;
+    navigate("/class-management");
+  }
   /* 建立班級第 5 步送出建機後帶著成功訊息導來這裡 */
   useRouteMessageToast();
   const classCache = useTeachingClassCacheUpdater();
@@ -1431,10 +1541,11 @@ export default function ClassWorkspacePage() {
   }
   const publishedQuery = usePublishedCourseEnvironmentsQuery();
   const templates = publishedQuery.data ?? EMPTY;
-  /* 錯誤取自 useLoadError：背景重試期間不會先清空再變回來，同一個錯誤不會每輪重跳 toast */
-  const { error: publishedError } = useLoadError(publishedQuery);
-  const templatesErrorMessage = publishedError
-    ? publishedError.message ?? t("ClassWorkspacePage.loadPublishedCoursesFailed")
+  /* 載入／錯誤狀態取自 useQueryView：背景重試期間不會先清空再變回來，同一個錯誤不會每輪重跳 toast；
+     Machines 據此分清載入中、失敗與真的沒有已發布環境 */
+  const publishedView = useQueryView(publishedQuery);
+  const templatesErrorMessage = publishedView.error
+    ? publishedView.error?.message ?? t("ClassWorkspacePage.loadPublishedCoursesFailed")
     : null;
   const template = templates.find((row) => row.id === templateId);
 
@@ -1472,8 +1583,18 @@ export default function ClassWorkspacePage() {
       const result = await TeachingClassesService.retryFailed(classId);
       refresh(result);
       if (result.status === "active") toast.success(t("ClassWorkspacePage.topologyReappliedMsg"));
+      else if (result.status === "provisioning") toast.info(t("ClassWorkspacePage.retryProvisioningMsg"));
       else toast.info(t("ClassWorkspacePage.retryPartialMsg"));
-    } catch (reason) { toast.error(reason?.message ?? t("ClassWorkspacePage.retryFailedMsg")); }
+    } catch (reason) {
+      /* 逾時不代表後端沒做：全班拓樸可能還在套用，重新抓班級狀態
+         讓畫面跟上後端的進度，不要只跳錯誤讓老師以為失敗了 */
+      if (reason?.timeout || reason?.status === 408) {
+        await classCache.invalidate(classId);
+        toast.info(t("ClassWorkspacePage.retryTimeoutMsg"));
+      } else {
+        toast.error(reason?.message ?? t("ClassWorkspacePage.retryFailedMsg"));
+      }
+    }
     finally { setRecovering(false); }
   }
 
@@ -1516,7 +1637,9 @@ export default function ClassWorkspacePage() {
       const result = await TeachingClassesService.archive(classId);
       refresh(result.class);
       const failed = result.reclaim?.failed?.length ?? 0;
+      const held = result.reclaim?.mining_review_vmids?.length ?? 0;
       if (failed) toast.error(t("ClassWorkspacePage.archivedWithFailuresMsg", { count: failed }));
+      else if (held) toast.info(t("ClassWorkspacePage.reclaimHeldForReviewMsg", { count: held }));
       else toast.success(t("ClassWorkspacePage.archivedSuccessMsg"));
     } catch (reason) { toast.error(reason?.message ?? t("ClassWorkspacePage.archiveFailedMsg")); }
     finally { setLifecycleBusy(false); }
@@ -1529,14 +1652,24 @@ export default function ClassWorkspacePage() {
       /* 回收結果不帶班級：重抓這個班（重抓失敗沿用目前畫面，不當成回收失敗） */
       await classCache.invalidate(classId);
       const failed = result.failed?.length ?? 0;
+      const held = result.mining_review_vmids?.length ?? 0;
       if (failed) toast.error(t("ClassWorkspacePage.reclaimStillFailedMsg", { count: failed }));
+      else if (held) toast.info(t("ClassWorkspacePage.reclaimHeldForReviewMsg", { count: held }));
       else toast.success(t("ClassWorkspacePage.reclaimSuccessMsg"));
     } catch (reason) { toast.error(reason?.message ?? t("ClassWorkspacePage.reclaimFailedMsg")); }
     finally { setLifecycleBusy(false); }
   }
 
   if (loading) return <LoadingState fullPage text={t("ClassWorkspacePage.loadingClassText")} />;
-  if (!item) return <div className={styles.page}><button type="button" className={styles.backLink} onClick={() => navigate("/class-management")}><MIcon name="arrow_back" size={18} />{t("ClassWorkspacePage.backToClassManagementBtn")}</button><p className={styles.errorMessage}>{t("ClassWorkspacePage.classNotFoundText")}</p></div>;
+  if (!item) {
+    /* 只有 404（不存在）或 422（網址 id 格式錯誤）才是找不到班級；
+       逾時、5xx、斷線等其他讀取失敗要顯示實際錯誤並提供重試，不可誤導成班級被刪 */
+    const classErrorStatus = classView.error && typeof classView.error === "object" ? classView.error.status : undefined;
+    if (classView.error && classErrorStatus !== 404 && classErrorStatus !== 422) {
+      return <div className={styles.page}><button type="button" className={styles.backLink} onClick={goBack}><MIcon name="arrow_back" size={18} />{t("ClassWorkspacePage.backToClassManagementBtn")}</button><p className={styles.errorMessage}>{loadErrorMessage}</p><button type="button" className={styles.btnSecondary} onClick={() => classView.retry()}><MIcon name="refresh" size={16} />{t("Error.retry", { ns: "common" })}</button></div>;
+    }
+    return <div className={styles.page}><button type="button" className={styles.backLink} onClick={goBack}><MIcon name="arrow_back" size={18} />{t("ClassWorkspacePage.backToClassManagementBtn")}</button><p className={styles.errorMessage}>{t("ClassWorkspacePage.classNotFoundText")}</p></div>;
+  }
   const postUnavailable = POST_ACTIVE_TABS.includes(tab) && item.status !== "active";
   // 已封存的班級沒有任何可用選項，就不要留一顆會打開空選單的按鈕；
   // 「重試回收」已經是狀態面板的行動。
@@ -1550,7 +1683,7 @@ export default function ClassWorkspacePage() {
       subtitle={classSubtitle(item, t)}
     >
       <div className={styles.pageActions}>
-        <button type="button" className={`${styles.btnSecondary} ${styles.backBtn}`} onClick={() => navigate("/class-management")}><MIcon name="arrow_back" size={18} />{t("ClassWorkspacePage.backToClassManagementBtn")}</button>
+        <button type="button" className={`${styles.btnSecondary} ${styles.backBtn}`} onClick={goBack}><MIcon name="arrow_back" size={18} />{t("ClassWorkspacePage.backToClassManagementBtn")}</button>
         {(canEditSchedule || canManageLifecycle) && <button
           type="button"
           ref={menuAnchorRef}
@@ -1577,15 +1710,15 @@ export default function ClassWorkspacePage() {
         />}
       </div>
     </PageHeader>
-    <ClassWorkflowStepper item={item} activeKey={tab} onSelect={(key) => navigate(`/class-management/${classId}/${key}`)} />
+    <ClassWorkflowStepper item={item} activeKey={tab} onSelect={selectTab} />
     <div className={styles.workspaceContent}>
-      {tab === "overview" && <Overview item={item} template={template} onProvision={provision} onNavigate={(target) => navigate(`/class-management/${classId}/${target}`)} onRetry={retryFailed} onReset={resetFailed} onReclaim={reclaimClass} provisioning={provisioning} recovering={recovering} lifecycleBusy={lifecycleBusy} />}
+      {tab === "overview" && <Overview item={item} template={template} onProvision={provision} onNavigate={selectTab} onRetry={retryFailed} onReset={resetFailed} onReclaim={reclaimClass} provisioning={provisioning} recovering={recovering} lifecycleBusy={lifecycleBusy} />}
       {tab === "students" && <Students item={item} isAdmin={isAdmin} onRefresh={refresh} />}
       {tab === "weekly" && <WeeklyContent item={item} onRefresh={refresh} />}
-      {tab === "machines" && <Machines item={item} templates={templates} template={template} onRefresh={refresh} onTemplate={setTemplateId} createdTemplateId={location.state?.createdTemplateId} />}
-      {postUnavailable && <LockedFeature section={tab} />}
-      {tab === "progress" && !postUnavailable && <StudentMachines item={item} />}
-      {!TABS.some(([key]) => key === tab) && <LockedFeature section={tab} />}
+      {tab === "machines" && <Machines item={item} templates={templates} template={template} onRefresh={refresh} onTemplate={setTemplateId} createdTemplateId={location.state?.createdTemplateId} templatesLoading={publishedView.loading} templatesError={templatesErrorMessage} onRetryTemplates={publishedView.retry} />}
+      {postUnavailable && <LockedFeature section={tab} status={item.status} />}
+      {tab === "progress" && !postUnavailable && <StudentMachines item={item} currentUserId={user?.id} />}
+      {!TABS.some(([key]) => key === tab) && <LockedFeature section={tab} status={item.status} />}
     </div>
     {scheduleDialog.open && <ClassCreateDialog item={item} closing={scheduleDialog.closing} onClose={() => setScheduleOpen(false)} onUpdated={(result) => { refresh(result); setScheduleOpen(false); toast.success(t("ClassWorkspacePage.scheduleUpdatedMsg")); }} />}
     {extendDialog.open && <ExtendDialog item={item} closing={extendDialog.closing} busy={lifecycleBusy} onClose={() => setExtendOpen(false)} onExtend={extendClass} />}

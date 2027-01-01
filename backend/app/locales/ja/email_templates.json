@@ -1,0 +1,17 @@
+{
+  "user.resetPasswordMailSubject": "{project_name} - {email} 様のパスワード再設定",
+  "user.newAccountMailSubject": "{project_name} - {username} 様の新しいアカウント",
+  "user.resetPasswordMailTitle": "{project_name} - パスワード再設定",
+  "user.resetPasswordMailGreeting": "{username} 様",
+  "user.resetPasswordMailIntro": "パスワード再設定のご請求を受け付けました。以下のボタンから手続きを進めてください。",
+  "user.resetPasswordMailButton": "パスワードを再設定",
+  "user.resetPasswordMailCopyHint": "または、以下のリンクをコピーしてブラウザに貼り付けてください。",
+  "user.resetPasswordMailExpiry": "このリンクは {valid_hours} 時間で期限切れになります。",
+  "user.resetPasswordMailIgnore": "パスワード再設定を請求していない場合は、このメールを破棄してください。",
+  "user.newAccountMailTitle": "{project_name} - 新しいアカウント",
+  "user.newAccountMailWelcome": "新しいアカウントへようこそ！",
+  "user.newAccountMailDetailsIntro": "アカウント情報は以下のとおりです。",
+  "user.newAccountMailUsernameLabel": "ユーザー名",
+  "user.newAccountMailPasswordLabel": "パスワード",
+  "user.newAccountMailButton": "ダッシュボードへ"
+}

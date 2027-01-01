@@ -221,8 +221,30 @@ $box-layouts: (
 }
 
 @media (prefers-reduced-motion: reduce) {
-  /* 3D 動畫無靜態定格可言（方塊初始 scale 0），停用動畫時整組隱藏、保留文字 */
+  /* 3D 動畫無靜態定格可言（方塊初始 scale 0），不能整組隱藏：
+     只有 LoadingSpinner 的呼叫端旁邊沒有文字，隱藏後會整塊空白。
+     改顯示靜止的圓環替代品（上方一段用主色加粗辨識），
+     並把動畫方塊與台座藏起來；zoom 用 !important 蓋掉
+     LoadingSpinner 依 size 寫進 inline style 的縮放，否則替代品會縮成看不見 */
   .loader {
+    width: 44px;
+    height: 44px;
+    margin-bottom: 0;
+    zoom: 1 !important;
+  }
+
+  .loader::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    box-sizing: border-box;
+    border-radius: 50%;
+    border: 4px solid color-mix(in srgb, var(--color-primary) 25%, transparent);
+    border-top-color: var(--color-primary);
+  }
+
+  .loader .box,
+  .loader .ground {
     display: none;
   }
 }

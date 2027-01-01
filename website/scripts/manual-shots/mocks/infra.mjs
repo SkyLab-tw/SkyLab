@@ -1,22 +1,8 @@
 // Shared data for the infrastructure admin pages (pve-connections, storage,
 // gpu-management, monitoring, ldap): the school's PVE clusters, nodes and storages.
-import { D, H, MIN, NOW, ago } from "../lib/mock.mjs";
+import { D, H, MIN, ago } from "../lib/mock.mjs";
 
 export const GB = 1024 ** 3;
-
-// common.mjs's fakeJwt expires in 2100: the app's refresh timer delay overflows
-// setTimeout (> 24.8 days) and fires at once, so it refreshes in a tight loop and
-// the page never goes network-idle. Hand out tokens that expire in a week instead.
-const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
-export function stableTokens(m) {
-  m.use([
-    ["POST", /^\/api\/v1\/login\/refresh-token$/, () => {
-      const exp = Math.floor(NOW / 1000) + 7 * 86400;
-      const jwt = `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ sub: m.currentUser().id, exp, type: "access" })}.c2lnbmF0dXJl`;
-      return { access_token: jwt, refresh_token: "rt." + (m.state.role || "student") };
-    }],
-  ]);
-}
 
 // ---------------------------------------------------------------- scene helpers
 

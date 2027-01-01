@@ -18,6 +18,15 @@ def _as_text_list(value: Any) -> list[Any]:
     return []
 
 
+def _is_choice(value: Any, allowed: Any) -> bool:
+    """Membership test that tolerates non-string model output.
+
+    A list or dict value is unhashable, so ``value in allowed`` would raise
+    ``TypeError``; only a string member counts as a valid choice.
+    """
+    return isinstance(value, str) and value in allowed
+
+
 def conversation_focus_from_content(
     content: str,
     *,
@@ -67,8 +76,10 @@ def conversation_focus_from_content(
     if not requirements:
         return None
     return {
-        "turn_kind": str(raw_focus.get("turn_kind") or "requirement")
-        if raw_focus.get("turn_kind") in {"question", "requirement", "follow_up"}
+        "turn_kind": raw_focus.get("turn_kind")
+        if _is_choice(
+            raw_focus.get("turn_kind"), {"question", "requirement", "follow_up"}
+        )
         else "requirement",
         "requirements": requirements,
     }
@@ -80,17 +91,18 @@ def structured_requirement_needs_candidate(content: str) -> bool:
     if payload is None:
         return False
     focus = payload.get("conversation_focus")
-    if not isinstance(focus, dict) or focus.get("turn_kind") not in {
-        "requirement",
-        "follow_up",
-    }:
+    if not isinstance(focus, dict) or not _is_choice(
+        focus.get("turn_kind"), {"requirement", "follow_up"}
+    ):
         return False
     requirements = focus.get("requirements")
     if not isinstance(requirements, list):
         return False
     return any(
         isinstance(item, dict)
-        and item.get("status") not in {"needs_information", "unsupported"}
+        and not _is_choice(
+            item.get("status"), {"needs_information", "unsupported", "none"}
+        )
         and not any(
             str(value).strip()
             for value in _as_text_list(item.get("missing_information"))
@@ -152,7 +164,7 @@ def contains_embedded_tool_call(content: str) -> bool:
         name = value.get("name")
         if isinstance(value.get("tool_call"), dict):
             name = value["tool_call"].get("name")
-        if name in PROPOSAL_TOOL_NAMES:
+        if _is_choice(name, PROPOSAL_TOOL_NAMES):
             return True
     return False
 
@@ -164,7 +176,7 @@ def _is_reply_payload_object(value: Any) -> bool:
     reply = value.get("reply")
     if isinstance(reply, str) and reply.strip():
         return True
-    if value.get("proposal_status") in _PROPOSAL_STATUS_VALUES:
+    if _is_choice(value.get("proposal_status"), _PROPOSAL_STATUS_VALUES):
         return True
     return isinstance(value.get("conversation_focus"), dict)
 

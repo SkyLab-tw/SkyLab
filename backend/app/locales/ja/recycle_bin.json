@@ -2,5 +2,10 @@
   "recycleBin.itemNotFound": "この項目はごみ箱にありません。すでに復元されたか、完全に削除された可能性があります。",
   "recycleBin.restoreConflict": "復元できません。元の名前または場所が、すでに別の項目で使われています。",
   "recycleBin.restored": "復元しました",
+  "recycleBin.restoredExpired": "復元しましたが、このマシンは {expiry_date} に期限が切れており、早ければ {days} 日後に完全に削除されます。引き続き使う場合は、早めに期限の延長を申請してください。",
+  "recycleBin.restoredExpiringSoon": "復元しました。このマシンは {expiry_date} に期限が切れます。延長しない場合、早ければ今から {days} 日後に完全に削除されます。引き続き使う場合は、早めに期限の延長を申請してください。",
+  "recycleBin.restoredExpiredEmailSubject": "復元したリソース VMID {vmid} は期限切れです。延長を申請してください",
+  "recycleBin.restoredExpiredEmailIntro": "お使いのリソース（VMID {vmid}）はごみ箱から復元されましたが、{expiry_date} に期限が切れています。",
+  "recycleBin.restoredExpiredEmailDeadline": "早ければ {deletion_at} に完全に削除され、削除後は元に戻せません。引き続き使う場合は、それまでに期限の延長を申請してください。",
   "recycleBin.purged": "完全に削除しました"
 }

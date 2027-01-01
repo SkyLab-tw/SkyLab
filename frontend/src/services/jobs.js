@@ -1,6 +1,7 @@
 import { apiGet } from "./api";
 import { wsBaseUrl } from "../utils/wsUrl";
 import { connectReconnectingWebSocket } from "../utils/reconnectingWebSocket";
+import i18n from "../i18n";
 
 export const JobsService = {
   /** 列出統一背景任務,支援篩選 */
@@ -37,15 +38,34 @@ export function connectJobsWebSocket(token, onSnapshot, { onStatusChange } = {})
   const resolveUrl = () => {
     const value = typeof token === "function" ? token() : token;
     if (!value) return null;
-    return `${wsBaseUrl()}/ws/jobs?token=${encodeURIComponent(value)}`;
+    /* 瀏覽器的 WebSocket 不能自訂 Accept-Language 標頭；把使用者選的
+       介面語言帶在網址上，後端才會用它產生提醒文字，而不是瀏覽器語言 */
+    return `${wsBaseUrl()}/ws/jobs?token=${encodeURIComponent(value)}&lang=${encodeURIComponent(i18n.language ?? "zh-TW")}`;
   };
 
-  return connectReconnectingWebSocket(resolveUrl, {
-    retryPolicyClose: true,
-    onOpen: () => onStatusChange?.(true),
-    onClose: () => onStatusChange?.(false),
-    onMessage: (event) => {
-      try { onSnapshot(JSON.parse(event.data)); } catch { /* Ignore invalid JSON. */ }
-    },
-  });
+  let stopCurrent = null;
+  const start = () => {
+    stopCurrent = connectReconnectingWebSocket(resolveUrl, {
+      retryPolicyClose: true,
+      onOpen: () => onStatusChange?.(true),
+      onClose: () => onStatusChange?.(false),
+      onMessage: (event) => {
+        try { onSnapshot(JSON.parse(event.data)); } catch { /* Ignore invalid JSON. */ }
+      },
+    });
+  };
+  start();
+
+  /* 已連上的連線不會自己帶新語言重連：切換介面語言時關掉舊連線、
+     用新語言重新連一次 */
+  const restartOnLanguageChange = () => {
+    stopCurrent?.();
+    start();
+  };
+  i18n.on("languageChanged", restartOnLanguageChange);
+
+  return () => {
+    i18n.off("languageChanged", restartOnLanguageChange);
+    stopCurrent?.();
+  };
 }

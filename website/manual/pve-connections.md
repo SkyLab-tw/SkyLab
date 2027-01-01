@@ -50,7 +50,7 @@ Sync again after you add or remove nodes in the PVE cluster.
 ### Edit a connection
 
 1. Click the pencil icon (**Edit**) on the row.
-2. Change the fields you need. Leave **Password** blank to keep the current password, and leave **CA Certificate PEM** blank to keep the stored certificate.
+2. Change the fields you need. Leave **Password** blank to keep the current password, and leave **CA Certificate PEM** blank to keep the stored certificate. When a CA certificate is configured, **Remove CA certificate** removes the stored certificate; unchecking **Verify SSL certificate** also clears the stored CA certificate. Changing **Host**, **Port** or **API User**, unticking **Verify SSL certificate**, or removing the CA certificate requires re-entering the **Password**.
 3. Click **Save Connection**.
 
 ![Edit a connection (numbers match the steps above)](/manual-shots/en/pve-connections/s04.webp)
@@ -92,13 +92,13 @@ A disabled node shows **Disabled** and "Not accepting new VMs (existing VMs unaf
 
 ![Enable or disable a node (numbers match the steps above)](/manual-shots/en/pve-connections/s08.webp)
 
-### Edit a node's address and priority
+### Edit a node's priority
 
 1. Click the pencil icon (**Edit**) on the node's row.
-2. In **Edit node `<name>`**, change **Host**, **Port** or **Priority**.
+2. In **Edit node `<name>`**, change **Priority**. **Host** and **Port** are written by sync from PVE and are read-only in the edit window; the port follows the parent connection's settings, so to change the port, edit the connection and sync again.
 3. Click **Save**.
 
-![Edit a node's address and priority (numbers match the steps above)](/manual-shots/en/pve-connections/s09.webp)
+![Edit a node's priority (numbers match the steps above)](/manual-shots/en/pve-connections/s09.webp)
 
 ## Fields and options
 
@@ -118,9 +118,9 @@ A disabled node shows **Disabled** and "Not accepting new VMs (existing VMs unaf
 | Task Check Interval (seconds) | How often the platform checks a PVE task it is waiting for | 1–60, default 2 |
 | Gateway IP | Gateway address of this cluster | Optional. The platform only uses it to protect the gateway: a machine that reports this address as its IP cannot be opened to the outside by URL or public port |
 | Default Node | Node used preferentially when none is specified | Optional |
-| Enable this connection | Whether the connection is in use | Shown as **Enabled** or **Disabled** in the list |
+| Enable this connection | Whether the connection is in use | Shown as **Enabled** or **Disabled** in the list. For what happens to its machines while it is disabled, see [Limits and behaviour to know](#limits-and-behaviour-to-know) |
 | Set as default connection | Makes this the default connection | Only one default |
-| Node Host / Port | Address the platform uses to call that node's PVE API | A wrong value breaks sync and power actions |
+| Node Host / Port | Node address written by sync from PVE; read-only in the edit window | Only updated by sync; the port follows the parent connection's settings, so changing the connection's port takes effect only after syncing again. When an address changes, the sync result warns about it; if all node addresses are unreachable, the platform falls back to the connection's host, but features that need SSH to a node (those that run commands inside LXC containers, such as resetting a container password) still require the node address to be reachable |
 | Node Priority | Tie-breaker between nodes | A whole number from 1 to 10; lower wins; only used when placement scores are close; default 5 |
 
 Each connection row shows the name (with a **Default** tag for the default connection), `host:port · API user`, the **Enabled** or **Disabled** state and the number of synced nodes. Each node row shows the node name (with a **Primary Node** tag where applicable), `host:port · Priority`, and **Online** or **Offline**.
@@ -132,6 +132,8 @@ Each connection row shows the name (with a **Default** tag for the default conne
 - While a row is testing, syncing or deleting, its buttons are disabled.
 - For live node usage, trends and alerts, open [Resource Monitoring](/manual/monitoring); this page does not show them.
 - Which storages machine disks may use, along with storage speed tiers, priorities and enabling individual storages, is managed on [Storage](/manual/storage); the machine subnet is set on [IP Management](/manual/ip-management).
+- When you disable a connection, or change its **Pool Name** so that its existing machines are no longer in the pool, the platform does not treat those machines as deleted: it neither clears their records nor creates them again. It can't operate them either, so scheduled boots and shutdowns, shutdown at expiry and reclaiming the machines of archived classes wait until the connection is enabled again or the pool name matches again.
+- Delete a connection that you have disabled and that can never be reached again (see [Force-delete a connection whose PVE is gone](#force-delete-a-connection-whose-pve-is-gone)). As long as it exists, the platform can't be sure that a machine missing from PVE is really gone, whichever connection the machine was on, so its records are not cleaned up automatically.
 
 ## Related
 

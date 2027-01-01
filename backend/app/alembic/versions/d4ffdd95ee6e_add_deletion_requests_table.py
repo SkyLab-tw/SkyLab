@@ -88,20 +88,20 @@ def downgrade():
     op.drop_index(op.f('ix_script_deploy_logs_task_id'), table_name='script_deploy_logs')
     op.create_index(op.f('ix_script_deploy_logs_task_id'), 'script_deploy_logs', ['task_id'], unique=False)
     op.create_unique_constraint(op.f('script_deploy_logs_task_id_key'), 'script_deploy_logs', ['task_id'], postgresql_nulls_not_distinct=False)
-    op.drop_constraint(None, 'group_member', type_='foreignkey')
-    op.drop_constraint(None, 'group_member', type_='foreignkey')
+    op.drop_constraint(op.f('group_member_group_id_fkey'), 'group_member', type_='foreignkey')
+    op.drop_constraint(op.f('group_member_user_id_fkey'), 'group_member', type_='foreignkey')
     op.create_foreign_key(op.f('group_member_group_id_fkey'), 'group_member', 'group', ['group_id'], ['id'], ondelete='CASCADE')
     op.create_foreign_key(op.f('group_member_user_id_fkey'), 'group_member', 'user', ['user_id'], ['id'], ondelete='CASCADE')
     op.alter_column('group_member', 'added_at',
                existing_type=postgresql.TIMESTAMP(timezone=True),
                nullable=False)
-    op.drop_constraint(None, 'group', type_='foreignkey')
+    op.drop_constraint(op.f('group_owner_id_fkey'), 'group', type_='foreignkey')
     op.create_foreign_key(op.f('group_owner_id_fkey'), 'group', 'user', ['owner_id'], ['id'], ondelete='CASCADE')
     op.create_index(op.f('ix_group_owner_id'), 'group', ['owner_id'], unique=False)
     op.alter_column('group', 'created_at',
                existing_type=postgresql.TIMESTAMP(timezone=True),
                nullable=False)
-    op.drop_constraint(None, 'firewall_layout', type_='foreignkey')
+    op.drop_constraint(op.f('firewall_layout_user_id_fkey'), 'firewall_layout', type_='foreignkey')
     op.create_foreign_key(op.f('firewall_layout_user_id_fkey'), 'firewall_layout', 'user', ['user_id'], ['id'], ondelete='CASCADE')
     op.alter_column('ai_api_requests', 'rate_limit',
                existing_type=sa.INTEGER(),

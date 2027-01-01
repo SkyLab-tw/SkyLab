@@ -27,15 +27,53 @@ def machine_node_for_job(
     """這份建機工作替哪個機器節點建機器。
 
     補加工作自己記著節點（``late_join_node_id``）；一般工作反過來由節點的
-    ``batch_job_id`` 指過來。重試後節點改指新的工作，舊工作就查不到節點。
+    ``batch_job_id`` 指過來。重試後節點改指新的工作，舊工作就查不到節點：
+    這時改用工作建立時記在 ``template_params`` 的 ``ip_reservation_prefix``
+    （``{class_id}:{node_key}``，node_key 跨重試穩定）反查，晚到成功的舊
+    工作才能把對應列寫回正確的節點。
     """
     if job.late_join_node_id is not None:
         return session.get(TeachingClassMachineNode, job.late_join_node_id)
-    return session.exec(
+    node = session.exec(
         select(TeachingClassMachineNode).where(
             TeachingClassMachineNode.batch_job_id == job.id
         )
     ).first()
+    if node is not None:
+        return node
+    prefix = _reservation_prefix_node_key(job)
+    if prefix is None:
+        return None
+    return session.exec(
+        select(TeachingClassMachineNode).where(
+            TeachingClassMachineNode.class_id == job.teaching_class_id,
+            TeachingClassMachineNode.node_key == prefix,
+        )
+    ).first()
+
+
+def _reservation_prefix_node_key(job: BatchProvisionJob) -> str | None:
+    """從工作的 ``ip_reservation_prefix`` 取出 node_key；格式不對就回 None。
+
+    ``template_params`` 相容遷移前以 JSON 字串存放的舊值（和
+    ``batch_provision`` repository 的 ``job_params`` 同一套讀法），不經
+    repository 是為了讓本模組只依賴 ``app.models``。
+    """
+    import json
+
+    value = getattr(job, "template_params", None)
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    if not isinstance(value, dict):
+        return None
+    prefix = value.get("ip_reservation_prefix")
+    if not isinstance(prefix, str) or ":" not in prefix:
+        return None
+    node_key = prefix.split(":", 1)[1]
+    return node_key or None
 
 
 def late_join_user_ids(session: Session, class_id: uuid.UUID) -> set[uuid.UUID]:

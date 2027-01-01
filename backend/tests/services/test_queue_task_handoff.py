@@ -11,11 +11,7 @@ import pytest
 from app.models import DeletionRequest, DeletionRequestStatus
 from app.services.resource import deletion_service, reset_service
 from app.services.vm import batch_provision_service
-
-
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
+from tests.utils.sqlite import sqlite_engine
 
 
 class _Session:
@@ -67,43 +63,6 @@ def test_start_reset_enqueues_reset_task(monkeypatch: pytest.MonkeyPatch) -> Non
         "rtype": "lxc",
         "user_id": str(user.id),
     }
-
-
-def test_start_reset_rejects_when_reset_already_active(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from app.exceptions import ConflictError
-
-    monkeypatch.setattr(reset_service, "require_snapshot_available", lambda *_: None)
-    monkeypatch.setattr(reset_service, "_has_init_snapshot", lambda *_: True)
-    monkeypatch.setattr(reset_service, "_has_active_reset", lambda *_: True)
-    calls = _capture_enqueue(monkeypatch, reset_service)
-
-    with pytest.raises(ConflictError):
-        reset_service.start_reset(
-            _Session(),
-            vmid=101,
-            resource_info={"node": "pve1", "type": "lxc"},
-            user=SimpleNamespace(id=uuid.uuid4()),
-        )
-
-    assert calls == []
-
-
-def test_run_reset_task_unpacks_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[tuple] = []
-    monkeypatch.setattr(
-        reset_service, "_run_reset", lambda *args: seen.append(args)
-    )
-    user_id = uuid.uuid4()
-
-    result = reset_service.run_reset_task(
-        uuid.uuid4(),
-        {"vmid": "101", "node": "pve1", "rtype": "qemu", "user_id": str(user_id)},
-    )
-
-    assert seen == [(101, "pve1", "qemu", user_id)]
-    assert result == {"vmid": 101}
 
 
 # ─── 批次佈建 ─────────────────────────────────────────────────────────────────
@@ -192,15 +151,6 @@ def _pending_request() -> DeletionRequest:
     )
 
 
-def test_execute_deletion_skips_when_another_worker_claimed_first() -> None:
-    session = _ClaimSession(rowcount=0)
-
-    deletion_service._execute_deletion(session, _pending_request())  # type: ignore[arg-type]
-
-    assert session.committed == 1
-    assert session.exec_calls == 0
-
-
 def test_execute_deletion_continues_after_winning_claim() -> None:
     session = _ClaimSession(rowcount=1)
 
@@ -214,55 +164,134 @@ def test_execute_deletion_continues_after_winning_claim() -> None:
 
 
 def test_reap_stale_task_records_marks_lost_tasks_failed() -> None:
+    # 用真實的記憶體 SQLite：假 session 不論 WHERE 條件為何都回同一批，
+    # 而 select(TaskRecord) 的欄位清單本來就有 status／started_at，
+    # 編譯後字串的斷言永遠成立，篩選條件其實沒被測到。
     from datetime import datetime, timedelta, timezone
+
+    from sqlmodel import Session, select
 
     from app.models import TaskRecord, TaskRecordStatus
     from app.repositories import task_record as task_record_repo
 
     now = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
-    lost_running = TaskRecord(
-        task_type="resource.reset", user_id=uuid.uuid4(), payload={},
-        status=TaskRecordStatus.running, started_at=now - timedelta(hours=3),
-    )
-    lost_queued = TaskRecord(
-        task_type="template.clone", user_id=uuid.uuid4(), payload={},
-        status=TaskRecordStatus.queued, created_at=now - timedelta(days=2),
-    )
+    engine = sqlite_engine()
 
-    class _Result:
-        def all(self) -> list[TaskRecord]:
-            return [lost_running, lost_queued]
+    def _record(**kwargs: Any) -> TaskRecord:
+        return TaskRecord(user_id=uuid.uuid4(), payload={}, **kwargs)
 
-    class _Session:
-        def __init__(self) -> None:
-            self.statement = None
-            self.committed = 0
+    with Session(engine) as session:
+        lost_running = _record(
+            task_type="resource.reset", status=TaskRecordStatus.running,
+            created_at=now - timedelta(hours=3),
+            started_at=now - timedelta(hours=3),
+        )
+        lost_queued = _record(
+            task_type="template.clone", status=TaskRecordStatus.queued,
+            created_at=now - timedelta(days=2),
+        )
+        fresh_running = _record(
+            task_type="resource.reset", status=TaskRecordStatus.running,
+            created_at=now - timedelta(minutes=30),
+            started_at=now - timedelta(minutes=30),
+        )
+        fresh_queued = _record(
+            task_type="template.clone", status=TaskRecordStatus.queued,
+            created_at=now - timedelta(hours=1),
+        )
+        # batch_provision.run 的回收門檻是 7 小時（timeout 加緩衝），
+        # 跑了 3 小時還在合法執行範圍內，不可誤收。
+        long_running = _record(
+            task_type="batch_provision.run", status=TaskRecordStatus.running,
+            created_at=now - timedelta(hours=3),
+            started_at=now - timedelta(hours=3),
+        )
+        finished = _record(
+            task_type="resource.reset", status=TaskRecordStatus.succeeded,
+            created_at=now - timedelta(days=3),
+            started_at=now - timedelta(days=3),
+        )
+        # running 的門檻看 started_at：建了很久、剛開始跑的任務不可誤收。
+        restarted_running = _record(
+            task_type="resource.reset", status=TaskRecordStatus.running,
+            created_at=now - timedelta(days=3),
+            started_at=now - timedelta(minutes=30),
+        )
+        session.add_all(
+            [lost_running, lost_queued, fresh_running, fresh_queued,
+             long_running, finished, restarted_running]
+        )
+        session.commit()
 
-        def exec(self, statement: Any) -> _Result:
-            self.statement = statement
-            return _Result()
+        reaped = task_record_repo.reap_stale_task_records(
+            session=session, now=now
+        )
 
-        def add(self, _obj: Any) -> None:
-            """測試替身。"""
-
-        def commit(self) -> None:
-            self.committed += 1
-
-    session = _Session()
-    reaped = task_record_repo.reap_stale_task_records(session=session, now=now)  # type: ignore[arg-type]
-
-    assert reaped == 2
-    assert session.committed == 1
-    assert lost_running.status == TaskRecordStatus.failed
-    assert lost_queued.status == TaskRecordStatus.failed
-    assert "2h" in (lost_running.error or "")
-    assert "24h" in (lost_queued.error or "")
-    compiled = str(session.statement.compile(compile_kwargs={"literal_binds": True}))
-    assert "task_records.status" in compiled and "started_at" in compiled
+        assert reaped == 2
+        by_id = {row.id: row for row in session.exec(select(TaskRecord)).all()}
+        assert by_id[lost_running.id].status == TaskRecordStatus.failed
+        assert by_id[lost_queued.id].status == TaskRecordStatus.failed
+        assert "2h" in (by_id[lost_running.id].error or "")
+        assert "24h" in (by_id[lost_queued.id].error or "")
+        for kept in (
+            fresh_running, fresh_queued, long_running, finished,
+            restarted_running,
+        ):
+            row = by_id[kept.id]
+            assert row.status == kept.status
+            assert row.error is None
+            assert row.finished_at is None
 
 
-def test_task_record_reaper_is_registered_on_scheduler() -> None:
-    from app.services.scheduling import coordinator
+def test_reap_stale_task_records_finds_stale_task_behind_fresh_ones() -> None:
+    # 未逾時的任務排在前面時，查詢的篩選條件與 limit 必須先把逾時任務
+    # 撈出來：只靠 Python 端門檻檢查、查詢沒篩選時，前 limit 筆全是
+    # 未逾時任務，逾時那筆永遠收不到。
+    from datetime import datetime, timedelta, timezone
 
-    assert callable(coordinator.reap_stale_task_records_task)
-    assert "reap_stale_task_records" in coordinator.run_scheduler.__code__.co_consts
+    from sqlmodel import Session, select
+
+    from app.models import TaskRecord, TaskRecordStatus
+    from app.repositories import task_record as task_record_repo
+
+    now = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
+    engine = sqlite_engine()
+
+    def _record(**kwargs: Any) -> TaskRecord:
+        return TaskRecord(user_id=uuid.uuid4(), payload={}, **kwargs)
+
+    with Session(engine) as session:
+        fresh_running = _record(
+            task_type="resource.reset", status=TaskRecordStatus.running,
+            created_at=now - timedelta(minutes=30),
+            started_at=now - timedelta(minutes=30),
+        )
+        fresh_queued = _record(
+            task_type="template.clone", status=TaskRecordStatus.queued,
+            created_at=now - timedelta(hours=1),
+        )
+        fresh_running_again = _record(
+            task_type="resource.reset", status=TaskRecordStatus.running,
+            created_at=now - timedelta(minutes=10),
+            started_at=now - timedelta(minutes=10),
+        )
+        lost_running = _record(
+            task_type="resource.reset", status=TaskRecordStatus.running,
+            created_at=now - timedelta(hours=3),
+            started_at=now - timedelta(hours=3),
+        )
+        session.add_all(
+            [fresh_running, fresh_queued, fresh_running_again, lost_running]
+        )
+        session.commit()
+
+        reaped = task_record_repo.reap_stale_task_records(
+            session=session, now=now, limit=1
+        )
+
+        assert reaped == 1
+        by_id = {row.id: row for row in session.exec(select(TaskRecord)).all()}
+        assert by_id[lost_running.id].status == TaskRecordStatus.failed
+        for kept in (fresh_running, fresh_queued, fresh_running_again):
+            assert by_id[kept.id].status == kept.status
+            assert by_id[kept.id].error is None

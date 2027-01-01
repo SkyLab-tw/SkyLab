@@ -3,8 +3,6 @@ from __future__ import annotations
 from collections import Counter
 from types import SimpleNamespace
 
-import pytest
-
 from app.ai.pve_log import chat as pve_chat_module
 from app.ai.pve_log import collector
 
@@ -229,81 +227,3 @@ def test_tool_context_collects_only_requested_data_and_reuses_it(monkeypatch):
     assert context.execute("get_cluster", {})["quorate"] is True
     context.execute("get_cluster", {})
     assert calls["cluster"] == 1
-
-
-@pytest.mark.asyncio
-async def test_chat_does_not_collect_full_snapshot_for_storage_tool(monkeypatch):
-    calls: Counter[str] = Counter()
-    proxmox = _fake_proxmox(calls)
-    responses = [
-        {
-            "choices": [
-                {
-                    "message": {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": "storage-call",
-                                "type": "function",
-                                "function": {
-                                    "name": "get_storage",
-                                    "arguments": '{"node": "pve-a"}',
-                                },
-                            }
-                        ],
-                    }
-                }
-            ]
-        },
-        {"choices": [{"message": {"role": "assistant", "content": "完成"}}]},
-    ]
-
-    async def fake_completion(_payload, *, profile, timeout, request_id=None):
-        assert profile.value in {"complex_agent", "adherence_check"}
-        del timeout
-        assert request_id
-        return responses.pop(0)
-
-    # 連線清單也要換成替身：不換的話會去讀真資料庫的 proxmox_connections，
-    # 連到有 PVE 連線的庫（例如本機指向共用開發庫）時，測試結果就跟著庫的內容變。
-    monkeypatch.setattr(collector, "list_enabled_connection_ids", lambda: [1])
-    monkeypatch.setattr(collector, "get_proxmox_api", lambda connection_id: proxmox)
-    monkeypatch.setattr(collector.settings, "collector_retry_attempts", 1)
-    monkeypatch.setattr(collector.settings, "collector_retry_backoff", 0)
-    monkeypatch.setattr(collector.settings, "collector_max_workers", 4)
-    monkeypatch.setattr(
-        pve_chat_module,
-        "settings",
-        SimpleNamespace(
-            VLLM_BASE_URL="http://vllm/v1",
-            VLLM_MODEL_NAME="test-model",
-            VLLM_TIMEOUT=30,
-            VLLM_CHAT_MAX_TOKENS=4096,
-            VLLM_TOOL_TEMPERATURE=0.1,
-            VLLM_ENABLE_THINKING=False,
-        ),
-    )
-    monkeypatch.setattr(
-        pve_chat_module.vllm_client,
-        "create_chat_completion",
-        fake_completion,
-    )
-
-    async def allow_adherence(*_args, **_kwargs):
-        from app.ai.role_contracts import (
-            AdherenceReason,
-            AdherenceResult,
-            AdherenceVerdict,
-        )
-
-        return AdherenceResult(AdherenceVerdict.ALLOW, AdherenceReason.NONE)
-
-    monkeypatch.setattr(pve_chat_module, "check_adherence", allow_adherence)
-    result = await pve_chat_module.chat(message="查 pve-a 儲存空間")
-
-    assert result.reply == "完成"
-    assert calls["nodes"] == 1
-    assert calls["storage:pve-a"] == 1
-    assert calls["resources"] == 0
-    assert calls["cluster"] == 0

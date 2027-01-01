@@ -4,7 +4,7 @@
 
 | 路徑 | 用途 | 認證 |
 | --- | --- | --- |
-| `/ws/vnc/{vmid}` | VNC 主控台。後端向 Proxmox 開一張 VNC ticket 並代理 RFB 串流，瀏覽器端是 noVNC。 | 存取 token 放在 `token` 查詢參數 |
+| `/ws/vnc/{vmid}` | VNC 主控台。後端向 Proxmox 開一張 VNC ticket 並代理 RFB 串流，瀏覽器端是 noVNC。見 [VNC 主控台](#vnc-主控台)。 | 存取 token 放在 `token` 查詢參數 |
 | `/ws/terminal/{vmid}` | LXC 容器的終端機。後端替每台容器維持一個共用的工作階段，對容器所在的 Proxmox 節點只開一條終端機 ticket（termproxy）連線，每個瀏覽器都接進這個工作階段；瀏覽器端是 xterm.js。見 [LXC 終端機工作階段](#lxc-終端機工作階段)。 | 存取 token 放在 `token` 查詢參數 |
 | `/ws/jobs` | 呼叫者自己的任務紀錄（克隆、批次建置、重置、刪除）即時狀態，供任務頁使用。 | 存取 token 放在 `token` 查詢參數 |
 | `/ws/classroom` | 教室會話的信令通道：老師廣播、學生畫面分送與控制。 | 存取 token 放在 `token` 查詢參數 |
@@ -16,6 +16,21 @@
 - 呼叫者對機器沒有使用權限時，後端拒絕主控台連線；個人機器已到期或不在核准的使用時段內時也一樣拒絕。機器仍在啟動中（GPU 機器在 QEMU monitor 就緒前回報 `starting`）時，介面會停用主控台按鈕。
 - 瀏覽器與後端之間的代理必須允許長連線；隨附的 nginx 設定已經處理。
 - 後端裡 VNC 代理跑兩個 pump 任務，共用一個 `asyncio.Event` 通知斷線。新增「一個瀏覽器對一條上游連線」這類轉發端點的貢獻者請沿用同一模式，見[後端](/zh-TW/guides/backend#api-概覽)。
+
+## 教室連線
+
+`/ws/classroom` 與 `/ws/classroom/{session_id}/watch` 開著的期間會持續檢查權限。帳號被停用、角色或登入狀態改變，或班級與名單有異動時，後端約一秒內就會重查開著的連線，不再有權限的以代碼 1008、原因 `Permission denied` 關閉。別的後端行程或 worker 造成的異動，由每 10 秒一次的定期檢查處理。
+
+## VNC 主控台
+
+`GET /api/v1/vm/{vmid}/console` 會回傳一張 VNC 票證，用戶端連 `/ws/vnc/{vmid}` 時放在 `vnc_ticket` 查詢參數：
+
+- **票證只給本人、效期很短。** 必須是替同一位使用者、同一台機器申請的。從後端向 Proxmox 申請時起算 10 秒內有效，只能用一次。不符合時連線會以代碼 1008、原因 `Console ticket expired` 關閉；重新取得票證再連線即可。
+- **沒帶 `vnc_ticket` 時，** 後端會自己申請一張。
+- **`vnc_port` 會被忽略。** 後端連的是申請票證時自己記下的埠。
+- **老師在教室會話中接管機器的輸入時，** 後端會過濾用戶端送來的內容，前提是分得出一則一則的 RFB 訊息。分不出來時，連線會以代碼 1008、原因 `Input stream out of sync` 關閉。
+
+申請到的票證記在單一後端行程的記憶體裡。跑多個後端行程的部署，必須把同一位使用者的 `GET /api/v1/vm/{vmid}/console` 與接著的 `/ws/vnc/{vmid}` 連線導到同一個行程，否則連線會以 `Console ticket expired` 關閉。預設部署只有一個後端行程，不受影響。
 
 ## LXC 終端機工作階段
 

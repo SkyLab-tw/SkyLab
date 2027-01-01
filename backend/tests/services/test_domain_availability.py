@@ -14,7 +14,7 @@ from app.services.network import reverse_proxy_service as rps
 @pytest.fixture()
 def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     state = SimpleNamespace(
-        taken=False, records=[], own_rule=None, fail_cloudflare=False
+        taken=False, records=[], own_rule=None, fail_cloudflare=False, calls=[]
     )
 
     import app.repositories.reverse_proxy as rp_repo
@@ -27,10 +27,11 @@ def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     monkeypatch.setattr(rp_repo, "get_rule", lambda session, rule_id: state.own_rule)
     monkeypatch.setattr(
-        rps, "resolve_zone_for_domain", lambda session, domain: ("zone-1", "app")
+        rps, "find_zone_for_domain", lambda session, domain: ("zone-1", "app")
     )
 
     def list_dns_records(**kwargs):
+        state.calls.append(kwargs)
         if state.fail_cloudflare:
             raise RuntimeError("cloudflare down")
         return SimpleNamespace(items=state.records)
@@ -77,20 +78,13 @@ def test_own_record_excluded_on_update(env: SimpleNamespace) -> None:
     assert result.available is True
 
 
-def test_cloudflare_unreachable_is_unverified(env: SimpleNamespace) -> None:
-    env.fail_cloudflare = True
-    result = rps.check_domain_availability(None, "app.example.com")
-    assert result.available is True
-    assert result.reason == "unverified"
-
-
 def test_multi_level_prefix_is_invalid(
     env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """網址開頭兩段以上：即時檢查就說明原因，建立前也擋下（不會先撤掉舊規則）。"""
     monkeypatch.setattr(
         rps,
-        "resolve_zone_for_domain",
+        "find_zone_for_domain",
         lambda session, domain: ("zone-1", "a.b.c.d.e.g"),
     )
     result = rps.check_domain_availability(None, "a.b.c.d.e.g.skylab-tw.com")

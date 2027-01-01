@@ -253,6 +253,9 @@ export default function SystemHealthCard() {
   const health = healthQuery.data ?? null;
   /* 還沒拿到資料時的失敗看 useLoadError（沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，看 isError 會在背景重試時閃回載入中） */
   const error = Boolean(useLoadError(healthQuery).error);
+  /* 已有資料但背景刷新失敗：沿用舊快照是慣例，但這張卡專門回報健康，必須標出資料已過時，
+     否則資料庫掛掉時端點在驗證階段就失敗、回不出 down，舊的綠色「正常」會被當成現況 */
+  const stale = health !== null && healthQuery.isError;
 
   /* useTable 是 hook，要在下面「還沒拿到資料」的提早 return 之前呼叫，排序也跟著提前 */
   const tasks = health === null ? EMPTY : [...health.tasks].sort(
@@ -285,7 +288,8 @@ export default function SystemHealthCard() {
     );
   }
 
-  const now = new Date(health.generated_at).getTime() / 1000;
+  /* 過時時以實際現在為基準，否則「多久以前」會跟著舊快照的 generated_at 凍結，看起來像剛更新 */
+  const now = stale ? Date.now() / 1000 : new Date(health.generated_at).getTime() / 1000;
   const problemTasks = health.tasks.filter((task) =>
     ["failing", "stale", "warning"].includes(task.status),
   );
@@ -301,15 +305,25 @@ export default function SystemHealthCard() {
         <h2 className={styles.cardTitle}>
           <MIcon name="monitor_heart" size={18} />
           {t("SystemHealth.title")}
-          <StatusBadge status={health.status} t={t} />
+          {/* 過時時不沿用舊快照的整體狀態（可能是綠色「正常」），改標無法判斷 */}
+          <StatusBadge status={stale ? "unknown" : health.status} t={t} />
         </h2>
         <span className={styles.cardHeaderMeta}>
-          {problemTasks.length > 0
-            ? t("SystemHealth.problemTasks", { count: problemTasks.length })
-            : t("SystemHealth.tasksAllOk", { count: health.tasks.length })}
+          {stale
+            ? t("SystemHealth.staleUpdate", { time: formatDateTime(health.generated_at) })
+            : problemTasks.length > 0
+              ? t("SystemHealth.problemTasks", { count: problemTasks.length })
+              : t("SystemHealth.tasksAllOk", { count: health.tasks.length })}
           <MIcon name={open ? "expand_less" : "expand_more"} size={18} />
         </span>
       </button>
+
+      {stale && (
+        <p className={styles.healthNotice}>
+          <MIcon name="warning" size={16} />
+          {t("SystemHealth.staleNotice")}
+        </p>
+      )}
 
       {/* 依賴元件：永遠顯示，一眼看出 DB／Redis／worker／PVE／Gateway 誰掛了 */}
       <div className={styles.healthComponents}>

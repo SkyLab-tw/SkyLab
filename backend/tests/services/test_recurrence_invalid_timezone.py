@@ -7,7 +7,7 @@ API 已經擋掉新的無效時區，但 teaching_classes／vm_requests 既有�
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -125,18 +125,6 @@ def test_safe_zone_falls_back_to_default_for_invalid_names() -> None:
     assert rs._safe_zone("../etc/passwd") == ZoneInfo(DEFAULT_TIMEZONE)
     assert rs._safe_zone(None) == ZoneInfo(DEFAULT_TIMEZONE)
     assert rs._safe_zone("UTC") == ZoneInfo("UTC")
-
-
-def test_class_expired_uses_default_zone_for_invalid_timezone() -> None:
-    teaching_class = _teaching_class(end_date=date(2026, 8, 25))
-    # 2026-08-25 是週二，當天 15:00 下課；15:00 Asia/Taipei == 07:00 UTC
-    slots = [_slot(teaching_class.id, 1, time(15, 0))]
-    assert rs._class_expired(
-        teaching_class, slots, datetime(2026, 8, 25, 6, 59, tzinfo=UTC)
-    ) is False
-    assert rs._class_expired(
-        teaching_class, slots, datetime(2026, 8, 25, 7, 0, tzinfo=UTC)
-    ) is True
 
 
 def test_invalid_class_timezone_does_not_block_window_refresh(

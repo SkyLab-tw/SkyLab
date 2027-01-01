@@ -9,6 +9,7 @@ How SkyLab is deployed on a server with Docker Compose. Development setup is in 
 - The platform is an internal tool, so it asks search engines not to index it: nginx sends `X-Robots-Tag: noindex, nofollow` on every response and the frontend page carries the same robots meta tag. The public face of the project is the public site and this documentation.
 - To expose the platform on a domain with HTTPS, route it through the gateway VM's nginx ("platform entry", below). SkyLab does not issue certificates; the administrator supplies one.
 - The database is PostgreSQL 18 in the stack (behind PgBouncer), Redis holds queues and caches, and an `arq` worker runs background jobs. Migrations run automatically on start.
+- State that must survive a rebuild is in Docker volumes: `app-db-data` (PostgreSQL), `app-upload-data` and `app-course-file-data` (files users upload), `app-redis-data` (queues and caches) and the volumes of the optional monitoring stack. Nothing else inside a container is kept. Never run `docker compose down -v` on a server, and see [Backup and restore](/operations/backup) for what to copy off it.
 - Deployment to the test environment is a manually triggered GitHub Actions workflow on a self-hosted runner (below). Pushing to `main` does not deploy.
 
 ## 1. Prepare the server
@@ -34,14 +35,15 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 - It must be a fixed value of at least 32 characters, and the backend and the worker must use the same value (both read it from `.env`).
 - When `ENVIRONMENT` is anything other than `local`, the backend refuses to start if `SECRET_KEY` is unset, empty or still `changethis`. A value shorter than 32 characters only logs a warning, but you should rotate it.
-- Never change it by editing `.env` alone: every stored credential would become undecryptable. Rotate it with `backend/scripts/rotate_secret_key.py`, which re-encrypts the stored values with the new key in one transaction. On a server, run it in the backend container; the project `.env` is not mounted there, so `--skip-env-update` prints the new key instead of writing it:
+- Never change it by editing `.env` alone: every stored credential would become undecryptable. Rotate it with `backend/scripts/rotate_secret_key.py`, which re-encrypts the stored values with the new key in one transaction. On a server, the project `.env` is not mounted in the backend container, so `--skip-env-update` prints the new key instead of writing it. A preview can run in the running container, but stop the services before a real rotation and use a one-off container: running services keep encrypting with the old key (cached in memory), and credentials written during the rotation would be undecryptable after the key changes:
 
 ```bash
 docker compose exec backend python -m scripts.rotate_secret_key                              # preview, writes nothing
-docker compose exec backend python -m scripts.rotate_secret_key --apply --skip-env-update   # rotate, print the new key
+docker compose stop backend worker
+docker compose run --rm backend python -m scripts.rotate_secret_key --apply --skip-env-update   # rotate, print the new key
 ```
 
-Put the printed value into `SECRET_KEY` in `.env` and run `docker compose up -d backend worker` so both are recreated with it; all users have to log in again. In a development checkout, `cd backend && uv run python -m scripts.rotate_secret_key --apply` updates `../.env` itself.
+Put the printed value into `SECRET_KEY` in `.env`, then run `docker compose up -d backend worker` so both are recreated with it; all users have to log in again. On a host deployed by GitHub Actions (`deploy-pve-test.yml`), also write the same value into `/opt/skylab/.env`: each deployment copies that file over the checkout's `.env`, so changing only the checkout would be overwritten with the old value on the next deployment. If rows written with the old key slip through anyway, rescue them with `docker compose run --rm backend python -m scripts.rotate_secret_key --apply --skip-env-update --old-key "<old key>" --new-key "<new key>"`; keep the old key until you have confirmed everything works. In a development checkout, `cd backend && uv run python -m scripts.rotate_secret_key --apply` updates `../.env` itself.
 
 ## 2. Environment variables
 
@@ -60,7 +62,7 @@ Every variable is listed in the [environment variable reference](/operations/env
 | `REDIS_ENABLED`, `REDIS_URL` | keep `true` in containers |
 | `VLLM_BASE_URL`, `VLLM_API_KEY`, `VLLM_MODEL_NAME` | the model used by the built-in AI assistants ("System AI") |
 | `AI_API_BASE_URL`, `AI_API_API_KEY`, `AI_API_PUBLIC_BASE_URL`, `LITELLM_RUNTIME_*` | the user-facing AI API through LiteLLM; `AI_API_API_KEY` is a restricted service key, never the master key |
-| `SMTP_*`, `EMAILS_FROM_EMAIL` | outgoing mail (registration verification, alert emails); without `SMTP_HOST` mail goes to the MailCatcher container, which is only for local development |
+| `SMTP_*`, `EMAILS_FROM_EMAIL` | outgoing mail (registration verification, alert emails); the server certificate is verified, see [SMTP over TLS](#smtp-over-tls) below; if `SMTP_HOST` or `EMAILS_FROM_EMAIL` is empty, the platform sends no mail and email registration and email changes are unavailable; the template defaults to MailCatcher for local development only, by explicitly setting `SMTP_HOST=mailcatcher`, `SMTP_PORT=1025`, `SMTP_TLS=False`, `SMTP_SSL=False` and `EMAILS_FROM_EMAIL=noreply@example.com`, and outside `local` a `mailcatcher` host counts as no mail configured |
 | `GOOGLE_CLIENT_ID` | Google OAuth Client ID, also baked into the frontend image at build time; the Google Cloud "Audience" setting decides which accounts may log in, see [Registration settings and Google login](/guides/registration-and-google-login) |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile on password / LDAP login and sign-up; enabled only when both are set |
 | `LDAP_CA_CERT_FILE` | CA for LDAP/AD over TLS, see below |
@@ -210,6 +212,33 @@ If your domain controller uses a self-signed certificate or one issued by a priv
 
 Leaving `LDAP_CA_CERT_FILE` empty uses the system trust store, which is enough when the domain controller has a certificate from a public CA.
 
+## SMTP over TLS
+
+Outgoing mail over STARTTLS (`SMTP_TLS`) or implicit TLS (`SMTP_SSL`) always verifies the server certificate and its host name. The host in `SMTP_HOST` must be listed in the mail server certificate's subjectAltName. `SMTP_TLS` and `SMTP_SSL` are mutually exclusive: enable only one, and the backend refuses to start when both are true. Use `SMTP_TLS=True` with port 587, or `SMTP_SSL=True` with `SMTP_TLS=False` and port 465.
+
+If the mail server uses a self-signed certificate or one issued by a private campus / enterprise CA, mail fails until the CA is configured:
+
+1. Put the CA certificate (PEM) on the host, for example `./certs/smtp-ca.pem` next to `docker-compose.yml`.
+2. Mount it into **both** the `backend` and the `worker` containers, for example in a Compose override file:
+
+   ```yaml
+   services:
+     backend:
+       volumes:
+         - ./certs:/app/certs:ro
+     worker:
+       volumes:
+         - ./certs:/app/certs:ro
+   ```
+
+3. Set the path in `.env` and restart the stack:
+
+   ```bash
+   SMTP_CA_CERT_FILE=/app/certs/smtp-ca.pem
+   ```
+
+Leaving `SMTP_CA_CERT_FILE` empty uses the system trust store, which is enough when the mail server has a certificate from a public CA. Private CAs without a keyUsage extension are accepted.
+
 ## 7. Gateway VM
 
 The gateway is a separate Linux VM installed with `gateway/install.sh` (nginx stream + http, WireGuard, nftables ACL, SNAT, optional Prometheus exporters). The installer supports **Debian 13 (trixie) only** and stops before changing anything on other systems: its nftables rules use `nft destroy table`, which needs nftables 1.0.8 or later, and Debian 12 ships 1.0.6. Upgrade or rebuild a Debian 12 gateway on Debian 13 before (re)running the installer. SkyLab manages it over SSH from the "Gateway VM" page, whose "Install services" tab can also run the installer for you ("One-click install"). Details: [WireGuard and SkyLab Connect](/guides/wireguard-desktop-architecture) and the "Gateway monitoring" section of [Monitoring](/guides/monitoring).
@@ -242,11 +271,11 @@ The runner serves a public repository. Anyone's pull request can add a workflow 
   ```
 
   The next deployment's "Set up runner" log shows `job-started-guard: allowed …`. If it shows `refusing this job` for a legitimate run, the message names the value that did not match. When the script changes on `main`, install it again.
-- **Code owners.** `.github/CODEOWNERS` assigns `.github/` and `scripts/` to the maintainers, and the `main` ruleset requires a code owner's review, so the two allowed workflows and the scripts they run cannot change on `main` without one.
+- **Code owners.** `.github/CODEOWNERS` assigns `.github/`, `scripts/` and the files the runner executes through them (`docker-compose.yml`, `vllm-service/tools/`, `vllm-service/litellm/`, the backend and frontend `Dockerfile`s, `backend/scripts/`) to the maintainers, and the `main` ruleset requires a code owner's review, so none of these can change on `main` without one. The application code that ends up inside the images is not covered.
 
 ## 9. Operations checklist
 
 - Health: `GET /api/v1/utils/health-check/ready` returns 503 when the database or Redis is down; the "System health" card on the Resource Monitoring page and the optional Grafana dashboards show the rest ([Monitoring](/guides/monitoring)).
 - Logs: `docker compose logs backend worker nginx`; JSON logs carry `request_id`, which is also returned in the `X-Request-ID` response header.
 - Locked-out administrator (lost TOTP device): `docker compose exec backend python app/reset_totp.py <email>` (do not use `uv run` inside the container).
-- Machines are backed up inside SkyLab (per-machine backup/restore); the platform itself (database and `.env`) is covered in [Backup and restore](/operations/backup).
+- Machines are backed up inside SkyLab (per-machine backup/restore); the platform itself (database, uploaded files and `.env`) is covered in [Backup and restore](/operations/backup).

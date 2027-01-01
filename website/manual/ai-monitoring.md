@@ -41,7 +41,7 @@ The last 7 days are plotted by hour; 30 and 90 days are plotted by day.
 
 ### Act on problems in System status
 
-**System status** appears next to the chart only when something needs attention. The number in its corner is the count of items. Possible items:
+**System status** appears next to the chart while data is loading or when something needs attention. The number in its corner is the count of items. Possible items:
 
 | Item | When it appears | Click to open |
 | --- | --- | --- |
@@ -58,9 +58,9 @@ Click an item to jump to the matching details below.
 
 1. In **Call details**, open the **Models** tab.
 2. Each row shows the **Model**, its **Runtime status** (**Online**, **Degraded**, **Offline** or **Unknown**), **Deployments** (healthy and unhealthy counts), and its **Call Count**, **Total Tokens**, **Failure Rate** and **Avg. Latency** in the period.
-3. Click a model name that has calls to open **API Key Calls** filtered to that model.
+3. Click a model name that has calls to open **API Key Calls** filtered to that model. A model used only by the platform's built-in AI features opens **Template Calls** instead.
 
-A model that only appears in past usage and is not known to the gateway shows "—" for runtime status and deployments.
+A model that only appears in past usage and is not known to the gateway shows "—" for runtime status and deployments. If the gateway's deployment health cannot be fetched, **Deployments** shows **Deployment status unavailable** instead of the counts.
 
 ![Check model status (numbers match the steps above)](/manual-shots/en/ai-monitoring/s05.webp)
 
@@ -68,7 +68,7 @@ A model that only appears in past usage and is not known to the gateway shows "�
 
 1. Open **API Key Calls** for calls that users made with their own keys, or **Template Calls** for the platform's built-in AI features.
 2. On **API Key Calls**, choose **All**, **Success** or **Failed**.
-3. Type in the search box to filter by user, model, call type or request ID.
+3. Type in the search box to filter by user, model, call type, preset or request ID.
 4. Read the row: **Time** (with the start of the request ID), **User**, **Model** (shown as "requested → answered" when the upstream answered with a different model), **Type**, **Input** and **Output** tokens, **Duration**, **First token** (time until the first token arrived), **E2E output rate**, **Token evidence** and **Status**.
 
 **Token evidence** shows **success** for successful calls. When it says **Missing upstream**, the model did not report its token usage: tokens are recorded as 0 and no output rate is computed. Failed calls show the logged error code instead, such as **429 rate_limit**, **HTTP 404**, **timeout** or **server_busy**; hover it to see the original error message.
@@ -88,6 +88,14 @@ A model that only appears in past usage and is not known to the gateway shows "�
 Click **View details in Grafana**. The SkyLab AI dashboard opens in a new tab, already signed in.
 
 ![Open the Grafana dashboard](/manual-shots/en/ai-monitoring/s08.webp)
+
+### Export the usage data as CSV
+
+1. Click **Export CSV** in the page header.
+2. The export uses the current time range and all sources, with the **API Key Calls** status filter and any model filter from the Models tab applied. Text typed in the search box is not included.
+3. The file is named `skylab-ai-usage-<date>.csv` (local date). While the export runs, the button shows **Exporting…**.
+
+![Export the usage data as CSV (numbers match the steps above)](/manual-shots/en/ai-monitoring/s09.webp)
 
 ## Fields and options
 

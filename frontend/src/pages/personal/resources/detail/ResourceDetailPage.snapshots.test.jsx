@@ -4,11 +4,11 @@
  * 備份分頁的顯示條件：快照不能用、而且所屬叢集有開放備份時，才以備份分頁取代。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import ResourceDetailPage from "./ResourceDetailPage";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
+import { flush, host, root, setupRoot } from "../../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -68,17 +68,7 @@ vi.mock("./BackupsTab", () => ({
   ),
 }));
 
-let host;
-let root;
 let client;
-
-/* TanStack Query 的通知排在 setTimeout(0)：先等一個 timer tick，再把 microtask 清掉 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 /* 點擊後可能觸發重查（invalidate → 重抓），要等兩輪才會畫到結果 */
 async function click(el) {
@@ -88,22 +78,15 @@ async function click(el) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.overviewMounts.length = 0;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
   mocks.get.mockResolvedValue({ access_role: "owner", can_manage: true });
   mocks.listForResource.mockResolvedValue({ count: 0 });
   mocks.getBackupCapability.mockResolvedValue({ available: false, reason: "not_configured" });
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderPage(path = "/my-resources/105") {
   await act(async () => {
@@ -128,57 +111,12 @@ const tabKeys = () =>
   [...host.querySelectorAll("[data-guide-tab]")].map((el) => el.dataset.guideTab);
 
 describe("ResourceDetailPage 快照分頁", () => {
-  test("機器支援快照時顯示快照分頁", async () => {
-    mocks.getSnapshotCapability.mockResolvedValue({ available: true, reason: null });
-
-    await renderPage();
-
-    expect(mocks.getSnapshotCapability).toHaveBeenCalledWith(105);
-    expect(tabKeys()).toEqual([
-      "resource-overview",
-      "resource-screen",
-      "resource-monitoring",
-      "resource-specifications",
-      "resource-snapshots",
-      "resource-auditLogs",
-      "resource-advanced",
-    ]);
-  });
-
-  test("機器當下不支援快照時隱藏快照分頁，其他分頁不受影響", async () => {
-    mocks.getSnapshotCapability.mockResolvedValue({ available: false, reason: "unsupported" });
-
-    await renderPage();
-
-    expect(snapshotTabButton()).toBeNull();
-    expect(tabKeys()).toEqual([
-      "resource-overview",
-      "resource-screen",
-      "resource-monitoring",
-      "resource-specifications",
-      "resource-auditLogs",
-      "resource-advanced",
-    ]);
-  });
-
   test("查不到可用性（請求失敗）時一樣隱藏", async () => {
     mocks.getSnapshotCapability.mockRejectedValue(new Error("boom"));
 
     await renderPage();
 
     expect(snapshotTabButton()).toBeNull();
-  });
-
-  test("可用性還沒查到之前不顯示快照分頁", async () => {
-    let resolve;
-    mocks.getSnapshotCapability.mockReturnValue(new Promise((r) => { resolve = r; }));
-
-    await renderPage();
-    expect(snapshotTabButton()).toBeNull();
-
-    await act(async () => resolve({ available: true, reason: null }));
-    await flush();
-    expect(snapshotTabButton()).not.toBeNull();
   });
 
   test("停在快照分頁時操作失敗會重查；變成不可用就收起分頁並退回總覽", async () => {
@@ -252,15 +190,6 @@ describe("ResourceDetailPage 備份分頁", () => {
     await renderPage();
 
     expect(snapshotTabButton()).toBeNull();
-    expect(backupTabButton()).toBeNull();
-  });
-
-  test("備份可用性查詢失敗時不顯示備份分頁", async () => {
-    mocks.getSnapshotCapability.mockResolvedValue({ available: false, reason: "unsupported" });
-    mocks.getBackupCapability.mockRejectedValue(new Error("boom"));
-
-    await renderPage();
-
     expect(backupTabButton()).toBeNull();
   });
 

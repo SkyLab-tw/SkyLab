@@ -5,7 +5,7 @@
  * （開機→啟用、關機→停用），卡片上只用一行說明告知。
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import styles from "../ResourceDetailPage.module.scss";
 import MIcon from "../../../../../components/MIcon";
@@ -49,18 +49,34 @@ export default function BootOptionsCard({ vmid, canManage }) {
   const options = optionsQuery.data ?? null;
   /* 錯誤狀態在之後的重抓期間維持、不閃轉圈圈，按重試才回到載入中（見 useLoadError） */
   const { error: loadError, retry: retryOptions } = useLoadError(optionsQuery);
-  /* ISO 清單只有支援 CD-ROM 的機器才查；查不到當成沒有 */
+  /* ISO 清單只有支援 CD-ROM 的機器才查；讀取失敗要看得見並可重試，不能誤報成沒有 ISO */
   const isoQuery = useIsoImagesQuery(vmid, { enabled: options?.supports_cdrom === true });
+  useQueryErrorEffect(isoQuery, (err) => {
+    toast.error(err?.message ?? t("BootOptionsCard.isoListFailed"));
+  });
+  /* 沒資料就失敗時維持錯誤狀態（背景重抓期間不閃回轉圈），按重試才回到載入中 */
+  const { error: isoLoadError, retry: retryIso } = useLoadError(isoQuery);
   const isoImages = isoQuery.data ?? [];
   const loading = (!options && (optionsQuery.isPending || optionsQuery.isFetching))
-    || (options?.supports_cdrom === true && isoQuery.data === undefined);
+    || (options?.supports_cdrom === true && isoQuery.data === undefined && !isoLoadError
+      && (isoQuery.isPending || isoQuery.isFetching));
 
-  /* 編輯中的順序與 ISO 選擇；null＝沿用伺服器上的設定。存檔或重抓到新設定時清掉 */
+  /* 編輯中的順序與 ISO 選擇；null＝沿用伺服器上的設定。
+     兩種草稿各自清：只在伺服器的對應值真的改變時才清掉，
+     免得掛載或退出 ISO 時順手把還沒儲存的開機順序清掉 */
   const [orderDraft, setOrderDraft] = useState(null);
   const [isoDraft, setSelectedIso] = useState(null);
+  const previousOptionsRef = useRef(null);
   useEffect(() => {
-    setOrderDraft(null);
-    setSelectedIso(null);
+    const previous = previousOptionsRef.current;
+    previousOptionsRef.current = options;
+    if (!options || !previous) return;
+    if (JSON.stringify(previous.boot_order ?? []) !== JSON.stringify(options.boot_order ?? [])) {
+      setOrderDraft(null);
+    }
+    if ((previous.cdrom_iso ?? "") !== (options.cdrom_iso ?? "")) {
+      setSelectedIso(null);
+    }
   }, [options]);
   const order = orderDraft ?? options?.boot_order ?? [];
   const selectedIso = isoDraft ?? options?.cdrom_iso ?? "";
@@ -70,8 +86,11 @@ export default function BootOptionsCard({ vmid, canManage }) {
     setBusy(true);
     try {
       const updated = await ResourcesService.updateBootOptions(vmid, body);
-      /* 存回來的設定就地寫進快取；編輯中的順序與 ISO 選擇隨之回到新設定 */
-      detailCache.setBootOptions(vmid, updated);
+      /* 存回來的設定就地寫進快取；只清這次送出的那一種草稿，
+         另一種還沒儲存的編輯保留著 */
+      await detailCache.setBootOptions(vmid, updated);
+      if ("boot_order" in body) setOrderDraft(null);
+      if ("cdrom_iso" in body || "eject_cdrom" in body) setSelectedIso(null);
       toast.success(t(successKey));
     } catch (err) {
       toast.error(err?.message ?? t("BootOptionsCard.saveFailed"));
@@ -234,7 +253,7 @@ export default function BootOptionsCard({ vmid, canManage }) {
                 {canManage && (
                   <div className={styles.fieldRow}>
                     <div className={styles.field} style={{ flex: 1, minWidth: 240 }}>
-                      <select value={selectedIso} onChange={(e) => setSelectedIso(e.target.value)} disabled={busy}>
+                      <select value={selectedIso} onChange={(e) => setSelectedIso(e.target.value)} disabled={busy || Boolean(isoLoadError)}>
                         <option value="">{t("BootOptionsCard.selectIso")}</option>
                         {isoImages.map((img) => (
                           <option key={img.volid} value={img.volid}>
@@ -265,9 +284,21 @@ export default function BootOptionsCard({ vmid, canManage }) {
                     )}
                   </div>
                 )}
-                <span className={styles.fieldHint}>
-                  {isoImages.length === 0 ? t("BootOptionsCard.noIsoImages", { storage: options.iso_storage ?? "-" }) : t("BootOptionsCard.isoHint")}
-                </span>
+                {isoLoadError ? (
+                  <div className={styles.fieldRow}>
+                    <span className={styles.fieldHint}>{t("BootOptionsCard.isoListFailed")}</span>
+                    <button type="button" className={styles.btnSecondary} onClick={() => retryIso()}>
+                      <MIcon name="refresh" size={16} />
+                      {t("Error.retry", { ns: "common" })}
+                    </button>
+                  </div>
+                ) : (
+                  <span className={styles.fieldHint}>
+                    {isoQuery.data !== undefined && isoImages.length === 0
+                      ? t("BootOptionsCard.noIsoImages", { storage: options.iso_storage ?? "-" })
+                      : t("BootOptionsCard.isoHint")}
+                  </span>
+                )}
               </div>
             )}
           </>

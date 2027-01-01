@@ -166,6 +166,26 @@ def get_job_tasks(*, session: Session, job_id: uuid.UUID) -> list[BatchProvision
     return list(session.exec(stmt).all())
 
 
+def get_tasks_for_jobs(
+    *, session: Session, job_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, list[BatchProvisionTask]]:
+    """一次查好多筆 job 的 tasks，依 job 分組、每組依 member_index 排序。
+
+    審核列表一次要轉出很多筆 job，用這個避免每筆 job 各查一次。
+    """
+    grouped: dict[uuid.UUID, list[BatchProvisionTask]] = {}
+    if not job_ids:
+        return grouped
+    rows = session.exec(
+        select(BatchProvisionTask)
+        .where(col(BatchProvisionTask.job_id).in_(list(job_ids)))
+        .order_by(BatchProvisionTask.job_id, BatchProvisionTask.member_index)
+    ).all()
+    for task in rows:
+        grouped.setdefault(task.job_id, []).append(task)
+    return grouped
+
+
 def get_pending_tasks(
     *, session: Session, job_id: uuid.UUID
 ) -> list[BatchProvisionTask]:
@@ -190,6 +210,7 @@ def lock_job(*, session: Session, job_id: uuid.UUID) -> BatchProvisionJob | None
         select(BatchProvisionJob)
         .where(BatchProvisionJob.id == job_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     ).first()
 
 
@@ -350,7 +371,12 @@ def transition_job_to_running(*, session: Session, job_id: uuid.UUID) -> bool:
 def clear_task_vmid_references(
     *, session: Session, vmid: int, commit: bool = True
 ) -> int:
-    """Clear VMID references from batch tasks when the underlying resource is deleted."""
+    """Clear VMID references from batch tasks when the underlying resource is deleted.
+
+    先依固定順序鎖住受影響的 job，再把 task 轉成 failed，最後由
+    :func:`recount_job` 依 task 現況重算計數：同一個 job 的多台機器併發刪除
+    時，鎖讓後到的交易看到前一個交易寫好的計數，不會用讀到的舊值覆蓋。
+    """
     tasks = list(
         session.exec(
             select(BatchProvisionTask).where(BatchProvisionTask.vmid == vmid)
@@ -359,17 +385,18 @@ def clear_task_vmid_references(
     if not tasks:
         return 0
 
+    job_ids = sorted({task.job_id for task in tasks}, key=lambda job_id: job_id.int)
+    for job_id in job_ids:
+        lock_job(session=session, job_id=job_id)
+
     for task in tasks:
-        if task.status == BatchProvisionTaskStatus.completed:
-            job = session.get(BatchProvisionJob, task.job_id)
-            if job is not None:
-                job.done = max(0, job.done - 1)
-                job.failed_count += 1
-                session.add(job)
         task.vmid = None
         task.status = BatchProvisionTaskStatus.failed
         task.error = "Provisioned resource was removed and requires repair"
         session.add(task)
+
+    for job_id in job_ids:
+        recount_job(session=session, job_id=job_id)
 
     if commit:
         session.commit()

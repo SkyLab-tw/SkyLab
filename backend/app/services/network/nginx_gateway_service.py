@@ -25,6 +25,7 @@ from typing import Any
 
 from app.core.i18n import t
 from app.exceptions import ProxmoxError
+from app.schemas.firewall import PORT_FORWARD_PROTOCOLS
 
 NGINX_CONF_PATH = "/etc/nginx/nginx.conf"
 NGINX_MANAGED_DIR = "/etc/nginx/skylab"
@@ -37,6 +38,9 @@ NGINX_FALLBACK_KEY_PATH = f"{NGINX_MANAGED_DIR}/fallback.key"
 _NGINX_CONFIG_LOCK_ID = 0x534B594C41424E47
 _GATEWAY_NGINX_LOCK = "/run/lock/skylab-nginx.lock"
 _GATEWAY_NGINX_LOCK_WAIT_SECONDS = 30
+# SFTP channel 的單次讀寫閒置逾時：connect 的 timeout 不管之後的寫入，
+# 沒設的話 Gateway 磁碟卡住時 _sftp_write 會無限等著、握住呼叫端的鎖
+_SFTP_WRITE_TIMEOUT_SECONDS = 60
 
 _MANAGED_HEADER = (
     "# SkyLab 自動管理的設定，請勿手動修改\n"
@@ -60,19 +64,37 @@ def build_stream_config(rules: list[Any]) -> str:
     """從 NAT 規則產生 ``stream.conf``：每條規則一個 ``server`` 區塊。
 
     nginx 的 stream 模組原生支援 UDP（``listen ... udp``），同一個對外 port 的
-    TCP 與 UDP 可以各開一個 server，這是以前 haproxy 做不到的。
+    TCP 與 UDP 可以各開一個 server，這是以前 haproxy 做不到的。UDP 的
+    ``listen`` 帶 ``reuseport``：各 worker 的工作階段表是獨立的，沒有它同一個
+    用戶端連續來的封包可能被不同 worker 收下、另開來源 port 不同的上游連線。
+    TCP 則用較長的 ``proxy_timeout`` 與 keepalive，避免閒置的 SSH／資料庫連線
+    在一分鐘就被關掉。
+
+    其他協定拋 ProxmoxError：沒有對應的 listen，寫成 TCP 會去佔用別人的 port。
     """
     lines: list[str] = [_MANAGED_HEADER]
     for r in rules:
         name = stream_server_name(r.vmid, r.external_port, r.protocol)
-        udp = " udp" if r.protocol == "udp" else ""
+        if r.protocol not in PORT_FORWARD_PROTOCOLS:
+            raise ProxmoxError(
+                t("nat.streamProtocolUnsupported", name=name, protocol=r.protocol)
+            )
+        if r.protocol == "udp":
+            listen = f"    listen {r.external_port} udp reuseport;"
+            timeout_lines = ["    proxy_timeout 1m;"]
+        else:
+            listen = f"    listen {r.external_port} so_keepalive=on;"
+            timeout_lines = [
+                "    proxy_timeout 1h;",
+                "    proxy_socket_keepalive on;",
+            ]
         lines += [
             f"# {name}",
             "server {",
-            f"    listen {r.external_port}{udp};",
+            listen,
             f"    proxy_pass {r.vm_ip}:{r.internal_port};",
             "    proxy_connect_timeout 5s;",
-            "    proxy_timeout 1m;",
+            *timeout_lines,
             "}",
             "",
         ]
@@ -211,6 +233,8 @@ def build_platform_servers(
     - 到主系統的連線走 upstream keepalive，整班同時操作時不必每個請求重開 TCP
     - VNC／終端機／教室的 WebSocket 是長連線，逾時放到 1 小時（VM 網域是 5 分鐘）；
       一般 API 的逾時仍由主系統自己的 nginx 決定
+    - ``/ws/`` 的網址帶 access token（VNC 還帶 vnc_ticket），這一層也要
+      ``access_log off``，不然 token 會寫進 Gateway 的 access log
     - 上傳與串流回應都不在 Gateway 緩衝：大檔不落地、AI 對話逐字送出
     - ``X-Forwarded-For`` 一律覆寫成連線來源，主系統的 nginx 才能放心拿它還原
       使用者 IP（客戶端自帶的同名標頭不往後傳）
@@ -218,22 +242,33 @@ def build_platform_servers(
       上面那條規則送出去的才不會是 Cloudflare 的位址
     """
     real_ip = _cloudflare_real_ip_lines() if entry.cloudflare_proxy else []
+
+    def _platform_location(path: str, *, websocket: bool) -> list[str]:
+        location = [
+            f"    location {path} {{",
+            f"        proxy_pass http://{PLATFORM_UPSTREAM_NAME};",
+            "        proxy_http_version 1.1;",
+            "        proxy_set_header Host $host;",
+            "        proxy_set_header X-Real-IP $remote_addr;",
+            "        proxy_set_header X-Forwarded-For $remote_addr;",
+            "        proxy_set_header X-Forwarded-Proto $scheme;",
+            "        proxy_set_header Upgrade $http_upgrade;",
+            "        proxy_set_header Connection $skylab_platform_connection;",
+            "        proxy_connect_timeout 5s;",
+            "        proxy_read_timeout 3600s;",
+            "        proxy_send_timeout 3600s;",
+        ]
+        if websocket:
+            # WebSocket 的網址帶 access token（VNC 還帶 vnc_ticket）：內層 nginx
+            # 在 /ws/ 關了 access log，這一層也要關，否則完整請求行會寫進日誌
+            location.insert(1, "        access_log off;")
+        return [*location, "    }"]
+
     proxy_server = [
         "    proxy_request_buffering off;",
         "    proxy_buffering off;",
-        "    location / {",
-        f"        proxy_pass http://{PLATFORM_UPSTREAM_NAME};",
-        "        proxy_http_version 1.1;",
-        "        proxy_set_header Host $host;",
-        "        proxy_set_header X-Real-IP $remote_addr;",
-        "        proxy_set_header X-Forwarded-For $remote_addr;",
-        "        proxy_set_header X-Forwarded-Proto $scheme;",
-        "        proxy_set_header Upgrade $http_upgrade;",
-        "        proxy_set_header Connection $skylab_platform_connection;",
-        "        proxy_connect_timeout 5s;",
-        "        proxy_read_timeout 3600s;",
-        "        proxy_send_timeout 3600s;",
-        "    }",
+        *_platform_location("/", websocket=False),
+        *_platform_location("/ws/", websocket=True),
         "}",
     ]
     lines = [
@@ -342,8 +377,17 @@ def _exec(
 def _sftp_write(client: Any, path: str, content: str) -> None:
     sftp = client.open_sftp()
     try:
+        sftp.get_channel().settimeout(_SFTP_WRITE_TIMEOUT_SECONDS)
         with sftp.open(path, "wb") as handle:
             handle.write(content.encode("utf-8"))
+    except TimeoutError as exc:
+        raise ProxmoxError(
+            t(
+                "gateway.sftpWriteTimeout",
+                path=path,
+                timeout=_SFTP_WRITE_TIMEOUT_SECONDS,
+            )
+        ) from exc
     finally:
         sftp.close()
 
@@ -374,6 +418,96 @@ def lock_config_writes(session: object) -> None:
     )
 
 
+# 遠端腳本的結束碼：驗證與 reload 分開，呼叫端才能分開回報
+_NGINX_VALIDATION_FAILED_EXIT = 2
+_NGINX_RELOAD_FAILED_EXIT = 3
+_NGINX_PORT_OCCUPIED_EXIT = 4
+
+
+def _privileged_command(command: str) -> str:
+    """以 root 執行遠端指令：本身是 root 直接跑，否則試免密碼 sudo。
+
+    SSH 帳號可能是非 root 的免密碼 sudo 帳號（安裝流程支援），但
+    ``/etc/nginx/skylab`` 與 ``/run/lock`` 只有 root 能寫，flock、mv、
+    nginx -t、systemctl reload 都要提權才做得到。sudo 預設會把
+    ``HOME`` 改成 root 的家目錄，所以把登入帳號的家目錄明確傳進去，
+    指令裡以相對路徑指到的暫存檔（例如先上傳到家目錄再搬移）才不會
+    改指到 ``/root``。
+    """
+    run = f"bash -c {shlex.quote(command)} skylab-nginx"
+    return (
+        f'if [ "$(id -u)" = 0 ]; then {run}; '
+        f'elif sudo -n true 2>/dev/null; then sudo -n HOME="$HOME" {run}; '
+        'else echo "sudo required"; exit 5; fi'
+    )
+
+
+def _listen_ports(content: str) -> list[tuple[int, str]]:
+    """設定內容裡宣告的 listen (port, protocol)，去重保序。"""
+    ports: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for match in re.finditer(
+        r"^\s*listen\s+(?:[^;\s]*:)?(\d+)(?:\s+([a-z]+))?",
+        content,
+        re.MULTILINE,
+    ):
+        port = int(match.group(1))
+        protocol = "udp" if match.group(2) == "udp" else "tcp"
+        if (port, protocol) not in seen:
+            seen.add((port, protocol))
+            ports.append((port, protocol))
+    return ports
+
+
+def _port_check_function(ports: list[tuple[int, str]], *, require_owned: bool) -> str:
+    """產生檢查 listen port 佔用者的 shell 函式（純函式，方便測試）。
+
+    ``require_owned=False`` 用在套用前：port 沒人佔或 nginx 自己佔著都算
+    通過，其他行程佔著就擋下。``require_owned=True`` 用在 reload 後：
+    port 必須真的由 nginx 佔著，沒人佔或別人佔著都算沒生效。
+    """
+    specs = " ".join(f"{port}:{protocol}" for port, protocol in ports)
+    if require_owned:
+        # systemctl reload 只送訊號就返回，新 port 可能晚一點才開始
+        # 監聽，所以每個 port 都重試約 5 秒；沒有 ss 可查時無法證明
+        # 沒生效，留一行說明並視為通過，和套用前的檢查一致
+        return (
+            "_nginx_port_owned() {\n"
+            "  command -v ss >/dev/null 2>&1 || { echo 'ss not found; skipping nginx port ownership check'; return 0; }\n"
+            f"  for spec in {specs}; do\n"
+            "    port=${spec%%:*}; proto=${spec##*:}\n"
+            "    owned=0\n"
+            "    attempt=0\n"
+            "    out=''\n"
+            "    while [ \"$attempt\" -lt 10 ]; do\n"
+            '      if [ "$proto" = udp ]; then out=$(ss -H -lunp "sport = :$port" 2>/dev/null || true);'
+            '      else out=$(ss -H -ltnp "sport = :$port" 2>/dev/null || true); fi\n'
+            "      if [ -n \"$out\" ] && printf '%s' \"$out\" | grep -Fq 'users:((\"nginx\",'; then owned=1; break; fi\n"
+            "      attempt=$((attempt + 1))\n"
+            "      if [ \"$attempt\" -lt 10 ]; then sleep 0.5; fi\n"
+            "    done\n"
+            "    if [ \"$owned\" != 1 ]; then echo \"nginx port not owned after reload: ${port}/${proto}: ${out}\"; return 1; fi\n"
+            "  done\n"
+            "  return 0\n"
+            "}\n"
+        )
+    return (
+        "_nginx_port_free() {\n"
+        "  command -v ss >/dev/null 2>&1 || { echo 'ss not found; skipping nginx port free check'; return 0; }\n"
+        f"  for spec in {specs}; do\n"
+        "    port=${spec%%:*}; proto=${spec##*:}\n"
+        '    if [ "$proto" = udp ]; then out=$(ss -H -lunp "sport = :$port" 2>/dev/null || true);'
+        '    else out=$(ss -H -ltnp "sport = :$port" 2>/dev/null || true); fi\n'
+        '    [ -n "$out" ] || continue\n'
+        "    if printf '%s' \"$out\" | grep -Fq 'users:((\"nginx\",'; then continue; fi\n"
+        "    echo \"nginx port occupied: ${port}/${proto}: ${out}\"\n"
+        "    return 1\n"
+        "  done\n"
+        "  return 0\n"
+        "}\n"
+    )
+
+
 def write_validated_config(
     client: Any, path: str, content: str, *, reload: bool = True
 ) -> None:
@@ -381,7 +515,9 @@ def write_validated_config(
 
     nginx 只能整棵設定樹一起驗證，沒辦法單獨檢查一個 include 進來的檔案，
     所以是「先換上再驗」；驗證失敗會把舊檔放回去，執行中的 nginx 從頭到尾
-    不受影響（只有 reload 才會重讀設定）。
+    不受影響（只有 reload 才會重讀設定）。``nginx -t`` 通過但 reload 失敗時
+    一樣還原：備份只在 reload 成功後才刪，否則呼叫端回滾 DB 時磁碟上會
+    留著沒人知道的新設定，等下一次啟動就生效。
 
     暫存檔每次用不同檔名，換檔／驗證／reload 整段在 Gateway 上以 ``flock``
     序列化：兩個寫入同時進行時不會共用同一個暫存檔（A 的 ``mv`` 裝上 B 的
@@ -390,28 +526,93 @@ def write_validated_config(
     token = uuid.uuid4().hex
     tmp_path = f"{path}.SkyLab.{token}.tmp"
     prev_path = f"{path}.SkyLab.{token}.prev"
-    _sftp_write(client, tmp_path, content)
+    # 非 root 帳號寫不進 /etc/nginx/skylab：先上傳到家目錄，再由提權的
+    # 遠端指令搬進去。root 帳號直接寫目標路徑即可
+    upload_path = f".skylab-nginx-{token}.tmp"
+    staged = False
+    try:
+        _sftp_write(client, tmp_path, content)
+    except ProxmoxError:
+        raise
+    except Exception:
+        staged = True
+        _sftp_write(client, upload_path, content)
 
     quoted = shlex.quote(path)
     quoted_tmp = shlex.quote(tmp_path)
     quoted_prev = shlex.quote(prev_path)
-    reload_step = " && systemctl reload nginx 2>&1" if reload else ""
+    restore = (
+        f"if [ -f {quoted_prev} ]; then mv -f {quoted_prev} {quoted}; "
+        f"else rm -f {quoted}; fi"
+    )
+    # listen port 若已被 nginx 以外行程佔用，nginx -t 會放行、reload 也
+    # 只送訊號，結果靜默失敗。套用前用 ss 擋下、reload 後再確認真的
+    # 由 nginx 佔著，否則還原並回報。只在 reload 時檢查：不 reload 的
+    # 手動編輯還沒生效，佔用問題要等管理員套用時才擋
+    ports = _listen_ports(content) if reload else []
+    prelude = ""
+    if ports:
+        prelude += _port_check_function(ports, require_owned=False)
+        prelude += _port_check_function(ports, require_owned=True)
+    if reload:
+        if ports:
+            success_step = (
+                "if systemctl reload nginx 2>&1; then "
+                "if _nginx_port_owned; then "
+                f"rm -f {quoted_prev} || true; "
+                f"else {restore}; systemctl reload nginx >/dev/null 2>&1 || true; "
+                f"exit {_NGINX_PORT_OCCUPIED_EXIT}; fi; "
+                f"else {restore}; exit {_NGINX_RELOAD_FAILED_EXIT}; fi"
+            )
+        else:
+            success_step = (
+                f"if systemctl reload nginx 2>&1; then rm -f {quoted_prev} || true; "
+                f"else {restore}; exit {_NGINX_RELOAD_FAILED_EXIT}; fi"
+            )
+    else:
+        success_step = f"rm -f {quoted_prev} || true"
+    stage_step = (
+        f"mv -f {shlex.quote(upload_path)} {quoted_tmp} && " if staged else ""
+    )
+    precheck_step = (
+        f"if ! _nginx_port_free; then exit {_NGINX_PORT_OCCUPIED_EXIT}; fi; "
+        if ports
+        else ""
+    )
     script = (
+        f"{prelude}"
+        f"{stage_step}"
+        f"{precheck_step}"
         f"if [ -f {quoted} ]; then cp -a {quoted} {quoted_prev}; fi; "
         f"mv -f {quoted_tmp} {quoted} && "
-        f"if nginx -t 2>&1; then rm -f {quoted_prev}{reload_step}; "
-        f"else if [ -f {quoted_prev} ]; then mv -f {quoted_prev} {quoted}; "
-        f"else rm -f {quoted}; fi; exit 1; fi"
+        f"if nginx -t 2>&1; then {success_step}; "
+        f"else {restore}; exit {_NGINX_VALIDATION_FAILED_EXIT}; fi"
     )
-    command = (
+    command = _privileged_command(
         f"flock -w {_GATEWAY_NGINX_LOCK_WAIT_SECONDS} "
         f"{shlex.quote(_GATEWAY_NGINX_LOCK)} sh -c {shlex.quote(script)}"
     )
     code, out, err = _exec(client, command)
     if code != 0:
-        _exec(client, f"rm -f {quoted_tmp} {quoted_prev}")
+        cleanup = f"rm -f {quoted_tmp} {quoted_prev}"
+        if staged:
+            cleanup += f" {shlex.quote(upload_path)}"
+        _exec(client, _privileged_command(cleanup))
+        detail = (out + err).strip()
+        if code == _NGINX_PORT_OCCUPIED_EXIT:
+            raise ProxmoxError(
+                t("gateway.nginxPortOccupied", path=path, detail=detail)
+            )
+        if code == _NGINX_RELOAD_FAILED_EXIT:
+            raise ProxmoxError(
+                t("gateway.nginxReloadFailed", path=path, detail=detail)
+            )
+        if code == _NGINX_VALIDATION_FAILED_EXIT:
+            raise ProxmoxError(
+                t("gateway.nginxConfigInvalid", path=path, detail=detail)
+            )
         raise ProxmoxError(
-            t("gateway.nginxConfigInvalid", path=path, detail=(out + err).strip())
+            t("gateway.nginxConfigApplyFailed", path=path, detail=detail)
         )
 
 
@@ -528,7 +729,7 @@ _INSPECT_TIMEOUT_SECONDS = 20
 def inspect_certificate(client: Any, cert_path: str, key_path: str) -> CertificateInspection:
     _, out, _ = _exec(
         client,
-        build_certificate_inspect_command(cert_path, key_path),
+        _privileged_command(build_certificate_inspect_command(cert_path, key_path)),
         timeout=_INSPECT_TIMEOUT_SECONDS,
     )
     return parse_certificate_inspection(out)
@@ -637,12 +838,15 @@ def parse_platform_entry(content: str) -> dict[str, Any] | None:
 
 
 def read_http_config(client: Any) -> str:
-    _, content, _ = _exec(client, f"cat {shlex.quote(NGINX_HTTP_CONF_PATH)} 2>/dev/null")
+    _, content, _ = _exec(
+        client,
+        _privileged_command(f"cat {shlex.quote(NGINX_HTTP_CONF_PATH)} 2>/dev/null"),
+    )
     return content
 
 
 def list_certificates(client: Any) -> list[dict[str, Any]]:
-    _, out, _ = _exec(client, _CERT_LISTING_COMMAND)
+    _, out, _ = _exec(client, _privileged_command(_CERT_LISTING_COMMAND))
     return parse_certificate_listing(out)
 
 
@@ -735,20 +939,32 @@ def probe_health(
     client: Any, *, wireguard_unit: str, timeout: int | None = 10
 ) -> dict[str, Any]:
     """探測 Gateway 健康；``timeout`` 限制 SSH 讀取秒數，避免卡住的主機拖住排程輪次。"""
-    _, out, _ = _exec(client, build_health_command(wireguard_unit), timeout=timeout)
+    _, out, _ = _exec(
+        client,
+        _privileged_command(build_health_command(wireguard_unit)),
+        timeout=timeout,
+    )
     return parse_health_output(out)
 
 
 def collect_runtime(client: Any) -> dict[str, Any]:
     """一條 SSH 連線抓齊快照需要的東西：版本、狀態、設定是否合法、兩份設定檔、憑證。"""
-    _, version_out, version_err = _exec(client, "nginx -v 2>&1")
-    _, active_out, _ = _exec(client, "systemctl is-active nginx 2>&1")
-    test_code, _, _ = _exec(client, "nginx -t >/dev/null 2>&1")
-    _, http_conf, _ = _exec(client, f"cat {shlex.quote(NGINX_HTTP_CONF_PATH)} 2>/dev/null")
-    _, stream_conf, _ = _exec(
-        client, f"cat {shlex.quote(NGINX_STREAM_CONF_PATH)} 2>/dev/null"
+    _, version_out, version_err = _exec(client, _privileged_command("nginx -v 2>&1"))
+    _, active_out, _ = _exec(
+        client, _privileged_command("systemctl is-active nginx 2>&1")
     )
-    _, cert_out, _ = _exec(client, _CERT_LISTING_COMMAND)
+    test_code, _, _ = _exec(
+        client, _privileged_command("nginx -t >/dev/null 2>&1")
+    )
+    _, http_conf, _ = _exec(
+        client,
+        _privileged_command(f"cat {shlex.quote(NGINX_HTTP_CONF_PATH)} 2>/dev/null"),
+    )
+    _, stream_conf, _ = _exec(
+        client,
+        _privileged_command(f"cat {shlex.quote(NGINX_STREAM_CONF_PATH)} 2>/dev/null"),
+    )
+    _, cert_out, _ = _exec(client, _privileged_command(_CERT_LISTING_COMMAND))
     return {
         "version": parse_version(version_out + version_err),
         "active": active_out.strip() == "active",

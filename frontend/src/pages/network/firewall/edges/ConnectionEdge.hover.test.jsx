@@ -65,4 +65,10 @@ describe("ConnectionEdge 滑過", () => {
     pointer("pointerout", "mouse");
     expect(mainPath().style.strokeWidth).toBe("1.8");
   });
+
+  /* 主路徑畫在透明命中路徑之上，若它還能接指標事件，滑到線的正中央時
+     指標目標會換成主路徑，命中路徑收到離開事件，滑過狀態跟著消失 */
+  it("主路徑不攔截指標事件，滑過一律由透明命中路徑負責", () => {
+    expect(mainPath().style.pointerEvents).toBe("none");
+  });
 });

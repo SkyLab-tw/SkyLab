@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from app.core.i18n import t
 from app.exceptions import (
     BadRequestError,
     GatewayTimeoutError,
@@ -101,10 +102,15 @@ class CloudflareAPIClient:
                     params=clean_params,
                     json=dict(json_body) if json_body is not None else None,
                 )
+        except UnicodeEncodeError as exc:
+            # Token 夾帶非 ASCII 字元（例如複製時帶進來的零寬空白）時，httpx
+            # 以 ASCII 編碼 Authorization 標頭會拋這個例外；轉成 400 而不是
+            # 未處理的 500，管理員才看得出是 Token 內容的問題。
+            raise BadRequestError(t("cloudflare.apiTokenInvalidCharacters")) from exc
         except httpx.TimeoutException as exc:
-            raise GatewayTimeoutError("Cloudflare API 逾時，請稍後再試") from exc
+            raise GatewayTimeoutError(t("cloudflare.apiTimeout")) from exc
         except httpx.RequestError as exc:
-            raise UpstreamServiceError(f"Cloudflare API 連線失敗：{exc}") from exc
+            raise UpstreamServiceError(t("cloudflare.apiConnectionFailed", error=exc)) from exc
 
         payload: object
         try:
@@ -113,16 +119,16 @@ class CloudflareAPIClient:
             payload = None
 
         if response.is_error:
-            message = _extract_error_message(payload) or response.text or "Cloudflare API 請求失敗"
+            message = _extract_error_message(payload) or response.text or t("cloudflare.apiRequestFailed")
             if response.status_code == 404:
                 raise NotFoundError(message)
             raise BadRequestError(message) if response.status_code < 500 else UpstreamServiceError(message)
 
         if not isinstance(payload, dict):
-            raise UpstreamServiceError("Cloudflare API 回傳格式不正確")
+            raise UpstreamServiceError(t("cloudflare.apiResponseFormatInvalid"))
 
         if payload.get("success") is False:
-            message = _extract_error_message(payload) or "Cloudflare API 回傳錯誤"
+            message = _extract_error_message(payload) or t("cloudflare.apiReturnedError")
             raise BadRequestError(message)
 
         return payload
@@ -140,7 +146,7 @@ class CloudflareAPIClient:
         payload = self._request("GET", path)
         result = payload.get("result")
         if not isinstance(result, dict):
-            raise UpstreamServiceError("Cloudflare 驗證結果格式不正確")
+            raise UpstreamServiceError(t("cloudflare.verifyResultFormatInvalid"))
         return result
 
     def list_zones(
@@ -150,23 +156,27 @@ class CloudflareAPIClient:
         per_page: int,
         search: str | None,
         status: str | None,
+        exact_name: str | None = None,
     ) -> dict[str, Any]:
-        return self._request(
-            "GET",
-            "/zones",
-            params={
-                "page": page,
-                "per_page": per_page,
-                "name": search,
-                "status": status,
-            },
-        )
+        # search 是管理頁的部分搜尋，送 name.contains；exact_name 是完整名稱
+        # 查詢，送 name.exact。兩者同時給時以 exact_name 為準，避免 Cloudflare
+        # 把兩個條件同時套用。
+        params: dict[str, object | None] = {
+            "page": page,
+            "per_page": per_page,
+            "status": status,
+        }
+        if exact_name:
+            params["name.exact"] = exact_name
+        elif search:
+            params["name.contains"] = search
+        return self._request("GET", "/zones", params=params)
 
     def get_zone(self, zone_id: str) -> dict[str, Any]:
         payload = self._request("GET", f"/zones/{zone_id}")
         result = payload.get("result")
         if not isinstance(result, dict):
-            raise UpstreamServiceError("Cloudflare zone 格式不正確")
+            raise UpstreamServiceError(t("cloudflare.zoneFormatInvalid"))
         return result
 
     def create_zone(
@@ -188,7 +198,7 @@ class CloudflareAPIClient:
         )
         result = payload.get("result")
         if not isinstance(result, dict):
-            raise UpstreamServiceError("Cloudflare zone 建立結果格式不正確")
+            raise UpstreamServiceError(t("cloudflare.zoneCreateResultFormatInvalid"))
         return result
 
     def list_dns_records(
@@ -200,18 +210,22 @@ class CloudflareAPIClient:
         search: str | None,
         record_type: str | None,
         proxied: bool | None,
+        exact_name: str | None = None,
     ) -> dict[str, Any]:
-        return self._request(
-            "GET",
-            f"/zones/{zone_id}/dns_records",
-            params={
-                "page": page,
-                "per_page": per_page,
-                "name": search,
-                "type": record_type,
-                "proxied": proxied,
-            },
-        )
+        # search 是管理頁的部分搜尋，送 name.contains；exact_name 是完整名稱
+        # 查詢（upsert、依名稱找紀錄、衝突檢查），送 name.exact。兩者同時給
+        # 時以 exact_name 為準，避免 Cloudflare 把兩個條件同時套用。
+        params: dict[str, object | None] = {
+            "page": page,
+            "per_page": per_page,
+            "type": record_type,
+            "proxied": proxied,
+        }
+        if exact_name:
+            params["name.exact"] = exact_name
+        elif search:
+            params["name.contains"] = search
+        return self._request("GET", f"/zones/{zone_id}/dns_records", params=params)
 
     def create_dns_record(
         self,
@@ -226,7 +240,7 @@ class CloudflareAPIClient:
         )
         result = payload.get("result")
         if not isinstance(result, dict):
-            raise UpstreamServiceError("Cloudflare DNS 建立結果格式不正確")
+            raise UpstreamServiceError(t("cloudflare.dnsCreateResultFormatInvalid"))
         return result
 
     def update_dns_record(
@@ -243,7 +257,7 @@ class CloudflareAPIClient:
         )
         result = payload.get("result")
         if not isinstance(result, dict):
-            raise UpstreamServiceError("Cloudflare DNS 更新結果格式不正確")
+            raise UpstreamServiceError(t("cloudflare.dnsUpdateResultFormatInvalid"))
         return result
 
     def delete_dns_record(self, *, zone_id: str, record_id: str) -> None:

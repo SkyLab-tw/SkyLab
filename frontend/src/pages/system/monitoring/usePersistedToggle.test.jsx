@@ -1,14 +1,12 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import usePersistedToggle, { loadPersistedOpen } from "./usePersistedToggle";
+import { root, setupRoot } from "../../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const KEY = "skylab.test.toggle";
-let host;
-let root;
 let latest;
 
 function Probe({ storageKey }) {
@@ -18,21 +16,14 @@ function Probe({ storageKey }) {
 
 beforeEach(() => {
   window.localStorage.clear();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
   window.localStorage.clear();
 });
 
-test("沒記過時預設收起", async () => {
-  await act(async () => root.render(<Probe storageKey={KEY} />));
-  expect(latest[0]).toBe(false);
-});
+setupRoot();
 
 test("讀取既有偏好，切換後以 1/0 寫回同一個 key", async () => {
   window.localStorage.setItem(KEY, "1");

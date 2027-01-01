@@ -10,7 +10,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: min(420px, calc(100vh - 16px)); // 量位置前的預設；量完由 inline style 依剩下的空間縮
+  max-height: min(480px, calc(100vh - 16px)); // 量位置前的預設；量完由 inline style 依剩下的空間縮
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: $spacing-8;

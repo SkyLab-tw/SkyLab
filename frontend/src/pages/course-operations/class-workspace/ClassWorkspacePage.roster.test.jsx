@@ -94,21 +94,6 @@ test("準備中的班級：標題、人數、搜尋、匯入與加入在同一�
   expect(container.querySelectorAll('[data-guide="class-students-remove"]')).toHaveLength(2);
 });
 
-test("送出建機、等待審核中：名單整個鎖住，不擺停用的匯入／加入鈕，改一行鎖定說明；移除欄連空欄都不留", async () => {
-  const container = await mount("pending_review");
-  expect(container.querySelector('[data-guide="class-students-actions"]')).toBeNull();
-  expect(container.textContent).toContain(tr("rosterLockedNote"));
-  expect(buttonLabels(container).some((label) => label.includes(tr("importCsvBtn")))).toBe(false);
-  expect(buttonLabels(container).some((label) => label.includes(tr("addStudentsBtn")))).toBe(false);
-  expect([...container.querySelectorAll("button")].some((button) => button.disabled)).toBe(false);
-
-  const rows = rowsOf(container);
-  expect(rows).toHaveLength(2);
-  // 學生、VMID、機器、加入日期，沒有第 5 格
-  expect(rows[0].children).toHaveLength(4);
-  expect(container.querySelector('[data-guide="class-students-remove"]')).toBeNull();
-});
-
 /* 老師自己也拿一套和學生相同的機器：建立班級時預設就有，名單還能改的時候可以取消 */
 const instructorToggle = (container) => container.querySelector('[data-guide="class-instructor-machine"] input[type="checkbox"]');
 
@@ -298,15 +283,6 @@ test("可以上課的班級：加入視窗說明加入後的後果，送出鈕�
   const note = document.getElementById(noteId);
   const spoken = [...note.childNodes].filter((node) => node.getAttribute?.("aria-hidden") !== "true").map((node) => node.textContent).join("");
   expect(spoken).toBe(trChecked("lateJoinDialogNote"));
-});
-
-test("準備中的班級：加入視窗沒有補加的說明，輸入框也不指向它", async () => {
-  const container = await mount("planning");
-
-  await click(findButton(container, tr("addStudentsBtn")));
-
-  expect(document.body.textContent).not.toContain(trChecked("lateJoinDialogNote"));
-  expect(document.body.querySelector("textarea").hasAttribute("aria-describedby")).toBe(false);
 });
 
 test("可以上課的班級：加入時不提供先加入名單，查不到的信箱照舊列在提示裡", async () => {

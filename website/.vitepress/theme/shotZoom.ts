@@ -28,4 +28,8 @@ export function enableShotZoom() {
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') close()
   })
+
+  // VitePress 換頁是站內切換，不會重建 document.body；按瀏覽器上一頁／下一頁
+  // 時底下的頁面已經換了，遮罩若不跟著關，會蓋在新頁面上。
+  window.addEventListener('popstate', close)
 }

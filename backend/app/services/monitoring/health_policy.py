@@ -125,7 +125,10 @@ def ai_components(probe: Mapping[str, Any]) -> list[dict[str, Any]]:
 
     連不到或資料庫斷線算 down（金鑰驗證、用量紀錄都會失敗）。模型的所有部署都
     不健康算 down，只有部分不健康算 attention；背景健康檢查還沒跑出結果算
-    pending（不拉低整體狀態、不發告警）。
+    pending（不拉低整體狀態、不發告警）。``models`` 或 ``deployments`` 為
+    ``None`` 代表查詢本身失敗（例如 runtime 金鑰被撤銷），不是真的沒有模型：
+    gateway 標成 attention 並帶上 ``models_error``／``health_error`` 的原因，
+    不能和查詢成功但清單為空混為一談。
     """
     if not probe.get("reachable"):
         detail = probe.get("error") or "無法連線"
@@ -153,9 +156,32 @@ def ai_components(probe: Mapping[str, Any]) -> list[dict[str, Any]]:
             }
         )
     else:
-        components.append(
-            {"name": AI_GATEWAY_COMPONENT, "label": AI_GATEWAY_LABEL, "status": "ok", "detail": None}
-        )
+        query_failures: list[str] = []
+        if probe.get("models") is None:
+            failure = "無法查詢模型清單（/model/info）"
+            if probe.get("models_error"):
+                failure += f"：{probe['models_error']}"
+            query_failures.append(failure)
+        if probe.get("deployments") is None:
+            failure = "無法查詢 LiteLLM 健康檢查（/health）"
+            if probe.get("health_error"):
+                failure += f"：{probe['health_error']}"
+            query_failures.append(failure)
+        if query_failures:
+            detail = "；".join(query_failures)
+            components.append(
+                {
+                    "name": AI_GATEWAY_COMPONENT,
+                    "label": AI_GATEWAY_LABEL,
+                    "status": "attention",
+                    "detail": detail,
+                    "alert_message": f"AI Gateway（LiteLLM）查詢失敗：{detail}",
+                }
+            )
+        else:
+            components.append(
+                {"name": AI_GATEWAY_COMPONENT, "label": AI_GATEWAY_LABEL, "status": "ok", "detail": None}
+            )
 
     deployments = probe.get("deployments")
     names = set(probe.get("models") or []) | set(deployments or {})
@@ -265,12 +291,19 @@ def preflight_checks(components: Iterable[Mapping[str, Any]]) -> list[dict[str, 
 
 @dataclass(frozen=True)
 class SystemFinding:
-    """目前有問題的一個目標；target 同時是 AlertEvent.target 的去重鍵。"""
+    """目前有問題的一個目標；target 同時是 AlertEvent.target 的去重鍵。
+
+    ``undetermined`` 為真表示這一輪查不到狀態（unknown／pending），不是
+    已經恢復、也不是確定有問題：只用來防止把已開啟的告警誤判為已恢復，
+    絕不據此開新告警。undetermined 的 target 以 ``:undetermined`` 為後綴，
+    不會與真正的告警目標衝突。
+    """
 
     target: str
     value: float
     threshold: float
     message: str
+    undetermined: bool = False
 
 
 def build_findings(
@@ -284,9 +317,18 @@ def build_findings(
     - 背景迴圈（推播、WireGuard…）leader 停擺
     - 非核心元件掛掉（worker、PVE 連線、Gateway）；Redis 掛掉也發（排程還跑得動時）
     - 元件需要處理（attention，例如 Gateway 憑證快到期）
-    DB 掛掉時告警本身寫不進 DB，只能從系統健康卡／Grafana 看到。
+    DB 掛掉時告警本身寫不進 DB；`/monitoring/system-health` 要先查 DB 做登入驗證，取不到資料，健康卡只會標示無法更新、無法判斷，不會顯示資料庫中斷，只能從 Grafana 的「SkyLab 平台」儀表板看到。
 
     元件可帶 ``alert_message`` 自訂告警文字；沒帶就用「<名稱> 無法連線」。
+
+    attention 與 down 用不同的 target（``component:<name>:attention`` 對
+    ``component:<name>``）：憑證快到期開出的告警不會擋住之後真正 down
+    時的新告警，嚴重度升高時舊的 attention 告警會被收掉、新的 down
+    告警另開。
+
+    狀態為 unknown／pending 的元件、迴圈與任務只產生 ``undetermined``
+    標記（target 加 ``:undetermined`` 後綴），不算有問題、也不開告警；
+    只是這一輪查不到狀態，不能據此把已開啟的告警當成已恢復。
     """
     findings: list[SystemFinding] = []
     for task in tasks:
@@ -312,6 +354,16 @@ def build_findings(
                     message=f"排程任務 {name} 已超過 {int(stale_after_seconds(task.get('interval_seconds')) // 60)} 分鐘沒有執行",
                 )
             )
+        elif status == "pending":
+            findings.append(
+                SystemFinding(
+                    target=f"task:{name}:undetermined",
+                    value=0.0,
+                    threshold=float(FAILING_THRESHOLD),
+                    message=f"排程任務 {name} 尚無執行紀錄，無法判定狀態",
+                    undetermined=True,
+                )
+            )
     for loop in loops:
         if loop.get("status") == "stale":
             loop_name = str(loop.get("loop"))
@@ -323,11 +375,34 @@ def build_findings(
                     message=f"背景迴圈 {loop_name} 已停擺（沒有任何行程取得 leader 執行）",
                 )
             )
+        elif loop.get("status") == "pending":
+            loop_name = str(loop.get("loop"))
+            findings.append(
+                SystemFinding(
+                    target=f"loop:{loop_name}:undetermined",
+                    value=0.0,
+                    threshold=1.0,
+                    message=f"背景迴圈 {loop_name} 尚無 tick 紀錄，無法判定狀態",
+                    undetermined=True,
+                )
+            )
     for component in components:
-        if component.get("status") not in ("down", "attention"):
+        status = component.get("status")
+        if status not in ("down", "attention", "unknown", "pending"):
             continue
         name = str(component.get("name"))
         if name == "database":
+            continue
+        if status in ("unknown", "pending"):
+            findings.append(
+                SystemFinding(
+                    target=f"component:{name}:undetermined",
+                    value=0.0,
+                    threshold=1.0,
+                    message=f"{component.get('label') or name} 尚無法判定狀態",
+                    undetermined=True,
+                )
+            )
             continue
         label = component.get("label") or name
         detail = component.get("detail") or ""
@@ -336,7 +411,9 @@ def build_findings(
         )
         findings.append(
             SystemFinding(
-                target=f"component:{name}",
+                target=(
+                    f"component:{name}:attention" if status == "attention" else f"component:{name}"
+                ),
                 value=0.0,
                 threshold=1.0,
                 message=message,
@@ -369,19 +446,81 @@ def evaluate_system_alerts(
     ``findings`` 只用來開新告警；收掉告警要以實際看到的為準，否則行程重啟後
     確認計數歸零的第一輪，會把仍在發生的告警全部誤判為已恢復。
     未提供時退回用 ``findings`` 的目標。
+
+    ``undetermined`` 的 finding（這一輪查不到狀態）不開告警，但已開啟的
+    告警不能收掉：它代表的目標本輪只是 unknown／pending，不是恢復了。
+    同理，元件這一輪已變成 down 但還沒確認（或還在冷卻期）時，舊的
+    ``:attention`` 告警也要保留，直到 down 告警開出或 down 已開著才收。
+    另外，AI Gateway 本輪有問題時個別模型就不會出現在清單裡（LiteLLM
+    連不上時只回 ``ai_gateway``），所以所有 ``component:ai_model:*`` 的
+    已開告警一併保留；聚合的 ``component:pve`` 無法判定時，個別
+    ``component:pve:<id>`` 也一併保留（已由 undetermined 的目標後綴涵蓋）。
     """
     open_set = set(open_targets)
     current = {finding.target: finding for finding in findings}
     still_present = set(current) if current_targets is None else set(current_targets)
+    # undetermined 的目標從 finding 的旗標或 target 的後綴兩種來源收集，
+    # current_targets 只有字串，所以後綴是第一輪（尚未確認）時的依據。
+    undetermined_bases: set[str] = set()
+    for finding in findings:
+        if finding.undetermined or finding.target.endswith(":undetermined"):
+            undetermined_bases.add(
+                finding.target[: -len(":undetermined")]
+                if finding.target.endswith(":undetermined")
+                else finding.target
+            )
+    for target in still_present:
+        if target.endswith(":undetermined"):
+            undetermined_bases.add(target[: -len(":undetermined")])
+    # build_findings 只在 ai_gateway 有問題（down／attention）或無法判定時
+    # 才會把它放進 current_targets，所以出現在 still_present 就代表
+    # 個別模型這一輪沒有可靠的狀態可看。
+    ai_gateway_undetermined = any(
+        target == "component:ai_gateway" or target.startswith("component:ai_gateway:")
+        for target in still_present
+    )
     new: list[SystemFinding] = []
     for target, finding in current.items():
+        if finding.undetermined or target.endswith(":undetermined"):
+            continue
         if target in open_set:
             continue
         last = last_created.get(target)
         if last is not None and now - last < cooldown_seconds:
             continue
         new.append(finding)
-    resolved = sorted(target for target in open_set if target not in still_present)
+
+    def _still_undetermined(target: str) -> bool:
+        if any(target == base or target.startswith(f"{base}:") for base in undetermined_bases):
+            return True
+        return ai_gateway_undetermined and target.startswith(
+            f"component:{AI_MODEL_PREFIX}"
+        )
+
+    new_targets = {finding.target for finding in new}
+
+    def _attention_kept(target: str) -> bool:
+        # 同一元件這一輪已變成 down（``component:<name>`` 在 current_targets
+        # 裡），但 down 還沒確認、或還在冷卻期而沒有新開時，舊的
+        # ``:attention`` 告警要保留：否則下一輪 SSH 恢復後 attention 會被
+        # 當成新問題重開並重寄。down 已開著、或這一輪已新開 down 時，
+        # attention 才收掉，免得兩筆告警同時掛著。
+        if not target.startswith("component:") or not target.endswith(":attention"):
+            return False
+        base = target[: -len(":attention")]
+        return (
+            base in still_present
+            and base not in open_set
+            and base not in new_targets
+        )
+
+    resolved = sorted(
+        target
+        for target in open_set
+        if target not in still_present
+        and not _still_undetermined(target)
+        and not _attention_kept(target)
+    )
     return SystemAlertDecision(new_findings=new, resolved_targets=resolved)
 
 

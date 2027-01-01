@@ -108,8 +108,13 @@ export default {
       },
       run: async (s) => {
         await s.go("/ai-monitoring", { wait: 900 });
-        await s.shot(0, s.page.getByRole("link", { name: s.t("View details in Grafana", "在 Grafana 查看詳細") }), { crop: { x: 336, y: 0, width: 1068, height: 222 } });
+        await s.shot(0, s.page.getByRole("link", { name: s.t("View details in Grafana", "在 Grafana 查看詳細") }), { crop: { x: 336, y: 0, width: 1068, height: 262 } });
       },
+    },
+    // s09 Export the usage data as CSV
+    async (s) => {
+      await s.go("/ai-monitoring", { wait: 900 });
+      await s.shot(1, s.page.getByRole("button", { name: s.t("Export CSV", "匯出 CSV") }), { crop: { x: 336, y: 0, width: 1068, height: 222 } });
     },
   ],
 };

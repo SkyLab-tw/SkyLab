@@ -99,7 +99,12 @@ export default function PortInput({
         aria-activedescendant={open && active >= 0 ? `${listId}-${active}` : undefined}
         /* 先濾掉非數字再截 5 位：用 maxLength 的話瀏覽器會先截原始文字，
            貼上「port 8080」會只剩「port 」、濾完變空白 */
-        onChange={(e) => onChange(e.target.value.replace(/\D/g, "").slice(0, 5))}
+        onChange={(e) => {
+          onChange(e.target.value.replace(/\D/g, "").slice(0, 5));
+          /* 打字改用自訂 port：收起選單並取消高亮，否則 Enter 會把選單的預設項目套進欄位、蓋掉剛打的數字 */
+          closeMenu();
+          setActive(-1);
+        }}
         onKeyDown={handleKeyDown}
         onBlur={closeMenu}
       />

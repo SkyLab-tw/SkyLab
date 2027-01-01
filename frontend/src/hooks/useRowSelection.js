@@ -23,6 +23,9 @@ export function rangeBetween(orderedIds, fromId, toId) {
 export default function useRowSelection(selectableIds) {
   const [selected, setSelected] = useState(() => new Set());
   const lastToggledRef = useRef(null);
+  /* replace 是 useCallback、不依賴 render 的 selectableIds，記下最新一份給它取交集用 */
+  const selectableRef = useRef(selectableIds);
+  selectableRef.current = selectableIds;
 
   /* 用字串當依賴：每次 render 都是新陣列，內容沒變就不必重算 */
   const key = selectableIds.join("\n");
@@ -77,8 +80,13 @@ export default function useRowSelection(selectableIds) {
   }
 
   const clear = useCallback(() => setSelected(new Set()), []);
-  /* 批量做完：只留失敗的那幾筆，可以直接再試一次 */
-  const replace = useCallback((ids) => setSelected(new Set(ids)), []);
+  /* 批量做完：只留失敗的那幾筆，可以直接再試一次。
+     批量執行期間使用者可能換頁或換篩選，這時傳進來的失敗筆未必還看得到，
+     只留目前看得到的，免得切回去時看不見的勾選又冒出來、被一起操作 */
+  const replace = useCallback((ids) => {
+    const visible = new Set(selectableRef.current);
+    setSelected(new Set(ids.filter((id) => visible.has(id))));
+  }, []);
 
   return {
     selected,

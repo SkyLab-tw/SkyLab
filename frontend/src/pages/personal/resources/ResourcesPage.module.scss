@@ -303,10 +303,28 @@ $card-meta-sep: 1.45em;
     white-space: nowrap;
   }
 
+  /* 名稱是按鈕：父層是直欄 flex，預設會被撐滿寬度且文字置中，
+     收回左對齊、只佔文字寬度，hover 換主色讓它看得出可點 */
+  .nameLink {
+    max-width: 100%;
+    align-self: flex-start;
+    text-align: left;
+
+    &:hover {
+      color: var(--color-primary);
+    }
+  }
+
   small {
     color: var(--color-text-muted);
     font-size: $font-size-12;
   }
+}
+
+/* 收起來源欄時名稱在橫排的 .nameLine 裡：跟旁邊的來源徽章垂直置中，
+   不用上面直欄父層的貼上緣；這條放在 .nameCell 之後，優先度相同時以較晚的規則為準 */
+.nameLine > .nameLink {
+  align-self: center;
 }
 
 .nameIcon {

@@ -1,8 +1,8 @@
 {
-  "quota.violation.cpu": "CPU超出配額（目前 {used} + 新增 {delta} > 上限 {limit} cores）",
-  "quota.violation.memory": "記憶體超出配額（目前 {used} + 新增 {delta} > 上限 {limit} MB）",
-  "quota.violation.disk": "磁碟超出配額（目前 {used} + 新增 {delta} > 上限 {limit} GB）",
-  "quota.violation.instances": "實例數超出配額（目前 {used} + 新增 {delta} > 上限 {limit} 台）",
+  "quota.violation.cpu": "CPU超出配額（目前 {used} + 新增 {delta} > 上限 {limit} cores）；目前用量包含資源回收桶裡的機器，需永久刪除才會釋放",
+  "quota.violation.memory": "記憶體超出配額（目前 {used} + 新增 {delta} > 上限 {limit} MB）；目前用量包含資源回收桶裡的機器，需永久刪除才會釋放",
+  "quota.violation.disk": "磁碟超出配額（目前 {used} + 新增 {delta} > 上限 {limit} GB）；目前用量包含資源回收桶裡的機器，需永久刪除才會釋放",
+  "quota.violation.instances": "實例數超出配額（目前 {used} + 新增 {delta} > 上限 {limit} 台）；目前用量包含資源回收桶裡的機器，需永久刪除才會釋放",
   "recommendation.usageLabel.coursework": "課程作業",
   "recommendation.usageLabel.teaching": "教學服務",
   "recommendation.usageLabel.research": "研究用途",
@@ -13,6 +13,7 @@
   "recommendation.gpuCandidateReason": "此 GPU 目前有可用額度，適合作為預設推薦。",
   "recommendation.gpuReasonSelected": "AI 依目前可用 GPU 與節點狀況挑選最適合的映射。",
   "recommendation.gpuReasonInsufficient": "使用者明確需要 GPU，但目前可用 GPU 不足。",
+  "recommendation.gpuReasonLookupFailed": "使用者明確需要 GPU，但 GPU 狀態暫時查不到，請在表單中確認可用的 GPU。",
   "recommendation.recommendedPathWhy": "AI 依需求與可用設備規劃推薦路徑。",
   "recommendation.environmentReason.vm": "使用 VM 以符合作業系統或環境需求。",
   "recommendation.environmentReason.lxc": "使用 LXC 以提供較精簡的服務部署方式。",
@@ -25,5 +26,7 @@
   "recommendation.summary.sourceMissing": "作業系統請在表單中選擇",
   "recommendation.summary.gpuSelected": "搭配 GPU：{gpu}。",
   "recommendation.summary.gpuUnavailable": "目前沒有可用的 GPU，先以不含 GPU 的配置申請，之後有空出的 GPU 再調整。",
+  "recommendation.summary.gpuLookupFailed": "GPU 狀態暫時查不到，請在表單中確認可用的 GPU。",
+  "recommendation.summary.windowsUnavailable": "目前沒有可用的 Windows 作業系統，請在表單中選擇其他作業系統。",
   "recommendation.summary.fallback": "AI 規劃這次沒有完成，這份是依你已提供的需求用規則產生的配置，送出前請再確認。"
 }

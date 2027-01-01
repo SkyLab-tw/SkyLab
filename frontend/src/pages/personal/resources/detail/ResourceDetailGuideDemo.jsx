@@ -34,6 +34,8 @@ import { coreSegments, gbSegments } from "./kpiBar";
 import { formatDate, formatDateTime as formatLocalDateTime } from "./lifecycleFormat";
 import { actionBadgeClass, actionLabel } from "./auditActions";
 import { formatDateTime, formatTime } from "../../../../utils/formatDate";
+import { copyText } from "../../../../utils/copyText";
+import { useToast } from "../../../../hooks/useToast";
 import useDragReorder from "../../../../hooks/useDragReorder";
 
 const GB = 1024 ** 3;
@@ -129,19 +131,21 @@ function signed(delta) {
 }
 
 /** 複製示範值：只有剪貼簿，不打後端；兩秒後把「已複製」換回來 */
-function useDemoCopy() {
+function useDemoCopy(t) {
   const [copied, setCopied] = useState("");
   const timerRef = useRef(null);
+  const toast = useToast();
   useEffect(() => () => clearTimeout(timerRef.current), []);
   const copy = async (text, id) => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      return;
+    /* http 加 IP 等非安全環境沒有 Clipboard API，copyText 會改走舊式複製；
+       兩種方式都失敗才提示，寫法比照 OverviewTab */
+    if (await copyText(text)) {
+      setCopied(id);
+      clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(""), 2000);
+    } else {
+      toast.error(t("OverviewTab.copyFailed"));
     }
-    setCopied(id);
-    clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => setCopied(""), 2000);
   };
   return [copied, copy];
 }
@@ -157,7 +161,7 @@ function CopyButton({ id, text, copied, onCopy, t }) {
 
 /* ── 總覽：身分卡 → 四張指標卡 → 環境資訊／連線與憑證 ── */
 function DemoOverview({ t, lang }) {
-  const [copied, copy] = useDemoCopy();
+  const [copied, copy] = useDemoCopy(t);
   const expiry = useMemo(demoExpiryDate, []);
   const bootedAt = useMemo(
     () => formatLocalDateTime(new Date(Date.now() - (DEMO_UPTIME.days * 24 + DEMO_UPTIME.hours) * 3_600_000), lang),
@@ -220,45 +224,47 @@ function DemoOverview({ t, lang }) {
         </div>
       </section>
 
-      <div className={ov.kpiGrid}>
-        <KpiCard
-          icon="memory"
-          label="CPU"
-          value={2}
-          unit={t("OverviewTab.coresUnit")}
-          caption={t("OverviewTab.liveUsage", { pct: 36 })}
-          pct={36}
-          segments={coreSegments(2)}
-          live
-        />
-        <KpiCard
-          icon="sd_card"
-          label={t("MonitoringTab.memory")}
-          value={4}
-          unit="GB"
-          caption={t("OverviewTab.liveUsage", { pct: 58 })}
-          pct={58}
-          segments={gbSegments(4 * GB)}
-          live
-        />
-        <KpiCard
-          icon="storage"
-          label={t("MonitoringTab.disk")}
-          value={40}
-          unit="GB"
-          caption={t("OverviewTab.diskUsage", { used: "16.8 GB", pct: 42 })}
-          pct={42}
-          segments={gbSegments(40 * GB)}
-          live
-        />
-        <KpiCard
-          icon="schedule"
-          label={t("OverviewTab.uptimeLabel")}
-          value={t("OverviewTab.uptimeDays", DEMO_UPTIME)}
-          text
-          caption={t("OverviewTab.uptimeSince", { time: bootedAt })}
-          live
-        />
+      <div className={ov.kpiGridWrap}>
+        <div className={ov.kpiGrid}>
+          <KpiCard
+            icon="memory"
+            label="CPU"
+            value={2}
+            unit={t("OverviewTab.coresUnit")}
+            caption={t("OverviewTab.liveUsage", { pct: 36 })}
+            pct={36}
+            segments={coreSegments(2)}
+            live
+          />
+          <KpiCard
+            icon="sd_card"
+            label={t("MonitoringTab.memory")}
+            value={4}
+            unit="GB"
+            caption={t("OverviewTab.liveUsage", { pct: 58 })}
+            pct={58}
+            segments={gbSegments(4 * GB)}
+            live
+          />
+          <KpiCard
+            icon="storage"
+            label={t("MonitoringTab.disk")}
+            value={40}
+            unit="GB"
+            caption={t("OverviewTab.diskUsage", { used: "16.8 GB", pct: 42 })}
+            pct={42}
+            segments={gbSegments(40 * GB)}
+            live
+          />
+          <KpiCard
+            icon="schedule"
+            label={t("OverviewTab.uptimeLabel")}
+            value={t("OverviewTab.uptimeDays", DEMO_UPTIME)}
+            text
+            caption={t("OverviewTab.uptimeSince", { time: bootedAt })}
+            live
+          />
+        </div>
       </div>
 
       <div className={ov.grid2}>
@@ -419,14 +425,16 @@ function DemoMonitoring({ t, toolbar }) {
             <RrdChart data={data} series={[{ key: "memory", label: t("MonitoringTab.seriesMemory"), color: "--color-success" }]} unit="%" height={260} />
           )}
           {chartTab === "network" && (
+            /* 示範資料的 netin／netout 是每秒速率（KB/s），不是累計量，單位要帶 /s */
             <RrdChart
               data={data}
               series={[
                 { key: "netin",  label: t("MonitoringTab.seriesDownload"), color: "--color-info" },
                 { key: "netout", label: t("MonitoringTab.seriesUpload"), color: "--color-danger" },
               ]}
-              unit="KB"
+              unit="KB/s"
               height={260}
+              yAxisWidth={64}
             />
           )}
         </div>
@@ -802,15 +810,34 @@ function DemoRuleActionCell({ rowState }) {
   );
 }
 
-function DemoRuleNoteCell({ row }) {
+function DemoRuleNoteCell({ row, wrapped = false }) {
   const { t } = useTranslation("personal");
   const rule = row.original;
-  return rule.managed ? (
-    <span className={styles.hintLine}>
-      <MIcon name="lock" size={12} />
-      {t("FirewallCard.managedByService")}
-    </span>
-  ) : rule.comment;
+  if (rule.managed) {
+    /* 備註欄是固定 150px：換行顯示全文，不用會被截斷的 .hintLine；
+       收進 Port 欄時仍用 .hintLine，樣子不變 */
+    return wrapped ? (
+      <span className={styles.noteHint} title={rule.comment ?? ""}>
+        <MIcon name="lock" size={12} />
+        <span className={styles.noteHintText}>{t("FirewallCard.managedByService")}</span>
+      </span>
+    ) : (
+      <span className={styles.hintLine} title={rule.comment ?? ""}>
+        <MIcon name="lock" size={12} />
+        {t("FirewallCard.managedByService")}
+      </span>
+    );
+  }
+  return wrapped ? (
+    <span className={styles.noteText}>{rule.comment ?? "—"}</span>
+  ) : (
+    rule.comment ?? "—"
+  );
+}
+
+/* 備註欄的儲存格：換行顯示全文，不截斷 */
+function DemoRuleNoteColumnCell({ row }) {
+  return <DemoRuleNoteCell row={row} wrapped />;
 }
 
 function DemoRuleActionsCell({ row, rowState }) {
@@ -869,8 +896,8 @@ const DEMO_RULE_COLUMNS = columnHelper.columns([
   columnHelper.display({
     id: "note",
     header: DemoHeader,
-    cell: DemoRuleNoteCell,
-    meta: { labelKey: "FirewallCard.noteCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.detailCell}` },
+    cell: DemoRuleNoteColumnCell,
+    meta: { labelKey: "FirewallCard.noteCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.noteCell}` },
   }),
   columnHelper.display({
     id: "actions",

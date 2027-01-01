@@ -5,19 +5,23 @@ import { renderToString } from "react-dom/server";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ to: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  to: vi.fn(),
+  context: vi.fn(),
+  scrollTrigger: { create: () => {}, isTouch: 0 },
+}));
 
 vi.mock("gsap", () => ({
   default: {
     registerPlugin: () => {},
-    context: (fn) => { fn(); return { revert: () => {} }; },
+    context: (fn) => { mocks.context(fn); fn(); return { revert: () => {} }; },
     set: () => {},
     to: (...args) => mocks.to(...args),
     from: () => {},
     timeline: () => ({ to() { return this; }, set() { return this; }, fromTo() { return this; } }),
   },
 }));
-vi.mock("gsap/ScrollTrigger", () => ({ ScrollTrigger: { create: () => {} } }));
+vi.mock("gsap/ScrollTrigger", () => ({ ScrollTrigger: mocks.scrollTrigger }));
 
 import LandingPage from "./LandingPage";
 import { createI18n } from "../i18n";
@@ -38,6 +42,8 @@ const page = (lang) => (
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.to.mockReset();
+  mocks.context.mockReset();
+  mocks.scrollTrigger.isTouch = 0;
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
   host = document.createElement("div");
@@ -154,6 +160,285 @@ test("點語言選單會記下選擇,根網址之後就不再依瀏覽器語言�
     expect(window.localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe("zh-TW");
   } finally {
     document.removeEventListener("click", stopNavigation, true);
+    window.localStorage.clear();
+  }
+});
+
+test("自動播放被瀏覽器拒絕時出現播放控制,點目前分頁會再試一次播放", async () => {
+  const originalPlay = window.HTMLMediaElement.prototype.play;
+  const originalPause = window.HTMLMediaElement.prototype.pause;
+  const originalIO = globalThis.IntersectionObserver;
+  let ioCallback;
+  class MockIntersectionObserver {
+    constructor(callback) { ioCallback = callback; }
+    observe() {}
+    disconnect() {}
+  }
+  // 第一次自動播放被拒(NotAllowedError),之後使用者點分頁時才成功
+  window.HTMLMediaElement.prototype.play = vi
+    .fn()
+    .mockRejectedValueOnce(new DOMException("", "NotAllowedError"))
+    .mockResolvedValue(undefined);
+  window.HTMLMediaElement.prototype.pause = vi.fn();
+  globalThis.IntersectionObserver = MockIntersectionObserver;
+  try {
+    root = createRoot(host);
+    await act(async () => { root.render(page("zh-TW")); });
+    const video = host.querySelector("video");
+    expect(video.controls).toBe(false);
+
+    await act(async () => {
+      ioCallback([{ isIntersecting: true }]);
+      await Promise.resolve();
+    });
+    expect(window.HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+    expect(video.controls).toBe(true);
+
+    // 點目前作用中的分頁:effect 不會重跑,select 必須自己再呼叫 play()
+    const tabs = [...host.querySelectorAll('[role="tab"]')];
+    await act(async () => {
+      tabs[0].click();
+      await Promise.resolve();
+    });
+    expect(window.HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(2);
+    expect(video.controls).toBe(false);
+  } finally {
+    window.HTMLMediaElement.prototype.play = originalPlay;
+    window.HTMLMediaElement.prototype.pause = originalPause;
+    globalThis.IntersectionObserver = originalIO;
+  }
+});
+
+test("play() 以 AbortError 被拒(例如 pause 或換片)時不出現播放控制", async () => {
+  const originalPlay = window.HTMLMediaElement.prototype.play;
+  const originalPause = window.HTMLMediaElement.prototype.pause;
+  const originalIO = globalThis.IntersectionObserver;
+  let ioCallback;
+  class MockIntersectionObserver {
+    constructor(callback) { ioCallback = callback; }
+    observe() {}
+    disconnect() {}
+  }
+  window.HTMLMediaElement.prototype.play = vi
+    .fn()
+    .mockRejectedValueOnce(new DOMException("", "AbortError"))
+    .mockResolvedValue(undefined);
+  window.HTMLMediaElement.prototype.pause = vi.fn();
+  globalThis.IntersectionObserver = MockIntersectionObserver;
+  try {
+    root = createRoot(host);
+    await act(async () => { root.render(page("zh-TW")); });
+    const video = host.querySelector("video");
+    expect(video.controls).toBe(false);
+
+    await act(async () => {
+      ioCallback([{ isIntersecting: true }]);
+      await Promise.resolve();
+    });
+    expect(window.HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+    // AbortError 不是自動播放被擋,不可改成顯示播放控制
+    expect(video.controls).toBe(false);
+  } finally {
+    window.HTMLMediaElement.prototype.play = originalPlay;
+    window.HTMLMediaElement.prototype.pause = originalPause;
+    globalThis.IntersectionObserver = originalIO;
+  }
+});
+
+test("換片後舊影片 play() 晚到的拒絕不應改到新影片的播放控制", async () => {
+  const originalPlay = window.HTMLMediaElement.prototype.play;
+  const originalPause = window.HTMLMediaElement.prototype.pause;
+  const originalIO = globalThis.IntersectionObserver;
+  let ioCallback;
+  let rejectFirst;
+  const firstPlay = new Promise((_, reject) => { rejectFirst = reject; });
+  class MockIntersectionObserver {
+    constructor(callback) { ioCallback = callback; }
+    observe() {}
+    disconnect() {}
+  }
+  window.HTMLMediaElement.prototype.play = vi
+    .fn()
+    .mockReturnValueOnce(firstPlay)
+    .mockResolvedValue(undefined);
+  window.HTMLMediaElement.prototype.pause = vi.fn();
+  globalThis.IntersectionObserver = MockIntersectionObserver;
+  try {
+    root = createRoot(host);
+    await act(async () => { root.render(page("zh-TW")); });
+    await act(async () => {
+      ioCallback([{ isIntersecting: true }]);
+      await Promise.resolve();
+    });
+    expect(window.HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+
+    // 第一支影片的 play() 還沒結算就換片,新影片自己播放成功
+    const tabs = [...host.querySelectorAll('[role="tab"]')];
+    await act(async () => {
+      tabs[1].click();
+      await Promise.resolve();
+    });
+    expect(window.HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(2);
+    const newVideo = host.querySelector("video");
+    expect(newVideo.controls).toBe(false);
+
+    // 舊影片晚到以 NotAllowedError 拒絕,不可把新影片改成顯示播放控制
+    await act(async () => {
+      rejectFirst(new DOMException("", "NotAllowedError"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(newVideo.controls).toBe(false);
+  } finally {
+    window.HTMLMediaElement.prototype.play = originalPlay;
+    window.HTMLMediaElement.prototype.pause = originalPause;
+    globalThis.IntersectionObserver = originalIO;
+  }
+});
+
+test("換片後舊影片 play() 晚到成功不應清除新影片的播放控制", async () => {
+  const originalPlay = window.HTMLMediaElement.prototype.play;
+  const originalPause = window.HTMLMediaElement.prototype.pause;
+  const originalIO = globalThis.IntersectionObserver;
+  let ioCallback;
+  let resolveFirst;
+  const firstPlay = new Promise((resolve) => { resolveFirst = resolve; });
+  class MockIntersectionObserver {
+    constructor(callback) { ioCallback = callback; }
+    observe() {}
+    disconnect() {}
+  }
+  window.HTMLMediaElement.prototype.play = vi
+    .fn()
+    .mockReturnValueOnce(firstPlay)
+    .mockRejectedValueOnce(new DOMException("", "NotAllowedError"))
+    .mockResolvedValue(undefined);
+  window.HTMLMediaElement.prototype.pause = vi.fn();
+  globalThis.IntersectionObserver = MockIntersectionObserver;
+  try {
+    root = createRoot(host);
+    await act(async () => { root.render(page("zh-TW")); });
+    await act(async () => {
+      ioCallback([{ isIntersecting: true }]);
+      await Promise.resolve();
+    });
+    expect(window.HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+
+    // 換片後新影片的自動播放被拒,出現播放控制
+    const tabs = [...host.querySelectorAll('[role="tab"]')];
+    await act(async () => {
+      tabs[1].click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(window.HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(2);
+    const newVideo = host.querySelector("video");
+    expect(newVideo.controls).toBe(true);
+
+    // 舊影片晚到成功,不可把新影片的播放控制拿掉
+    await act(async () => {
+      resolveFirst(undefined);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(newVideo.controls).toBe(true);
+  } finally {
+    window.HTMLMediaElement.prototype.play = originalPlay;
+    window.HTMLMediaElement.prototype.pause = originalPause;
+    globalThis.IntersectionObserver = originalIO;
+  }
+});
+
+test("非觸控裝置高度分多次小幅變化仍要重建運鏡", async () => {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  mocks.scrollTrigger.isTouch = 0;
+  Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+  root = createRoot(host);
+  await act(async () => { root.render(page("zh-TW")); });
+  // 主運鏡 effect 與教室座位 effect 各建一次 context
+  expect(mocks.context).toHaveBeenCalledTimes(2);
+
+  // 每次只減 20px,累積到 720:非觸控沒有 100px 忽略規則,尺寸有變就要重建
+  await act(async () => {
+    for (const height of [780, 760, 740, 720]) {
+      Object.defineProperty(window, "innerHeight", { value: height, configurable: true });
+      window.dispatchEvent(new window.Event("resize"));
+    }
+    await wait(250);
+  });
+  expect(mocks.context).toHaveBeenCalledTimes(4);
+});
+
+test("觸控裝置只改高度在 25% 以內不重建運鏡,累積超過 25% 才重建", async () => {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  mocks.scrollTrigger.isTouch = 1;
+  Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+  root = createRoot(host);
+  await act(async () => { root.render(page("zh-TW")); });
+  // 主運鏡 effect 與教室座位 effect 各建一次 context
+  expect(mocks.context).toHaveBeenCalledTimes(2);
+
+  await act(async () => {
+    Object.defineProperty(window, "innerHeight", { value: 720, configurable: true });
+    window.dispatchEvent(new window.Event("resize"));
+    await wait(250);
+  });
+  expect(mocks.context).toHaveBeenCalledTimes(2);
+
+  // 基準仍是 timeline 建立時的 800,560 相對 800 超過 25%,要重建;
+  // 若被忽略的 720 已更新基準,相對 720 只差 22.2% 就不會重建
+  await act(async () => {
+    Object.defineProperty(window, "innerHeight", { value: 560, configurable: true });
+    window.dispatchEvent(new window.Event("resize"));
+    await wait(250);
+  });
+  expect(mocks.context).toHaveBeenCalledTimes(4);
+});
+
+test("焦點落進收尾區塊時把頁面捲到最底,讓 CTA 先浮現", async () => {
+  const originalScrollTo = window.scrollTo;
+  const originalScrollHeight = Object.getOwnPropertyDescriptor(document.documentElement, "scrollHeight");
+  window.scrollTo = vi.fn();
+  Object.defineProperty(document.documentElement, "scrollHeight", { value: 10000, configurable: true });
+  try {
+    root = createRoot(host);
+    await act(async () => { root.render(page("zh-TW")); });
+    const outroLink = host.querySelector('section[data-section="outro"] a');
+    expect(outroLink).not.toBeNull();
+
+    await act(async () => {
+      outroLink.dispatchEvent(new window.FocusEvent("focusin", { bubbles: true }));
+    });
+    expect(window.scrollTo).toHaveBeenCalledWith({
+      top: 10000 - window.innerHeight,
+      behavior: "auto",
+    });
+  } finally {
+    window.scrollTo = originalScrollTo;
+    if (originalScrollHeight) {
+      Object.defineProperty(document.documentElement, "scrollHeight", originalScrollHeight);
+    } else {
+      Object.defineProperty(document.documentElement, "scrollHeight", { value: 0, configurable: true });
+    }
+  }
+});
+
+test("切換日夜模式時教室座位的點亮動畫會重建,避免留著舊模式的起始色", async () => {
+  const seatTweenCount = () =>
+    mocks.to.mock.calls.filter(
+      ([targets]) => targets?.length && targets[0]?.hasAttribute?.("data-seat"),
+    ).length;
+  try {
+    root = createRoot(host);
+    await act(async () => { root.render(page("zh-TW")); });
+    expect(host.firstElementChild.getAttribute("data-mode")).toBe("night");
+    expect(seatTweenCount()).toBe(1);
+
+    const modeButton = [...host.querySelectorAll("button")].find((button) => button.querySelector("svg"));
+    await act(async () => { modeButton.click(); });
+    expect(host.firstElementChild.getAttribute("data-mode")).toBe("day");
+    expect(seatTweenCount()).toBe(2);
+  } finally {
     window.localStorage.clear();
   }
 });

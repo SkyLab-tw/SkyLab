@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 from sqlmodel import Session, select
 
 from app.models.teacher_judge_template_command import TeacherJudgeTemplateCommand
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_TEMPLATE_KEYS = {"linux", "python", "n8n", "postgresql"}
 DEFAULT_SYSTEM_COMMAND_TIMEOUT_SECONDS = 30
@@ -63,6 +66,7 @@ class CheckStepIssue:
     item_id: str
     code: str
     detail: str
+    step_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,8 +81,8 @@ GENERAL_COMMAND = TeacherJudgeTemplateCommand(
     category="inspection",
     command_template="argv + timeout",
     description=(
-        "平台已登錄的通用唯讀診斷能力。依檢查目的選擇 Linux 或 Windows "
-        "常見 CLI，以單一 argv 與絕對檔案路徑執行，並收集 exit code、stdout、"
+        "平台已登錄的通用唯讀診斷能力。依檢查目的選擇 Linux 常見 CLI，"
+        "以單一 argv 與絕對檔案路徑執行，並收集 exit code、stdout、"
         "stderr。禁止修改系統狀態、高風險或破壞性操作；能以低權限取得資訊時"
         "不得要求提權。平台會套用安全逾時，老師不需指定技術參數或新增權限。"
     ),
@@ -177,8 +181,18 @@ def validate_check_steps_with_issues(
     template_key: str,
     items: list[dict[str, Any]],
     commands: list[TeacherJudgeTemplateCommand],
+    *,
+    log_dropped_steps: bool = True,
 ) -> CheckStepValidationResult:
-    """Normalize command references and retain why a model candidate was rejected."""
+    """Normalize command references and retain why a model candidate was rejected.
+
+    每個被剔除的步驟都會記一則 WARNING（包含 item_id、code 與原因），
+    讓只取 ``.items`` 的呼叫端（例如 rubric 正規化）也不會無聲少步驟；
+    完整的剔除原因仍保留在回傳的 ``issues`` 裡供直接呼叫端使用。
+    呼叫端若要在復原步驟之後才決定哪些步驟真的被剔除，可傳
+    ``log_dropped_steps=False`` 延後記錄，改由自己在復原之後記錄；
+    每筆 issue 都帶原始步驟的 ``step_index``，供呼叫端對應到具體步驟。
+    """
     valid_commands = {
         (command.template_key, command.command_key): command for command in commands
     }
@@ -190,10 +204,16 @@ def validate_check_steps_with_issues(
         valid_steps: list[dict[str, Any]] = []
         raw_steps = item.get("check_steps")
         if isinstance(raw_steps, list):
-            for raw_step in raw_steps:
+            for step_index, raw_step in enumerate(raw_steps):
                 if not isinstance(raw_step, dict):
                     issues.append(
-                        CheckStepIssue("model", item_id, "invalid_step", "檢查步驟不是物件")
+                        CheckStepIssue(
+                            "model",
+                            item_id,
+                            "invalid_step",
+                            "檢查步驟不是物件",
+                            step_index=step_index,
+                        )
                     )
                     continue
                 raw_parameters = raw_step.get("parameters")
@@ -224,6 +244,7 @@ def validate_check_steps_with_issues(
                                 item_id,
                                 "invalid_argv",
                                 "argv must be a non-empty string array",
+                                step_index=step_index,
                             )
                         )
                         continue
@@ -258,6 +279,7 @@ def validate_check_steps_with_issues(
                             item_id,
                             "unknown_command",
                             f"未啟用的 command_key: {command_key or '(empty)'}",
+                            step_index=step_index,
                         )
                     )
                     continue
@@ -269,28 +291,35 @@ def validate_check_steps_with_issues(
                 if isinstance(raw_parameters, dict) or (
                     command.command_key == "system.run_command"
                 ):
-                    timeout = parameters.get("timeout_seconds")
-                    if command.command_key == "system.run_command" and (
-                        not isinstance(timeout, int)
-                        or isinstance(timeout, bool)
-                        or not 1 <= timeout <= 300
-                    ):
+                    coerced = coerce_timeout_seconds(
+                        parameters.get("timeout_seconds")
+                    )
+                    if coerced is not None:
+                        parameters["timeout_seconds"] = coerced
+                    elif command.command_key in {
+                        "system.run_command",
+                        "python.run_entrypoint",
+                    }:
                         parameters["timeout_seconds"] = (
                             DEFAULT_SYSTEM_COMMAND_TIMEOUT_SECONDS
                         )
-                    elif command.command_key != "system.run_command":
-                        coerced = coerce_timeout_seconds(timeout)
-                        if coerced is not None:
-                            parameters["timeout_seconds"] = coerced
-                        elif command.command_key == "python.run_entrypoint":
-                            parameters["timeout_seconds"] = (
-                                DEFAULT_SYSTEM_COMMAND_TIMEOUT_SECONDS
-                            )
+                    else:
+                        # 其他指令無法轉換時不要把無效值留在 parameters，
+                        # 交由後續 automation 檢查以缺值處理。
+                        parameters.pop("timeout_seconds", None)
                     step["parameters"] = parameters
                 if step not in valid_steps:
                     valid_steps.append(step)
         next_item["check_steps"] = valid_steps
         normalized_items.append(next_item)
+    if log_dropped_steps:
+        for issue in issues:
+            logger.warning(
+                "Check step dropped item_id=%s code=%s detail=%s",
+                issue.item_id or "(no id)",
+                issue.code,
+                issue.detail,
+            )
     return CheckStepValidationResult(items=normalized_items, issues=issues)
 
 

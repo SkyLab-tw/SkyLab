@@ -1,11 +1,25 @@
 @use "variables" as *;
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
+/* xyflow（拓撲圖）13 起把自己的樣式放進 `@layer xyflow`，而沒有放進圖層的規則一律蓋過圖層，
+   不看選擇器權重：這裡的歸零若留在圖層外，會把它的面板邊距、縮放按鈕的框線與底色清掉。
+   所以全站的歸零放進排在更前面的圖層；它們本來就是權重最低的規則，對其他樣式沒有差別 */
+@layer reset, xyflow;
+
+@layer reset {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  button {
+    border: none;
+    background: none;
+    font: inherit;
+    color: inherit;
+  }
 }
 
 html {
@@ -43,10 +57,6 @@ svg {
 
 button {
   cursor: pointer;
-  border: none;
-  background: none;
-  font: inherit;
-  color: inherit;
   /* 全站按鈕的 hover / active / disabled 狀態一律漸變；
      元件若自訂 transition（如含 transform）會覆蓋此預設 */
   transition:

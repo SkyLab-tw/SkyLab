@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { withQueryClient } from "../../../queries/testing";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -34,17 +34,6 @@ vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ defaul
 vi.mock("./TerminalDialog", () => ({ default: ({ resource }) => <div data-dialog="terminal">{resource.name}</div> }));
 vi.mock("./VncDialog", () => ({ default: ({ resource }) => <div data-dialog="vnc">{resource.name}</div> }));
 
-let root;
-let host;
-
-async function flush() {
-  await act(async () => {
-    /* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 async function renderPage(resources) {
   mocks.list.mockResolvedValue(resources);
   await act(async () => { root.render(withQueryClient(<ResourcesPage />)); });
@@ -58,19 +47,12 @@ function launchButton(name) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.listMySessions.mockResolvedValue([]);
   mocks.listRequests.mockResolvedValue({ data: [] });
   mocks.start.mockResolvedValue({});
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("ResourcesPage 操作欄主鈕", () => {
   test("文字跟著機器狀態換：執行中進入、關機啟動並進入、開機中正在啟動", async () => {
@@ -95,13 +77,13 @@ describe("ResourcesPage 操作欄主鈕", () => {
     expect(starting.disabled).toBe(true);
   });
 
-  test("使用時段已結束時停用，滑過去看得到原因", async () => {
+  test("已到期時停用，滑過去看得到原因", async () => {
     await renderPage([
-      { vmid: 104, name: "vm-ended", type: "qemu", status: "stopped", request_id: 4, start_blocked_reason: "window_ended" },
+      { vmid: 108, name: "vm-expired", type: "qemu", status: "stopped", request_id: 8, start_blocked_reason: "expired" },
     ]);
-    const button = launchButton("vm-ended");
+    const button = launchButton("vm-expired");
     expect(button.disabled).toBe(true);
-    expect(button.title).toBe("ResourceRow.windowEnded");
+    expect(button.title).toBe("ResourceRow.expired");
   });
 
   test("執行中直接打開終端機，不送開機", async () => {
@@ -122,5 +104,36 @@ describe("ResourcesPage 操作欄主鈕", () => {
 
     expect(mocks.start).toHaveBeenCalledWith(106);
     expect(document.querySelector('[data-dialog="vnc"]')?.textContent).toBe("vm-stopped");
+  });
+
+  test("開機已送出但之後查詢失敗時，會重抓清單以實際狀態為準", async () => {
+    await renderPage([{ vmid: 109, name: "vm-poll-failed", type: "qemu", status: "stopped", request_id: 9 }]);
+    mocks.get
+      .mockResolvedValueOnce({ vmid: 109, status: "stopped" })
+      .mockRejectedValueOnce(new Error("502"));
+    const listCallsBefore = mocks.list.mock.calls.length;
+
+    await act(async () => { launchButton("vm-poll-failed").click(); });
+    await flush();
+    await flush();
+
+    expect(mocks.start).toHaveBeenCalledWith(109);
+    /* 寫回開機前狀態後必須重抓清單：start 可能已成功，輪詢的 502 不能讓列停在錯誤的關機狀態 */
+    expect(mocks.list.mock.calls.length).toBeGreaterThan(listCallsBefore);
+    expect(launchButton("vm-poll-failed").disabled).toBe(false);
+  });
+
+  test("開機被拒時列回到關機狀態，不停在開機中", async () => {
+    await renderPage([{ vmid: 107, name: "vm-rejected", type: "qemu", status: "stopped", request_id: 7 }]);
+    mocks.get.mockResolvedValue({ vmid: 107, status: "stopped" });
+    mocks.start.mockRejectedValueOnce(new Error("開機被拒"));
+
+    await act(async () => { launchButton("vm-rejected").click(); });
+    await flush();
+    await flush();
+
+    const button = launchButton("vm-rejected");
+    expect(button.textContent).toBe("play_arrowResourceRow.launchStartAndEnter");
+    expect(button.disabled).toBe(false);
   });
 });

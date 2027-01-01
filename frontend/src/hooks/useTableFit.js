@@ -52,9 +52,12 @@ function buildFit(columns, available, ref) {
   const { folded, minWidth, cards } = fitColumns(columns, available);
   const widths = new Map(columns.map((column) => [column.id, column.width]));
   const growing = new Set(columns.filter((column) => column.grow).map((column) => column.id));
+  const selectId = columns.find((column) => column.select)?.id ?? null;
   return {
-    /* 收起哪些欄、寬度、是否卡片都一樣時沿用同一個物件，拖拉視窗不會每一像素都重畫整張表 */
-    key: `${[...folded].join()}|${minWidth}|${cards}`,
+    /* 收起哪些欄、寬度、是否卡片、勾選欄都一樣時沿用同一個物件，拖拉視窗不會每一像素都重畫整張表。
+       勾選欄要算進 key：卡片模式下兩組欄位表收起的欄與 minWidth 可能完全相同，
+       只差有沒有勾選欄，沿用舊物件會讓 selectId 停在舊值、勾選格標不到 data-card-part */
+    key: `${[...folded].join()}|${minWidth}|${cards}|${selectId ?? ""}`,
     ref,
     foldedIds: [...folded],
     isFolded: (id) => folded.has(id),
@@ -62,7 +65,7 @@ function buildFit(columns, available, ref) {
     grows: (id) => growing.has(id),
     minWidth,
     cards,
-    selectId: columns.find((column) => column.select)?.id ?? null,
+    selectId,
   };
 }
 

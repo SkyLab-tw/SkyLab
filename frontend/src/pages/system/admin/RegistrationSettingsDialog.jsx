@@ -61,7 +61,15 @@ export default function RegistrationSettingsDialog({ policy, saving = false, clo
   function submit(event) {
     event.preventDefault();
     if (!dirty || saving) return;
-    onSave({ ...draft, student_email_domain: draft.student_email_domain.trim() || null });
+    /* 只送和開啟時不同的欄位：沒改的欄位留給父層疊在最新政策上，
+       別的管理員在對話框開著時改的值不會被舊草稿蓋回去 */
+    const patch = {};
+    for (const { key } of SWITCHES) {
+      if (draft[key] !== initial[key]) patch[key] = draft[key];
+    }
+    const domain = draft.student_email_domain.trim() || null;
+    if (domain !== (initial.student_email_domain.trim() || null)) patch.student_email_domain = domain;
+    if (Object.keys(patch).length > 0) onSave(patch);
   }
 
   return (

@@ -681,6 +681,18 @@
   @include text-truncate;
 }
 
+/* 讀不到防火牆狀態：中性色標記，與啟用／停用的圖示區分，不可畫成停用 */
+.firewallUnknown {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: $font-weight-700;
+  color: var(--color-status-neutral);
+}
+
 /* 對外暴露數：掛在節點右上角，不佔節點內既有的三欄空間 */
 .exposedBadge {
   position: absolute;

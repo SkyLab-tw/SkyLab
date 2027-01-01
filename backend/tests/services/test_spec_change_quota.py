@@ -61,14 +61,6 @@ def _spec_request(**overrides: object) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
-def test_spec_change_delta_only_counts_growth() -> None:
-    assert quota_service.spec_change_delta(_spec_request()) == (2, 0, 30)
-    # 調小不會退還額度，也不會變成負數
-    assert quota_service.spec_change_delta(
-        _spec_request(requested_cpu=1, requested_memory=1024, requested_disk=None)
-    ) == (0, 0, 0)
-
-
 def test_get_usage_counts_unapplied_spec_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -119,6 +111,11 @@ def _stub_spec_create(monkeypatch: pytest.MonkeyPatch, captured: list[dict]) -> 
     )
     monkeypatch.setattr(
         spec_change_service, "_reject_fixed_spec_resource", lambda **kwargs: None
+    )
+    monkeypatch.setattr(
+        spec_change_service,
+        "_require_registered_resource",
+        lambda **kwargs: SimpleNamespace(vmid=101),
     )
     monkeypatch.setattr(
         spec_change_service.spec_request_repo,

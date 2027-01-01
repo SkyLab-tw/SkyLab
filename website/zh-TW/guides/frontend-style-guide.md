@@ -90,7 +90,8 @@ src/pages/personal/resources/
 | `--color-text-primary` | 標題、強調文字 |
 | `--color-text-secondary` | 次要文字 |
 | `--color-text-muted` | 輔助說明、placeholder |
-| `--color-text-on-primary` | 主色背景上的文字（白） |
+| `--color-text-on-primary` | 主色背景上的文字（白色，主色偏亮時為深墨色） |
+| `--color-text-on-danger` | 紅色（危險）背景上的文字（固定白色） |
 
 #### 邊框與互動
 | 變數 | 用途 |
@@ -126,7 +127,7 @@ src/pages/personal/resources/
 
 危險操作的 hover 加深色用 `--color-danger-dark`（`#b91c1c`）。
 
-> **例外**：終端機式的內容面固定深色、不隨主題切換——VNC / xterm 畫面底（ConsoleDialog、Classroom 的 `#1e1e1e`）、任務 log 輸出區（Jobs `dialogOutput`），以及錯誤頁插圖的白底（`NotFoundPage` 的雲朵、`CrashState` 的應用程式視窗、`ConnectionLostState` 的雲與視窗皆為 `#fff`，內部色塊也跟 `#fff` 混色——插圖在亮暗主題是同一張圖，亮色模式靠 drop-shadow 描輪廓）。
+> **例外**：終端機式的內容面固定深色、不隨主題切換——VNC / xterm 畫面底（ConsoleDialog、Classroom 的 `#1e1e1e`），以及錯誤頁插圖的白底（`NotFoundPage` 的雲朵、`CrashState` 的應用程式視窗、`ConnectionLostState` 的雲與視窗皆為 `#fff`，內部色塊也跟 `#fff` 混色——插圖在亮暗主題是同一張圖，亮色模式靠 drop-shadow 描輪廓）。
 >
 > **例外**：範例程式碼區塊（AI API 快速開始的程式碼範例、API 聊天回覆裡的程式碼區塊）固定深底、不隨主題切換，比照 VS Code 深色編輯器；色票統一用 `_themes.scss` 的 `--color-code-*`（bg／header／border／hover／text／muted），不要在頁面裡另寫一組深色。
 >

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { QuickPracticeService } from "./quickPractice";
+import { QUICK_PRACTICE_LAUNCH_TIMEOUT_MS, QuickPracticeService } from "./quickPractice";
 
 const jsonRes = (body, status = 200) => ({
   ok: true,
@@ -70,5 +70,33 @@ describe("QuickPracticeService", () => {
       type: "qemu",
       ip: null,
     });
+  });
+
+  test("launch 20 秒才回也不算逾時（排隊等容量分配鎖時不能先中止等待）", async () => {
+    expect(QUICK_PRACTICE_LAUNCH_TIMEOUT_MS).toBe(120_000);
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", vi.fn((_url, init) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(jsonRes({
+          id: "session-1",
+          environment_id: "environment-1",
+          environment_version_id: "version-1",
+          kind_label: "快速練習",
+          machines: [],
+        }, 202)), 20_000);
+        init.signal.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(new DOMException("aborted", "AbortError"));
+        });
+      })));
+
+      const pending = QuickPracticeService.launch("environment-1");
+      pending.catch(() => {});
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      await expect(pending).resolves.toMatchObject({ id: "session-1" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

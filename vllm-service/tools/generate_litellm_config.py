@@ -38,6 +38,9 @@ DEFAULT_RPM = 20
 DEFAULT_REMOTE_PARALLEL = 16
 # litellm.rpm: false 時寫進 model_info，Campus 後端只認這個標記判定「不限制」。
 UNLIMITED_MARKER = "campus_unlimited"
+# 改名過渡期的舊名稱（legacy_aliases）各自是一個 deployment，但背後是同一個模型。
+# 在舊名稱的 model_info 寫上正式 alias，Campus 後端才知道要合併計算容量。
+CANONICAL_MARKER = "campus_canonical_alias"
 
 
 def _path(value: str) -> Path:
@@ -165,6 +168,14 @@ def load_models(path: Path) -> list[dict[str, Any]]:
         metadata = item.get("litellm", {})
         if not isinstance(metadata, dict):
             raise ValueError(f"模型 {alias} 的 litellm 必須為物件")
+        # 只認 rpm 與 max_parallel_requests：其他鍵（例如拼錯的欄位名）不會被
+        # 寫進產生結果，若無聲丟棄就會靜靜退回預設容量，所以一律明確報錯。
+        unknown = sorted(set(metadata) - {"rpm", "max_parallel_requests"})
+        if unknown:
+            raise ValueError(
+                f"模型 {alias} 的 litellm 有不支援的欄位：{', '.join(unknown)}"
+                "（只支援 rpm、max_parallel_requests）"
+            )
         # 沒填時預設 DEFAULT_RPM。只有 false 代表不限制：不送 rpm 與同時處理數給 LiteLLM
         # （LiteLLM 不設即不限），並在 model_info 加 campus_unlimited 標記，Campus 後端只認這個標記；
         # 後端讀不到數字時一律用同樣的預設值，不會變成不限。
@@ -201,6 +212,10 @@ def load_models(path: Path) -> list[dict[str, Any]]:
         if UNLIMITED_MARKER in model_info:
             raise ValueError(
                 f"模型 {alias} 的 model_info 不可自行設定 {UNLIMITED_MARKER}，不限制請用 litellm.rpm: false"
+            )
+        if CANONICAL_MARKER in model_info:
+            raise ValueError(
+                f"模型 {alias} 的 model_info 不可自行設定 {CANONICAL_MARKER}，舊名稱請寫在 legacy_aliases"
             )
         if "mode" in model_info and (
             not isinstance(model_info["mode"], str) or not model_info["mode"].strip()
@@ -297,6 +312,7 @@ def _deployment(model: dict[str, Any], public_name: str, mode: str) -> dict[str,
             "mode": "chat",
             "capabilities": model["capabilities"],
             **model["model_info"],
+            **({CANONICAL_MARKER: model["alias"]} if public_name != model["alias"] else {}),
         },
     }
 

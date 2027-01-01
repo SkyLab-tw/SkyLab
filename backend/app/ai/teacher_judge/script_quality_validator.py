@@ -88,19 +88,54 @@ def _except_name(handler: ast.ExceptHandler, aliases: dict[str, str]) -> str | N
     return None
 
 
+def _literal_command_from_arg(arg: ast.expr) -> str | None:
+    """Return the tool name from a literal argv / command argument."""
+
+    if isinstance(arg, (ast.List, ast.Tuple)) and arg.elts:
+        return literal_str(arg.elts[0])
+    command = literal_str(arg)
+    if command:
+        # ``subprocess.run("nginx -v")`` / ``run_command("nginx")``: only the
+        # first word identifies the tool.
+        return command.split(maxsplit=1)[0]
+    return None
+
+
+def _first_call_arg(
+    node: ast.Call,
+    keyword_names: tuple[str, ...],
+) -> ast.expr | None:
+    if node.args:
+        return node.args[0]
+    for keyword in node.keywords:
+        if keyword.arg in keyword_names:
+            return keyword.value
+    return None
+
+
 def _scan_calls_once(
     tree: ast.AST,
     aliases: dict[str, str],
-) -> tuple[list[ast.Call], set[str], set[str], set[str]]:
+) -> tuple[list[ast.Call], set[str], set[str], set[str], bool]:
     """Collect call-derived facts (json.dumps calls, subprocess commands,
     shutil.which commands, helper calls) in a single AST walk.
 
     All calls are inspected, including those inside helper definitions.
+    ``uses_external_command`` is True for any ``subprocess.run`` call outside
+    the ``run_command`` helper definition and for any ``run_command`` call,
+    regardless of whether the argv is a literal list or a variable such as
+    ``run_command(argv, 30)``.  The standard generated pattern passes a
+    variable, so a literal-only scan would leave the command checks dead.
     """
     json_dumps_calls: list[ast.Call] = []
     subprocess_commands: set[str] = set()
     which_commands: set[str] = set()
     helper_calls: set[str] = set()
+    uses_external_command = False
+    run_command_definition_nodes: set[int] = set()
+    for definition in ast.walk(tree):
+        if isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)) and definition.name == "run_command":
+            run_command_definition_nodes.update(id(descendant) for descendant in ast.walk(definition))
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -108,20 +143,36 @@ def _scan_calls_once(
         if name == "json.dumps":
             json_dumps_calls.append(node)
         elif name == "subprocess.run":
-            if node.args:
-                first_arg = node.args[0]
-                if isinstance(first_arg, (ast.List, ast.Tuple)) and first_arg.elts:
-                    command = literal_str(first_arg.elts[0])
-                    if command:
-                        subprocess_commands.add(command)
+            if id(node) not in run_command_definition_nodes:
+                uses_external_command = True
+            first_arg = _first_call_arg(node, ("args", "command"))
+            if first_arg is not None:
+                command = _literal_command_from_arg(first_arg)
+                if command:
+                    subprocess_commands.add(command)
+        elif name == "run_command":
+            uses_external_command = True
+            first_arg = _first_call_arg(node, ("argv", "args", "command"))
+            if first_arg is not None:
+                command = _literal_command_from_arg(first_arg)
+                if command:
+                    subprocess_commands.add(command)
         elif name == "shutil.which":
+            if node.args:
+                command = literal_str(node.args[0])
+                if command:
+                    which_commands.add(command)
+        elif name == "command_available":
+            # ``command_available("nginx")`` is an availability check for that
+            # tool, just as ``shutil.which("nginx")`` is; the helper itself is
+            # required to delegate to ``shutil.which`` (checked separately).
             if node.args:
                 command = literal_str(node.args[0])
                 if command:
                     which_commands.add(command)
         if name in ("record_check", "run_command", "command_available"):
             helper_calls.add(name)
-    return json_dumps_calls, subprocess_commands, which_commands, helper_calls
+    return json_dumps_calls, subprocess_commands, which_commands, helper_calls, uses_external_command
 
 
 def _function_definitions(
@@ -536,15 +587,17 @@ def check_script_quality(script_content: str) -> CheckResult:
     helper_defs = _function_definitions(tree)
 
     # Single-pass call scan (json.dumps / subprocess commands / which commands / helper calls).
-    json_dumps_calls, commands, which_commands, helper_calls = _scan_calls_once(
-        tree, aliases
+    json_dumps_calls, commands, which_commands, helper_calls, uses_external_command = (
+        _scan_calls_once(tree, aliases)
     )
 
     # Command helpers are only required when the script actually invokes
     # external commands; a stdlib-only check must not be rejected for missing
-    # run_command/command_available.
+    # run_command/command_available.  ``uses_external_command`` covers the
+    # standard ``run_command(argv, ...)`` pattern, whose argv is a variable
+    # and therefore never appears in the literal ``commands`` set.
     required_helpers = set(REQUIRED_HELPERS)
-    if commands:
+    if uses_external_command:
         required_helpers |= COMMAND_REQUIRED_HELPERS
     missing_helpers = sorted(required_helpers - set(helper_defs))
     if missing_helpers:
@@ -622,7 +675,7 @@ def check_script_quality(script_content: str) -> CheckResult:
         issues.append("腳本必須透過 record_check 建立檢查結果")
         fix_hints.append({"type": "add_record_check_calls", "description": "腳本必須透過 record_check 建立檢查結果"})
 
-    if commands and "run_command" not in helper_calls:
+    if uses_external_command and "run_command" not in helper_calls:
         issues.append("腳本必須透過 run_command 執行收集指令")
         fix_hints.append({"type": "add_run_command_calls", "description": "腳本必須透過 run_command 執行收集指令"})
 
@@ -648,7 +701,7 @@ def check_script_quality(script_content: str) -> CheckResult:
         issues.append(f"外部工具 `{command}` 缺少 shutil.which 可用性檢查")
         fix_hints.append({"type": "add_command_availability_check", "command": command, "description": f"外部工具 `{command}` 缺少 shutil.which 可用性檢查"})
 
-    if commands and "command_available" not in helper_calls:
+    if uses_external_command and "command_available" not in helper_calls:
         issues.append("腳本必須透過 command_available 檢查外部工具可用性")
         fix_hints.append({"type": "add_command_availability_check", "description": "腳本必須透過 command_available 檢查外部工具可用性"})
 

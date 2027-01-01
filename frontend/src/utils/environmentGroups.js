@@ -37,6 +37,10 @@ function machineFromResource(resource, fallback = {}) {
   };
 }
 
+/* 快速練習進入收尾時，後端已把每台機器的狀態改成環境狀態；佔位資源仍可能是
+   provisioning，若以資源狀態為準，畫面就會出現環境已在回收、機器卻在開通中的矛盾 */
+const TEARDOWN_STATUSES = new Set(["stopping", "reclaiming", "reclaimed"]);
+
 function quickPracticeGroups(resources, sessions) {
   const byRequest = new Map(
     resources
@@ -60,7 +64,12 @@ function quickPracticeGroups(resources, sessions) {
         publicUrl: machine.publicUrl ?? null,
         forwardEndpoints: machine.forwardEndpoints ?? [],
       };
-      return resource ? machineFromResource(resource, fallback) : fallback;
+      if (!resource) return fallback;
+      const built = machineFromResource(resource, fallback);
+      if (TEARDOWN_STATUSES.has(session.status) && fallback.status) {
+        built.status = fallback.status;
+      }
+      return built;
     });
     const nodes = new Set(machines.map((machine) => machine.node).filter(Boolean));
     return {

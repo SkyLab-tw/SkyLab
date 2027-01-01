@@ -36,6 +36,7 @@ from starlette.requests import ClientDisconnect
 from app.core import metrics
 from app.core.db import engine
 from app.core.i18n import t
+from app.core.permissions import is_admin
 from app.exceptions import AppError
 from app.features.ai.config import settings as ai_api_settings
 from app.services.llm_gateway import ai_gateway_service
@@ -51,6 +52,8 @@ from app.services.llm_gateway.usage_writer import (
     write_usage,
 )
 from app.services.monitoring import ai_metrics
+from app.services.resource import quota_service
+from app.services.resource.quota_policy import resolve_ai_model_limit
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +95,11 @@ AI_PROXY_QUEUE_TIMEOUT_SECONDS = 120.0
 AI_PROXY_QUEUE_MARGIN_SECONDS = 10.0
 # 放行後跑到完成（慢速模型、長對話），只防卡死；從第一次放行起算，含重試。
 AI_PROXY_GENERATION_TIMEOUT_SECONDS = 1800.0
+# 429 後的 probe 送出這麼久還沒收到 429，就視為上游已恢復並解除其他請求的
+# 封鎖：LiteLLM 的 pre-call 拒絕會立即回應，而非串流請求的標頭要等整段
+# 生成完才送出，不能等 probe 的標頭才解除。probe 本身仍繼續生成，之後若
+# 再收到 429，rate_limited 會重新進入 recovering。
+AI_PROXY_PROBE_TIMEOUT_SECONDS = 5.0
 # 排隊 + 生成 + 5 秒回傳錯誤的餘裕。比 nginx 的 ai-proxy 時限（250 秒）長：
 # nginx 看的是兩次收到資料的間隔，放行後由下面的保活每 15 秒送一次資料。
 AI_PROXY_REQUEST_TIMEOUT_SECONDS = 1925.0
@@ -99,6 +107,10 @@ AI_PROXY_REQUEST_TIMEOUT_SECONDS = 1925.0
 # non-stream 送 JSON 允許的前導換行），每 15 秒一次，讓沿路的閒置計時歸零。
 AI_PROXY_KEEPALIVE_AFTER_SECONDS = 30.0
 AI_PROXY_KEEPALIVE_INTERVAL_SECONDS = 15.0
+# 串流期限到達時，generator 先送出錯誤事件再結束；外層回應的期限要比
+# generator 晚這麼久，否則兩邊同時到期，錯誤事件送不出去。寬限只夠
+# 送出一個錯誤事件與收尾，送出卡住時外層仍要在期限附近取消。
+AI_PROXY_STREAM_DELIVERY_GRACE_SECONDS = 0.5
 SSE_KEEPALIVE = b": keep-alive\n\n"
 JSON_KEEPALIVE = b"\n"
 # 上游 non-stream 在生成完之前不送任何 byte，讀取間隔要涵蓋整段生成；
@@ -194,6 +206,8 @@ class AdmissionTicket:
     wait_remaining: float
     # 帳號；None 時不參與使用者之間的輪流（每張票各自一份）
     user: str | None = None
+    # 串流請求的標頭很快回來，recovering 時優先放串流請求當 probe。
+    stream: bool = False
     waited_seconds: float = 0.0
     # 公平排隊的輪次：越小越先放行，同輪依 sequence
     tag: int = 0
@@ -237,6 +251,8 @@ class AdmissionLease:
         self.ticket = ticket
         self.epoch = epoch
         self.probe = probe
+        # probe 送出後超過此時間仍未收到 429 就視為恢復（見 AI_PROXY_PROBE_TIMEOUT_SECONDS）。
+        self.probe_deadline: float | None = None
         self._released = False
         self.owner = asyncio.current_task()
 
@@ -349,16 +365,20 @@ class AdmissionQueue:
             self._update_metrics()
 
     def _overloaded_retry_after(self) -> int:
-        # 不限速模型沒有放行速率可估，不列入
-        intervals = [
-            self.release_interval(model)
-            for model, state in self._models.items()
-            if state.waiters
-        ]
-        rates = [60.0 / interval for interval in intervals if interval > 0]
+        # 不限速模型沒有放行速率可估，分子與分母都不列入
+        limited_waiting = 0
+        rates: list[float] = []
+        for model, state in self._models.items():
+            if not state.waiters:
+                continue
+            interval = self.release_interval(model)
+            if interval <= 0:
+                continue
+            limited_waiting += len(state.waiters)
+            rates.append(60.0 / interval)
         if not rates:
             return 1
-        estimate = math.ceil(self.waiting * 60.0 / sum(rates))
+        estimate = math.ceil(limited_waiting * 60.0 / sum(rates))
         return max(1, min(math.ceil(self.wait_timeout_seconds), estimate))
 
     def reserve(self, ticket: AdmissionTicket) -> None:
@@ -378,6 +398,7 @@ class AdmissionQueue:
         *,
         deadline: float | None = None,
         user: str | None = None,
+        stream: bool = False,
     ) -> AdmissionTicket:
         self._sequence += 1
         return AdmissionTicket(
@@ -386,6 +407,7 @@ class AdmissionQueue:
             deadline if deadline is not None else float("inf"),
             self.wait_timeout_seconds,
             user,
+            stream,
         )
 
     async def acquire(self, ticket: AdmissionTicket | None = None) -> AdmissionLease:
@@ -399,8 +421,14 @@ class AdmissionQueue:
             ai_metrics.record_proxy_admission_rejection("timeout")
             raise AdmissionRejected("timeout", self.retry_after(ticket.model, 1))
         state = self._models.setdefault(ticket.model, ModelAdmission())
-        last = state.user_tags.get(ticket.user, 0) if ticket.user is not None else 0
-        ticket.tag = max(state.virtual, last + 1)
+        if ticket.tag > 0:
+            # 已放行過的票（例如上游 429 後以同一張票重排）沿用原輪次，
+            # 不因使用者之後送出的請求而被算成下一輪。
+            ticket.tag = max(state.virtual, ticket.tag)
+        else:
+            last = state.user_tags.get(ticket.user, 0) if ticket.user is not None else 0
+            ticket.tag = max(state.virtual, last + 1)
+        self._expire_probe(state, started)
         if not state.waiters and self._eligible(ticket.model, state, started):
             self._remember(state, ticket)
             return self._grant(ticket, state, started)
@@ -427,6 +455,12 @@ class AdmissionQueue:
             future = waiter.future
             if future.done() and not future.cancelled() and future.exception() is None:
                 future.result().release()
+            elif (
+                ticket.user is not None
+                and state.user_tags.get(ticket.user) == ticket.tag
+            ):
+                # 沒被放行就離開（取消、逾時、被讓位）：退回這一輪，下一個請求沿用
+                state.user_tags[ticket.user] = ticket.tag - 1
             self._retained.discard(ticket)
             if isinstance(exc, asyncio.CancelledError):
                 ai_metrics.record_proxy_admission_rejection("cancelled")
@@ -469,7 +503,11 @@ class AdmissionQueue:
     @staticmethod
     def _remember(state: ModelAdmission, ticket: AdmissionTicket) -> None:
         if ticket.user is not None:
-            state.user_tags[ticket.user] = ticket.tag
+            # 重排的舊輪次不把使用者的最新輪次往回寫小，否則之後的新請求
+            # 會誤以為這一輪還沒用過。
+            state.user_tags[ticket.user] = max(
+                state.user_tags.get(ticket.user, 0), ticket.tag
+            )
 
     def _eligible(self, model: str | None, state: ModelAdmission, now: float) -> bool:
         # 席位滿時不排計時器：處理中的請求結束 release() 時會再 dispatch
@@ -499,8 +537,37 @@ class AdmissionQueue:
         state.next_release_at = now + self.release_interval(ticket.model)
         if lease.probe:
             state.probe = lease
+            lease.probe_deadline = now + AI_PROXY_PROBE_TIMEOUT_SECONDS
         self._update_metrics()
         return lease
+
+    def _expire_probe(self, state: ModelAdmission, now: float) -> None:
+        """probe 送出一段時間仍未收到 429，視為上游已恢復並解除封鎖。
+
+        probe 本身的 lease 仍在處理中（非串流請求的標頭要等生成完才到），
+        只解除「其他請求要等 probe」的限制；probe 之後若收到 429，
+        ``rate_limited`` 仍會重新進入 recovering。
+        """
+        probe = state.probe
+        if (
+            probe is not None
+            and probe.probe_deadline is not None
+            and now >= probe.probe_deadline
+        ):
+            state.probe = None
+            state.recovering = False
+            state.failures = 0
+            ai_metrics.record_proxy_event(
+                probe.ticket.model or "other", "probe_timeout"
+            )
+
+    def _pop_next_waiter(self, state: ModelAdmission) -> _Waiter:
+        """recovering 時優先放第一個串流請求當 probe，標頭回來得快；否則照排隊順序。"""
+        if state.recovering and state.probe is None:
+            for index, waiter in enumerate(state.waiters):
+                if waiter.ticket.stream:
+                    return state.waiters.pop(index)
+        return state.waiters.pop(0)
 
     def release(self, lease: AdmissionLease) -> None:
         if lease not in self._leases:
@@ -561,14 +628,26 @@ class AdmissionQueue:
         wake: float | None = None
         for model, state in list(self._models.items()):
             state.waiters = [w for w in state.waiters if not w.future.done()]
+            self._expire_probe(state, now)
             # 有限模型放行一個後間隔未到就停；不限速模型間隔為 0，一次放到席位或全域滿
             while state.waiters and self._eligible(model, state, now):
-                waiter = state.waiters.pop(0)
+                waiter = self._pop_next_waiter(state)
                 waiter.future.set_result(self._grant(waiter.ticket, state, now))
             if state.waiters and not self.closed:
                 due = max(state.next_release_at, state.cooldown_until)
                 if due > now and (not state.recovering or state.probe is None):
                     wake = due if wake is None else min(wake, due)
+                if (
+                    state.probe is not None
+                    and state.probe.probe_deadline is not None
+                    and state.probe.probe_deadline > now
+                ):
+                    # probe 逾時到期時要再跑一次 dispatch，否則沒人喚醒就一直封鎖。
+                    wake = (
+                        state.probe.probe_deadline
+                        if wake is None
+                        else min(wake, state.probe.probe_deadline)
+                    )
         if wake is not None:
             self._timer = self._schedule(wake - now, self.dispatch)
         self._update_metrics()
@@ -791,6 +870,7 @@ def openai_error(
     *,
     error_type: str,
     code: str | None = None,
+    param: str | None = None,
     headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     """Return a compact OpenAI-compatible error without leaking upstream data."""
@@ -800,7 +880,7 @@ def openai_error(
             "error": {
                 "message": message,
                 "type": error_type,
-                "param": None,
+                "param": param,
                 "code": code,
             }
         },
@@ -833,11 +913,20 @@ def upstream_failure(
         upstream.status_code,
         request_id,
     )
+    delay = retry_after_seconds(upstream.headers.get("retry-after"))
+    headers = None
+    if delay is not None:
+        headers = {
+            "Retry-After": str(
+                max(0, math.ceil(min(delay, AI_PROXY_QUEUE_TIMEOUT_SECONDS)))
+            )
+        }
     return openai_error(
         upstream.status_code,
         "The model service rejected this request.",
         error_type="api_error",
         code="upstream_error",
+        headers=headers,
     )
 
 
@@ -851,9 +940,10 @@ def service_headers(
     }
     for name in _REQUEST_HEADER_ALLOWLIST:
         value = request.headers.get(name)
-        if value:
+        # httpx 以 ASCII 編碼標頭：含非 ASCII 的值直接不轉送，避免 build_request 拋錯。
+        if value and value.isascii():
             headers[name] = value
-    if request_id:
+    if request_id and request_id.isascii():
         headers["x-request-id"] = request_id
     return headers
 
@@ -871,15 +961,34 @@ def response_headers(upstream_headers: httpx.Headers) -> dict[str, str]:
     }
 
 
-def upstream_url(endpoint: str, query: str) -> str:
+def upstream_url(endpoint: str) -> str:
+    """上游網址。用戶端的 query string 一律不轉送（允許的參數是空的）。
+
+    LiteLLM 的 chat/completions、completions、embeddings 有 ``model`` query 參數，而且
+    優先於 body 的 model：轉送就能繞過只看 body 的模型下線、扣點、佇列與用量紀錄。
+    OpenAI 的生成端點與模型清單沒有 query 參數；LiteLLM 清單的 ``client_version`` 之類
+    還會換掉回應格式。真的需要某個參數時逐一加進來，不要改回整段轉送。
+    """
     base_url = ai_api_settings.resolved_upstream_base_url.rstrip("/")
-    url = f"{base_url}/v1/{endpoint}"
-    return f"{url}?{query}" if query else url
+    return f"{base_url}/v1/{endpoint}"
 
 
 def request_id_for(request: Request) -> str:
     supplied = (request.headers.get("x-request-id") or "").strip()
     return supplied[:255] if supplied else str(uuid.uuid4())
+
+
+def _payload_is_utf8_encodable(payload: dict[str, Any]) -> bool:
+    """httpx 以 ensure_ascii=False 序列化再編成 UTF-8，落單的 surrogate 會拋錯。
+
+    路由的 json.loads 會接受 ``"\\ud83d"`` 這種合法跳脫字元，所以要在排隊
+    與放行之前先確認整個 payload 編得成 UTF-8，編不成的回 400 而不是 500。
+    """
+    try:
+        json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError, TypeError, RecursionError):
+        return False
+    return True
 
 
 def usage_details(payload: Any) -> tuple[int, int, bool, str | None]:
@@ -950,9 +1059,13 @@ def update_stream_terminal(
         data = "\n".join(state.data_lines).strip()
         state.event_type = ""
         state.data_lines.clear()
-        if event_type == "response.completed" and request_type == "response":
+        if (
+            event_type in {"response.completed", "response.incomplete"}
+            and request_type == "response"
+        ):
+            # response.incomplete 是輸出被截斷時的正常結束（比照長度截斷），不是上游錯誤
             state.completed = True
-        elif event_type in {"error", "response.failed", "response.incomplete"}:
+        elif event_type in {"error", "response.failed"}:
             state.failed = True
         if data == "[DONE]":
             if request_type in {"chat_completion", "completion"}:
@@ -969,14 +1082,14 @@ def update_stream_terminal(
         payload_event_type = payload.get("type")
         if (
             isinstance(payload_event_type, str)
-            and payload_event_type == "response.completed"
+            and payload_event_type in {"response.completed", "response.incomplete"}
             and request_type == "response"
         ):
+            # response.incomplete 是輸出被截斷時的正常結束（比照長度截斷），不是上游錯誤
             state.completed = True
         elif isinstance(payload_event_type, str) and payload_event_type in {
             "error",
             "response.failed",
-            "response.incomplete",
         }:
             state.failed = True
         elif payload.get("error") is not None:
@@ -991,20 +1104,24 @@ def update_stream_terminal(
 
 def pop_sse_line(buffer: str, *, final: bool = False) -> tuple[str, str] | None:
     """Pop one SSE line while accepting CR, LF, and CRLF separators."""
-    for index, character in enumerate(buffer):
-        if character not in {"\r", "\n"}:
-            continue
-        if character == "\r" and index + 1 == len(buffer) and not final:
+    # 用 C 實作的 find 找第一個換行：未換行的長行每收到一塊就重掃一次時，
+    # Python 逐字迴圈會讓成本接近平方成長，find 只掃到第一個換行就停。
+    newline = buffer.find("\n")
+    carriage = buffer.find("\r")
+    if newline == -1 and carriage == -1:
+        return None
+    if carriage != -1 and (newline == -1 or carriage < newline):
+        index = carriage
+        if index + 1 == len(buffer) and not final:
+            # 結尾的孤立 CR 可能是被切開的 CRLF，等下一塊再切。
             return None
         separator_length = (
-            2
-            if character == "\r"
-            and index + 1 < len(buffer)
-            and buffer[index + 1] == "\n"
-            else 1
+            2 if index + 1 < len(buffer) and buffer[index + 1] == "\n" else 1
         )
-        return buffer[:index], buffer[index + separator_length :]
-    return None
+    else:
+        index = newline
+        separator_length = 1
+    return buffer[:index], buffer[index + separator_length :]
 
 
 def stream_event_has_output(payload: Any) -> bool:
@@ -1102,8 +1219,16 @@ async def record_usage_in_threadpool(**kwargs: Any) -> None:
 
 def usage_task_done(task: asyncio.Task[None]) -> None:
     _usage_tasks.discard(task)
-    if not task.cancelled() and task.exception() is not None:
-        logger.error("AI relay terminal usage task failed")
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error(
+            "AI relay terminal usage task failed: %s: %s",
+            type(exc).__name__,
+            exc,
+            exc_info=(type(exc), exc, exc.__traceback__),
+        )
 
 
 def stream_payload(payload: dict[str, Any], endpoint: str) -> dict[str, Any]:
@@ -1548,8 +1673,15 @@ async def stream_upstream_response(
                 deadline_reason,
             )
             if not done:
-                # 長 prompt 的首字或慢速模型：上游暫時沒資料，送 SSE 註解保活
-                yield SSE_KEEPALIVE
+                # 長 prompt 的首字或慢速模型：上游暫時沒資料，送 SSE 註解保活。
+                # 只有停在事件邊界（沒有半行、沒有尚未以空行結束的事件）時才
+                # 能送：保活結尾的空行會提早結束事件，黏在半行後面會把事件弄壞。
+                if (
+                    not line_buffer
+                    and not terminal.data_lines
+                    and not terminal.event_type
+                ):
+                    yield SSE_KEEPALIVE
                 continue
             reading, pending = pending, None
             chunk = reading.result()
@@ -1592,7 +1724,21 @@ async def stream_upstream_response(
         observation.record_status = "error"
         observation.error_message = exc.reason
         observation.final_status = 503
-        # downstream headers 已提交，只能結束串流。
+        # downstream headers 已提交，狀態碼改不了，但仍可送一個 SSE 錯誤事件
+        # （手冊承諾的格式），不要讓截斷看起來像乾淨結束。半行或尚未以空行
+        # 結束的事件先補一個換行，避免錯誤事件黏在它後面變成同一個事件。
+        if line_buffer or terminal.data_lines or terminal.event_type:
+            yield b"\n"
+        yield (
+            b"data: "
+            + openai_error(
+                503,
+                "Model service is temporarily unavailable. Please try again later.",
+                error_type="api_connection_error",
+                code="upstream_unavailable",
+            ).body
+            + b"\n\n"
+        )
     except Exception:
         observation.record_status = "error"
         observation.error_message = "upstream_stream_error"
@@ -1624,7 +1770,7 @@ class _CatalogueState:
 
     models: set[str] = field(default_factory=set)
     until: float = 0.0
-    task: asyncio.Task[set[str]] | None = None
+    task: asyncio.Task[set[str] | None] | None = None
     loop: asyncio.AbstractEventLoop | None = None
     waiters: int = 0
 
@@ -1645,8 +1791,12 @@ def _catalogue_request() -> Request:
     )
 
 
-async def fetch_public_models() -> set[str]:
-    """Discover finite identities using only the restricted service identity."""
+async def fetch_public_models() -> set[str] | None:
+    """Discover finite identities using only the restricted service identity.
+
+    成功時回傳模型集合（真的沒有模型是空集合）；失敗時回傳 None，不要
+    把上游錯誤、逾時或目錄忙碌偽裝成空清單，讓呼叫端能區分兩者。
+    """
     try:
         response = await _models_response(_catalogue_request())
         data = (
@@ -1655,7 +1805,7 @@ async def fetch_public_models() -> set[str]:
             else None
         )
         if not isinstance(data, list):
-            return set()
+            return None
         names = {
             item["id"]
             for item in data
@@ -1674,8 +1824,9 @@ async def fetch_public_models() -> set[str]:
         AttributeError,
         RecursionError,
     ):
-        # 目錄不可用時共用 other 邊界，保留上游錯誤契約並禁止猜測 429。
-        return set()
+        # 目錄不可用時回傳 None：呼叫端沿用上一次成功的清單並短時間後
+        # 重試，不要把這次失敗快取 60 秒、把所有模型擠進共用佇列。
+        return None
 
 
 async def public_models() -> set[str]:
@@ -1691,13 +1842,21 @@ async def public_models() -> set[str]:
         return state.models
     if state.waiters >= AI_PROXY_MAX_IN_PROGRESS:
         raise AdmissionRejected("overloaded")
-    if state.task is None:
+    # 已完成的 task 不可再用：唯一的等待者可能在它完成前就被取消，那時
+    # finally 還沒看到 done()，task 會留著，之後的請求會把舊結果當成新的
+    # 再快取 60 秒。建立前先清掉已完成的 task，重新查詢。
+    if state.task is None or state.task.done():
         state.task = asyncio.create_task(fetch_public_models())
     state.waiters += 1
     try:
         names = await asyncio.shield(state.task)
+        if names is None:
+            # 查詢失敗：沿用上一次成功的清單，只短時間後重試，不蓋掉舊
+            # 清單，也不把空集合當成成功結果快取 60 秒。
+            state.until = time.monotonic() + AI_PROXY_MODELS_ERROR_CACHE_SECONDS
+            return state.models
         state.models = names
-        state.until = time.monotonic() + 60.0
+        state.until = time.monotonic() + AI_PROXY_MODELS_CACHE_SECONDS
         return names
     finally:
         state.waiters -= 1
@@ -1738,7 +1897,9 @@ async def relay_generation(
     # 為終止 JSON／best-effort 入帳保留最多 2 秒，整筆仍受原始 D 限制。
     deadline = response_deadline - min(2.0, AI_PROXY_REQUEST_TIMEOUT_SECONDS * 0.05)
     # 序號、等待預算與期限在入口建立，所有重排共用。
-    ticket = queue.ticket(deadline=deadline, user=str(user.id))
+    ticket = queue.ticket(
+        deadline=deadline, user=str(user.id), stream=payload.get("stream") is True
+    )
     observation.ticket = ticket
     owner = asyncio.current_task()
     handed_off = False
@@ -1887,7 +2048,17 @@ class RelayKeepAliveResponse(Response):
                 result, observation, self.queue, self.response_deadline, owner
             )
             sse_error = observation.stream and isinstance(delivered, RelayResponse)
-            await delivered(scope, receive, _body_only(send, sse=sse_error))
+            await delivered(
+                scope,
+                receive,
+                _body_only(
+                    send,
+                    sse=sse_error,
+                    status_code=delivered.status_code
+                    if isinstance(delivered, RelayResponse)
+                    else None,
+                ),
+            )
         except (asyncio.CancelledError, OSError, ClientDisconnect):
             if delivered is None:
                 observation.record_status = "cancelled"
@@ -1922,8 +2093,36 @@ class RelayKeepAliveResponse(Response):
             )
 
 
+def _sse_error_body(body: bytes, status_code: int | None) -> bytes:
+    """保活後已回 200，錯誤只能放在 SSE 事件裡：把原始狀態碼補進 error 物件，
+    前端才分得清限流（429）與請求被拒（4xx）。非錯誤 JSON 時原樣送出。"""
+    if (
+        not isinstance(status_code, int)
+        or isinstance(status_code, bool)
+        or not 400 <= status_code <= 599
+    ):
+        return body
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return body
+    if not isinstance(payload, dict):
+        return body
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return body
+    try:
+        return json.dumps(
+            {**payload, "error": {**error, "status": status_code}},
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError):
+        return body
+
+
 def _body_only(
-    send: Any, *, sse: bool
+    send: Any, *, sse: bool, status_code: int | None = None
 ) -> Callable[[Mapping[str, Any]], Awaitable[None]]:
     """接手已送出 200 的回應：略過第二次 response.start；stream 的錯誤包成 SSE 事件。"""
 
@@ -1931,7 +2130,12 @@ def _body_only(
         if message["type"] == "http.response.start":
             return
         if sse and message["type"] == "http.response.body" and message.get("body"):
-            message = {**message, "body": b"data: " + message["body"] + b"\n\n"}
+            message = {
+                **message,
+                "body": (
+                    b"data: " + _sse_error_body(message["body"], status_code) + b"\n\n"
+                ),
+            }
         await send(message)
 
     return forward
@@ -1949,6 +2153,15 @@ async def _relay_attempts(
     generation_deadline: float | None = None
     attempt = 0
     try:
+        if not _payload_is_utf8_encodable(payload):
+            observation.error_message = "invalid_json"
+            observation.final_status = 400
+            return openai_error(
+                400,
+                "Request body must be valid JSON.",
+                error_type="invalid_request_error",
+                code="invalid_json",
+            )
         queue.reserve(ticket)
         leave_ingress(request)
         discovery_started = time.monotonic()
@@ -1962,8 +2175,11 @@ async def _relay_attempts(
             discovery_elapsed = time.monotonic() - discovery_started
             ticket.wait_remaining -= discovery_elapsed
             observation.catalogue_ms = discovery_elapsed * 1000
+        # 排隊用正式名稱：改名過渡期的新舊名稱是同一個模型，要排同一個佇列
         ticket.model = (
-            observation.model_name if observation.model_name in names else None
+            model_capacity.canonical_alias(observation.model_name)
+            if observation.model_name in names
+            else None
         )
         queue._update_metrics()
         headers = service_headers(request, request_id=observation.request_id)
@@ -2003,12 +2219,25 @@ async def _relay_attempts(
             ai_metrics.record_proxy_event(
                 ticket.model or "other", "attempt" if attempt == 1 else "retry"
             )
-            outbound = client.build_request(
-                "POST",
-                upstream_url(endpoint, request.url.query),
-                json=payload,
-                headers=headers,
-            )
+            try:
+                outbound = client.build_request(
+                    "POST",
+                    upstream_url(endpoint),
+                    json=payload,
+                    headers=headers,
+                )
+            except UnicodeEncodeError:
+                # 入口已驗證 payload 可編碼，這裡只擋標頭或轉換後才出現的
+                # 落單 surrogate：回 400 而不是讓例外變成 500，並釋放放行名額。
+                observation.error_message = "invalid_json"
+                observation.final_status = 400
+                await observation.close_attempt()
+                return openai_error(
+                    400,
+                    "Request body must be valid JSON.",
+                    error_type="invalid_request_error",
+                    code="invalid_json",
+                )
             # 先讀 headers，non-stream body 讀取也必須受期限限制。
             upstream = await await_before(
                 client.send(outbound, stream=True), deadline, deadline_reason
@@ -2037,6 +2266,10 @@ async def _relay_attempts(
                     continue
             if upstream.is_success:
                 queue.accepted(observation.lease)
+            elif 400 <= upstream.status_code < 500 and upstream.status_code != 429:
+                # 上游已回非 429 的 4xx：pre-call 的模型限制已解除，probe 不必
+                # 再擋住其他請求（accepted 只對 probe 生效）。429 仍可能是限制。
+                queue.accepted(observation.lease)
             public_headers = response_headers(upstream.headers)
             public_headers.setdefault("x-request-id", observation.request_id)
             if observation.stream and upstream.is_success:
@@ -2058,7 +2291,9 @@ async def _relay_attempts(
                         deadline_reason=deadline_reason,
                     ),
                     observation=observation,
-                    deadline=deadline,
+                    # 外層比 generator 晚一點到期，讓 generator 到期時先送出
+                    # 錯誤事件；generator 本身仍用 deadline。
+                    deadline=deadline + AI_PROXY_STREAM_DELIVERY_GRACE_SECONDS,
                     deadline_reason=deadline_reason,
                     status_code=upstream.status_code,
                     media_type=upstream.headers.get(
@@ -2144,10 +2379,13 @@ async def _relay_attempts(
         if isinstance(exc, httpx.PoolTimeout):
             # 放行後還在等連線：處理席位總和超過連線數，屬設定錯誤
             ai_metrics.record_proxy_event(ticket.model or "other", "pool_timeout")
-        logger.warning(
-            "AI relay unavailable: reason=%s request_id=%s",
+        logger.error(
+            "AI relay unavailable: reason=%s error_type=%s error=%s request_id=%s",
             observation.error_message,
+            type(exc).__name__,
+            exc,
             observation.request_id,
+            exc_info=True,
         )
         return openai_error(
             503,
@@ -2159,7 +2397,7 @@ async def _relay_attempts(
 
 @dataclass
 class ModelsCache:
-    # 只保留一組查詢結果／一個 fetch task；nonce query 不能增加 cache 或併發。
+    # 只保留一組查詢結果／一個 fetch task；每次換標頭不能增加 cache 或併發。
     key: tuple[Any, ...] = ()
     response: Response | None = None
     until: float = 0.0
@@ -2205,11 +2443,11 @@ def _clone_models_response(response: Response) -> Response:
 
 async def _models_response(request: Request) -> Response:
     cache = _get_models_cache()
-    # query／OpenAI context 仍透傳，但不同變體不可共用 cache。request ID 不影響內容。
+    # OpenAI context 標頭仍透傳，但不同變體不可共用 cache。request ID 不影響內容，
+    # query 不轉送，也不影響內容。
     key = (
         ai_api_settings.ai_api_base_url,
         ai_api_settings.ai_api_api_key,
-        request.url.query,
         tuple(
             (name, request.headers.get(name))
             for name in _REQUEST_HEADER_ALLOWLIST
@@ -2255,10 +2493,59 @@ async def _models_response(request: Request) -> Response:
         cache.waiters -= 1
 
 
+async def _ai_model_limits() -> dict[str, int | None] | None:
+    """模型每人上限快取（與 ai_proxy 的 _model_limits 同一份）。
+
+    relay_service 不能匯入 ai_capacity 的 run_ai_db（ai_capacity 反過來匯入
+    本模組），所以用 asyncio.to_thread 跑同步的載入；快取本身仍是
+    single-flight，背景到期時先回舊值。
+    """
+
+    async def run(operation: Callable[[], Any]) -> Any:
+        return await asyncio.to_thread(operation)
+
+    return await quota_service.ai_model_limits_cache.get(run)
+
+
+def _is_offline_model(model_id: str, limits: Mapping[str, int | None]) -> bool:
+    return resolve_ai_model_limit(model_id, limits) == 0
+
+
 async def list_models(request: Request, *, user: Any) -> Response:
     response = await _models_response(request)
     logger.info("AI API model list requested by user=%s", user.id)
-    return response
+    # 管理員不受模型上限限制，照原清單回；非管理員濾掉上限為 0 的下線模型，
+    # 否則清單會列出呼叫時一律回 403 model_not_allowed 的模型。
+    if response.status_code != 200 or is_admin(user):
+        return response
+    limits = await _ai_model_limits()
+    if not limits:
+        return response
+    try:
+        result = json.loads(bytes(response.body))
+    except (ValueError, RecursionError):
+        return response
+    if not isinstance(result, dict) or not isinstance(result.get("data"), list):
+        return response
+    filtered = [
+        item
+        for item in result["data"]
+        if not (
+            isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and _is_offline_model(item["id"], limits)
+        )
+    ]
+    if len(filtered) == len(result["data"]):
+        return response
+    return JSONResponse(
+        content={**result, "data": filtered},
+        headers={
+            name: value
+            for name, value in response.headers.items()
+            if name.lower() not in {"content-length", "x-request-id"}
+        },
+    )
 
 
 async def available_model_ids() -> list[str]:
@@ -2288,12 +2575,17 @@ async def available_model_ids() -> list[str]:
         and isinstance(item.get("id"), str)
         and item["id"].strip()
     }
+    # 這個端點沒有使用者身分可判斷一律當非管理員：濾掉上限為 0 的下線模型，
+    # 頁面列出的才是目前可以呼叫的模型。共用快取仍存未過濾的原始目錄。
+    limits = await _ai_model_limits()
+    if limits:
+        names = {name for name in names if not _is_offline_model(name, limits)}
     return sorted(names, key=lambda name: (name.casefold(), name))
 
 
 async def _fetch_models_response(request: Request) -> Response:
     """列出受限 LiteLLM 身分可用的模型（補上缺漏的 created 時間戳）。"""
-    target_url = upstream_url("models", request.url.query)
+    target_url = upstream_url("models")
     headers = service_headers(request)
     # Request-context middleware owns the public request ID.  The shared models
     # fetch must not inherit one caller's ID and expose it to coalesced callers.
@@ -2304,8 +2596,13 @@ async def _fetch_models_response(request: Request) -> Response:
             time.monotonic() + 10.0,
             "catalogue_timeout",
         )
-    except (httpx.RequestError, RelayDeadline):
-        logger.warning("AI API model list upstream unavailable")
+    except (httpx.RequestError, RelayDeadline) as exc:
+        logger.error(
+            "AI API model list upstream unavailable: error_type=%s error=%s",
+            type(exc).__name__,
+            getattr(exc, "reason", None) or exc,
+            exc_info=True,
+        )
         return openai_error(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Model service is temporarily unavailable. Please try again later.",

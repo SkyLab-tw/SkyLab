@@ -54,6 +54,7 @@ function useStatusLabels() {
     running:   t("JobsPage.statusRunning"),
     completed: t("JobsPage.statusCompleted"),
     failed:    t("JobsPage.statusFailed"),
+    rejected:  t("JobsPage.statusRejected"),
     blocked:   t("JobsPage.statusBlocked"),
     cancelled: t("JobsPage.statusCancelled"),
   };
@@ -79,7 +80,16 @@ function StatusBadge({ status }) {
 }
 
 function Progress({ value, className = "" }) {
-  const v = Math.max(0, Math.min(100, value ?? 0));
+  /* progress 為 null 時表示無法估算（例如規格調整執行中、刪除或申請失敗），
+     不能畫成 0%，否則看起來像卡住；與任務詳情只在有數字時顯示進度一致 */
+  if (value == null) {
+    return (
+      <div className={`${styles.progressWrap} ${className}`}>
+        <span className={styles.progressLabel}>—</span>
+      </div>
+    );
+  }
+  const v = Math.max(0, Math.min(100, value));
   return (
     <div className={`${styles.progressWrap} ${className}`}>
       <div className={styles.progressBar}>
@@ -145,19 +155,32 @@ function FoldedOtherTime({ job, field }) {
 
 /* 任務欄：標題＋任務 ID；收起的類型接在 ID 前面，收起的申請人是下一行（email 本身看得出是人，不加欄名）。
    卡片只留名稱、「類型 · 更新時間」（任務 ID 在詳情裡看），進行中的任務多一條進度（進度才是這時候要看的） */
-function JobNameCell({ job }) {
+function JobNameCell({ job, onOpen }) {
   const KIND_LABELS = useKindLabels();
   const fit = useTableFitContext();
+  /* 任務名稱是鍵盤與螢幕閱讀器的入口：改成按鈕（樣式維持文字），
+     整列的 onClick 仍保留給滑鼠；點按鈕會冒泡到列上，兩邊都開同一份詳情 */
+  const nameButton = (
+    <button
+      type="button"
+      className={styles.namePrimary}
+      title={job.title ?? job.id}
+      style={{ display: "block", width: "100%", textAlign: "left" }}
+      onClick={onOpen ? () => onOpen(job.id) : undefined}
+    >
+      {job.title ?? job.id}
+    </button>
+  );
   /* 卡片不畫圖示，不用 nameCell 的橫排：進度條跟著格子寬，每張卡片一樣長 */
   if (fit.cards) {
     return (
       <div>
-        <div className={styles.namePrimary}>{job.title ?? job.id}</div>
+        {nameButton}
         <div className={styles.nameSub} title={formatDateTime(job.updated_at)}>
           {KIND_LABELS[job.kind] ?? job.kind}
           {job.updated_at && <> · {formatShortDateTime(job.updated_at)}</>}
         </div>
-        {ACTIVE_STATUSES.has(job.status) && <Progress value={job.progress} className={styles.progressFolded} />}
+        {ACTIVE_STATUSES.has(job.status) && job.progress != null && <Progress value={job.progress} className={styles.progressFolded} />}
       </div>
     );
   }
@@ -167,7 +190,7 @@ function JobNameCell({ job }) {
         <MIcon name="task" size={18} />
       </div>
       <div>
-        <div className={styles.namePrimary} title={job.title ?? job.id}>{job.title ?? job.id}</div>
+        {nameButton}
         <div className={styles.nameSub}>
           {fit.isFolded("kind") && <>{KIND_LABELS[job.kind] ?? job.kind} · </>}
           <span className={styles.mono}>{job.id}</span>
@@ -202,7 +225,9 @@ const columnHelper = createColumnHelper();
 const jobColumns = columnHelper.columns([
   columnHelper.accessor("title", {
     header: () => <ColTitle name="colTask" />,
-    cell: ({ row }) => <JobNameCell job={row.original} />,
+    cell: ({ row, table }) => (
+      <JobNameCell job={row.original} onOpen={table.options.meta.onOpenJob} />
+    ),
     meta: { thClassName: styles.th, tdClassName: styles.td },
   }),
   columnHelper.accessor("kind", {
@@ -266,11 +291,16 @@ export default function JobsPage() {
   const filterKey = `${kind}|${status}`;
   const jobsQuery = useJobsQuery(buildListParams(kind, status), { placeholderData: keepPreviousData });
   const jobs = jobsQuery.data?.items ?? EMPTY;
+  /* 後端回傳的符合篩選總數；只取前 200 筆時 total 會大於 items 長度，
+     用它判斷是否被截斷（見下方提示）。舊回應沒有 total 時不提示。 */
+  const total = jobsQuery.data?.total;
+  const isTruncated = typeof total === "number" && total > jobs.length;
   const table = useTable({
     features: baseFeatures,
     columns: jobColumns,
     data: jobs,
     getRowId: (j) => String(j.id),
+    meta: { onOpenJob: (id) => setFocusJobId(id) },
   });
   const fit = useTableFit(JOB_FIT_COLUMNS);
   /* 錯誤畫面在背景重試期間不閃回載入中；換篩選後新 key 的失敗照樣顯示（見 useQueryView） */
@@ -356,6 +386,23 @@ export default function JobsPage() {
           />
         </div>
       </div>
+
+      {/* 只取前 200 筆時要說清楚：統計與清單都只涵蓋已載入的部分，
+          免得較舊的失敗任務看起來不存在 */}
+      {isTruncated && jobs.length > 0 && (
+        <div
+          role="status"
+          style={{
+            padding: "8px 12px",
+            borderRadius: 8,
+            background: "var(--color-hover)",
+            color: "var(--color-text-muted)",
+            fontSize: 13,
+          }}
+        >
+          {t("JobsPage.truncatedNotice", { shown: jobs.length, total })}
+        </div>
+      )}
 
       <div className={styles.content}>
         {error ? (

@@ -99,15 +99,24 @@ class TerminalClientSocket(Protocol):
         """送出控制事件（JSON）。"""
 
 
+class _Wakeup:
+    """只叫醒 _write_loop 的佇列標記；大小本身放在 pending_size，不進佇列。"""
+
+
+_WAKEUP = _Wakeup()
+
+
 class _Subscriber:
     def __init__(self, websocket: TerminalClientSocket, *, events: bool) -> None:
         self.websocket = websocket
         # 這個瀏覽器看不看得懂控制事件；看不懂的只會收到終端輸出
         self.events = events
-        # bytes 是終端輸出、str 是控制事件、None 表示送完前面的就結束
-        self.queue: asyncio.Queue[bytes | str | None] = asyncio.Queue(
+        # bytes 是終端輸出、_Wakeup 是有新大小要送的通知、None 表示送完前面的就結束
+        self.queue: asyncio.Queue[bytes | None | _Wakeup] = asyncio.Queue(
             maxsize=_SUBSCRIBER_QUEUE_SIZE
         )
+        # 最新大小；由 _write_loop 在送下一筆之前先送出，舊的直接被新的蓋掉
+        self.pending_size: tuple[int, int] | None = None
         self.writer: asyncio.Task[None] | None = None
         self.end_reason = DetachReason.client_left
 
@@ -186,8 +195,9 @@ class TerminalSessionManager:
         # 從取快照到登記訂閱者之間不能讓出執行權：之後的輸出只會排進佇列，
         # 重播與即時輸出之間才不會漏掉或重複
         if events and session.size is not None:
-            # 重播的內容是照這個大小印出來的，瀏覽器要先調成一樣再畫
-            subscriber.queue.put_nowait(_size_event(session.size))
+            # 重播的內容是照這個大小印出來的，瀏覽器要先調成一樣再畫：
+            # _write_loop 會在取佇列裡的開場訊框之前先送 pending_size
+            subscriber.pending_size = session.size
         subscriber.queue.put_nowait(b"OK" + session.buffer.snapshot())
         writer = asyncio.create_task(self._write_loop(subscriber))
         reader = asyncio.create_task(self._read_loop(session, subscriber))
@@ -216,14 +226,24 @@ class TerminalSessionManager:
 
     @staticmethod
     async def _write_loop(subscriber: _Subscriber) -> None:
+        async def _send_pending_size() -> None:
+            if subscriber.pending_size is not None:
+                size = subscriber.pending_size
+                subscriber.pending_size = None
+                await subscriber.websocket.send_text(_size_event(size))
+
         while True:
+            # 記下的大小先送：這筆輸出之後到的，瀏覽器要先調好大小再畫
+            await _send_pending_size()
             item = await subscriber.queue.get()
             if item is None:
                 return
-            if isinstance(item, bytes):
-                await subscriber.websocket.send_bytes(item)
-            else:
-                await subscriber.websocket.send_text(item)
+            # 等佇列的期間有人調整大小時，也先送最新大小再送這一筆
+            await _send_pending_size()
+            if isinstance(item, _Wakeup):
+                # 叫醒標記本身不送；pending_size 已經在上面送過
+                continue
+            await subscriber.websocket.send_bytes(item)
 
     async def _read_loop(self, session: _Session, subscriber: _Subscriber) -> None:
         while True:
@@ -261,14 +281,20 @@ class TerminalSessionManager:
         if session.size != size:
             # 等上游的期間又有人調了：以後來的為準，由那一次去通知
             return
-        event = _size_event(size)
         for other in list(session.subscribers):
             if other is subscriber or not other.events:
                 continue
+            # 大小一律只記 pending_size，不放進佇列：放進佇列的舊大小會在較新的
+            # pending_size 送出之後又被送一次，觀看者會停在舊的大小。佇列滿不代表
+            # 要斷線：慢速連線只由 _fan_out 的逾時決定，_write_loop 消化佇列時會
+            # 在送下一筆之前先送最新大小；多次調整只保留最後一次
+            other.pending_size = size
             try:
-                other.queue.put_nowait(event)
+                other.queue.put_nowait(_WAKEUP)
             except asyncio.QueueFull:
-                self._drop_slow(session, other)
+                # 佇列不空時 _write_loop 本來就會在取下一筆之前送 pending_size，
+                # 不必另外叫醒
+                pass
 
     # ------------------------------------------------------------------
     # 訂閱者進出

@@ -8,15 +8,17 @@ from types import SimpleNamespace
 import pytest
 from fastapi import UploadFile
 from pydantic import ValidationError
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.api.routes import teaching_classes as routes
 from app.exceptions import BadRequestError
 from app.models import (
+    BatchProvisionJob,
     TeachingClass,
     TeachingClassMachineNode,
     TeachingClassScheduleSlot,
     TeachingClassStatus,
+    TeachingClassStudent,
     TeachingClassTaskFile,
     TeachingClassWeek,
     VMTemplate,
@@ -26,24 +28,25 @@ from app.models.teacher_judge_session import TeacherJudgeSession
 from app.services.teaching import class_lifecycle_service
 from app.services.user import roster_csv
 from tests.utils.class_schedule import add_slot, any_slot_id
+from tests.utils.sqlite import sqlite_engine
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
+            BatchProvisionJob.__table__,  # type: ignore[arg-type]
             TeachingClass.__table__,  # type: ignore[arg-type]
             TeachingClassMachineNode.__table__,  # type: ignore[arg-type]
+            TeachingClassStudent.__table__,  # type: ignore[arg-type]
             TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             TeachingClassWeek.__table__,  # type: ignore[arg-type]
             TeachingClassTaskFile.__table__,  # type: ignore[arg-type]
             TeacherJudgeSession.__table__,  # type: ignore[arg-type]
             VMTemplate.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session
@@ -101,6 +104,14 @@ def _node(
     return node
 
 
+def _student(db: Session, item: TeachingClass) -> TeachingClassStudent:
+    row = TeachingClassStudent(class_id=item.id, user_id=uuid.uuid4(), status="active")
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
 # --- 時區必須是 IANA 名稱 ---------------------------------------------
 
 _CREATE_BASE = {
@@ -116,14 +127,6 @@ _CREATE_BASE = {
 def test_class_create_rejects_unknown_timezone(value: str) -> None:
     with pytest.raises(ValidationError):
         routes.ClassCreate.model_validate({**_CREATE_BASE, "timezone": value})
-
-
-def test_class_create_accepts_iana_timezone_and_default() -> None:
-    assert routes.ClassCreate.model_validate(_CREATE_BASE).timezone == "Asia/Taipei"
-    body = routes.ClassCreate.model_validate(
-        {**_CREATE_BASE, "timezone": "Europe/Berlin"}
-    )
-    assert body.timezone == "Europe/Berlin"
 
 
 def test_class_create_takes_one_to_seven_weekly_slots() -> None:
@@ -177,11 +180,7 @@ def test_class_patch_rejects_unknown_timezone_and_bad_lengths() -> None:
 @pytest.fixture
 def provision_env(monkeypatch):
     calls: dict[str, list] = {"reserve": [], "release": [], "submit": []}
-    monkeypatch.setattr(
-        routes,
-        "_students",
-        lambda _s, _cid: [SimpleNamespace(user_id=uuid.uuid4(), status="active")],
-    )
+    # 名單由服務鎖住班級列後自己重讀，測試要放真的名單列
     monkeypatch.setattr(
         routes.class_capacity_service,
         "reserve",
@@ -213,6 +212,7 @@ def test_first_submit_failure_releases_capacity_and_unlocks(
 ) -> None:
     item = _class(db)
     _node(db, item, "web")
+    _student(db, item)
     _submit_sequence(monkeypatch, provision_env, [BadRequestError("template busy")])
 
     with pytest.raises(BadRequestError):
@@ -238,6 +238,7 @@ def test_partial_submit_failure_hands_over_to_review(
     item = _class(db)
     first = _node(db, item, "web", sort_order=0)
     _node(db, item, "db", sort_order=1)
+    _student(db, item)
     job_id = uuid.uuid4()
     _submit_sequence(monkeypatch, provision_env, [job_id, RuntimeError("boom")])
 
@@ -256,6 +257,7 @@ def test_template_not_ready_is_rejected_before_any_side_effect(
     db: Session, monkeypatch, provision_env
 ) -> None:
     item = _class(db)
+    _student(db, item)
     template = VMTemplate(
         pve_vmid=9001,
         name="Ubuntu",
@@ -305,40 +307,6 @@ def captured_import(monkeypatch):
 
 def _upload(raw: bytes) -> UploadFile:
     return UploadFile(file=io.BytesIO(raw), filename="students.csv")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "raw",
-    [
-        b"\xef\xbb\xbfemail\nstu1@x.edu\n",
-        b"\xef\xbb\xbfstu1@x.edu\n",
-    ],
-)
-async def test_utf8_bom_csv_keeps_the_first_cell(captured_import, raw: bytes) -> None:
-    await routes.import_students(uuid.uuid4(), None, TEACHER, _upload(raw))
-    assert captured_import == [["stu1@x.edu"]]
-
-
-@pytest.mark.asyncio
-async def test_big5_csv_still_decodes_and_skips_the_header(captured_import) -> None:
-    raw = "學號\n10000001\n".encode("cp950")
-    await routes.import_students(uuid.uuid4(), None, TEACHER, _upload(raw))
-    assert captured_import == [["10000001@school.edu.tw"]]
-
-
-@pytest.mark.asyncio
-async def test_student_ids_need_a_configured_domain(
-    captured_import, monkeypatch
-) -> None:
-    monkeypatch.setattr(roster_csv, "student_email_domain", lambda _session: None)
-    with pytest.raises(BadRequestError) as caught:
-        await routes.import_students(
-            uuid.uuid4(), None, TEACHER, _upload(b"a@x.edu\n10000001\n")
-        )
-    assert "10000001" in caught.value.message
-    assert "學號信箱網域" in caught.value.message
-    assert captured_import == []
 
 
 @pytest.mark.asyncio

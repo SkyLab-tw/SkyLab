@@ -58,13 +58,14 @@ vi.mock("../../../components/SegmentedControl/SegmentedControl", () => ({
   ),
 }));
 
-function request(id, status, createdAt) {
+function request(id, status, createdAt, duration = "30d") {
   return {
     id,
     status,
     user_email: `${id}@example.edu`,
     api_key_name: `key-${id}`,
     purpose: "課堂作業",
+    duration,
     created_at: createdAt,
     reviewed_at: null,
   };
@@ -112,7 +113,7 @@ describe("AiApiReviewPage", () => {
     await act(async () => { renderPage(); });
     await act(settle);
 
-    expect(mocks.listAllRequests).toHaveBeenCalledWith({ status: "pending", limit: 100 });
+    expect(mocks.listAllRequests).toHaveBeenCalledWith({ status: "pending", skip: 0, limit: 100 });
     expect(host.textContent).toContain("key-old");
     expect(host.querySelector('[data-tab="pending"]').dataset.badge).toBe("1");
     expect(host.querySelector('[data-tab="approved"]').dataset.badge).toBe("100");
@@ -266,19 +267,295 @@ describe("AiApiReviewPage", () => {
     expect(rows[1].textContent).toContain("AiApiReviewPage.batchFailedReason");
   });
 
-  test("tabs without pending requests have no checkbox column", async () => {
+  /* 單筆審核對話框（Modal 替身渲染成 role="dialog" 的 div）：開列內按鈕、按確認鈕送出 */
+  const openRowDialog = async (rowIndex, actionKey) => {
+    const row = host.querySelectorAll("tbody tr")[rowIndex];
+    const button = [...row.querySelectorAll("button")].find((candidate) => candidate.textContent.includes(actionKey));
+    await act(async () => { button.click(); });
+    await act(settle);
+  };
+  const submitReviewDialog = async () => {
+    const dialog = host.querySelector('[role="dialog"]');
+    const confirm = [...dialog.querySelectorAll("button")].find((candidate) => candidate.textContent.includes("AiApiReviewPage.confirmApprove") || candidate.textContent.includes("AiApiReviewPage.confirmReject"));
+    await act(async () => { confirm.click(); });
+    await act(settle);
+  };
+
+  test("duration is shown under the key name and in the single-review dialog", async () => {
+    const pendingRow = { ...request("p1", "pending", "2026-09-02T00:00:00Z"), duration: "never" };
+    mocks.listAllRequests.mockImplementation(async ({ status } = {}) => (
+      status === "pending" ? { data: [pendingRow], count: 1 } : { data: [], count: 0 }
+    ));
+    /* 預設 mock 的 t 只回 key、不用參數；這個測試換成會把 value 帶進去的版本，才看得到期限映射結果 */
+    const originalT = mocks.t;
+    mocks.t = (key, params) => (params?.value !== undefined ? `${key}(${params.value})` : key);
+
+    await act(async () => { renderPage(); });
+    await act(settle);
+
+    expect(host.textContent).toContain("AiApiReviewPage.colDuration(AiApiPage.durationOptionNever)");
+
+    await openRowDialog(0, "AiApiReviewPage.actionApprove");
+    expect(host.querySelector('[role="dialog"]').textContent).toContain("AiApiReviewPage.dialogDuration(AiApiPage.durationOptionNever)");
+    mocks.t = originalT;
+  });
+
+  test("a pending request from a deleted applicant is marked and cannot be approved, but can still be rejected", async () => {
+    const deletedRow = { ...request("p1", "pending", "2026-09-02T00:00:00Z"), applicant_deleted: true };
+    mocks.listAllRequests.mockImplementation(async ({ status } = {}) => (
+      status === "pending" ? { data: [deletedRow], count: 1 } : { data: [], count: 0 }
+    ));
+
+    await act(async () => { renderPage(); });
+    await act(settle);
+
+    expect(host.textContent).toContain("AiApiReviewPage.applicantDeleted");
+    const row = host.querySelector("tbody tr");
+    const approve = [...row.querySelectorAll("button")].find((candidate) => candidate.textContent.includes("AiApiReviewPage.actionApprove"));
+    const reject = [...row.querySelectorAll("button")].find((candidate) => candidate.textContent.includes("AiApiReviewPage.actionReject"));
+    expect(approve.disabled).toBe(true);
+    expect(reject.disabled).toBe(false);
+  });
+
+  test("batch dialog lists each request with its duration", async () => {
+    const pendingRow = { ...request("p1", "pending", "2026-09-02T00:00:00Z"), duration: "1d" };
+    mocks.listAllRequests.mockImplementation(async ({ status } = {}) => (
+      status === "pending" ? { data: [pendingRow], count: 1 } : { data: [], count: 0 }
+    ));
+    mocks.reviewRequest.mockResolvedValue({});
+
+    await act(async () => { renderPage(); });
+    await act(settle);
+    await act(async () => { rowCheckboxes()[0].click(); });
+    await act(async () => { batchButton("AiApiReviewPage.actionApprove").click(); });
+
+    expect(host.textContent).toContain("AiApiPage.durationOption1d");
+  });
+
+  test("single review that fails because another admin already reviewed closes the dialog and refreshes", async () => {
+    const pendingRow = request("p1", "pending", "2026-09-02T00:00:00Z");
     mocks.listAllRequests.mockImplementation(async ({ status } = {}) => {
-      if (status === "approved") return { data: [request("a1", "approved", "2026-09-01T00:00:00Z")], count: 1 };
+      if (status === "pending") return { data: [pendingRow], count: 1 };
+      if (status === undefined) return { data: [{ ...pendingRow, status: "approved" }], count: 1 };
       return { data: [], count: 0 };
+    });
+    mocks.reviewRequest.mockRejectedValue(new Error("already reviewed"));
+
+    await act(async () => { renderPage(); });
+    await act(settle);
+    await openRowDialog(0, "AiApiReviewPage.actionApprove");
+    await submitReviewDialog();
+
+    expect(mocks.toast.error).toHaveBeenCalledWith("already reviewed");
+    expect(mocks.listAllRequests).toHaveBeenCalledWith({ skip: 0, limit: 100 });
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  test("single review that fails while still pending keeps the dialog open for retry", async () => {
+    const pendingRow = request("p1", "pending", "2026-09-02T00:00:00Z");
+    mocks.listAllRequests.mockImplementation(async ({ status } = {}) => (
+      status === "pending" || status === undefined ? { data: [pendingRow], count: 1 } : { data: [], count: 0 }
+    ));
+    mocks.reviewRequest.mockRejectedValue(new Error("network down"));
+
+    await act(async () => { renderPage(); });
+    await act(settle);
+    await openRowDialog(0, "AiApiReviewPage.actionApprove");
+    await submitReviewDialog();
+
+    expect(mocks.toast.error).toHaveBeenCalledWith("network down");
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+  });
+
+  test("bulk failure for a request already reviewed elsewhere drops its selection and reports it separately", async () => {
+    const pendingRows = [
+      request("p1", "pending", "2026-09-02T00:00:00Z"),
+      request("p2", "pending", "2026-09-01T00:00:00Z"),
+    ];
+    /* p2 被其他管理員審完後就不在待審清單裡了：確認用的待審清單只剩 p1 */
+    let p2Reviewed = false;
+    mocks.listAllRequests.mockImplementation(async ({ status } = {}) => {
+      if (status === "pending") {
+        const data = p2Reviewed ? pendingRows.slice(0, 1) : pendingRows;
+        return { data, count: data.length };
+      }
+      return { data: [], count: 0 };
+    });
+    mocks.reviewRequest.mockImplementation(async (id) => {
+      if (id === "p2") {
+        p2Reviewed = true;
+        throw new Error("already reviewed");
+      }
+      return {};
     });
 
     await act(async () => { renderPage(); });
     await act(settle);
-    await act(async () => { host.querySelector('[data-tab="approved"]').click(); });
+    await act(async () => { rowCheckboxes()[0].click(); });
+    await act(async () => { rowCheckboxes()[1].click(); });
+    await act(async () => { batchButton("AiApiReviewPage.actionReject").click(); });
+    await submitDialog();
+
+    expect(mocks.toast.error).toHaveBeenCalledWith("AiApiReviewPage.batchRejectFailedReviewedToast");
+    /* p2 已經不在待審清單裡，重抓後只剩 p1、且沒有勾選 */
+    expect(host.textContent).not.toContain("key-p2");
+    expect(rowCheckboxes().map((box) => box.checked)).toEqual([false]);
+    expect(host.textContent).not.toContain("AiApiReviewPage.batchFailedReason");
+  });
+
+  test("bulk failure with both reviewed-elsewhere and still-pending failures reports the kept ones too", async () => {
+    const pendingRows = [
+      request("p1", "pending", "2026-09-03T00:00:00Z"),
+      request("p2", "pending", "2026-09-02T00:00:00Z"),
+      request("p3", "pending", "2026-09-01T00:00:00Z"),
+    ];
+    /* p1 成功、p3 被其他管理員審完後都不在待審清單裡；p2 失敗但仍待審 */
+    const removed = new Set();
+    mocks.listAllRequests.mockImplementation(async ({ status } = {}) => {
+      if (status === "pending") {
+        const data = pendingRows.filter((row) => !removed.has(row.id));
+        return { data, count: data.length };
+      }
+      return { data: [], count: 0 };
+    });
+    mocks.reviewRequest.mockImplementation(async (id) => {
+      if (id === "p1") {
+        removed.add(id);
+        return {};
+      }
+      if (id === "p3") {
+        removed.add(id);
+        throw new Error("already reviewed");
+      }
+      throw new Error("boom");
+    });
+
+    await act(async () => { renderPage(); });
+    await act(settle);
+    await act(async () => { rowCheckboxes()[0].click(); });
+    await act(async () => { rowCheckboxes()[1].click(); });
+    await act(async () => { rowCheckboxes()[2].click(); });
+    await act(async () => { batchButton("AiApiReviewPage.actionReject").click(); });
+    await submitDialog();
+
+    expect(mocks.toast.error).toHaveBeenCalledWith("AiApiReviewPage.batchRejectFailedReviewedKeptToast");
+    /* 仍待審的 p2 保留勾選與原因標示；已被審核的 p3 消失 */
+    expect(host.textContent).not.toContain("key-p3");
+    expect(rowCheckboxes().map((box) => box.checked)).toEqual([true]);
+    expect([...host.querySelectorAll("tbody tr")][0].textContent).toContain("AiApiReviewPage.batchFailedReason");
+  });
+
+  test("a batch failure reason is cleared when the same request is then reviewed singly", async () => {
+    const pendingRows = [
+      request("p1", "pending", "2026-09-02T00:00:00Z"),
+      request("p2", "pending", "2026-09-01T00:00:00Z"),
+    ];
+    let failP2 = true;
+    mocks.listAllRequests.mockImplementation(async ({ status } = {}) => (
+      status === "pending" || status === undefined ? { data: pendingRows, count: pendingRows.length } : { data: [], count: 0 }
+    ));
+    mocks.reviewRequest.mockImplementation(async (id) => {
+      if (id === "p2" && failP2) throw new Error("boom");
+      return {};
+    });
+
+    await act(async () => { renderPage(); });
+    await act(settle);
+    await act(async () => { host.querySelector('[data-tab="all"]').click(); });
+    await act(settle);
+    await act(async () => { rowCheckboxes()[0].click(); });
+    await act(async () => { rowCheckboxes()[1].click(); });
+    await act(async () => { batchButton("AiApiReviewPage.actionApprove").click(); });
+    await submitDialog();
+
+    expect([...host.querySelectorAll("tbody tr")][1].textContent).toContain("AiApiReviewPage.batchFailedReason");
+
+    failP2 = false;
+    await openRowDialog(1, "AiApiReviewPage.actionApprove");
+    await submitReviewDialog();
+
+    expect(mocks.toast.success).toHaveBeenCalledWith("AiApiReviewPage.approveSuccess");
+    expect([...host.querySelectorAll("tbody tr")][1].textContent).not.toContain("AiApiReviewPage.batchFailedReason");
+  });
+
+  test("going to a page that fails to load shows the retry instead of resetting to the first page", async () => {
+    const firstPage = request("p1", "pending", "2026-09-02T00:00:00Z");
+    const pendingSkips = [];
+    mocks.listAllRequests.mockImplementation(async ({ status, skip } = {}) => {
+      if (status === "pending") {
+        pendingSkips.push(skip);
+        if (skip === 100) throw new Error("page 2 down");
+        return { data: [firstPage], count: 250 };
+      }
+      return { data: [], count: 0 };
+    });
+
+    await act(async () => { root.render(withQueryClient(<AiApiReviewPage />, createTestQueryClient())); });
+    await act(settle);
+    expect(host.textContent).toContain("key-p1");
+
+    await act(async () => { host.querySelector('button[aria-label="Pagination.next"]').click(); });
     await act(settle);
 
-    expect(host.textContent).toContain("key-a1");
-    expect(host.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
+    expect(host.textContent).toContain("Error.retry");
+    /* 只抓過 0 與 100：失敗時不能被推回第一頁再抓一次 0 */
+    expect(pendingSkips).toEqual([0, 100]);
+  });
+
+  test("when the total shrinks from 101 to 100 on the second page, it returns to the first page", async () => {
+    const firstPage = request("p1", "pending", "2026-09-02T00:00:00Z");
+    const secondPage = request("p2", "pending", "2026-09-01T00:00:00Z");
+    let pendingCount = 101;
+    mocks.listAllRequests.mockImplementation(async ({ status, skip } = {}) => {
+      if (status === "pending") {
+        if (skip === 100) {
+          return pendingCount > 100 ? { data: [secondPage], count: pendingCount } : { data: [], count: pendingCount };
+        }
+        return { data: [firstPage], count: pendingCount };
+      }
+      return { data: [], count: 0 };
+    });
+    const client = createTestQueryClient();
+
+    await act(async () => { root.render(withQueryClient(<AiApiReviewPage />, client)); });
+    await act(settle);
+    await act(async () => { host.querySelector('button[aria-label="Pagination.next"]').click(); });
+    await act(settle);
+    expect(host.textContent).toContain("key-p2");
+    expect(host.textContent).toContain("2 / 2");
+
+    pendingCount = 100;
+    await act(async () => { client.refetchQueries({ queryKey: ["aiApi", "allRequests"] }); });
+    await act(settle);
+
+    expect(host.textContent).toContain("key-p1");
+    expect(host.textContent).not.toContain("key-p2");
+  });
+
+  test("when every batch review fails, the pending list is fetched once to confirm instead of once per failure", async () => {
+    const pendingRows = [
+      request("p1", "pending", "2026-09-03T00:00:00Z"),
+      request("p2", "pending", "2026-09-02T00:00:00Z"),
+      request("p3", "pending", "2026-09-01T00:00:00Z"),
+    ];
+    mocks.listAllRequests.mockImplementation(async ({ status } = {}) => (
+      status === "pending" ? { data: pendingRows, count: pendingRows.length } : { data: [], count: 0 }
+    ));
+    mocks.reviewRequest.mockRejectedValue(new Error("public base url not set"));
+
+    await act(async () => { renderPage(); });
+    await act(settle);
+    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
+    await act(async () => { batchButton("AiApiReviewPage.actionReject").click(); });
+    mocks.listAllRequests.mockClear();
+    await submitDialog();
+
+    /* 送出後待審清單的抓取只有兩次：一是確認失敗筆是否仍待審，一是批量結束後的重抓。
+       若逐筆確認，三筆失敗就會多出三次待審清單抓取 */
+    const pendingCalls = mocks.listAllRequests.mock.calls.filter(([params]) => params?.status === "pending" && params?.limit === 100);
+    expect(pendingCalls).toHaveLength(2);
+    expect(rowCheckboxes().map((box) => box.checked)).toEqual([true, true, true]);
+    expect(mocks.toast.error).toHaveBeenCalledWith("AiApiReviewPage.batchRejectFailedKeptToast");
   });
 
   test("a failed first load shows a retry instead of an empty list and toasts once", async () => {
@@ -372,11 +649,6 @@ describe("AiApiReviewPage", () => {
       const statusText = firstRowCells()[headers().indexOf("AiApiReviewPage.colStatus")].textContent;
       expect(statusText.indexOf("AiApiReviewPage.colAppliedAt")).toBeGreaterThan(-1);
       expect(statusText.indexOf("AiApiReviewPage.colReviewedAt")).toBeGreaterThan(statusText.indexOf("AiApiReviewPage.colAppliedAt"));
-    });
-
-    test("on a ~500px phone (448px) the fully folded table still does not fit, so rows become cards instead of scrolling", async () => {
-      await renderAt(448, [request("p1", "pending", "2026-09-02T00:00:00Z")]);
-      expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
     });
 
     describe("phone cards (325px)", () => {

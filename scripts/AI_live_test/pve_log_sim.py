@@ -10,6 +10,8 @@
 - `app.ai.pve_log.ssh_exec._ssh_exec_sync` → SimShell
 - `app.ai.pve_log.ssh_exec._run_probe_batch_sync` → 依 SimWorld 狀態產生的 ProbeResult
 - `app.ai.pve_log.ssh_exec._log_ssh_audit` → 記在記憶體的稽核列
+- `app.ai.pve_log.ssh_exec.proxmox_service` → 依 SimWorld 回應 find_resource／get_config／get_ip_address，其餘屬性擋下並記錄
+- `app.ai.pve_log.ssh_exec._log_guest_diagnostic_audit` → 記在記憶體的稽核列
 - `app.ai.pve_log.chat._record_chat_usage` → 依 request_id 記下 status／error_message
 
 指令模擬在 `pve_log_sim_shell.py`。本檔可 import `pve_log_real_vm`（共用推論呼叫）與
@@ -44,6 +46,7 @@ from pve_log_sim_shell import (
 )
 
 SIM_HOST = "sim-guest.invalid"
+SIM_CIUSER = "simuser"
 WEB_DESCRIPTIONS = ("Campus web frontend", "Course portal web server", "Student site gateway")
 DISTROS = (
     ("ubuntu", "24.04", "noble", "Noble Numbat", range(0, 4)),
@@ -385,6 +388,16 @@ def _storage(node: str, name: str, storage_type: str, content: str, total: int, 
     return {"node": node, "storage": name, "type": storage_type, "content": content, "total": total, "used": used, "avail": total - used}
 
 
+def _find_sim_resource(world: SimWorld, vmid: int) -> dict[str, Any] | None:
+    return next((item for item in world.resources if item["vmid"] == vmid), None)
+
+
+def _sim_ip_for(world: SimWorld, resource: dict[str, Any]) -> str:
+    """模擬世界裡這台機器的位址；context 的網卡與即時 IP 查詢共用同一份。"""
+    index = next(i for i, item in enumerate(world.resources) if item["vmid"] == resource["vmid"])
+    return f"192.0.2.{index + 10}"
+
+
 # ---------------------------------------------------------------- 模擬 PVE context
 
 
@@ -438,6 +451,7 @@ def make_pve_context(world: SimWorld) -> Any:
     summaries, statuses, configs, interfaces = [], {}, {}, {}
     for index, item in enumerate(world.resources):
         vmid, total = item["vmid"], item["memory_mb"] * MIB
+        key = (item["node"], vmid)
         disk_total = item["disk_gb"] * GIB
         disk_used = int(disk_total * 0.3) if item["status"] == "running" else 0
         summaries.append(
@@ -449,7 +463,7 @@ def make_pve_context(world: SimWorld) -> Any:
                 uptime_seconds=item["uptime"], is_template=False,
             )
         )
-        statuses[vmid] = ResourceStatus(
+        statuses[key] = ResourceStatus(
             vmid=vmid, node=item["node"], resource_type=item["type"], status=item["status"], cpu_usage=item["cpu_usage"],
             cpu_cores=item["cores"], mem_used_bytes=item["mem_used"], mem_total_bytes=total,
             mem_used_pct=round(item["mem_used"] / total, 4), disk_read_bytes=index * 1_048_576, disk_write_bytes=index * 524_288,
@@ -458,7 +472,7 @@ def make_pve_context(world: SimWorld) -> Any:
         )
         storage = "local-lvm" if item["node"] != world.q9_node else world.q9_storage
         disk_key = "subvol" if item["type"] == "lxc" else "disk"
-        configs[vmid] = ResourceConfig(
+        configs[key] = ResourceConfig(
             vmid=vmid, node=item["node"], resource_type=item["type"], name=item["name"], cpu_cores=item["cores"],
             cpu_type="x86-64-v2-AES" if item["type"] == "qemu" else None, memory_mb=item["memory_mb"],
             disk_info=f"{storage}:{disk_key}-{vmid}-disk-0,size={item['disk_gb']}G", disk_size_gb=item["disk_gb"],
@@ -466,10 +480,10 @@ def make_pve_context(world: SimWorld) -> Any:
             net0="name=eth0,bridge=vmbr0,ip=dhcp" if item["type"] == "lxc" else "virtio,bridge=vmbr0", onboot=True,
         )
         running_lxc = item["type"] == "lxc" and item["status"] == "running"
-        interfaces[vmid] = (
+        interfaces[key] = (
             [
                 NetworkInterface(vmid=vmid, name="lo", inet="127.0.0.1/8"),
-                NetworkInterface(vmid=vmid, name="eth0", inet=f"192.0.2.{index + 10}/24", hwaddr=f"bc:24:11:00:00:{index:02x}"),
+                NetworkInterface(vmid=vmid, name="eth0", inet=f"{_sim_ip_for(world, item)}/24", hwaddr=f"bc:24:11:00:00:{index:02x}"),
             ]
             if running_lxc
             else []
@@ -502,6 +516,48 @@ def probe_results(world: SimWorld, probes: Any) -> dict[str, Any]:
     return {probe.name: ProbeResult(name=probe.name, exit_code=0, stdout=outputs.get(probe.name, "")) for probe in probes}
 
 
+class _SimProxmoxService:
+    """依 SimWorld 回答 ssh_exec 執行前向 PVE 查的資料。
+
+    ssh_exec 會先用 find_resource 找機器目前的節點，再依類型讀
+    ciuser 或即時 IP；這三個方法照 SimWorld 回應，其餘屬性一律
+    記錄並擋下，不可默默放行到真 PVE。
+    """
+
+    def __init__(self, env: SimEnvironment) -> None:
+        self._env = env
+
+    def find_resource(self, vmid: int, *, strict: bool = False) -> dict[str, Any]:
+        del strict
+        resource = _find_sim_resource(self._env._require_world(), int(vmid))
+        if resource is None:
+            raise RuntimeError(f"Resource {vmid} not found")
+        return dict(resource)
+
+    def get_config(self, node: str, vmid: int, resource_type: str, *, current: bool = False) -> dict[str, Any]:
+        del current
+        self._matching(node, vmid, resource_type)
+        if resource_type != "qemu":
+            return {}
+        return {"ciuser": SIM_CIUSER}
+
+    def get_ip_address(self, node: str, vmid: int, resource_type: str) -> str | None:
+        resource = self._matching(node, vmid, resource_type)
+        if resource["status"] != "running":
+            return None
+        return _sim_ip_for(self._env._require_world(), resource)
+
+    def _matching(self, node: str, vmid: int, resource_type: str) -> dict[str, Any]:
+        resource = _find_sim_resource(self._env._require_world(), int(vmid))
+        if resource is None or str(resource["node"]) != str(node) or str(resource["type"]) != str(resource_type):
+            raise RuntimeError(f"Resource {vmid} not found on {node}")
+        return resource
+
+    def __getattr__(self, name: str) -> Any:
+        self._env.isolation_violations.append(f"proxmox_service.{name}")
+        raise AssertionError(f"模擬環境不得呼叫 proxmox_service.{name}")
+
+
 # ---------------------------------------------------------------- 環境
 
 
@@ -531,6 +587,7 @@ class SimEnvironment:
         self.world: SimWorld | None = None
         self.usage: dict[str, tuple[str, str | None]] = {}
         self.audit: list[dict[str, Any]] = []
+        self.guest_diagnostic_audits: list[dict[str, Any]] = []
         self.installed_points: list[str] = []
         self.isolation_violations: list[str] = []
         self._approving = False
@@ -550,6 +607,8 @@ class SimEnvironment:
             (ssh_module, "_ssh_exec_sync", self._ssh_exec_sync),
             (ssh_module, "_run_probe_batch_sync", self._run_probe_batch_sync),
             (ssh_module, "_log_ssh_audit", self._log_ssh_audit),
+            (ssh_module, "proxmox_service", self._sim_proxmox_service()),
+            (ssh_module, "_log_guest_diagnostic_audit", self._log_guest_diagnostic_audit),
         ]
         missing = [f"{module.__name__}.{name}" for module, name, _value in replacements if not hasattr(module, name)]
         if missing:
@@ -632,6 +691,22 @@ class SimEnvironment:
                 "confirmed": confirmed,
                 "outcome": outcome,
                 "command": command[:AUDIT_COMMAND_CHARS],
+            }
+        )
+
+    def _sim_proxmox_service(self) -> _SimProxmoxService:
+        return _SimProxmoxService(self)
+
+    async def _log_guest_diagnostic_audit(self, *, requester_id: Any, vmid: int, ssh_user: str, results: Any) -> None:
+        del requester_id
+        self.guest_diagnostic_audits.append(
+            {
+                "vmid": vmid,
+                "ssh_user": ssh_user,
+                "probe_statuses": {
+                    name: result.error_code or (f"exit_code={result.exit_code}" if result.exit_code not in (None, 0) else "ok")
+                    for name, result in results.items()
+                },
             }
         )
 
@@ -744,4 +819,9 @@ class SimEnvironment:
         return None
 
     async def audit_rows(self, since: datetime) -> list[dict[str, Any]]:
-        return [{key: value for key, value in row.items() if key != "at"} for row in self.audit if row["at"] >= since]
+        # started 是同一次執行的前置標記，不是另一次執行；稽核比對按完成列計數。
+        return [
+            {key: value for key, value in row.items() if key != "at"}
+            for row in self.audit
+            if row["at"] >= since and not str(row.get("outcome", "")).endswith(" started")
+        ]

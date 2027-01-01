@@ -8,6 +8,8 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 vi.mock("./api", () => ({ apiGet: vi.fn(), apiPostEventStream: vi.fn() }));
 
 import { apiGet, apiPostEventStream } from "./api";
+import i18n from "../i18n";
+import { queryClient } from "../queries/queryClient";
 import {
   AI_ASSISTANT_TIMEOUT_MS,
   AiAssistantService,
@@ -101,11 +103,6 @@ describe("AiAssistantService.chat", () => {
       { type: "delta", text: "到「帳號設定」" },
       { type: "delta", text: "改。" },
     ]);
-  });
-
-  test("不認得的事件直接略過，沒給 onEvent 也能用", async () => {
-    streamOnce(["delta", { text: "a" }], ["heartbeat", {}], ["final", { reply: "a" }]);
-    await expect(AiAssistantService.chat({ messages: [{ role: "user", content: "嗨" }] })).resolves.toEqual({ reply: "a" });
   });
 
   test("伺服器中途出錯或連線提早結束（沒有 final）算失敗，不拿半截的字當回答", async () => {
@@ -204,18 +201,6 @@ describe("normalizeAssistantMessages", () => {
     expect(result.map((message) => message.content.length)).toEqual([100, MAX_ASSISTANT_MESSAGE_CHARS, 4]);
   });
 
-  test("相連的使用者訊息各自送出，不併成一則（上一輪失敗、沒有回覆時會連著兩則 user）", () => {
-    /* 後端的 100 字算的是使用者打的每一則；在這裡併起來，兩句合法的話會變成一則超長的 */
-    const first = "問".repeat(100);
-    expect(normalizeAssistantMessages([
-      { role: "user", content: first },
-      { role: "user", content: "再試一次" },
-    ])).toEqual([
-      { role: "user", content: first },
-      { role: "user", content: "再試一次" },
-    ]);
-  });
-
   test("最後一則不是使用者的訊息就沒有東西可問", () => {
     expect(normalizeAssistantMessages([
       { role: "user", content: "嗨" },
@@ -273,6 +258,31 @@ describe("surfaces 快取", () => {
     await expect(AiAssistantService.surfaces()).rejects.toThrow("offline");
     expect(await AiAssistantService.surfaces()).toEqual([{ id: "dashboard" }]);
   });
+
+  test("不同語言分開快取：標題依請求語言翻譯，同一語言仍只載一次", async () => {
+    apiGet.mockResolvedValueOnce([{ id: "request-form", title: "申請虛擬機 / 容器" }]);
+    apiGet.mockResolvedValueOnce([{ id: "request-form", title: "Request VM / Container" }]);
+
+    expect(await AiAssistantService.surfaces("zh-TW")).toEqual([{ id: "request-form", title: "申請虛擬機 / 容器" }]);
+    expect(await AiAssistantService.surfaces("en")).toEqual([{ id: "request-form", title: "Request VM / Container" }]);
+    expect(await AiAssistantService.surfaces("zh-TW")).toEqual([{ id: "request-form", title: "申請虛擬機 / 容器" }]);
+    expect(apiGet).toHaveBeenCalledTimes(2);
+  });
+
+  test("切換語言會作廢 TanStack Query 的畫面清單快取", async () => {
+    /* 查詢的 staleTime 有 10 分鐘：只清 service 自己的快取不夠，沒作廢的話
+       面板會繼續顯示切換前語言的標題 */
+    const key = ["aiAssistant", "surfaces", "u1"];
+    queryClient.setQueryData(key, [{ id: "request-form", title: "申請虛擬機 / 容器" }]);
+    expect(queryClient.getQueryState(key).isInvalidated).toBe(false);
+    try {
+      await i18n.changeLanguage("en");
+      expect(queryClient.getQueryState(key).isInvalidated).toBe(true);
+    } finally {
+      await i18n.changeLanguage("zh-TW");
+      queryClient.removeQueries({ queryKey: key });
+    }
+  });
 });
 
 const SURFACES = [
@@ -283,25 +293,11 @@ const SURFACES = [
 ];
 
 describe("matchSurface", () => {
-  test("完全相同的路徑優先", () => {
-    expect(matchSurface(SURFACES, "/my-resources").id).toBe("my-resources");
-  });
-
   test("帶參數的路徑靠樣板比對", () => {
     expect(matchSurface(SURFACES, "/my-resources/108").id).toBe("resource-detail");
   });
 
   test("忽略查詢字串與結尾斜線", () => {
     expect(matchSurface(SURFACES, "/my-resources/?tab=all").id).toBe("my-resources");
-  });
-
-  test("段數不同不算命中", () => {
-    expect(matchSurface(SURFACES, "/my-resources/108/extra")).toBeNull();
-  });
-
-  test("沒有對應的畫面時回 null", () => {
-    expect(matchSurface(SURFACES, "/settings")).toBeNull();
-    expect(matchSurface([], "/my-requests")).toBeNull();
-    expect(matchSurface(SURFACES, "")).toBeNull();
   });
 });

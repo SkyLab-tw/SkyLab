@@ -1,5 +1,12 @@
 import { apiGet, apiPost } from "./api";
 
+/**
+ * 平台健康檢查依序跑各類元件（DB、Redis、worker、PVE、Gateway、AI 各有自己的
+ * 逾時與快取）；PVE 各連線則平行探測、共用 5 秒上限。未命中快取時各類逾時會
+ * 疊加，總時間可能超過一般請求的逾時，放寬到涵蓋多個元件同時逾時的情況。
+ */
+export const SYSTEM_HEALTH_TIMEOUT_MS = 90_000;
+
 export const MonitoringService = {
   /** 全域監控匯總：叢集容量/用量、節點與 VM 統計（管理員） */
   getOverview(options) {
@@ -28,7 +35,10 @@ export const MonitoringService = {
 
   /** 平台健康：DB、Redis、worker、PVE 連線與排程任務心跳（管理員） */
   getSystemHealth(options) {
-    return apiGet("/api/v1/monitoring/system-health", options);
+    return apiGet("/api/v1/monitoring/system-health", {
+      ...options,
+      timeoutMs: options?.timeoutMs ?? SYSTEM_HEALTH_TIMEOUT_MS,
+    });
   },
 
   /**

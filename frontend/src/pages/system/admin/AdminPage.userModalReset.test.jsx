@@ -7,11 +7,11 @@
  */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import AdminPage from "./AdminPage";
 import { withQueryClient } from "../../../queries/testing";
+import { flush, host, root, setNativeValue as typeInto, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -42,43 +42,24 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 /* 「新增使用者」按鈕在 PageHeader 的 actions 裡，這裡要用真的 PageHeader */
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 
-let root;
-let host;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: true, approval_required: false, google_signup_enabled: true });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [] });
-  mocks.listAll.mockResolvedValue([
-    { id: "me", email: "me@example.edu", full_name: "user-me", role: "admin", is_active: true, created_at: "2026-09-01T00:00:00Z" },
-  ]);
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
+  mocks.listAll.mockResolvedValue({
+    data: [
+      { id: "me", email: "me@example.edu", full_name: "user-me", role: "admin", is_active: true, created_at: "2026-09-01T00:00:00Z" },
+    ],
+    count: 1,
+    truncated: false,
+  });
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const buttonByText = (text) => [...host.querySelectorAll("button")].find((button) => button.textContent.includes(text));
 const dialog = () => document.body.querySelector("[role='dialog']");
 const emailInput = () => dialog().querySelector('input[type="email"]');
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  setter.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-}
 
 describe("AdminPage：新增使用者對話框取消後立刻重開", () => {
   test("離場動畫還沒結束就再按「新增使用者」，表單仍是空的", async () => {

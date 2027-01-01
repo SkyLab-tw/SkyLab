@@ -1,4 +1,19 @@
 {
   "error.not_found": "The requested resource was not found",
-  "error.internal": "An error occurred. Please try again. If this error persists, contact your administrator."
+  "error.internal": "An error occurred. Please try again. If this error persists, contact your administrator.",
+  "validation.missing": "Field '{field}' is required",
+  "validation.string_too_short": "Field '{field}' must be at least {min} characters long",
+  "validation.string_too_long": "Field '{field}' must be at most {max} characters long",
+  "validation.too_short": "Field '{field}' must contain at least {min} items",
+  "validation.too_long": "Field '{field}' must contain at most {max} items",
+  "validation.greater_than": "Field '{field}' must be greater than {gt}",
+  "validation.greater_than_equal": "Field '{field}' must be at least {ge}",
+  "validation.less_than": "Field '{field}' must be less than {lt}",
+  "validation.less_than_equal": "Field '{field}' must be no more than {le}",
+  "validation.multiple_of": "Field '{field}' must be a multiple of {multiple_of}",
+  "validation.no_control_characters": "must not contain control characters",
+  "validation.invalid": "Field '{field}' has an invalid format",
+  "validation.email": "Field '{field}' must be a valid email address",
+  "validation.invalid_request": "The request content is invalid",
+  "validation.json_invalid": "The request content is not valid JSON"
 }

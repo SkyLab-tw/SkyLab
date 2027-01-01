@@ -8,6 +8,7 @@ import { baseFeatures } from "../../../components/DataTable/features";
 import { useTableFitContext } from "../../../components/DataTable/TableFitContext";
 import useTableFit from "../../../hooks/useTableFit";
 import LoadingState from "../../../components/LoadingState/LoadingState";
+import ErrorState from "../../../components/ErrorState/ErrorState";
 import SharedEmptyState from "../../../components/EmptyState/EmptyState";
 import { useToast } from "../../../hooks/useToast";
 import { useLoadFailureMessage, useQueryView } from "../../../hooks/useQueryLoadState";
@@ -25,17 +26,23 @@ import Pagination from "../../../components/Pagination/Pagination";
 import { formatDateTime } from "../../../utils/formatDate";
 
 const PAGE_SIZE = 50;
-/** 匯出一次最多幾筆；後端同樣有上限，兩邊要對齊 */
+/** 匯出一次最多幾筆；超過時匯出前先提示只取最新的幾筆 */
 const EXPORT_LIMIT = 10000;
 /** 搜尋框即時查詢的防抖間隔（ms）；下拉與日期改變則立即查詢 */
 const SEARCH_DEBOUNCE = 300;
 
 const EMPTY = Object.freeze([]);
 
-/** date input（yyyy-mm-dd）轉 ISO；end 補到當日 23:59:59 */
-function toIso(dateStr, endOfDay = false) {
+/** date input（yyyy-mm-dd）轉 ISO；end 補到當日最後一刻（微秒），無效日期回空字串 */
+export function toIso(dateStr, endOfDay = false) {
   if (!dateStr) return "";
-  return new Date(`${dateStr}T${endOfDay ? "23:59:59" : "00:00:00"}`).toISOString();
+  const date = new Date(`${dateStr}T${endOfDay ? "23:59:59" : "00:00:00"}`);
+  /* 五位數年份等值在部分環境會拋 RangeError，寧可不帶這個篩選也不能讓 render 當掉 */
+  if (Number.isNaN(date.getTime())) return "";
+  if (!endOfDay) return date.toISOString();
+  date.setMilliseconds(999);
+  /* 後端以 created_at <= end_time 比較且 created_at 帶微秒；只到毫秒會漏最後不到 1 毫秒的紀錄 */
+  return date.toISOString().replace(/\.999Z$/, ".999999Z");
 }
 
 /** 本地時區的今天（yyyy-mm-dd）；不用 toISOString 以免 UTC 跨日 */
@@ -44,15 +51,41 @@ export function todayDateStr(now = new Date()) {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
 
+/** 匯出檔名用本地日期，與 todayDateStr 一樣不用 UTC 日期 */
+export function exportFileName(now = new Date()) {
+  return `audit-logs-${todayDateStr(now)}.csv`;
+}
+
 /** yyyy-mm-dd 字串可直接用字典序比較；任一為空視為「範圍合法」 */
 export function isDateRangeValid(startDate, endDate) {
   if (!startDate || !endDate) return true;
   return startDate <= endDate;
 }
 
+const DATE_PARTS_RE = /^(\d+)-(\d{2})-(\d{2})$/;
+
+function parseDateParts(dateStr) {
+  const match = DATE_PARTS_RE.exec(dateStr ?? "");
+  if (!match) return null;
+  return { yearText: match[1], year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) };
+}
+
 /** 稽核日誌只有過去的紀錄，起訖任一端落在今天以後就不合法 */
 export function isDateInFuture(dateStr, today = todayDateStr()) {
-  return Boolean(dateStr) && dateStr > today;
+  if (!dateStr) return false;
+  const value = parseDateParts(dateStr);
+  const todayParts = parseDateParts(today);
+  /* 年份不是四位（例如多打一位的 12026）無法用字典序比較，視為未來日期校正為今天 */
+  if (!value || !todayParts || value.yearText.length !== 4) return true;
+  if (value.year !== todayParts.year) return value.year > todayParts.year;
+  if (value.month !== todayParts.month) return value.month > todayParts.month;
+  return value.day > todayParts.day;
+}
+
+/** 年份還沒打完的中間值（例如逐位輸入年份時的 0002、0020、0202）：還不是使用者選定的日期 */
+function isIncompleteDate(dateStr) {
+  const parts = parseDateParts(dateStr);
+  return parts !== null && parts.year < 1000;
 }
 
 /**
@@ -60,10 +93,22 @@ export function isDateInFuture(dateStr, today = todayDateStr()) {
  * 選到今天以後 → 校正為今天；
  * 起始被改到結束之後 → 結束跟著移到同一天；結束被改到起始之前 → 起始跟著移到同一天。
  */
-export function applyDateField(filters, name, value, today = todayDateStr()) {
+export function applyDateField(filters, name, value, today = todayDateStr(), editBase = null) {
   const clamped = isDateInFuture(value, today) ? today : value;
   const next = { ...filters, [name]: clamped };
+  if (editBase) {
+    const otherName = name === "startDate" ? "endDate" : "startDate";
+    /* 同一次編輯的每次變更都從編輯開始時的另一端重新計算：中間值把另一端拖走之後，
+       後續合法的值會把它還原成原值；仍不合法時才把另一端移到新值 */
+    next[otherName] = editBase[otherName] ?? "";
+    if (isIncompleteDate(value)) return next;
+    if (isDateRangeValid(next.startDate, next.endDate)) return next;
+    next[otherName] = clamped;
+    return next;
+  }
   if (isDateRangeValid(next.startDate, next.endDate)) return next;
+  /* 逐位輸入年份的中間值還沒定案，不拿它連動另一端，免得起始日期被改成西元 0002 年 */
+  if (isIncompleteDate(value)) return next;
   if (name === "startDate") next.endDate = clamped;
   else next.startDate = clamped;
   return next;
@@ -246,6 +291,9 @@ export default function AuditPage() {
   const [debouncedSearch, setDebouncedSearch] = useState("");
   /** 目前生效的搜尋字串：用來判斷是否真的變了，不在 setState updater 裡做副作用 */
   const debouncedSearchRef = useRef("");
+  /** 這次日期編輯開始時（onFocus）的起訖原值：逐位輸入的中間值連動另一端之後，
+      後續合法的值要能把另一端還原成原值；只在事件處理裡讀寫，不在 render 或 setState updater 裡 */
+  const dateEditBaseRef = useRef(null);
 
   useEffect(() => {
     const next = filters.search.trim();
@@ -290,13 +338,13 @@ export default function AuditPage() {
   }, [loadFailedMessage, toast]);
 
   /* 日期連續改動（手動打年份會逐位觸發）時，較晚回來的舊區間摘要不能蓋掉新區間的；
-     摘要抓不到就把卡片收掉，不要留著上一個日期區間的數字誤導人 */
+     背景重抓失敗時 data 還在（同一區間的數字），沿用舊數字；換區間失敗時新 key 沒有 data，卡片收掉 */
   const statsParams = useMemo(() => ({
     startTime: toIso(filters.startDate) || undefined,
     endTime: toIso(filters.endDate, true) || undefined,
   }), [filters.startDate, filters.endDate]);
   const statsQuery = useAuditStatsQuery(statsParams, { refetchInterval: false });
-  const stats = statsQuery.isError ? null : statsQuery.data ?? null;
+  const stats = statsQuery.data ?? null;
 
   /* 篩選選單；抓不到就留空選單（靜默） */
   const actionOptions = useAuditActionsQuery().data ?? EMPTY;
@@ -315,20 +363,38 @@ export default function AuditPage() {
     if (name !== "search") setPage(0);
   }
 
+  function rememberDateEditBase() {
+    dateEditBaseRef.current = { startDate: filters.startDate, endDate: filters.endDate };
+  }
+
   function setDateField(name, value) {
-    setFilters((prev) => applyDateField(prev, name, value));
+    /* 在 updater 外先取編輯開始時的原值，updater 只用傳入的參數計算 */
+    const editBase = dateEditBaseRef.current;
+    setFilters((prev) => applyDateField(prev, name, value, todayDateStr(), editBase));
     setPage(0);
   }
 
   function resetFilters() {
+    dateEditBaseRef.current = null;
     setFilters({ search: "", action: "", userId: "", startDate: "", endDate: "" });
     setPage(0);
   }
 
   async function handleExport() {
     if (exporting) return;
-    /* 沒有任何篩選＝要把整個稽核庫拉下來，先問一次再送 */
-    if (!hasFilter) {
+    /* 換篩選後新清單還沒回來時，count 還是上一組條件的筆數（keepPreviousData），
+       不能拿它判斷要不要提示截斷；等新資料到齊、鈕重新啟用再匯出 */
+    if (logsQuery.isPlaceholderData || logsQuery.data === undefined) return;
+    /* 符合條件的筆數超過單次上限時，只會匯出最新幾筆：不論有沒有篩選都要先說明，免得使用者以為檔案是完整的 */
+    if (count > EXPORT_LIMIT) {
+      const ok = await confirm({
+        title: t("AuditPage.exportTruncatedConfirmTitle", { limit: EXPORT_LIMIT }),
+        message: t("AuditPage.exportTruncatedConfirmMessage", { count, limit: EXPORT_LIMIT }),
+        confirmText: t("AuditPage.exportCsv"),
+      });
+      if (!ok) return;
+    } else if (!hasFilter) {
+      /* 沒有任何篩選＝要把整個稽核庫拉下來，先問一次再送 */
       const ok = await confirm({
         title: t("AuditPage.exportAllConfirmTitle"),
         message: t("AuditPage.exportAllConfirmMessage", { limit: EXPORT_LIMIT }),
@@ -339,7 +405,7 @@ export default function AuditPage() {
     setExporting(true);
     try {
       const blob = await AuditLogsService.exportCsv({ ...queryParams, limit: EXPORT_LIMIT });
-      downloadBlob(blob, `audit-logs-${new Date().toISOString().slice(0, 10)}.csv`);
+      downloadBlob(blob, exportFileName());
       toast.success(t("AuditPage.toastExported"));
     } catch (err) {
       toast.error(err?.message ?? t("AuditPage.toastExportFailed"));
@@ -355,7 +421,7 @@ export default function AuditPage() {
           type="button"
           className={styles.btnSecondary}
           onClick={handleExport}
-          disabled={exporting}
+          disabled={exporting || logsQuery.isPlaceholderData || logsQuery.data === undefined}
           data-guide="audit-export"
         >
           <MIcon name="download" size={16} />
@@ -428,6 +494,8 @@ export default function AuditPage() {
           <input
             type="date"
             value={filters.startDate}
+            max={todayDateStr()}
+            onFocus={rememberDateEditBase}
             onChange={(e) => setDateField("startDate", e.target.value)}
           />
         </label>
@@ -436,6 +504,8 @@ export default function AuditPage() {
           <input
             type="date"
             value={filters.endDate}
+            max={todayDateStr()}
+            onFocus={rememberDateEditBase}
             onChange={(e) => setDateField("endDate", e.target.value)}
           />
         </label>
@@ -451,6 +521,9 @@ export default function AuditPage() {
       <div className={`${styles.content} ${loading && !isInitialLoading ? styles.refreshing : ""}`} aria-busy={loading}>
         {isInitialLoading ? (
           <LoadingState fullPage text={t("AuditPage.loading")} />
+        ) : logsView.error ? (
+          /* 這組篩選一筆都還沒抓到就失敗：不能顯示成「尚無紀錄」 */
+          <ErrorState onRetry={logsView.retry} />
         ) : logs.length === 0 ? (
           <EmptyState hasFilter={hasFilter} onClear={resetFilters} />
         ) : (

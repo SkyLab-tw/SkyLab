@@ -5,7 +5,13 @@
  * 終端的欄位名（last、uptime…）刻意維持英文當終端語彙，需要文字的值才走 i18n。
  */
 /* 自動關機原因文案與純日期拆解跟資源詳情頁（OverviewTab、LifecycleCard）共用 */
-import { AUTO_STOP_REASON_KEYS, parseDateOnly } from "../resources/detail/lifecycleFormat";
+import {
+  AUTO_STOP_REASON_KEYS,
+  effectiveExpiryIso,
+  isExpiryFromWindow,
+  parseDateOnly,
+} from "../resources/detail/lifecycleFormat";
+import { formatExpiryDate } from "../../../utils/formatDate";
 
 export const TERMINAL_ROWS = 7;
 /* 用量過這條線，格子與數字轉成警示色 */
@@ -56,7 +62,13 @@ export function formatRelative(timestamp, now, lang) {
   if (ago < MINUTE) return rtf.format(0, "second");
   if (ago < HOUR) return rtf.format(-Math.floor(ago / MINUTE), "minute");
   if (ago < DAY) return rtf.format(-Math.floor(ago / HOUR), "hour");
-  return rtf.format(-Math.floor(ago / DAY), "day");
+  /* numeric: "auto" 的「昨天」「前天」是日曆日用語，所以滿一天之後改數本地日曆日
+     相差幾天，而不是經過的毫秒數除以 24 小時：46 小時前若跨兩個日曆日是「前天」 */
+  const then = new Date(timestamp);
+  const current = new Date(now);
+  then.setHours(0, 0, 0, 0);
+  current.setHours(0, 0, 0, 0);
+  return rtf.format(-Math.round((current.getTime() - then.getTime()) / DAY), "day");
 }
 
 /** 終端語彙的運行時間：2 h 14 min、3 d 4 h */
@@ -80,19 +92,48 @@ function header(machine) {
   return { kind: "comment", text: `# ${type} ${machine.vmid ?? "—"}${os ? `  ${os}` : ""}` };
 }
 
-/* 只在七天內（或已過期）才值得佔一行 */
+/* 只在七天內（或已過期）才值得佔一行；到期日取 expiry_date 與核准時段迄較早者，
+   自己申請的機器通常沒有 expiry_date，讓它過期的是 window_end_at */
 function expiryRow(machine, now, t) {
-  if (!machine.expiry_date) return null;
-  const days = daysUntil(machine.expiry_date, now);
+  const effective = effectiveExpiryIso(machine);
+  if (!effective) return null;
+  const days = daysUntil(effective, now);
   if (days > 7) return null;
-  const when = days < 0
-    ? t("OverviewTab.expiryExpired", { count: -days })
-    : days === 0 ? t("OverviewTab.expiryToday") : t("OverviewTab.expiryDaysLeft", { count: days });
+  /* 實際界線不是當天 23:59：純日期是到期日 00:00 UTC（formatExpiryDate 依本地時區
+     標出，例如台北 08:00）；來自核准時段時用 window_end_at 自己的時刻，不套 00:00 UTC */
+  let cutoffAt = null;
+  let cutoffLabel = null;
+  if (isExpiryFromWindow(machine) && machine.window_end_at) {
+    const end = new Date(machine.window_end_at);
+    if (!Number.isNaN(end.getTime())) {
+      cutoffAt = end;
+      cutoffLabel = t("ExpiryDate.cutoff", { ns: "common", time: clock(end) });
+    }
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(String(machine.expiry_date ?? ""))) {
+    const parsed = parseDateOnly(String(machine.expiry_date).slice(0, 10));
+    if (!Number.isNaN(parsed.getTime())) {
+      cutoffAt = new Date(Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate()));
+    }
+    cutoffLabel = formatExpiryDate(String(machine.expiry_date))?.cutoff ?? null;
+  }
+  const passed = cutoffAt != null && now >= cutoffAt.getTime();
+  let when;
+  if (passed) {
+    when = days < 0
+      ? t("OverviewTab.expiryExpired", { count: -days })
+      : t("OverviewTab.expiryExpiredNow");
+  } else if (days === 0) {
+    when = cutoffLabel
+      ? t("OverviewTab.expiryTodayCutoff", { cutoff: cutoffLabel })
+      : t("OverviewTab.expiryToday");
+  } else {
+    when = t("OverviewTab.expiryDaysLeft", { count: days });
+  }
   return {
     kind: "kv",
-    key: days < 0 ? "expired" : "expires",
-    value: `${shortDate(parseDateOnly(machine.expiry_date))}  ${when}`,
-    tone: days < 0 ? "danger" : "warn",
+    key: passed ? "expired" : "expires",
+    value: `${shortDate(parseDateOnly(effective))}  ${when}`,
+    tone: passed ? "danger" : "warn",
   };
 }
 
@@ -135,7 +176,7 @@ function meter(key, share, label) {
 
 /**
  * view：running / connecting（執行中且正在開主控台）/ starting / stopped /
- *       provisioning / failed / expired / unknown
+ *       provisioning / failed / expired / scheduled / paused / deleting / unknown
  * 回傳 rows（固定行）、boot（開機時逐行印出的訊息）、footer（貼底的一行）。
  * 警示（自動關機、到期）排在最前面，行數超過時先捨棄後面的用量。
  */
@@ -169,10 +210,14 @@ export function buildTerminal(machine, { view, now = Date.now(), lang = "zh-TW",
       ));
       footer = { text: "login: ", cursor: true };
       break;
-    case "stopped":
-      rows.push(windowRow(machine, t), expiry, last);
+    case "stopped": {
+      const window = windowRow(machine, t);
+      /* 時段已結束時，windowRow 印出的結束日與 expires 會重複；時段還沒開始時印的是
+         開始時間，和到期日不重複，七天內的到期提醒仍要印 */
+      rows.push(window, machine.start_blocked_reason === "window_ended" ? null : expiry, last);
       footer = { text: "○ powered off", tone: "dim" };
       break;
+    }
     case "provisioning":
       rows.push({ kind: "text", text: "cloud-init  building…" });
       footer = { progress: true };
@@ -184,6 +229,18 @@ export function buildTerminal(machine, { view, now = Date.now(), lang = "zh-TW",
     case "expired":
       rows.push(expiry ?? { kind: "kv", key: "status", value: "expired", tone: "danger" }, last);
       footer = { text: "○ expired", tone: "dim" };
+      break;
+    case "scheduled":
+      rows.push({ kind: "kv", key: "status", value: "scheduled", tone: "dim" }, last);
+      footer = { text: "○ scheduled", tone: "dim" };
+      break;
+    case "paused":
+      rows.push({ kind: "kv", key: "status", value: "paused", tone: "dim" }, last);
+      footer = { text: "○ paused", tone: "dim" };
+      break;
+    case "deleting":
+      rows.push({ kind: "kv", key: "status", value: "deleting", tone: "danger" }, last);
+      footer = { text: "○ deleting", tone: "dim" };
       break;
     default:
       rows.push({ kind: "kv", key: "status", value: "unknown", tone: "dim" }, last);

@@ -388,6 +388,9 @@ def test_main_without_live_sends_nothing(runner, monkeypatch, capsys) -> None:
 def test_live_run_writes_latest_report_without_secrets(runner, monkeypatch, tmp_path) -> None:
     from app.ai.system_config import system_ai_env
 
+    fake_key = "tj-fake-vllm-key-9f27c1"
+    monkeypatch.setattr(system_ai_env, "vllm_api_key", fake_key)
+
     async def fake_round(case, round_no, _service):
         return {
             "case_id": case.case_id,
@@ -404,7 +407,11 @@ def test_live_run_writes_latest_report_without_secrets(runner, monkeypatch, tmp_
             "model_requests": 2,
             "tool_budget_exhausted": False,
             "elapsed_seconds": 0.1,
-            "server_log": [],
+            # 假金鑰真的放進會落檔的欄位：日誌與巢狀 metrics，沒有遮蔽時寫出的檔案會含原值。
+            "server_log": [
+                f"INFO app.ai.teacher_judge.chat_transport: 上游回應帶 Authorization: Bearer {fake_key}"
+            ],
+            "metrics": {"authorization": fake_key},
         }
 
     monkeypatch.setattr(runner, "run_round", fake_round)
@@ -421,9 +428,194 @@ def test_live_run_writes_latest_report_without_secrets(runner, monkeypatch, tmp_
         tmp_path / "latest.log"
     ).read_text(encoding="utf-8")
     assert system_ai_env.vllm_api_key not in text
+    assert fake_key not in text
+    assert "<redacted>" in text
     assert "請提供絕對路徑" in text
+    assert all(
+        "<redacted>" in line
+        for result in report["results"]
+        for line in result["server_log"]
+    )
 
     assert runner.main(["--check"]) == 0
+
+
+def test_write_report_redacts_key_from_error_and_first_attempt(runner, monkeypatch, tmp_path) -> None:
+    """直接驗 write_report：error、server_log、巢狀 first_attempt 與 metrics 內的金鑰都要遮蔽。"""
+    from app.ai.system_config import system_ai_env
+
+    fake_key = "tj-fake-vllm-key-51ab08"
+    monkeypatch.setattr(system_ai_env, "vllm_api_key", fake_key)
+    monkeypatch.setattr(runner, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(runner, "REPORT_JSON", tmp_path / "latest.json")
+    monkeypatch.setattr(runner, "REPORT_LOG", tmp_path / "latest.log")
+
+    report = {
+        "report_version": runner.REPORT_VERSION,
+        "generated_at": "2026-12-24T00:00:00+00:00",
+        "endpoint": {"base_url": "http://localhost:8000/v1", "model": "test-model"},
+        "rounds": 1,
+        "cases_run": ["P1-path"],
+        "results": [
+            {
+                "case_id": "P1-path",
+                "round": 1,
+                "input": "我想看main.log",
+                "elapsed_seconds": 0.1,
+                "reply": "請提供絕對路徑",
+                "error": f"RuntimeError: 上游拒絕 Authorization: Bearer {fake_key}",
+                "proposal_status": "needs_information",
+                "created_count": 0,
+                "updated_count": 0,
+                "proposal_count": 0,
+                "model_requests": 1,
+                "tool_budget_exhausted": False,
+                "server_log": [f"INFO app.ai: 帶金鑰 {fake_key} 的請求失敗"],
+                "metrics": {"authorization": fake_key},
+                "proposal": [{"title": f"檢查金鑰 {fake_key}"}],
+                "first_attempt": {
+                    "error": f"HTTPError: 429，請求帶 {fake_key}",
+                    "reply": f"第一次嘗試（金鑰 {fake_key}）",
+                    "server_log": [f"ERROR app.ai: key={fake_key}"],
+                },
+            }
+        ],
+        "interrupted": False,
+        "complete": True,
+    }
+
+    runner.write_report(report)
+
+    text = (tmp_path / "latest.json").read_text(encoding="utf-8") + (
+        tmp_path / "latest.log"
+    ).read_text(encoding="utf-8")
+    assert fake_key not in text
+    assert "<redacted>" in text
+    assert "請提供絕對路徑" in text
+    assert "第一次嘗試" in text
+
+    written = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
+    result = written["results"][0]
+    assert result["error"] == "RuntimeError: 上游拒絕 Authorization: Bearer <redacted>"
+    assert result["server_log"] == ["INFO app.ai: 帶金鑰 <redacted> 的請求失敗"]
+    assert result["metrics"] == {"authorization": "<redacted>"}
+    assert result["proposal"] == [{"title": "檢查金鑰 <redacted>"}]
+    assert result["first_attempt"]["error"] == "HTTPError: 429，請求帶 <redacted>"
+    assert result["first_attempt"]["reply"] == "第一次嘗試（金鑰 <redacted>）"
+    assert result["first_attempt"]["server_log"] == ["ERROR app.ai: key=<redacted>"]
+    # 呼叫端手上的 report 不被改寫，遮蔽只作用在寫出的副本。
+    assert fake_key in report["results"][0]["error"]
+    assert fake_key in report["results"][0]["first_attempt"]["reply"]
+
+
+def test_write_report_with_empty_key_does_not_mangle_text(runner, monkeypatch, tmp_path) -> None:
+    """金鑰為空字串時不取代，否則 replace('', ...) 會把字串插滿 <redacted>。"""
+    from app.ai.system_config import system_ai_env
+
+    monkeypatch.setattr(system_ai_env, "vllm_api_key", "")
+    monkeypatch.setattr(runner, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(runner, "REPORT_JSON", tmp_path / "latest.json")
+    monkeypatch.setattr(runner, "REPORT_LOG", tmp_path / "latest.log")
+
+    runner.write_report(
+        {
+            "report_version": runner.REPORT_VERSION,
+            "generated_at": "2026-12-24T00:00:00+00:00",
+            "endpoint": {"base_url": "http://localhost:8000/v1", "model": "test-model"},
+            "rounds": 1,
+            "cases_run": ["P1-path"],
+            "results": [
+                {
+                    "case_id": "P1-path",
+                    "round": 1,
+                    "input": "我想看main.log",
+                    "elapsed_seconds": 0.1,
+                    "reply": "請提供絕對路徑",
+                    "proposal_status": "needs_information",
+                    "created_count": 0,
+                    "updated_count": 0,
+                    "proposal_count": 0,
+                    "model_requests": 1,
+                    "tool_budget_exhausted": False,
+                    "server_log": ["INFO app.ai: 正常記錄"],
+                }
+            ],
+            "interrupted": False,
+            "complete": True,
+        }
+    )
+
+    written = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
+    assert written["results"][0]["reply"] == "請提供絕對路徑"
+    assert written["results"][0]["server_log"] == ["INFO app.ai: 正常記錄"]
+    assert "<redacted>" not in (tmp_path / "latest.log").read_text(encoding="utf-8")
+
+
+def test_live_main_console_output_does_not_leak_key_from_error(
+    runner, monkeypatch, tmp_path, capsys
+) -> None:
+    """main() --live 結束時以遮蔽後的副本呼叫 check_report，主控台不得印出金鑰。"""
+    from app.ai.system_config import system_ai_env
+
+    fake_key = "tj-fake-vllm-key-9f27c2"
+    monkeypatch.setattr(system_ai_env, "vllm_api_key", fake_key)
+
+    async def fake_round(case, round_no, _service):
+        return {
+            "case_id": case.case_id,
+            "round": round_no,
+            "input": case.message,
+            "elapsed_seconds": 0.1,
+            "error": f"RuntimeError: 上游拒絕 Authorization: Bearer {fake_key}",
+            "server_log": [],
+        }
+
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    monkeypatch.setattr(runner, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(runner, "REPORT_JSON", tmp_path / "latest.json")
+    monkeypatch.setattr(runner, "REPORT_LOG", tmp_path / "latest.log")
+
+    assert runner.main(["--live", "--case", "P1-path", "--pause", "0", "--rounds", "1"]) == 1
+    out = capsys.readouterr().out
+    assert fake_key not in out
+    assert "<redacted>" in out
+    assert "NEEDS_REVIEW" in out
+    text = (tmp_path / "latest.json").read_text(encoding="utf-8") + (
+        tmp_path / "latest.log"
+    ).read_text(encoding="utf-8")
+    assert fake_key not in text
+
+
+@pytest.mark.asyncio
+async def test_run_round_redacts_key_before_truncating_error(runner, monkeypatch) -> None:
+    """金鑰剛好跨越 500 字截斷邊界時，先遮蔽再截斷才不會留下金鑰片段。"""
+    from types import SimpleNamespace
+
+    from app.ai.system_config import system_ai_env
+    from app.ai.teacher_judge import chat_transport
+
+    fake_key = "tj-fake-vllm-key-51ab08"
+    monkeypatch.setattr(system_ai_env, "vllm_api_key", fake_key)
+
+    async def model_call(*_args, **_kwargs):
+        return {}, {}
+
+    monkeypatch.setattr(chat_transport, "call_vllm_message", model_call)
+
+    async def chat_with_rubric(*_args, **_kwargs):
+        # 前綴讓金鑰跨越截斷邊界：先截斷會留下前 16 個字元的片段。
+        raise RuntimeError("A" * 470 + fake_key + "B" * 100)
+
+    record = await runner.run_round(
+        runner.CASES_BY_ID["P1-path"],
+        1,
+        SimpleNamespace(chat_with_rubric=chat_with_rubric),
+    )
+
+    assert fake_key not in record["error"]
+    assert fake_key[:16] not in record["error"]
+    assert "<redacted>" in record["error"]
+    assert len(record["error"]) <= 500
 
 
 def test_rate_limited_round_is_retried_once_then_recorded(runner, monkeypatch, tmp_path, capsys) -> None:
@@ -503,3 +695,192 @@ def test_live_run_resolves_model_capabilities_before_the_first_round(runner, mon
     monkeypatch.setattr(runner, "run_round", fake_round)
     asyncio.run(runner.run_live([runner.CASES_BY_ID["P1-path"]], 0, rounds=1))
     assert events[0].startswith("warm_up:") and events[1:] == ["round:1"]
+
+
+# ------------------------------------------------------------------ 回歸：匯入順序、未知 tag、429 誤判、中斷
+
+
+def test_app_import_happens_after_chdir_to_backend(runner) -> None:
+    source = (Path(__file__).resolve().parents[1] / "teacher_judge_live.py").read_text(
+        encoding="utf-8"
+    )
+    assert source.index("os.chdir(BACKEND_ROOT)") < source.index(
+        "from app.ai.teacher_judge import attachment_itemwise"
+    )
+    assert runner.attachment_itemwise is not None
+
+
+def test_select_unknown_tag_exits_with_available_tags(runner) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        runner.select_cases([], ["missing-paths"])
+    assert "missing-paths" in str(excinfo.value)
+    assert "missing-path" in str(excinfo.value)
+
+
+def test_live_unknown_tag_writes_no_report(runner, monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(runner, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(runner, "REPORT_JSON", tmp_path / "latest.json")
+    monkeypatch.setattr(runner, "REPORT_LOG", tmp_path / "latest.log")
+    with pytest.raises(SystemExit):
+        runner.main(["--live", "--tag", "missing-paths", "--pause", "0"])
+    assert not (tmp_path / "latest.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        (["INFO app.ai.teacher_judge.chat_transport: vLLM call successful: 4291 tokens in 1.00s (429.1 t/s)"], False),
+        (["INFO app.ai.teacher_judge.chat_transport: vLLM call successful: 1429 tokens in 1.00s (100.0 t/s)"], False),
+        (["ERROR app.ai.teacher_judge.chat_transport: vLLM API returned status 429"], True),
+        (["ERROR app.ai.teacher_judge.chat_transport: vLLM API returned status 502"], False),
+        (["WARNING app.ai: 429 Too Many Requests"], True),
+        ([], False),
+    ],
+)
+def test_was_rate_limited_only_matches_explicit_429(runner, lines, expected) -> None:
+    assert runner._was_rate_limited(lines) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("log_kind", "expected"), [("tokens", False), ("status", True)])
+async def test_run_round_rate_limited_only_on_real_429(runner, monkeypatch, log_kind, expected) -> None:
+    import logging
+    from types import SimpleNamespace
+
+    from app.ai.teacher_judge import chat_transport
+
+    async def model_call(*_args, **_kwargs):
+        return {}, {}
+
+    monkeypatch.setattr(chat_transport, "call_vllm_message", model_call)
+
+    async def chat_with_rubric(*_args, **_kwargs):
+        await chat_transport.call_vllm_message({})
+        logger = logging.getLogger("app.ai.teacher_judge.chat_transport")
+        if log_kind == "tokens":
+            logger.info("vLLM call successful: %s tokens in %.2fs (%.1f t/s)", 4291, 1.0, 429.1)
+        else:
+            logger.error("vLLM API returned status %s", 429)
+        return SimpleNamespace(
+            reply="請提供路徑",
+            proposal_status="needs_information",
+            tool_calls=[],
+            conversation_focus=None,
+            proposal=None,
+            metrics={},
+        )
+
+    record = await runner.run_round(
+        runner.CASES_BY_ID["P1-path"], 1, SimpleNamespace(chat_with_rubric=chat_with_rubric)
+    )
+    assert record.get("error") is None
+    assert record["rate_limited"] is expected
+
+
+def test_rate_limited_retry_keeps_first_attempt_in_report(runner, monkeypatch) -> None:
+    import asyncio
+
+    async def warm_up(*_args, **_kwargs):
+        return None
+
+    attempts: list[int] = []
+
+    async def fake_round(case, round_no, _service):
+        attempts.append(round_no)
+        if len(attempts) == 1:
+            return {
+                "case_id": case.case_id,
+                "round": round_no,
+                "input": case.message,
+                "reply": "第一次嘗試",
+                "elapsed_seconds": 0.1,
+                "server_log": [],
+                "rate_limited": True,
+            }
+        return {
+            **stopped_record(round=round_no),
+            "case_id": case.case_id,
+            "input": case.message,
+            "elapsed_seconds": 0.1,
+            "server_log": [],
+            "rate_limited": False,
+        }
+
+    monkeypatch.setattr("app.infrastructure.ai.model_capabilities.warm_up", warm_up)
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    report = asyncio.run(runner.run_live([runner.CASES_BY_ID["P1-path"]], 0, rounds=1))
+    result = report["results"][0]
+    assert attempts == [1, 1]
+    assert result["retried_after_429"] is True
+    assert result["first_attempt"]["reply"] == "第一次嘗試"
+    assert "第一次嘗試" in runner.render_log(report)
+
+
+def test_run_live_returns_partial_report_when_interrupted(runner, monkeypatch) -> None:
+    import asyncio
+
+    async def warm_up(*_args, **_kwargs):
+        return None
+
+    async def fake_round(case, round_no, _service):
+        if round_no == 2:
+            raise KeyboardInterrupt
+        return {
+            **stopped_record(round=round_no),
+            "case_id": case.case_id,
+            "elapsed_seconds": 0.1,
+            "server_log": [],
+        }
+
+    snapshots: list[dict[str, Any]] = []
+    monkeypatch.setattr("app.infrastructure.ai.model_capabilities.warm_up", warm_up)
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    report = asyncio.run(
+        runner.run_live(
+            [runner.CASES_BY_ID["P1-path"]], 0, rounds=3, on_progress=snapshots.append
+        )
+    )
+    assert report["interrupted"] is True
+    assert report["complete"] is False
+    assert [record["round"] for record in report["results"]] == [1]
+    assert len(snapshots) == 1
+    assert snapshots[0]["complete"] is False
+    assert [record["round"] for record in snapshots[0]["results"]] == [1]
+    assert runner.check_report(report) == 1
+
+
+def test_interrupted_live_run_keeps_completed_rounds_in_latest(runner, monkeypatch, tmp_path) -> None:
+    async def fake_round(case, round_no, _service):
+        if round_no == 2:
+            raise KeyboardInterrupt
+        return {
+            **stopped_record(round=round_no),
+            "case_id": case.case_id,
+            "input": case.message,
+            "elapsed_seconds": 0.1,
+            "server_log": [],
+        }
+
+    monkeypatch.setattr(runner, "run_round", fake_round)
+    monkeypatch.setattr(runner, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(runner, "REPORT_JSON", tmp_path / "latest.json")
+    monkeypatch.setattr(runner, "REPORT_LOG", tmp_path / "latest.log")
+
+    assert runner.main(["--live", "--case", "P1-path", "--pause", "0", "--rounds", "3"]) == 1
+    report = json.loads((tmp_path / "latest.json").read_text(encoding="utf-8"))
+    assert report["interrupted"] is True
+    assert report["complete"] is False
+    assert [record["round"] for record in report["results"]] == [1]
+    assert not (tmp_path / "latest.json.tmp").exists()
+    assert not (tmp_path / "latest.log.tmp").exists()
+
+
+def test_check_report_interrupted_report_is_not_pass(runner) -> None:
+    report = {
+        "cases_run": ["P1-path"],
+        "rounds": 3,
+        "interrupted": True,
+        "complete": False,
+        "results": [stopped_record(round=i) for i in (1, 2, 3)],
+    }
+    assert runner.check_report(report) == 1

@@ -135,40 +135,70 @@
   transition: opacity 0.5s var(--ease);
 }
 
+/* 前蓋固定 120px，扣內距後內容只剩 94px：名稱最多兩行、規格只留一行，
+   說明吃名稱與規格列之間剩下的高度（見 .descriptionBox），名稱一行時放兩行、
+   佔兩行時只留一行；名稱與規格一律不收縮，溢出時由 .label 的 overflow
+   截在前蓋內，不外溢到資料夾外。規格太長時最後一項以省略號截斷，
+   不換成第二行把前蓋撐高 */
 .label {
   position: absolute;
   inset: 0;
   display: flex;
   flex-direction: column;
-  padding: 17px 22px 13px;
+  overflow: hidden;
+  padding: 15px 22px 11px;
   color: #fff;
 }
 
 .name {
+  display: -webkit-box;
+  flex-shrink: 0;
   font-size: $font-size-18;
   font-weight: $font-weight-700;
   line-height: 1.35;
+  overflow: hidden;
   overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   text-shadow: 0 1px 1px rgba(20, 38, 84, 0.25);
+}
+
+/* 說明區吃掉名稱與規格列之間剩下的高度，讓容器查詢依實際剩餘高度決定行數：
+   名稱一行（約 24px）時剩約 45px，名稱兩行（約 49px）時剩約 21px。
+   規格列靠底靠 .meta 的 margin-top: auto；沒有說明時不畫這一層 */
+.descriptionBox {
+  flex: 1 1 0;
+  min-height: 0;
+  margin-top: 2px;
+  overflow: hidden;
+  container-type: size;
 }
 
 .description {
   display: -webkit-box;
-  margin-top: 2px;
   overflow: hidden;
   font-size: $font-size-12;
   line-height: 1.5;
   color: rgba(255, 255, 255, 0.92);
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 1;
+}
+
+/* 說明一行 18px、兩行 36px：剩餘高度到 36px 才放第二行 */
+@container (min-height: 36px) {
+  .description {
+    -webkit-line-clamp: 2;
+  }
 }
 
 .meta {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 14px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  gap: 4px 8px;
   margin-top: auto;
-  padding-top: 6px;
+  padding-top: 4px;
+  overflow: hidden;
   font-size: $font-size-12;
   line-height: 18px;
   color: rgba(255, 255, 255, 0.92);
@@ -176,12 +206,27 @@
 
   > span {
     display: inline-flex;
+    flex: none;
     align-items: center;
     gap: 4px;
     white-space: nowrap;
   }
 
-  :global(.material-icons-outlined) { opacity: 0.75; }
+  /* 規格總長超過前蓋寬度時只壓最後一項，前面的規格保持完整 */
+  > span:last-child {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .metaText {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  :global(.material-icons-outlined) { flex: none; opacity: 0.75; }
 }
 
 /* ── 滑入：前蓋往前微傾、紙往上探——只是預覽，點擊才進確認頁 ── */

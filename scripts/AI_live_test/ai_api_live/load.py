@@ -11,7 +11,7 @@ import os
 import tempfile
 import time
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
@@ -29,7 +29,7 @@ from .core import (
     RequestCancelled,
     RequestResult,
 )
-from .http import _request_one
+from .http import _request_one, fetch_status
 
 
 def choose_models(
@@ -94,6 +94,14 @@ def scenario_cases(
     else:
         raise LoadConfigurationError(f"scenario has no fixed cases: {scenario}")
     if max(counts) > per_key:
+        if scenario == "fairness":
+            # fairness 固定讓第一把 key 送 FAIRNESS_FIRST_KEY 個，與 total 無關；
+            # 增加金鑰數無法解決，唯一辦法是提高該帳號的同時進行上限。
+            raise LoadConfigurationError(
+                f"fairness would send {FAIRNESS_FIRST_KEY} requests on one key; "
+                f"raise the in-progress limit to {FAIRNESS_FIRST_KEY} "
+                f"(each account allows {per_key} at once)"
+            )
         raise LoadConfigurationError(
             f"{scenario} would send {max(counts)} requests on one key; "
             f"use at least {math.ceil(total / per_key)} keys "
@@ -101,11 +109,72 @@ def scenario_cases(
             f"or raise the in-progress limit to {max(counts)}"
         )
     cases: list[LoadCase] = []
-    for round_index in range(max(counts)):
+    if scenario == "fairness":
+        # 先送第一把 key 的全部請求，再送其他 key 各一個：這樣第一把 key 的
+        # 第 2 個請求是先到的，公平排隊會把它排到其他人的第一個之後，
+        # 純先到先服務則會讓它先完成，judge_fairness 才分得出來。
         for credential, count in zip(credentials, counts, strict=True):
-            if count > round_index:
+            for _ in range(count):
                 cases.append(LoadCase(len(cases), model, stream, credential))
+    else:
+        for round_index in range(max(counts)):
+            for credential, count in zip(credentials, counts, strict=True):
+                if count > round_index:
+                    cases.append(LoadCase(len(cases), model, stream, credential))
     return tuple(cases)
+
+
+# fairness 的前導請求要先確認已進入後端：in_progress 在 AdmissionQueue
+# 之前就加一，等到達到預期數再留一小段緩衝，才送其他 key 的請求。
+FAIRNESS_LEAD_TIMEOUT_SECONDS = 10.0
+FAIRNESS_LEAD_POLL_SECONDS = 0.05
+FAIRNESS_LEAD_BUFFER_SECONDS = 0.25
+
+
+async def wait_first_key_in_progress(
+    client: httpx.AsyncClient,
+    proxy_url: str,
+    credential: Credential,
+    *,
+    expected: int = FAIRNESS_FIRST_KEY,
+    timeout_seconds: float = FAIRNESS_LEAD_TIMEOUT_SECONDS,
+    poll_seconds: float = FAIRNESS_LEAD_POLL_SECONDS,
+    buffer_seconds: float = FAIRNESS_LEAD_BUFFER_SECONDS,
+) -> None:
+    """輪詢第一把 key 的 status，等 ``in_progress`` 達到 ``expected``。
+
+    逾時，或看到 in_progress 曾上升後又下降（有請求在其他請求進入前
+    已完成，剩下的請求永遠湊不到 ``expected`` 個同時進行）時丟
+    ``LoadConfigurationError``，呼叫端據此回報前提不成立，不可默默
+    送出後段請求。達到預期數後留 ``buffer_seconds`` 緩衝，讓前導
+    請求真的進到佇列再回傳。
+    """
+    deadline = time.monotonic() + timeout_seconds
+    highest_seen = 0
+    while True:
+        status = await fetch_status(client, proxy_url, credential)
+        current = status.get("in_progress")
+        if not isinstance(current, int) or isinstance(current, bool):
+            raise LoadConfigurationError(
+                f"key {credential.index:02d} status is missing a valid in_progress"
+            )
+        if current >= expected:
+            await asyncio.sleep(buffer_seconds)
+            return
+        if current < highest_seen:
+            raise LoadConfigurationError(
+                f"fairness premise not met: key {credential.index:02d} finished a "
+                f"request before {expected} were in progress "
+                f"(in_progress {highest_seen} -> {current})"
+            )
+        highest_seen = max(highest_seen, current)
+        if time.monotonic() >= deadline:
+            raise LoadConfigurationError(
+                f"fairness premise not met: key {credential.index:02d} in_progress "
+                f"did not reach {expected} within {timeout_seconds:g}s "
+                f"(last seen {current})"
+            )
+        await asyncio.sleep(poll_seconds)
 
 
 async def run_simultaneous(
@@ -117,8 +186,15 @@ async def run_simultaneous(
     secrets: Sequence[str],
     result_slots: list[RequestResult | None],
     prompt: str = DEFAULT_PROMPT,
+    lead: int = 0,
+    lead_ready: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
-    """所有請求同時送出（burst／fairness／overflow）。"""
+    """所有請求同時送出（burst／fairness／overflow）。
+
+    ``lead`` > 0 時先送前 ``lead`` 個 case，等 ``lead_ready()`` 回來
+    才送其餘 case；``lead`` 為 0 時行為不變。``lead_ready`` 失敗或
+    被取消時，已建立的 task 一律取消並收齊後再往外拋。
+    """
     started = time.perf_counter()
 
     async def one(index: int) -> None:
@@ -137,7 +213,34 @@ async def run_simultaneous(
             raise
         result_slots[index] = replace(row, scheduled_ms=0, sent_ms=sent_ms)
 
-    await asyncio.gather(*(one(index) for index in range(len(cases))))
+    if lead < 0 or lead > len(cases):
+        raise LoadConfigurationError(f"lead must be between 0 and {len(cases)}")
+    tasks: list[asyncio.Task[None]] = []
+    try:
+        if lead:
+            tasks = [
+                asyncio.create_task(one(index)) for index in range(lead)
+            ]
+            if lead_ready is not None:
+                await lead_ready()
+            tasks.extend(
+                asyncio.create_task(one(index))
+                for index in range(lead, len(cases))
+            )
+        else:
+            tasks = [
+                asyncio.create_task(one(index)) for index in range(len(cases))
+            ]
+        await asyncio.gather(*tasks)
+    except BaseException:
+        # gather 在第一個子工作失敗時就把例外交出來、不等其他子工作；
+        # 先取消並收齊，否則還在關閉連線的請求欄位還是 None，
+        # 呼叫端會把已送出的請求誤記成 not_sent。lead_ready 失敗或
+        # 被取消時同理：只取消已經建立的 task，不送後段。
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def run_retry_storm(
@@ -154,7 +257,8 @@ async def run_retry_storm(
     prompt: str = DEFAULT_PROMPT,
     per_key: int = 3,
 ) -> None:
-    """每把 key per_key 個並行；被拒（429／503）就依 Retry-After（沒有則 1 秒）重送，到 duration 停止。"""
+    """每把 key per_key 個並行；被拒（429／503）就依 Retry-After（沒有則 1 秒）重送，
+    其他失敗至少等 1 秒再重送，到 duration 停止。"""
     started = time.perf_counter()
     deadline = started + duration
     sequence = itertools.count()
@@ -176,8 +280,13 @@ async def run_retry_storm(
                 rows.append(replace(exc.result, scheduled_ms=sent_ms, sent_ms=sent_ms))
                 raise
             rows.append(replace(row, scheduled_ms=sent_ms, sent_ms=sent_ms))
-            if row.status_code in RETRY_STATUSES:
-                wait = row.retry_after if row.retry_after is not None else 1
+            if not row.ok:
+                # 429／503 依 Retry-After（沒有則 1 秒）；其他失敗（500、502、
+                # 連線錯誤等）至少等 1 秒再重送，避免對故障中的伺服器全速狂送。
+                if row.status_code in RETRY_STATUSES:
+                    wait = row.retry_after if row.retry_after is not None else 1
+                else:
+                    wait = 1
                 await asyncio.sleep(max(0.0, min(wait, deadline - time.perf_counter())))
 
     workers = [

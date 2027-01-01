@@ -1,5 +1,6 @@
 {
   "userGroup.notFound": "グループが見つかりません",
   "userGroup.nameExists": "「{name}」という名前のグループはすでに存在します",
-  "userGroup.nameRequired": "グループ名を入力してください"
+  "userGroup.nameRequired": "グループ名を入力してください",
+  "userGroup.tooManyMembers": "一度に追加できるのは {limit} 人までです。分割して取り込んでください。"
 }

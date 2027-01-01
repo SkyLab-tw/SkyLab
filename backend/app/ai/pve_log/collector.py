@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import re
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -157,6 +159,19 @@ def _collect_nodes(proxmox: ProxmoxAPI) -> list[NodeInfo]:
     return result
 
 
+def _storage_is_enabled(item: Mapping[str, Any]) -> bool:
+    """儲存空間是否啟用：``/nodes/{node}/storage`` 回傳 ``enabled``。
+
+    有 ``enabled`` 就以它為準（與 operations._storage_is_enabled 一致），
+    沒有才退回設定檔的 ``disable``。只看 ``disable`` 會讓停用的儲存
+    （enabled=0）被誤報為啟用。
+    """
+    enabled = item.get("enabled")
+    if enabled is None:
+        return item.get("disable") not in (1, "1", True, "true")
+    return enabled not in (0, "0", False, "false")
+
+
 def _collect_storages_for_node(proxmox: ProxmoxAPI, node: str) -> list[StorageInfo]:
     items = proxmox.nodes(node).storage.get()
 
@@ -176,7 +191,7 @@ def _collect_storages_for_node(proxmox: ProxmoxAPI, node: str) -> list[StorageIn
                 total_bytes=total,
                 used_pct=_usage_pct(used, total),
                 active=safe_bool(item.get("active", 1)),
-                enabled=not safe_bool(item.get("disable", 0)),
+                enabled=_storage_is_enabled(item),
                 shared=safe_bool(item.get("shared", 0)),
             )
         )
@@ -188,10 +203,14 @@ def _collect_resource_summary(item: dict[str, Any]) -> ResourceSummary:
     mem_total = safe_int(item.get("maxmem"))
     disk_used = safe_int(item.get("disk"))
     disk_total = safe_int(item.get("maxdisk"))
+    resource_type = str(item.get("type") or "unknown")
+    # PVE 的 cluster/resources 對 qemu 不提供磁碟已用量，disk 固定回 0；
+    # 那是「未知」，不是真的沒用磁碟，設為 None 讓分頁排序排到最後。
+    disk_unknown = resource_type == "qemu" and disk_used == 0
     return ResourceSummary(
         vmid=safe_int(item.get("vmid")),
         name=str(item.get("name") or ""),
-        resource_type=str(item.get("type") or "unknown"),
+        resource_type=resource_type,
         node=str(item.get("node") or "unknown"),
         status=str(item.get("status") or "unknown"),
         pool=item.get("pool") or None,
@@ -200,9 +219,9 @@ def _collect_resource_summary(item: dict[str, Any]) -> ResourceSummary:
         mem_used_bytes=mem_used,
         mem_total_bytes=mem_total,
         mem_used_pct=_usage_pct(mem_used, mem_total),
-        disk_used_bytes=disk_used,
+        disk_used_bytes=None if disk_unknown else disk_used,
         disk_total_bytes=disk_total,
-        disk_used_pct=_usage_pct(disk_used, disk_total),
+        disk_used_pct=None if disk_unknown else _usage_pct(disk_used, disk_total),
         net_in_bytes=safe_int(item.get("netin")),
         net_out_bytes=safe_int(item.get("netout")),
         uptime_seconds=safe_int(item.get("uptime")) or None,
@@ -218,6 +237,8 @@ def _collect_resource_status(proxmox: ProxmoxAPI, node: str, vmid: int, resource
 
     mem_used = safe_int(s.get("mem"))
     mem_total = safe_int(s.get("maxmem"))
+    qmp_status = str(s.get("qmpstatus")).strip() if s.get("qmpstatus") else None
+    lock = str(s.get("lock")).strip() if s.get("lock") else None
     return ResourceStatus(
         vmid=vmid,
         node=node,
@@ -235,7 +256,79 @@ def _collect_resource_status(proxmox: ProxmoxAPI, node: str, vmid: int, resource
         net_out_bytes=safe_int(s.get("netout")),
         uptime_seconds=safe_int(s.get("uptime")) or None,
         pid=safe_int(s.get("pid")) or None,
+        qmp_status=qmp_status,
+        lock=lock,
     )
+
+
+_QEMU_DISK_PREFIX_ORDER = ("scsi", "virtio", "sata", "ide")
+_QEMU_DISK_KEY_RE = re.compile(r"^(scsi|virtio|sata|ide)(\d+)$")
+_DISK_SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)([KMGT]?)$")
+# size= 的單位換算成 GiB：PVE 寫的 1T 是 1024 GiB，M／K 以 1024 為基底。
+_DISK_SIZE_GIB_FACTORS = {"": 1.0, "K": 1 / 1024**2, "M": 1 / 1024, "G": 1.0, "T": 1024.0}
+
+
+def _is_usable_disk_value(value: Any) -> bool:
+    """磁碟設定值是否像一顆可開機的磁碟（略過光碟機與 cloudinit）。"""
+    if not value:
+        return False
+    text = str(value).lower()
+    return "media=cdrom" not in text and "cloudinit" not in text
+
+
+def _qemu_boot_disk_str(config: Mapping[str, Any]) -> str:
+    """VM 開機磁碟的設定字串；找不到回空字串。
+
+    先看 ``boot`` 的開機順序裡的第一顆磁碟，再看舊欄位 ``bootdisk``，
+    最後依 scsi／virtio／sata／ide、各槽由小到大掃描。PVE 有
+    ``order=`` 時舊的 ``bootdisk`` 會被忽略，兩者同時存在且不同時
+    以開機順序為準。寫死 scsi0 會漏掉 virtio0／sata0／ide0 開機的機器。
+    """
+    boot = str(config.get("boot") or "")
+    if "order=" in boot:
+        order = boot.split("order=", 1)[1]
+        for token in re.split(r"[;,]", order):
+            key = token.strip()
+            if _QEMU_DISK_KEY_RE.match(key) and _is_usable_disk_value(config.get(key)):
+                return str(config[key])
+
+    bootdisk = str(config.get("bootdisk") or "").strip()
+    if bootdisk and _is_usable_disk_value(config.get(bootdisk)):
+        return str(config[bootdisk])
+
+    def _sort_key(key: str) -> tuple[int, int]:
+        match = _QEMU_DISK_KEY_RE.match(key)
+        assert match is not None
+        return (_QEMU_DISK_PREFIX_ORDER.index(match.group(1)), int(match.group(2)))
+
+    for key in sorted(
+        (key for key in config if _QEMU_DISK_KEY_RE.match(key)), key=_sort_key
+    ):
+        if _is_usable_disk_value(config.get(key)):
+            return str(config[key])
+    return ""
+
+
+def _parse_disk_size_gb(disk_str: str) -> int | None:
+    """從磁碟設定字串的 ``size=`` 解析容量（GB，整數）。
+
+    支援 K／M／G／T（與無單位，視為 G）；小於 1 GB 的容量向上取整到 1，
+    讓欄位不會因為整數截斷而報成 0。解析失敗回 None。
+    """
+    if "size=" not in disk_str:
+        return None
+    size_part = disk_str.split("size=", 1)[1].split(",")[0].strip().upper()
+    match = _DISK_SIZE_RE.match(size_part)
+    if match is None:
+        return None
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return None
+    gib = value * _DISK_SIZE_GIB_FACTORS[match.group(2).upper()]
+    if gib <= 0:
+        return 0
+    return max(1, math.ceil(gib - 1e-9))
 
 
 def _collect_resource_config(proxmox: ProxmoxAPI, node: str, vmid: int, resource_type: str) -> ResourceConfig | None:
@@ -244,25 +337,35 @@ def _collect_resource_config(proxmox: ProxmoxAPI, node: str, vmid: int, resource
     else:
         c = proxmox.nodes(node).lxc(vmid).config.get()
 
-    disk_key = "scsi0" if resource_type == "qemu" else "rootfs"
-    disk_str = c.get(disk_key, "")
-    disk_size_gb = None
-    if "size=" in disk_str:
-        size_part = disk_str.split("size=")[1].split(",")[0].strip()
-        if size_part.endswith("G"):
-            try:
-                disk_size_gb = int(size_part[:-1])
-            except ValueError:
-                # size 解析失敗時保留 disk_size_gb=None
-                pass
+    if resource_type == "qemu":
+        disk_str = _qemu_boot_disk_str(c)
+    else:
+        disk_str = str(c.get("rootfs") or "")
+    disk_size_gb = _parse_disk_size_gb(disk_str) if disk_str else None
 
     name_key = "name" if resource_type == "qemu" else "hostname"
+    if resource_type == "qemu":
+        # QEMU 設定檔的 cores 是每個 socket 的核心數，總數要乘上 sockets
+        # （缺值各視為 1）；不乘的話會與 summary／status 的總 vCPU 不一致。
+        # PVE 的 cores 預設是 1：只有 sockets、沒有 cores 時總數就是
+        # 1 × sockets，不能退回 cpus 而算成沒有核心數。
+        cores = safe_int(c.get("cores"))
+        sockets = safe_int(c.get("sockets"))
+        if cores > 0:
+            cpu_cores: int | None = cores * (sockets if sockets > 0 else 1)
+        elif sockets > 0:
+            cpu_cores = sockets
+        else:
+            cpu_cores = safe_int(c.get("cpus")) or None
+    else:
+        # LXC 設定檔的 cpus 本來就是總核心數，不用乘。
+        cpu_cores = safe_int(c.get("cpus") or c.get("cores")) or None
     return ResourceConfig(
         vmid=vmid,
         node=node,
         resource_type=resource_type,
         name=c.get(name_key) or None,
-        cpu_cores=safe_int(c.get("cores") or c.get("cpus")) or None,
+        cpu_cores=cpu_cores,
         cpu_type=c.get("cpu") or None,
         memory_mb=safe_int(c.get("memory")) or None,
         disk_info=disk_str or None,
@@ -351,17 +454,25 @@ def _empty_cluster_info() -> ClusterInfo:
 
 
 def _merge_cluster_infos(infos: list[ClusterInfo]) -> ClusterInfo:
-    """把多個 PVE 連線的叢集概覽合併成一份（單一連線時原樣回傳）。"""
+    """把多個 PVE 連線的叢集概覽合併成一份（單一連線時原樣回傳）。
+
+    只有叢集連線才有 quorum 的概念：單機連線的 quorate 永遠是 False，
+    若把它也算進 ``all(...)``，只要有一條單機連線，合併結果就會誤報
+    叢集失去 quorum。因此只對 ``is_cluster`` 的連線計算；沒有任何
+    叢集連線時維持 False（此時 is_cluster 也是 False，逐連線明細
+    會說明各連線都是單機）。
+    """
     if not infos:
         return _empty_cluster_info()
     if len(infos) == 1:
         return infos[0]
     names = [info.cluster_name for info in infos if info.cluster_name]
+    cluster_infos = [info for info in infos if info.is_cluster]
     return ClusterInfo(
         cluster_name=", ".join(names) or None,
-        is_cluster=any(info.is_cluster for info in infos),
+        is_cluster=bool(cluster_infos),
         node_count=sum(info.node_count for info in infos),
-        quorate=all(info.quorate for info in infos),
+        quorate=all(info.quorate for info in cluster_infos) if cluster_infos else False,
         cluster_version=None,
     )
 
@@ -386,6 +497,7 @@ class PveToolContext:
     _node_clients: dict[str, ProxmoxAPI] = field(default_factory=dict)
     _cluster: ClusterInfo | None = None
     _cluster_loaded: bool = False
+    _cluster_infos: list[tuple[int | None, ClusterInfo]] = field(default_factory=list)
     _nodes: list[NodeInfo] = field(default_factory=list)
     _nodes_loaded: bool = False
     _storages_by_node: dict[str, list[StorageInfo]] = field(default_factory=dict)
@@ -393,9 +505,15 @@ class PveToolContext:
     _resources_loaded: bool = False
     _resource_load_failed: bool = False
     _resource_load_partial: bool = False
-    _statuses: dict[int, ResourceStatus | None] = field(default_factory=dict)
-    _configs: dict[int, ResourceConfig | None] = field(default_factory=dict)
-    _interfaces: dict[int, list[NetworkInterface]] = field(default_factory=dict)
+    # 明細快取以 (node, vmid) 為鍵：不同 PVE 連線可能各有一台同號
+    # 機器，只用 vmid 會把兩台的狀態／設定互相蓋掉。
+    _statuses: dict[tuple[str, int], ResourceStatus | None] = field(
+        default_factory=dict
+    )
+    _configs: dict[tuple[str, int], ResourceConfig | None] = field(default_factory=dict)
+    _interfaces: dict[tuple[str, int], list[NetworkInterface]] = field(
+        default_factory=dict
+    )
 
     def _connection_clients(self) -> list[tuple[int | None, ProxmoxAPI]]:
         """回傳本 request 要查詢的 (connection_id, client) 清單（request 內快取）。"""
@@ -442,7 +560,7 @@ class PveToolContext:
             infos: list[ClusterInfo] = []
             for connection_id, client in self._connection_clients():
                 try:
-                    infos.append(_retry(_collect_cluster_info, client))
+                    info = _retry(_collect_cluster_info, client)
                 except Exception as exc:
                     label = (
                         "叢集資訊"
@@ -450,6 +568,9 @@ class PveToolContext:
                         else f"連線 {connection_id} 叢集資訊"
                     )
                     self._record_error(label, exc)
+                    continue
+                infos.append(info)
+                self._cluster_infos.append((connection_id, info))
             self._cluster = _merge_cluster_infos(infos)
         assert self._cluster is not None
         return self._cluster
@@ -546,27 +667,28 @@ class PveToolContext:
 
     def _load_resource_detail_fields(self, summary: ResourceSummary) -> None:
         vmid = summary.vmid
+        key = (summary.node, vmid)
         if (
-            vmid in self._statuses
-            and vmid in self._configs
-            and vmid in self._interfaces
+            key in self._statuses
+            and key in self._configs
+            and key in self._interfaces
         ):
             return
 
         # 先標記不適用欄位，避免同一 request 內重複判斷或重抓。
-        if vmid not in self._configs and not settings.collector_fetch_config:
-            self._configs[vmid] = None
-        if vmid not in self._interfaces and not (
+        if key not in self._configs and not settings.collector_fetch_config:
+            self._configs[key] = None
+        if key not in self._interfaces and not (
             settings.collector_fetch_lxc_interfaces
             and summary.resource_type == "lxc"
             and summary.status == "running"
         ):
-            self._interfaces[vmid] = []
+            self._interfaces[key] = []
 
         proxmox = self._client_for_node(summary.node)
         pending: dict[str, Future[Any]] = {}
         with ThreadPoolExecutor(max_workers=3) as pool:
-            if vmid not in self._statuses:
+            if key not in self._statuses:
                 pending["status"] = pool.submit(
                     _retry,
                     _collect_resource_status,
@@ -575,7 +697,7 @@ class PveToolContext:
                     vmid,
                     summary.resource_type,
                 )
-            if vmid not in self._configs:
+            if key not in self._configs:
                 pending["config"] = pool.submit(
                     _retry,
                     _collect_resource_config,
@@ -584,7 +706,7 @@ class PveToolContext:
                     vmid,
                     summary.resource_type,
                 )
-            if vmid not in self._interfaces:
+            if key not in self._interfaces:
                 pending["interfaces"] = pool.submit(
                     _retry,
                     _collect_lxc_interfaces,
@@ -601,11 +723,11 @@ class PveToolContext:
                     )
                     value = [] if field_name == "interfaces" else None
                 if field_name == "status":
-                    self._statuses[vmid] = value
+                    self._statuses[key] = value
                 elif field_name == "config":
-                    self._configs[vmid] = value
+                    self._configs[key] = value
                 else:
-                    self._interfaces[vmid] = value or []
+                    self._interfaces[key] = value or []
 
     def execute(
         self,
@@ -620,7 +742,20 @@ class PveToolContext:
         表格（get_resources 另附整份清單的統計），不把整份清單一次交出去。
         """
         if name == "get_cluster":
-            return self._load_cluster().model_dump(mode="json")
+            result = self._load_cluster().model_dump(mode="json")
+            if self._cluster_infos:
+                # 合併值只代表「所有叢集連線」；逐連線明細讓模型能分辨
+                # 單機（沒有 quorum 概念）與真的失去 quorum 的叢集。
+                # 單機連線的 quorate 以 null 表示不適用，不可讀成 False。
+                result["connections"] = [
+                    {
+                        **info.model_dump(mode="json"),
+                        "connection_id": connection_id,
+                        "quorate": info.quorate if info.is_cluster else None,
+                    }
+                    for connection_id, info in self._cluster_infos
+                ]
+            return result
         if name == "get_nodes":
             # PVE does not guarantee collection order. Pre-sort by the unique
             # node name so offset pages and requested-sort ties are stable.
@@ -654,7 +789,8 @@ class PveToolContext:
             if allowed_vmids is not None:
                 result = [item for item in result if item.vmid in allowed_vmids]
             # PVE 回傳的順序不固定；先依 vmid 排好，翻頁與同分時的先後才穩定。
-            result = sorted(result, key=lambda item: item.vmid)
+            # 跨連線同號機器用 node 當第二鍵，同一 vmid 的列才有固定順序。
+            result = sorted(result, key=lambda item: (item.vmid, item.node))
             return _list_result(
                 [item.model_dump(mode="json") for item in result],
                 RESOURCE_COLUMNS,
@@ -676,16 +812,50 @@ class PveToolContext:
                 return {
                     "error": "PVE 資源摘要無法取得；缺少資料不代表資源不存在。"
                 }
-            summary = next((item for item in resources if item.vmid == vmid), None)
-            if summary is None and self._resource_load_partial:
+            matches = [item for item in resources if item.vmid == vmid]
+            if args.get("node"):
+                matches = [
+                    item for item in matches if item.node == str(args["node"])
+                ]
+            if len(matches) > 1:
+                # 同一 vmid 出現在多台機器時不能猜取第一筆：明細與 Guest
+                # 診斷會把兩台的資料拼在一起。列出各節點，交由呼叫端
+                # 用 node 參數指定要看哪一台。
+                ordered_matches = sorted(matches, key=lambda item: item.node)
+                candidates = "；".join(
+                    f"node={item.node}（{item.name or '未命名'}，"
+                    f"{item.resource_type}，{item.status}）"
+                    for item in ordered_matches
+                )
+                return {
+                    "error": (
+                        f"VMID {vmid} 有多台機器：{candidates}。"
+                        "請指定 node 區分要查詢的機器。"
+                    ),
+                    # 機器可讀的同號標記與候選清單，讓 Guest 診斷不必
+                    # 只靠錯誤字串判斷，也能把原因與節點告訴管理員。
+                    "error_code": "vmidAmbiguous",
+                    "candidates": [
+                        {
+                            "node": item.node,
+                            "name": item.name or None,
+                            "resource_type": item.resource_type,
+                            "status": item.status,
+                        }
+                        for item in ordered_matches
+                    ],
+                }
+            if not matches and self._resource_load_partial:
                 return {
                     "error": "部分 PVE 連線的資源摘要無法取得；找不到不代表資源不存在。"
                 }
-            if summary is None:
+            if not matches:
                 return {"error": t("pveLog.vmidNotFound", vmid=vmid)}
+            summary = matches[0]
             self._load_resource_detail_fields(summary)
-            status = self._statuses.get(vmid)
-            config = self._configs.get(vmid)
+            key = (summary.node, vmid)
+            status = self._statuses.get(key)
+            config = self._configs.get(key)
             return {
                 "summary": summary.model_dump(mode="json"),
                 "status": status.model_dump(mode="json") if status else None,
@@ -696,7 +866,7 @@ class PveToolContext:
                 ),
                 "network_interfaces": [
                     item.model_dump(mode="json")
-                    for item in self._interfaces.get(vmid, [])
+                    for item in self._interfaces.get(key, [])
                 ],
             }
         return {"error": t("pveLog.unknownTool", name=name)}

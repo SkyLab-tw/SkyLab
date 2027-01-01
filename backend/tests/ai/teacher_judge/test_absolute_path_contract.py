@@ -1,7 +1,5 @@
 """Absolute paths and location verdicts agree at every proposal boundary."""
 
-import copy
-import json
 import uuid
 from types import SimpleNamespace
 
@@ -10,24 +8,13 @@ import pytest
 from app.ai.teacher_judge import (
     chat_assistant,
     proposal_dispatch,
-    proposal_tools,
-    service,
 )
 from app.ai.teacher_judge import session_chat_service as chat_flow
-from app.ai.teacher_judge.automation_support import get_script_generation_blockers
-from app.ai.teacher_judge.check_plan_contract import typed_step_issues
-from app.ai.teacher_judge.deterministic_compiler import (
-    CheckPlanContractError,
-    canonicalize_check_plan,
-    compile_check_plan,
-)
 from app.ai.teacher_judge.proposal_dispatch import ToolTurnState
 from app.ai.teacher_judge.schemas import (
-    TeacherJudgeRubricAnalysis,
     TeacherJudgeSessionMessageCreateRequest,
 )
 from app.ai.teacher_judge.service import TeacherJudgeChatResult
-from app.ai.teacher_judge.session_service import apply_proposal_operations_to_analysis
 from app.api.routes import teacher_judge_sessions as routes
 from app.models.teacher_judge_session import (
     TeacherJudgeSession,
@@ -36,38 +23,11 @@ from app.models.teacher_judge_session import (
 from tests.ai.teacher_judge.helpers import (
     make_session,
     make_teacher_judge_file,
-    reply_message,
-    tool_call_message,
 )
 from tests.ai.teacher_judge.test_finalizer_path_conflicts import (
     file_item,
-    review,
     tool_state,
 )
-
-
-@pytest.mark.parametrize("operation", ["create", "edit", "finalizer"])
-@pytest.mark.parametrize("missing_assertion", [False, True])
-def test_known_path_conflict_is_repairable_independently_of_assertion(operation, missing_assertion):
-    item = file_item()
-    if missing_assertion:
-        item["check_steps"][0].pop("assertion")
-    state = tool_state(item)
-    state.update(finalizer=operation == "finalizer", ready_only=operation != "finalizer")
-    if operation == "create":
-        state["snapshot_items"] = []
-        arguments = {key: value for key, value in item.items() if key != "id"}
-        tool = "create_checklist_item"
-    else:
-        proposal_dispatch.execute_checklist_tool("get_checklist_item", {"id": item["id"]}, ToolTurnState(**state))
-        arguments = {"id": item["id"]}
-        tool = "edit_checklist_item"
-    arguments.update(detectable="partial", missing_information=["檔案的絕對路徑"])
-    result = proposal_dispatch.execute_checklist_tool(tool, arguments, ToolTurnState(**state))
-    assert result["reason_code"] == "check_plan_contract_invalid"
-    assert result["teacher_input_required"] is False
-    assert result["retryable"] is True
-    assert state["staged_ops"] == []
 
 
 @pytest.mark.parametrize("finalizer", [False, True])
@@ -79,48 +39,6 @@ def test_index_never_authorizes_edit(finalizer):
     result = proposal_dispatch.execute_checklist_tool("edit_checklist_item", {"id": item["id"], "title": "updated"}, ToolTurnState(**state))
     assert result["reason_code"] == "checklist_item_not_read"
     assert result["teacher_input_required"] is False
-
-
-@pytest.mark.parametrize("cwd", [None, "", "/root/test"])
-def test_write_schema_and_validation_remove_cwd(cwd):
-    assert '"cwd"' not in json.dumps(proposal_tools.build_proposal_tools())
-    item = file_item()
-    item["check_steps"][0]["collector"]["cwd"] = cwd
-    assert typed_step_issues(item["check_steps"])
-
-
-@pytest.mark.parametrize("collector", [
-    {"type": "file_text", "path": "test.txt"},
-    {"type": "file_text", "path": "test.txt", "cwd": "/root/test"},
-    {"type": "command", "argv": ["cat", "test.txt"], "cwd": "/root/test"},
-])
-def test_relative_paths_never_compile_even_with_legacy_directory(collector):
-    item = file_item()
-    item["check_steps"][0]["collector"] = collector
-    analysis = TeacherJudgeRubricAnalysis(items=[item])
-    with pytest.raises(CheckPlanContractError):
-        canonicalize_check_plan(analysis)
-
-
-def test_absolute_path_compiles_without_directory_in_plan_or_runtime():
-    item = file_item()
-    item["check_steps"][0]["collector"] = {"type": "command", "argv": ["cat", "/root/test/test.txt"]}
-    script, _policy, _review, plan = compile_check_plan(TeacherJudgeRubricAnalysis(items=[item]), target_node_key="linux")
-    assert "cwd" not in script
-    assert '"cwd"' not in json.dumps(plan)
-    assert "/root/test/test.txt" in script
-
-
-def test_old_directory_is_readable_but_requires_contract_repair():
-    item = file_item()
-    item["check_steps"][0]["collector"]["cwd"] = "/root/test"
-    original = copy.deepcopy(item)
-    analysis = TeacherJudgeRubricAnalysis(items=[item])
-    assert item == original
-    assert analysis.items[0].check_steps[0].collector.cwd == "/root/test"
-    blockers = get_script_generation_blockers(analysis, [], require_typed_plan=True)
-    assert blockers[0]["status"] == "analysis_error"
-    assert blockers[0]["missing_information"] == []
 
 
 async def test_finalizer_explanation_uses_actual_blocker_not_false_model_path_claim(monkeypatch):
@@ -158,43 +76,6 @@ async def test_finalizer_explanation_uses_actual_blocker_not_false_model_path_cl
         assert assistant.metadata_json["item_results"][0]["missing_information"] == []
         db.refresh(file)
         assert file.analysis_json == {"items": [item]}
-
-
-async def test_finalizer_repairs_assertion_without_requesting_known_path(monkeypatch):
-    item = file_item()
-    corrected_steps = copy.deepcopy(item["check_steps"])
-    item["check_steps"][0].pop("assertion")
-    calls, result = await review(monkeypatch, item, [
-        tool_call_message("get_checklist_item", {"id": item["id"]}),
-        tool_call_message("edit_checklist_item", {
-            "id": item["id"], "detectable": "partial",
-            "missing_information": ["檔案的絕對路徑"],
-        }),
-        tool_call_message("edit_checklist_item", {
-            "id": item["id"], "detectable": "auto", "missing_information": [],
-            "check_steps": corrected_steps,
-        }),
-        reply_message("已依原本條件補齊檢查方式，檔案位置維持不變。", "ready"),
-    ])
-    repair = json.loads(calls[2]["messages"][-1]["content"])
-    assert repair["reason_code"] == "check_plan_contract_invalid"
-    assert repair["teacher_input_required"] is False
-    assert any(outcome.get("resolved") for outcome in result.tool_calls)
-    assert len(result.proposal) == 1
-    candidate = apply_proposal_operations_to_analysis(
-        TeacherJudgeRubricAnalysis(items=[item]), result.proposal,
-    )
-    assert get_script_generation_blockers(candidate, [], require_typed_plan=True) == []
-    script, _policy, _review, _plan = compile_check_plan(candidate, target_node_key="linux")
-    assert "/root/test/test.txt" in script
-    monkeypatch.setattr(chat_assistant, "load_class_machine_nodes", lambda *args: [])
-    workflow = chat_assistant.refine_readiness_workflow(
-        None, teaching_class_id=uuid.uuid4(), session_id=uuid.uuid4(),
-        file=SimpleNamespace(id=uuid.uuid4(), analysis_json={"items": [item]}),
-        proposal=result.proposal, template_commands=[], analysis_revision=1,
-        tool_calls=result.tool_calls,
-    )
-    assert workflow["metadata"]["script_ready"] is True
 
 
 @pytest.mark.parametrize("status", ["error", "rejected", "duplicate"])

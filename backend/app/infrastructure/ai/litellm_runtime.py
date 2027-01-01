@@ -20,7 +20,8 @@ REQUEST_TIMEOUT_SECONDS = 5.0
 
 
 def _short_error(exc: BaseException) -> str:
-    if isinstance(exc, TimeoutError):
+    # httpx 的逾時繼承 TransportError，不是內建 TimeoutError 的子類別
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return "timeout"
     return f"{type(exc).__name__}: {exc}"[:200]
 
@@ -58,22 +59,30 @@ def probe(
         try:
             info = client.get("/model/info", headers=headers)
             info.raise_for_status()
+            aliases: list[str] = []
             for entry in info.json().get("data", []):
                 alias = entry.get("model_name")
                 model_id = (entry.get("model_info") or {}).get("id")
                 if isinstance(alias, str) and alias:
                     if isinstance(model_id, str) and model_id:
                         alias_by_id[model_id] = alias
-                    result["models"] = [*(result["models"] or []), alias]
-        except (httpx.HTTPError, ValueError, AttributeError):
-            logger.debug("LiteLLM /model/info probe failed", exc_info=True)
+                    aliases.append(alias)
+            result["models"] = aliases
+        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            result["models_error"] = _short_error(exc)
+            logger.error(
+                "LiteLLM /model/info probe failed: %s", _short_error(exc), exc_info=True
+            )
 
         try:
             health = client.get("/health", headers=headers)
             health.raise_for_status()
             payload = health.json()
-        except (httpx.HTTPError, ValueError):
-            logger.debug("LiteLLM /health probe failed", exc_info=True)
+        except (httpx.HTTPError, ValueError) as exc:
+            result["health_error"] = _short_error(exc)
+            logger.error(
+                "LiteLLM /health probe failed: %s", _short_error(exc), exc_info=True
+            )
         else:
             deployments: dict[str, dict[str, int]] = {}
             for group, key in (("healthy_endpoints", "healthy"), ("unhealthy_endpoints", "unhealthy")):

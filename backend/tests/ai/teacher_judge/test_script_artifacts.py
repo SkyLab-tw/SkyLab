@@ -33,7 +33,7 @@ def _historical_artifact(
     )
 
 
-def test_historical_artifact_remains_readable_approvable_and_archivable() -> None:
+def test_historical_reviewed_artifact_remains_readable_and_archivable() -> None:
     session = make_session()
     class_id = uuid.uuid4()
     artifact = _historical_artifact(
@@ -51,14 +51,7 @@ def test_historical_artifact_remains_readable_approvable_and_archivable() -> Non
     assert [row.id for row in listed] == [str(artifact.id)]
     assert listed[0].script_content == "print('historical artifact')"
     assert listed[0].source == "ai_generated"
-
-    approved = script_artifact_service.approve_artifact(
-        session=session,
-        teaching_class_id=class_id,
-        artifact_id=artifact.id,
-        approved_by=None,
-    )
-    assert approved.status == "approved"
+    assert listed[0].status == "reviewed"
 
     archived = script_artifact_service.archive_artifact(
         session=session,

@@ -19,6 +19,9 @@ class CourseClassStudent(BaseModel):
 
     id: uuid.UUID
     title: str
+    # 已封存，或結束日已過（以班級時區計）：前端據此把票券標成已結束，
+    # 不要把還在清單上的舊班級當成沒排課。選填，舊的組資料方式預設 False。
+    ended: bool = False
 
 
 class CourseScheduleStudent(BaseModel):
@@ -33,6 +36,8 @@ class CourseScheduleStudent(BaseModel):
     location: str | None = None
     state: Literal["now", "later", "available", "ended"]
     label: str
+    # 班級自己的時區：前端依它換算日期與時間，沒有值時才用 Asia/Taipei
+    timezone: str | None = None
 
 
 class CourseReminderStudent(BaseModel):
@@ -84,6 +89,9 @@ class CourseAICheckStudent(BaseModel):
     summary: str = ""
     teacher_feedback: str = ""
     error: str = ""
+    # 這次執行沒有有效判定（執行失敗或輸出驗證失敗），即使保留了部分證據；
+    # 學生端據此把 unknown 的項目顯示為環境異常，而不是等老師確認
+    execution_failed: bool = False
     items: list[CourseAICheckItemStudent] = Field(default_factory=list)
 
 

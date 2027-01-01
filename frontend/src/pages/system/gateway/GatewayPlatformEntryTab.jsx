@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import styles from "./GatewayPage.module.scss";
 import MIcon from "../../../components/MIcon";
@@ -16,6 +16,7 @@ import {
 } from "../../../queries/gateway";
 import { useReverseProxySetupContextQuery } from "../../../queries/reverseProxy";
 import { beyondUniversalSsl, matchZone } from "../../../utils/cloudflareSslCoverage";
+import { formatDate } from "../../../utils/formatDate";
 import {
   isPlatformFormDirty,
   toPlatformForm,
@@ -23,12 +24,6 @@ import {
   toUpstreamTarget,
   validatePlatformForm,
 } from "./platformEntryForm";
-
-function formatDate(value) {
-  if (!value) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date.toLocaleDateString();
-}
 
 /* 徽章：啟用且 Gateway 上的內容對得上才是綠的；狀態還沒讀回來時先照設定顯示 */
 function entryBadge(config, status) {
@@ -66,7 +61,7 @@ function PlatformStatusCard({ config, status, error, loading, onRefresh }) {
   if (status?.applied_https === false) certificateText = t("GatewayPage.platformStatusCertNone");
   else if (!status?.certificate && status?.applied_https) certificateText = t("GatewayPage.platformStatusCertFallback");
   else if (status?.certificate) {
-    const date = formatDate(status.certificate_expires_at);
+    const date = formatDate(status.certificate_expires_at, null);
     certificateText = date
       ? t("GatewayPage.platformStatusCertReady", { name: status.certificate, date })
       : status.certificate;
@@ -175,6 +170,8 @@ export default function GatewayPlatformEntryTab({ gatewayReady, onGoToConnection
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
+  /* 上游欄位改過就記一筆：測試回來時比對，舊位址的結果不准顯示在新位址上 */
+  const upstreamRevisionRef = useRef(0);
   const gatewayCache = useGatewayCacheUpdater();
 
   /* 平台入口設定走 TanStack Query（不輪詢、不因切回分頁重抓）；表單連同它所根據的那份設定一起記：
@@ -230,17 +227,25 @@ export default function GatewayPlatformEntryTab({ gatewayReady, onGoToConnection
   function setField(name, value) {
     setEditor((prev) => ({ ...prev, form: { ...prev.form, [name]: value } }));
     // 上游欄位一改，之前的測試結果就不算數
-    if (name === "upstream_host" || name === "upstream_port") setTestResult(null);
+    if (name === "upstream_host" || name === "upstream_port") {
+      upstreamRevisionRef.current += 1;
+      setTestResult(null);
+    }
   }
 
   async function handleTest() {
     const target = toUpstreamTarget(form);
     if (!target) return;
+    const revision = upstreamRevisionRef.current;
     setTesting(true);
     try {
-      setTestResult(await GatewayService.testPlatformEntryUpstream(target));
+      const result = await GatewayService.testPlatformEntryUpstream(target);
+      // 測試期間上游被改過，這次結果是舊位址的，丟掉
+      if (upstreamRevisionRef.current === revision) setTestResult(result);
     } catch (err) {
-      setTestResult({ reachable: false, detail: err?.message ?? t("GatewayPage.platformTestFailed") });
+      if (upstreamRevisionRef.current === revision) {
+        setTestResult({ reachable: false, detail: err?.message ?? t("GatewayPage.platformTestFailed") });
+      }
     } finally {
       setTesting(false);
     }
@@ -268,7 +273,11 @@ export default function GatewayPlatformEntryTab({ gatewayReady, onGoToConnection
       setEditor({ config: next, form: toPlatformForm(next) });
       gatewayCache.setPlatformEntry(next);
       setTestResult(null);
-      if (disabling) toast.success(t("GatewayPage.toastPlatformDisabled"));
+      if (next.dns_cleanup_warning) {
+        // 新設定已套用，但舊 DNS 紀錄還指著 Gateway：用警告取代「已儲存」，
+        // 免得管理員以為舊紀錄已經刪乾淨
+        toast.warning(next.dns_cleanup_warning);
+      } else if (disabling) toast.success(t("GatewayPage.toastPlatformDisabled"));
       else if (next.enabled) toast.success(t("GatewayPage.toastPlatformSaved"));
       else toast.success(t("GatewayPage.toastPlatformSavedDraft"));
       refreshStatus();
@@ -295,9 +304,12 @@ export default function GatewayPlatformEntryTab({ gatewayReady, onGoToConnection
   const busy = saving || testing;
   const badge = entryBadge(config, status);
   const needsCertificate = form.enabled && form.enable_https && !config.certificate_configured;
-  // 表單沒改但 Gateway 上的內容跑掉了（例如重裝過）：仍要能按一次重新套用
-  const drifted = Boolean(status && !status.applied);
-  const canSave = !busy && !formError && (dirty || drifted);
+  // 表單沒改但套用狀態跑掉了（例如重裝過）：仍要能按一次重新套用。
+  // DNS 紀錄或憑證好不好不在 applied 裡，提示要重新套用時按鈕也要能按
+  const needsReapply = Boolean(
+    status && (!status.applied || status.dns_record_ok === false || status.certificate_ready === false),
+  );
+  const canSave = !busy && !formError && (dirty || needsReapply);
 
   return (
     <div className={styles.panelStack}>
@@ -354,7 +366,7 @@ export default function GatewayPlatformEntryTab({ gatewayReady, onGoToConnection
               onChange={(e) => setField("upstream_host", e.target.value)}
               placeholder="192.168.100.20"
               spellCheck={false}
-              disabled={saving}
+              disabled={busy}
             />
           </label>
           <label className={styles.field}>
@@ -365,7 +377,7 @@ export default function GatewayPlatformEntryTab({ gatewayReady, onGoToConnection
               max={65535}
               value={form.upstream_port}
               onChange={(e) => setField("upstream_port", e.target.value)}
-              disabled={saving}
+              disabled={busy}
             />
           </label>
         </div>

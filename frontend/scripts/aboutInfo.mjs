@@ -32,12 +32,18 @@ function findPackageMeta(root, name) {
 function normalizeRepository(repository) {
   const raw = typeof repository === "string" ? repository : repository?.url;
   if (!raw) return "";
-  return raw
+  const cleaned = raw
     .replace(/^git\+/, "")
     .replace(/^git:\/\//, "https://")
     .replace(/^ssh:\/\/git@/, "https://")
     .replace(/\.git$/, "")
     .replace(/#.*$/, "");
+  /* npm 簡寫 owner/repo（或 github:owner/repo）不是網址，放進 href 會變成站內相對路徑 */
+  const shorthand = cleaned.match(/^(?:github:)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
+  if (shorthand) return `https://github.com/${shorthand[1]}/${shorthand[2]}`;
+  /* 其餘非 http(s) 的寫法（例如 scp 式 git@host:owner/repo）補不出完整網址，回空字串
+     讓呼叫端改用 homepage 或顯示純文字 */
+  return /^https?:\/\//.test(cleaned) ? cleaned : "";
 }
 
 function resolveCommit(root) {
@@ -52,7 +58,7 @@ function resolveCommit(root) {
   }
 }
 
-export function buildAboutInfo(root) {
+export function buildAboutInfo(root, repositoryOverride) {
   const pkg = readJson(path.join(root, "package.json"));
   const dependencies = Object.keys(pkg.dependencies ?? {})
     .sort((a, b) => a.localeCompare(b))
@@ -77,7 +83,8 @@ export function buildAboutInfo(root) {
     commit: resolveCommit(root),
     builtAt: new Date().toISOString(),
     license: "AGPL-3.0",
-    repository: process.env.SKYLAB_REPO_URL || "https://github.com/SkyLab-tw/SkyLab",
+    repository:
+      repositoryOverride || process.env.SKYLAB_REPO_URL || "https://github.com/SkyLab-tw/SkyLab",
     dependencies,
   };
 }

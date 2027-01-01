@@ -5,21 +5,7 @@
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { GatewayService } from "./gateway";
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
-
-const jsonRes = (status, body = {}) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  json: async () => body,
-});
+import { fakeStorage, jsonRes } from "../testUtils";
 
 let fetchMock;
 
@@ -27,6 +13,64 @@ beforeEach(() => {
   vi.stubGlobal("localStorage", fakeStorage());
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
+});
+
+/** 讓 fetch 在 delayMs 後才回應；被逾時中止時照 abort 拒絕。 */
+function mockDelayedResponse(delayMs) {
+  fetchMock.mockImplementation((_url, init) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(jsonRes(200, {})), delayMs);
+    init.signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(new DOMException("aborted", "AbortError"));
+    });
+  }));
+}
+
+async function expectResolvesAfterDelay(call, delayMs) {
+  vi.useFakeTimers();
+  try {
+    mockDelayedResponse(delayMs);
+    const pending = call();
+    pending.catch(() => {});
+    await vi.advanceTimersByTimeAsync(delayMs);
+    await expect(pending).resolves.toEqual({});
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+describe("GatewayService 經 SSH 的逾時", () => {
+  test("testConnection 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.testConnection(), 20_000);
+  });
+
+  test("getInstallStatus 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.getInstallStatus(), 20_000);
+  });
+
+  test("startInstall 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.startInstall({}), 20_000);
+  });
+
+  test("readServiceConfig 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.readServiceConfig("nginx"), 20_000);
+  });
+
+  test("writeServiceConfig 30 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.writeServiceConfig("nginx", "server {}"), 30_000);
+  });
+
+  test("getServiceStatus 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.getServiceStatus("nginx"), 20_000);
+  });
+
+  test("getWireGuardOverview 20 秒才回也不算逾時", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.getWireGuardOverview(), 20_000);
+  });
+
+  test("controlService 30 秒才回也不算逾時（服務停止慢時後端仍在做）", async () => {
+    await expectResolvesAfterDelay(() => GatewayService.controlService("nginx", "restart"), 30_000);
+  });
 });
 
 describe("GatewayService one-click install", () => {

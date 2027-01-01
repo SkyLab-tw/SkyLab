@@ -31,7 +31,7 @@ import { useToast } from "../../../../../hooks/useToast";
 import { useConfirm } from "../../../../../components/ConfirmDialog/ConfirmProvider";
 import { deleteConnection, deleteVmRule, updateVmRule } from "../../../../../services/firewall";
 import ConnectionDetailPanel from "../../../../network/firewall/ConnectionDetailPanel";
-import { GATEWAY_KEY, portLabel } from "../../../../network/firewall/utils/buildFlow";
+import { edgeIdOf, portLabel, portMode } from "../../../../network/firewall/utils/buildFlow";
 import { canManageNode, toDialogNodes } from "../../../../../components/ConnectionDialog/topologyNodes";
 import {
   isSameRuleAt,
@@ -93,8 +93,9 @@ function RuleDirectionCell({ row }) {
 
 function RuleProtocolCell({ row }) {
   const { t } = useTranslation("personal");
-  const { proto } = row.original;
-  return proto ? proto.toUpperCase() : t("FirewallCard.any");
+  const { proto, macro } = row.original;
+  /* 用 macro 的規則沒有 proto：協定未指定，但服務有限定，不可寫成「任意」 */
+  return proto ? proto.toUpperCase() : macro ? "—" : t("FirewallCard.any");
 }
 
 /* 進站規則看來源、出站規則看目的 */
@@ -107,6 +108,14 @@ function rulePeerLabel(rule, t) {
   return t(rule.type === "in" ? "FirewallCard.peerSource" : "FirewallCard.peerDest", { value: rulePeer(rule, t) });
 }
 
+/* 來源連接埠與介面沒有自己的欄位：有值時寫在 Port 欄底下，免得規則看起來不限範圍 */
+function ruleScopeLine(rule, t) {
+  const parts = [];
+  if (rule.sport) parts.push(t("FirewallCard.sourcePort", { value: rule.sport }));
+  if (rule.iface) parts.push(t("FirewallCard.interface", { value: rule.iface }));
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 /* Port 欄是這張表的主欄：窄版收起的協定接在 Port 前面（「TCP 80, 443」；沒指定協定就只寫 Port），
    來源／目的與備註各一行寫在底下。
    卡片上這一格是標題：第一行方向徽章＋協定 Port，底下來源／目的；
@@ -115,11 +124,16 @@ function RulePortCell({ row }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
   const rule = row.original;
-  const ports = formatPorts(rule.dport, t);
+  /* 用 macro 的規則沒有 proto／dport：Port 顯示 macro 名稱，不可退回「任意」 */
+  const ports = rule.macro ? rule.macro : formatPorts(rule.dport, t);
   const withProtocol = fit.isFolded("protocol") && rule.proto ? `${rule.proto.toUpperCase()} ${ports}` : ports;
+  const scopeLine = ruleScopeLine(rule, t);
   if (fit.cards) {
-    /* 卡片沒有「Port」表頭：協定與 Port 都沒指定時寫「所有流量」，不留一個單獨的「任意」 */
-    const title = !rule.proto && ports === t("FirewallCard.any") ? t("FirewallCard.allTraffic") : withProtocol;
+    /* 卡片沒有「Port」表頭：只有 proto、dport、macro、sport、iface 全部都沒指定時寫「所有流量」，
+       不留一個單獨的「任意」；有任一項限定時，標題就寫出那個限定 */
+    const title = !rule.proto && !rule.dport && !rule.macro && !rule.sport && !rule.iface
+      ? t("FirewallCard.allTraffic")
+      : withProtocol;
     return (
       <>
         <span className={styles.cardHead}>
@@ -127,6 +141,7 @@ function RulePortCell({ row }) {
           <span className={styles.rowTitle}>{title}</span>
         </span>
         <span className={styles.foldedLine}>{rulePeerLabel(rule, t)}</span>
+        {scopeLine && <span className={styles.foldedLine}>{scopeLine}</span>}
         {rule.is_managed && <span className={styles.foldedLine}><RuleNoteCell row={row} /></span>}
       </>
     );
@@ -134,6 +149,7 @@ function RulePortCell({ row }) {
   return (
     <>
       {withProtocol}
+      {scopeLine && <span className={styles.foldedLine}>{scopeLine}</span>}
       {fit.isFolded("source") && <span className={styles.foldedLine}>{rulePeerLabel(rule, t)}</span>}
       {fit.isFolded("note") && (rule.is_managed || rule.comment) ? (
         <span className={styles.foldedLine}><RuleNoteCell row={row} /></span>
@@ -160,17 +176,34 @@ function RuleActionCell({ row }) {
   );
 }
 
-function RuleNoteCell({ row }) {
+function RuleNoteCell({ row, wrapped = false }) {
   const { t } = useTranslation("personal");
   const rule = row.original;
-  return rule.is_managed ? (
-    <span className={styles.hintLine} title={rule.comment ?? ""}>
-      <MIcon name="lock" size={12} />
-      {t("FirewallCard.managedByService")}
-    </span>
+  if (rule.is_managed) {
+    /* 備註欄是固定 150px：換行顯示全文，不用會被截斷的 .hintLine；
+       收進 Port 欄時仍用 .hintLine，樣子不變 */
+    return wrapped ? (
+      <span className={styles.noteHint} title={rule.comment ?? ""}>
+        <MIcon name="lock" size={12} />
+        <span className={styles.noteHintText}>{t("FirewallCard.managedByService")}</span>
+      </span>
+    ) : (
+      <span className={styles.hintLine} title={rule.comment ?? ""}>
+        <MIcon name="lock" size={12} />
+        {t("FirewallCard.managedByService")}
+      </span>
+    );
+  }
+  return wrapped ? (
+    <span className={styles.noteText}>{rule.comment ?? "—"}</span>
   ) : (
     rule.comment ?? "—"
   );
+}
+
+/* 備註欄的儲存格：換行顯示全文，不截斷 */
+function RuleNoteColumnCell({ row }) {
+  return <RuleNoteCell row={row} wrapped />;
 }
 
 /* 操作中狀態與處理函式是卡片層級的，經 RuleRow 的 rowState 傳進來 */
@@ -243,8 +276,8 @@ const RULE_COLUMNS = columnHelper.columns([
   columnHelper.display({
     id: "note",
     header: RuleHeader,
-    cell: RuleNoteCell,
-    meta: { labelKey: "FirewallCard.noteCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.detailCell}` },
+    cell: RuleNoteColumnCell,
+    meta: { labelKey: "FirewallCard.noteCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.noteCell}` },
   }),
 ]);
 /* 全部規則都是服務管理的鎖定規則時操作欄整欄不顯示：兩份欄位定義都放模組層級，依情況挑一份 */
@@ -267,9 +300,6 @@ function ruleCardDetails(t) {
     { id: "note", label: t("FirewallCard.noteCol"), render: ({ row }) => row.original.comment || null },
   ];
 }
-
-/* 與 buildFlow 給邊的 id 同一個規則（只由兩端決定）：拓撲重抓後用它找回選取中的那條線 */
-const edgeIdOf = (edge) => `edge-${edge.source_vmid ?? GATEWAY_KEY}-${edge.target_vmid ?? GATEWAY_KEY}`;
 
 /* busy 與操作欄顯示與否是卡片層級的、規則資料沒變也會變：經列元件的 props 進 rowState，
    儲存格才會跟著重繪（showActions 本身 cell 用不到，是讓操作欄出現／消失時整列重畫） */
@@ -303,6 +333,10 @@ export default function FirewallCard({ vmid, canManage, publicUrls = [], onChang
   const [selectedEdgeId, setSelectedEdgeId] = useState(null);
   /* 刪除連線進行中：確認後又被按第二次不會送出兩筆 */
   const deletingEdgeRef = useRef(false);
+  const [deletingEdgeId, setDeletingEdgeId] = useState(null);
+  /* 編輯既有對外服務：{ service }，對話框預填這條 port 改走替換端點 */
+  const [editTarget, setEditTarget] = useState(null);
+  const editDialog = useDialogPresence(editTarget);
 
   /* 迷你拓撲與防火牆選項從沒載到就不顯示；規則表從沒載到時提示、清單是空的 */
   const topologyQuery = useVmFirewallTopologyQuery(vmid, AUTO_REFRESH);
@@ -409,27 +443,63 @@ export default function FirewallCard({ vmid, canManage, publicUrls = [], onChang
   async function handleDeleteEdge(edge) {
     if (!edge || deletingEdgeRef.current) return;
     const ports = edge.ports?.length > 0 ? portLabel(edge.ports) : "";
+    /* 後端刪 VM 對 VM 的連線會把反方向的規則一起刪（ports: null 是全部），
+       圖上卻是兩條各標「單向」的線：確認框要把反方向的 port 一併列出，
+       免得使用者以為只刪點到的那一條 */
+    const reverse = edge.source_vmid !== null && edge.source_vmid !== undefined
+      && edge.target_vmid !== null && edge.target_vmid !== undefined
+      ? (topology?.edges ?? []).find((candidate) => (
+        !candidate.topology_managed
+        && candidate.source_vmid === edge.target_vmid && candidate.target_vmid === edge.source_vmid
+      ))
+      : null;
+    const lines = [
+      tn("FirewallPage.deleteConnectionConfirm"),
+      `${nameOf(edge.source_vmid)} → ${nameOf(edge.target_vmid)}${ports ? `：${ports}` : ""}`,
+    ];
+    if (reverse) {
+      const reversePorts = reverse.ports?.length > 0 ? portLabel(reverse.ports) : "";
+      lines.push(reversePorts
+        ? tn("FirewallPage.deleteConnectionReverse", {
+          source: nameOf(reverse.source_vmid),
+          target: nameOf(reverse.target_vmid),
+          ports: reversePorts,
+        })
+        : tn("FirewallPage.deleteConnectionReverseAll", {
+          source: nameOf(reverse.source_vmid),
+          target: nameOf(reverse.target_vmid),
+        }));
+    }
     const ok = await confirm({
       title: tn("FirewallPage.deleteConnectionTitle"),
-      message: ports
-        ? `${tn("FirewallPage.deleteConnectionConfirm")}\n${nameOf(edge.source_vmid)} → ${nameOf(edge.target_vmid)}：${ports}`
-        : `${tn("FirewallPage.deleteConnectionConfirm")}\n${nameOf(edge.source_vmid)} → ${nameOf(edge.target_vmid)}`,
+      message: lines.join("\n"),
       confirmText: tn("FirewallPage.delete"),
       cancelText: tn("FirewallPage.cancel"),
       danger: true,
     });
     if (!ok) return;
     deletingEdgeRef.current = true;
+    setDeletingEdgeId(edgeIdOf(edge));
     try {
       await deleteConnection({ source_vmid: edge.source_vmid, target_vmid: edge.target_vmid, ports: null });
       toast.success(t("FirewallCard.connectionDeleted"));
-      setSelectedEdgeId(null);
+      /* 只在目前選的還是這條線時才關面板 */
+      setSelectedEdgeId((prev) => (prev === edgeIdOf(edge) ? null : prev));
       refreshAfterConnectionChange();
     } catch (err) {
       toast.error(err?.message ?? tn("FirewallPage.deleteFailed"));
+      /* 失敗或逾時時前半的清理可能已經生效：重抓，免得停在刪除前的舊狀態 */
+      refreshAfterConnectionChange();
     } finally {
       deletingEdgeRef.current = false;
+      setDeletingEdgeId(null);
     }
+  }
+
+  /* 編輯對外服務：入站、非環境模板管理、另一端都可管理時才給（跟刪線同一條標準） */
+  function canEditService(edge) {
+    if (!edge || !canManage || edge.source_vmid !== null || edge.topology_managed) return false;
+    return !unmanageablePeerOf(edge);
   }
 
   /* 對話框可能建了自訂規則，也可能建了連線（含對外發布），兩種都重載規則表與迷你拓撲 */
@@ -567,8 +637,17 @@ export default function FirewallCard({ vmid, canManage, publicUrls = [], onChang
                       resolveName={nameOf}
                       closing={edgePanel.closing}
                       onClose={() => setSelectedEdgeId(null)}
-                      onDelete={edgeLockedHint(edgePanel.item.edge) ? undefined : handleDeleteEdge}
-                      lockedHint={edgeLockedHint(edgePanel.item.edge)}
+                      onDelete={edgeLockedHint(edgePanel.item.edge) || deletingEdgeId !== null
+                        ? undefined
+                        : handleDeleteEdge}
+                      onEditService={canEditService(edgePanel.item.edge)
+                        ? (port) => setEditTarget({ service: { ...port, mode: portMode(port) } })
+                        : undefined}
+                      lockedHint={deletingEdgeId !== null
+                        ? (deletingEdgeId === edgeIdOf(edgePanel.item.edge)
+                          ? tn("FirewallPage.deletingConnection")
+                          : tn("FirewallPage.deletingOtherConnection"))
+                        : edgeLockedHint(edgePanel.item.edge)}
                     />
                   )}
                 </MiniTopology>
@@ -637,6 +716,19 @@ export default function FirewallCard({ vmid, canManage, publicUrls = [], onChang
           closing={dialogPresence.closing}
           onClose={() => setDialog(null)}
           onDone={handleDialogDone}
+          onChanged={refreshAfterConnectionChange}
+        />
+      )}
+      {/* 編輯既有對外服務（預填該 port，送出走替換端點） */}
+      {editDialog.open && editDialog.item && (
+        <ConnectionDialog
+          key={`edit-${editDialog.item.service.port}-${editDialog.item.service.protocol ?? "tcp"}`}
+          fixedVmid={vmid}
+          fixedName={thisVmName}
+          service={editDialog.item.service}
+          closing={editDialog.closing}
+          onClose={() => setEditTarget(null)}
+          onDone={() => { setEditTarget(null); refreshAfterConnectionChange(); }}
           onChanged={refreshAfterConnectionChange}
         />
       )}

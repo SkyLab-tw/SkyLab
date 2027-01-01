@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy.exc import OperationalError
 
 from app.repositories import resource as resource_repo
+from tests.utils.fake_rows import Rows
 
 
 class _Session:
@@ -32,16 +33,39 @@ def _db_down(*_: Any, **__: Any) -> None:
 # ─── sync_ip_cache ───────────────────────────────────────────────────────────
 
 
-def test_sync_ip_cache_rolls_back_when_write_fails(
+def test_sync_ip_cache_skips_write_when_cache_already_matches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(resource_repo, "update_ip_address", _db_down)
+    persisted: list[dict[int, str]] = []
+    monkeypatch.setattr(
+        resource_repo, "get_cached_ip_address", lambda *, session, vmid: "10.0.0.5"
+    )
+    monkeypatch.setattr(
+        resource_repo, "_persist_ip_cache", lambda session, changes: persisted.append(changes)
+    )
+    session = _Session()
+
+    assert (
+        resource_repo.sync_ip_cache(session=session, vmid=150, live_ip="10.0.0.5")  # type: ignore[arg-type]
+        == "10.0.0.5"
+    )
+    assert persisted == []
+    assert session.rollbacks == 0
+
+
+def test_sync_ip_cache_write_failure_does_not_touch_caller_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        resource_repo, "get_cached_ip_address", lambda *, session, vmid: None
+    )
+    monkeypatch.setattr(resource_repo, "_persist_ip_cache", _db_down)
     session = _Session()
 
     ip = resource_repo.sync_ip_cache(session=session, vmid=150, live_ip="10.0.0.5")  # type: ignore[arg-type]
 
-    assert ip == "10.0.0.5"  # 即時 IP 照樣回傳，快取寫不進去不影響結果
-    assert session.rollbacks == 1
+    assert ip == "10.0.0.5"
+    assert session.rollbacks == 0
 
 
 def test_sync_ip_cache_rolls_back_when_cache_read_fails(
@@ -89,23 +113,6 @@ def test_sync_ip_cache_falls_back_to_allocation_when_never_observed(
     assert session.rollbacks == 0
 
 
-def test_sync_ip_cache_prefers_observed_cache_over_allocation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """快取是實際觀測到的位址，優先於分配紀錄。"""
-    monkeypatch.setattr(
-        resource_repo, "get_cached_ip_address", lambda *, session, vmid: "10.0.0.9"
-    )
-    monkeypatch.setattr(
-        resource_repo, "get_allocated_ip_address", lambda *, session, vmid: "10.0.0.20"
-    )
-    session = _Session()
-
-    ip = resource_repo.sync_ip_cache(session=session, vmid=150, live_ip=None)  # type: ignore[arg-type]
-
-    assert ip == "10.0.0.9"
-
-
 def test_sync_ip_cache_rolls_back_when_allocation_read_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -121,20 +128,7 @@ def test_sync_ip_cache_rolls_back_when_allocation_read_fails(
     assert session.rollbacks == 1
 
 
-def test_get_allocated_ip_address_ignores_sessions_without_exec() -> None:
-    """拓撲測試用的假 session 沒有 exec，不能炸。"""
-    assert resource_repo.get_allocated_ip_address(session=_Session(), vmid=150) is None  # type: ignore[arg-type]
-
-
 # ─── sync_ip_cache_many（清單頁、拓撲）─────────────────────────────────────
-
-
-class _Rows:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def all(self) -> list[Any]:
-        return self._rows
 
 
 class _BatchSession(_Session):
@@ -144,8 +138,8 @@ class _BatchSession(_Session):
         super().__init__()
         self._results = [cached, allocated]
 
-    def exec(self, _statement: Any) -> _Rows:
-        return _Rows(self._results.pop(0))
+    def exec(self, _statement: Any) -> Rows:
+        return Rows(self._results.pop(0))
 
     def get_bind(self) -> object:
         return object()

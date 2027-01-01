@@ -2,5 +2,10 @@
   "recycleBin.itemNotFound": "資源回收桶裡找不到這個項目，可能已經還原或永久刪除",
   "recycleBin.restoreConflict": "無法還原：它原本的名稱或位置已經被別的項目使用",
   "recycleBin.restored": "已還原",
+  "recycleBin.restoredExpired": "已還原，但這台機器已於 {expiry_date} 到期，最快 {days} 天後會被永久刪除。要繼續使用，請儘快申請延期。",
+  "recycleBin.restoredExpiringSoon": "已還原。這台機器將於 {expiry_date} 到期，沒有延期的話，從現在起最快 {days} 天後會被永久刪除。要繼續使用，請儘快申請延期。",
+  "recycleBin.restoredExpiredEmailSubject": "還原的資源 VMID {vmid} 已到期，請申請延期",
+  "recycleBin.restoredExpiredEmailIntro": "您的資源（VMID {vmid}）已從資源回收桶還原，但它已於 {expiry_date} 到期。",
+  "recycleBin.restoredExpiredEmailDeadline": "系統最快會在 {deletion_at} 將它永久刪除，刪除後無法復原。要繼續使用，請在那之前提出延期申請。",
   "recycleBin.purged": "已永久刪除"
 }

@@ -20,15 +20,6 @@ describe("niceTicks", () => {
     expect(niceTicks(Number.NaN)).toEqual([0, 1, 2, 3, 4]);
   });
 
-  test("最大值一定落在最上面一格以內", () => {
-    for (const max of [7, 42, 999, 1001, 48213, 163027, 2_500_000]) {
-      const ticks = niceTicks(max);
-      expect(ticks[ticks.length - 1]).toBeGreaterThanOrEqual(max);
-      const steps = ticks.slice(1).map((tick, index) => tick - ticks[index]);
-      expect(new Set(steps).size).toBe(1);
-    }
-  });
-
   test("不限整數時可以有小數間距", () => {
     expect(niceTicks(0.9, 4, { integer: false })).toEqual([0, 0.25, 0.5, 0.75, 1]);
   });

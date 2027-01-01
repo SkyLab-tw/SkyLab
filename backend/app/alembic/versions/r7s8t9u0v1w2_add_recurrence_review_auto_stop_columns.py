@@ -90,58 +90,73 @@ def upgrade() -> None:
                 name, table, ref_table, [col], [ref_col], ondelete=on_delete,
             )
 
-    # 3. Genuinely new columns on cold tables.
-    op.add_column(
-        "resources",
-        sa.Column("auto_stop_at", sa.DateTime(timezone=True), nullable=True),
-    )
-    op.add_column(
-        "resources",
-        sa.Column("auto_stop_reason", sa.String(length=32), nullable=True),
-    )
-
-    op.add_column(
-        "proxmox_config",
-        sa.Column(
+    # 3. Genuinely new columns on cold tables.  Guard each one: the
+    # autocommit_block below commits the surrounding transaction, so an
+    # unguarded add_column here would survive a later migration's failure
+    # and make re-running this migration report "column already exists".
+    _NEW_COLUMNS: list[tuple[str, str, sa.Column]] = [
+        (
+            "resources",
+            "auto_stop_at",
+            sa.Column("auto_stop_at", sa.DateTime(timezone=True), nullable=True),
+        ),
+        (
+            "resources",
+            "auto_stop_reason",
+            sa.Column("auto_stop_reason", sa.String(length=32), nullable=True),
+        ),
+        (
+            "proxmox_config",
             "scheduled_boot_batch_size",
-            sa.Integer(), nullable=False, server_default="5",
+            sa.Column(
+                "scheduled_boot_batch_size",
+                sa.Integer(), nullable=False, server_default="5",
+            ),
         ),
-    )
-    op.add_column(
-        "proxmox_config",
-        sa.Column(
+        (
+            "proxmox_config",
             "scheduled_boot_batch_interval_seconds",
-            sa.Integer(), nullable=False, server_default="10",
+            sa.Column(
+                "scheduled_boot_batch_interval_seconds",
+                sa.Integer(), nullable=False, server_default="10",
+            ),
         ),
-    )
-    op.add_column(
-        "proxmox_config",
-        sa.Column(
+        (
+            "proxmox_config",
             "scheduled_boot_lead_time_minutes",
-            sa.Integer(), nullable=False, server_default="5",
+            sa.Column(
+                "scheduled_boot_lead_time_minutes",
+                sa.Integer(), nullable=False, server_default="5",
+            ),
         ),
-    )
-    op.add_column(
-        "proxmox_config",
-        sa.Column(
+        (
+            "proxmox_config",
             "window_grace_period_minutes",
-            sa.Integer(), nullable=False, server_default="30",
+            sa.Column(
+                "window_grace_period_minutes",
+                sa.Integer(), nullable=False, server_default="30",
+            ),
         ),
-    )
-    op.add_column(
-        "proxmox_config",
-        sa.Column(
+        (
+            "proxmox_config",
             "practice_session_hours",
-            sa.Integer(), nullable=False, server_default="3",
+            sa.Column(
+                "practice_session_hours",
+                sa.Integer(), nullable=False, server_default="3",
+            ),
         ),
-    )
-    op.add_column(
-        "proxmox_config",
-        sa.Column(
+        (
+            "proxmox_config",
             "practice_warning_minutes",
-            sa.Integer(), nullable=False, server_default="30",
+            sa.Column(
+                "practice_warning_minutes",
+                sa.Integer(), nullable=False, server_default="30",
+            ),
         ),
-    )
+    ]
+    for table, column, col_def in _NEW_COLUMNS:
+        if not _column_exists(bind, table, column):
+            op.add_column(table, col_def)
 
     # 4. Add missing enum labels. ``ALTER TYPE ... ADD VALUE`` must run outside
     #    a transaction; ``autocommit_block`` handles that on PostgreSQL.

@@ -65,6 +65,11 @@ jobs:
             install -m 600 /opt/skylab/vllm-service/.env.API vllm-service/.env.API
           fi
 
+      - name: Configure the Prometheus metrics token
+        # checkout 會還原 prometheus.yml、清掉 gitignore 的 metrics_token；.env 設了
+        # METRICS_TOKEN 時兩者都要重新產生，否則 Prometheus 抓不到後端的指標。
+        run: vllm-service/.runtime/deploy-venv/bin/python scripts/configure-prometheus-token.py
+
       - name: Deploy
         # 建立 LiteLLM 專用 DB（db:5432）、啟動 gateway、核發／同步 Campus service key，
         # 再啟動主 Compose。Refuse to compete with an existing standalone gateway;
@@ -74,6 +79,19 @@ jobs:
           SOURCE_COMMIT: ${{ github.sha }}
         run: AI_STACK_PYTHON="$PWD/vllm-service/.runtime/deploy-venv/bin/python" bash scripts/prepare-ai-stack.sh --start
 
+      - name: Recreate containers with bind-mounted configuration
+        # Compose 不會因為掛載檔的內容改變而重建容器：映像與服務定義沒變時，nginx 會
+        # 一直用舊的 default.conf（範本只在容器啟動時展開），監控元件也只在啟動時讀設定。
+        # LiteLLM 由上一步的 prepare-ai-stack.sh 處理。監控是選用的，有在跑才重建。
+        run: |
+          docker compose up -d --force-recreate --no-deps --wait --wait-timeout 60 nginx
+          running="$(docker compose --profile monitoring ps --services --status running)"
+          for service in prometheus alloy loki; do
+            if grep -qx "$service" <<< "$running"; then
+              docker compose --profile monitoring up -d --force-recreate --no-deps "$service"
+            fi
+          done
+
       - name: Smoke test
         # 只驗主系統。LiteLLM readiness 已在 Deploy（prepare-ai-stack.sh --start）
         # 等過；每次 curl 都設上限，對方接了連線卻不回應時不會一路卡到 job 逾時。
@@ -81,12 +99,32 @@ jobs:
           for i in {1..30}; do
             if docker compose exec -T backend curl -fsS --max-time 5 http://localhost:8000/api/v1/utils/health-check/; then
               echo "Backend healthy"
+              backend_healthy=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "${backend_healthy:-false}" != true ]; then
+            echo "Backend did not become healthy in time"
+            docker compose logs --tail 50 backend
+            exit 1
+          fi
+          # 使用者連的是 nginx 的對外 port：只測 backend 查不出入口設定的錯誤
+          nginx_address="$(docker compose port nginx 80 | tail -n 1)"
+          nginx_port="${nginx_address##*:}"
+          if [[ ! "$nginx_port" =~ ^[0-9]+$ ]]; then
+            echo "Unable to resolve the published nginx port"
+            exit 1
+          fi
+          for i in {1..15}; do
+            if curl -fsS --max-time 5 "http://127.0.0.1:${nginx_port}/api/v1/utils/health-check/"; then
+              echo "Entry point healthy"
               exit 0
             fi
             sleep 2
           done
-          echo "Backend did not become healthy in time"
-          docker compose logs --tail 50 backend
+          echo "The nginx entry point did not answer in time"
+          docker compose logs --tail 50 nginx
           exit 1
 
       - name: Smoke test every public AI model

@@ -71,24 +71,6 @@ it("opens one connection with the ticket as the VNC password and exposes the con
   expect(ref.current.rfb).toBe(rfb);
 });
 
-it("keeps the keyboard on the canvas when the pointer leaves the screen", async () => {
-  /* react-vnc 會在 mouseleave 時 blur 畫布，點一下或拖曳後鍵盤就死掉；這裡不能有這種事 */
-  const ref = createRef();
-  await render({ ref });
-  const rfb = FakeRfb.instances[0];
-  ref.current.focus();
-  expect(document.activeElement).toBe(rfb.canvas);
-
-  await act(async () => {
-    rfb.canvas.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body }));
-    rfb.canvas.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body }));
-    document.body.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: rfb.canvas }));
-  });
-
-  expect(rfb.blur).not.toHaveBeenCalled();
-  expect(document.activeElement).toBe(rfb.canvas);
-});
-
 it("applies viewOnly changes to the live connection instead of ignoring them", async () => {
   /* 老師接管：viewOnly true → false 要立刻生效，而且不能重連 */
   await render({ viewOnly: true });

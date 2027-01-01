@@ -3,6 +3,7 @@ import uuid
 from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import AdminUser, CurrentUser, SessionDep, rate_limit_by_user
+from app.core.permissions import is_admin
 from app.exceptions import BadRequestError
 from app.models import VMRequestStatus
 from app.repositories import governance as governance_repo
@@ -104,7 +105,11 @@ def list_my_vm_requests(
     limit: int = Query(default=100, ge=1, le=100),
 ):
     return vm_request_service.list_by_user(
-        session=session, user_id=current_user.id, skip=skip, limit=limit
+        session=session,
+        user_id=current_user.id,
+        skip=skip,
+        limit=limit,
+        is_admin_viewer=is_admin(current_user),
     )
 
 

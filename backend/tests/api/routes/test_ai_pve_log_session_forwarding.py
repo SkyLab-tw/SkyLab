@@ -23,13 +23,11 @@ async def test_chat_forwards_session_to_service(
         message: str | None = None,
         history: list[dict] | None = None,
         session=None,
-        allowed_vmids=None,
         requester_id=None,
     ) -> ChatResponse:
         captured["message"] = message
         captured["history"] = history
         captured["session"] = session
-        captured["allowed_vmids"] = allowed_vmids
         captured["requester_id"] = requester_id
         return ChatResponse(reply="ok")
 
@@ -42,8 +40,9 @@ async def test_chat_forwards_session_to_service(
         fake_session,
     )
     assert result.reply == "ok"
+    assert captured["message"] == "ping"
+    assert captured["history"] is None
     assert captured["session"] is fake_session
-    assert captured["allowed_vmids"] is None
     assert captured["requester_id"] == "user-1"
 
 

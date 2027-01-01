@@ -2,25 +2,32 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
-from sqlmodel import Session, select
+import sqlalchemy as sa
+from sqlmodel import Session, col, select
 
 from app.core.i18n import t
 from app.core.security import decrypt_value, encrypt_value
 from app.domain import username_policy
 from app.domain.placement import advisor as placement_advisor
 from app.domain.placement.window import occupancy_window, open_ended_window_end
-from app.exceptions import ProxmoxError, UsernamePolicyError
+from app.exceptions import (
+    BadRequestError,
+    NotFoundError,
+    ProxmoxError,
+    UsernamePolicyError,
+)
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
     get_proxmox_settings_for_node,
 )
 from app.infrastructure.ssh.client import generate_ed25519_keypair
+from app.models import VMProvisioningStatus, VMRequest
 from app.repositories import resource as resource_repo
 from app.repositories import vm_request as vm_request_repo
 from app.schemas import (
@@ -41,7 +48,11 @@ from app.services.proxmox import (
     gpu_service,
     proxmox_service,
 )
-from app.services.resource import guest_ssh_login, operation_lease_service
+from app.services.resource import (
+    guest_ssh_login,
+    lease_reconcile_service,
+    operation_lease_service,
+)
 from app.services.template import password_policy
 from app.services.user import audit_service
 from app.services.vm import placement_support, vm_request_placement_service
@@ -111,6 +122,23 @@ def _ensure_resource_stopped(
     raise ProxmoxError(f"{resource_type} {vmid} is still running after stop timeout")
 
 
+def balloon_update_for_memory(node: str, vmid: int, memory: int | None) -> dict[str, int]:
+    """克隆機沿用範本的 balloon：新 memory 比現況 balloon 小時，一併降到新 memory。
+
+    PVE 拒絕 balloon 大於 memory 的整筆設定，所以要和 memory 放在同一筆
+    ``update_config`` 裡。現況讀不到 balloon、或值不是數字時不寫這個鍵。
+    """
+    if not memory:
+        return {}
+    try:
+        balloon = int(proxmox_service.get_config(node, vmid, "qemu").get("balloon"))
+    except (TypeError, ValueError, AttributeError):
+        return {}
+    if balloon > memory:
+        return {"balloon": memory}
+    return {}
+
+
 @contextmanager
 def _cleanup_lease(session: Session | None, vmid: int):
     """Run cleanup under a lease, reusing the current owner when present."""
@@ -149,9 +177,18 @@ def _cleanup_lease(session: Session | None, vmid: int):
 
 
 def cleanup_failed_resource(
-    node: str, vmid: int, resource_type: str, *, session: Session | None = None
-) -> None:
-    """Best-effort cleanup for a partially provisioned resource."""
+    node: str,
+    vmid: int,
+    resource_type: str,
+    *,
+    session: Session | None = None,
+    name: str | None = None,
+) -> bool:
+    """Best-effort cleanup for a partially provisioned resource.
+
+    回傳機器是否已經刪掉。刪不掉不拋例外，而是留下紀錄，之後由租約對帳再刪。
+    知道機器名稱就要給 ``name``：沒給時得向 PVE 查，連不上 PVE 就留不下紀錄。
+    """
     try:
         with _cleanup_lease(session, vmid):
             try:
@@ -169,14 +206,58 @@ def cleanup_failed_resource(
             delete_params = {"purge": 1}
             if resource_type == "qemu":
                 delete_params["destroy-unreferenced-disks"] = 1
-            with _cleanup_lease(session, vmid):
-                proxmox_service.delete_resource(
-                    node, vmid, resource_type, **delete_params
+            try:
+                with _cleanup_lease(session, vmid):
+                    proxmox_service.delete_resource(
+                        node, vmid, resource_type, **delete_params
+                    )
+            except Exception:
+                logger.exception(
+                    "Failed to clean up partially provisioned %s %s",
+                    resource_type,
+                    vmid,
                 )
+                # 要在租約結束前登記；租約可能是這個函式自己開的
+                _hand_over_for_removal(node, vmid, resource_type, name=name)
+                return False
             logger.info("Cleaned up partially provisioned %s %s", resource_type, vmid)
+            if resource_type == "qemu":
+                # 這台可能剛掛上顯卡就失敗：刪掉之後用量快取還留著它的 hostpci，
+                # 下一台的名額檢查會看到一張已經不存在的卡
+                gpu_service.invalidate_caches()
+            return True
     except Exception:
+        # 拿不到租約，或呼叫端的租約裡還有結果不明的任務
         logger.exception(
             "Failed to clean up partially provisioned %s %s", resource_type, vmid
+        )
+        _hand_over_for_removal(node, vmid, resource_type, name=name)
+        return False
+
+
+def _hand_over_for_removal(
+    node: str, vmid: int, resource_type: str, *, name: str | None = None
+) -> None:
+    """現在刪不掉的半成品機器：登記在它的租約上，等 PVE 做完再由對帳刪掉。
+
+    ``name`` 沒給就讀機器現在的名稱；對帳靠它確認要刪的是同一台。
+    """
+    if operation_lease_service.current_lease_vmid() != vmid:
+        # 沒有租約就沒有地方登記；呼叫端已經把失敗記成 ERROR
+        return
+    try:
+        if name is None:
+            config = proxmox_service.get_config(node, vmid, resource_type)
+            name = str(config["hostname" if resource_type == "lxc" else "name"])
+        operation_lease_service.abandon_created_guest(
+            node, resource_type=resource_type, name=name
+        )
+    except Exception:
+        logger.exception(
+            "Failed to record leftover %s %s on %s for later removal",
+            resource_type,
+            vmid,
+            node,
         )
 
 
@@ -192,10 +273,28 @@ def cleanup_provisioned_resource(
         cleanup_failed_resource(resource["node"], vmid, resource["type"])
 
 
+def discard_failed_attempt(vmid: int) -> None:
+    """複製失敗、要用同一個 VMID 再複製一次之前，清掉上一次可能留下的殘骸。
+
+    清不掉也不擋重試。安全性不靠這一步：殘骸還在的話 PVE 會以 VMID 重複拒絕；刪除
+    的結果不明時，租約不讓同一個 VMID 再建一次；上一次的建立紀錄留在租約上，這次
+    建機最後仍然失敗、又確認不了 PVE 上沒有機器時，由對帳接手。
+    """
+    try:
+        cleanup_provisioned_resource(vmid)
+    except NotFoundError:
+        logger.debug("No leftover of VMID %s before the retry", vmid)
+    except Exception:
+        logger.exception("Failed to clean up leftover VMID %s before the retry", vmid)
+
+
 def _rollback_created_resource(
     node: str, vmid: int, resource_type: str, *, session: Session | None = None
-) -> None:
-    """建機中途失敗：先盡力清掉這個 VMID 的防火牆規則，再刪除半成品機器。"""
+) -> bool:
+    """建機中途失敗：先盡力清掉這個 VMID 的防火牆規則，再刪除半成品機器。
+
+    回傳機器是否已經刪掉。
+    """
     with _cleanup_lease(session, vmid):
         try:
             rules = firewall_service.get_vm_firewall_rules(node, vmid, resource_type)
@@ -222,13 +321,101 @@ def _rollback_created_resource(
                 vmid,
                 fw_err,
             )
-        cleanup_failed_resource(node, vmid, resource_type)
+        return cleanup_failed_resource(node, vmid, resource_type)
+
+
+def undo_failed_creation(
+    node: str, vmid: int, resource_type: str, *, name: str, created: bool
+) -> bool:
+    """建機失敗後收掉機器；回傳這個 VMID 是不是已經沒有機器、IP 可以放掉了。
+
+    必須在這台機器的租約裡呼叫。等待逾時或跟 PVE 斷線時，任務可能還在跑，這時
+    不能動那台機器，也不能當成「沒建出來」就把 IP 放掉：租約會留著，等 PVE 做完
+    再由對帳刪掉機器並釋放 IP（``lease_reconcile_service``）。
+
+    回 True 之後呼叫端仍要確定 IP 是這次建機提交的，才可以放。
+    """
+    removed = True
+    if created and not operation_lease_service.has_unresolved_tasks():
+        try:
+            removed = _rollback_created_resource(node, vmid, resource_type) is not False
+        except Exception:
+            # 例如租約已經不在手上；不能讓收尾的錯誤蓋掉建機失敗的原因
+            logger.exception("Failed to roll back %s %s", resource_type, vmid)
+            removed = False
+    if removed and not operation_lease_service.has_unresolved_tasks():
+        try:
+            left_nothing = _creation_left_nothing(
+                node, vmid, resource_type, name=name
+            )
+        except Exception:
+            # 確認不了 PVE 上有沒有機器時當成還有；不能讓收尾的錯誤蓋掉建機失敗的原因
+            logger.exception("Failed to confirm %s %s is gone", resource_type, vmid)
+            left_nothing = False
+        if left_nothing:
+            return True
+    if created:
+        # 還沒建出來的（created 為 False）不必登記，建立任務自己的圍欄就是紀錄
+        _hand_over_for_removal(node, vmid, resource_type, name=name)
+    return False
+
+
+# 既有呼叫端與測試用的名稱
+_undo_failed_creation = undo_failed_creation
+
+
+def _creation_left_nothing(
+    node: str, vmid: int, resource_type: str, *, name: str
+) -> bool:
+    """確定這次建機沒有在 PVE 上留下機器，而且這個 VMID 還是我們的。
+
+    建立任務回報失敗時 PVE 通常會自己收乾淨，但只有問了才知道。問不到就當成還有。
+    """
+    with operation_lease_service.current_lease_session() as session:
+        if session is None:
+            # 還沒拿到租約就失敗了：什麼都沒送出
+            return True
+        try:
+            # 停頓太久、租約已經過期時，對帳可能已經把這個 VMID 連同 IP 放掉，
+            # 現在用 VMID 找到的 IP 可能是別台的
+            operation_lease_service.ensure_current_owner(session, vmid)
+            if not operation_lease_service.created_guest_may_exist():
+                return True
+            if lease_reconcile_service.failed_creation_left_guest(
+                session, vmid, node, resource_type=resource_type, name=name
+            ):
+                return False
+        except Exception:
+            logger.exception(
+                "Cannot tell whether %s %s is gone; keeping its IP until lease "
+                "reconciliation has checked",
+                resource_type,
+                vmid,
+            )
+            if not operation_lease_service.created_guest_may_exist():
+                # 沒有建立紀錄會留在租約上，另外記一筆，IP 才有人放
+                leave_ip_to_reconciliation(vmid, node=node)
+            return False
+    operation_lease_service.confirm_created_guest_absent()
+    return True
+
+
+def leave_ip_to_reconciliation(vmid: int, *, node: str = "") -> None:
+    """機器已經不在，IP 卻放不掉：留下紀錄擋住 VMID，由租約對帳再放一次。"""
+    try:
+        with _cleanup_lease(None, vmid):
+            operation_lease_service.leave_ip_to_reconciliation(node)
+    except Exception:
+        logger.exception("Failed to record the unreleased IP of VMID %s", vmid)
 
 
 def _release_ip_after_failure(
     bind, vmid: int | None, reservation_key: str | None, *, label: str
 ) -> None:
-    """建機失敗時用獨立 session 釋放已配發的 IP（主 session 已 rollback）。"""
+    """建機失敗時用獨立 session 釋放已配發的 IP（主 session 已 rollback）。
+
+    只能在確定 PVE 上沒有這台機器之後呼叫。放不掉的留給租約對帳。
+    """
     try:
         with Session(bind) as cleanup_session:
             if vmid is not None:
@@ -240,7 +427,9 @@ def _release_ip_after_failure(
                 )
             cleanup_session.commit()
     except Exception:
-        logger.warning("Failed to release IP for %s %s during cleanup", label, vmid)
+        logger.exception("Failed to release IP for %s %s during cleanup", label, vmid)
+        if vmid is not None:
+            leave_ip_to_reconciliation(vmid)
 
 
 def _lxc_net0(net_cfg: dict, ip: str) -> str:
@@ -285,14 +474,35 @@ def _is_windows_ostype(ostype: str | None) -> bool:
 _MDEV_PROFILE_RE = gpu_service.MDEV_PROFILE_RE
 
 
+def _gpu_occupancy_window(occupied_until: datetime | None) -> tuple[datetime, datetime]:
+    """要掛的卡會佔用的時段：從現在（卡一寫進設定就佔住）到 ``occupied_until``。
+
+    None 是無期限。結束時間已經過了的機器什麼時候收掉不知道，也當成無期限。
+    """
+    start = _utc_now()
+    _start, end = occupancy_window(start, occupied_until)
+    if end is None or end <= start:
+        end = open_ended_window_end(start)
+    return start, end
+
+
 def _build_gpu_hostpci(
-    mapping_id: str, mdev_profile: str | None, *, node: str | None = None
+    mapping_id: str,
+    mdev_profile: str | None,
+    *,
+    node: str | None = None,
+    vm_request_id: uuid.UUID | None = None,
+    occupied_until: datetime | None = None,
 ) -> str:
     """驗證 GPU 可用額度與 vGPU 規格，回傳 hostpci 設定字串。
 
     profile 的 creatable 是即時的（NVIDIA 只回報還放得下的規格），
     克隆前這裡是最後一道防線。可用額度要再扣掉已核准、還沒套用的顯卡調整
     預留的名額，克隆才不會把已經答應給顯卡調整的卡拿走。
+
+    vGPU 卡還要扣掉同時段其他已核准、還沒建機的申請。正在替申請單建機時要帶
+    ``vm_request_id``：那張申請自己也還沒記下 VMID，不排除就會被算兩次，只剩
+    一個名額時永遠建不出來。``occupied_until`` 是那張申請的結束時間。
 
     vGPU 卡（profiles 非空）未指定規格時，自動配「最小可建規格」——
     不帶 mdev 的裸 VF 對 NVIDIA vGPU 是不可用的，不能落回 raw passthrough。
@@ -310,6 +520,9 @@ def _build_gpu_hostpci(
             t("provisioning.gpu_mdev_profile_invalid", profile=mdev_profile)
         )
 
+    # 最後一道防線要看 PVE 現在的用量：範本克隆或別的行程剛掛上的卡，不會讓這個
+    # 行程的快取失效
+    gpu_service.invalidate_caches()
     try:
         if node is not None:
             # mapping ID 只在單一叢集內唯一；建機必須在實際目標節點所在的
@@ -398,17 +611,19 @@ def _build_gpu_hostpci(
             mdev_profile = auto.mdev_type
         if profile_aware:
             assert node is not None
-            now = _utc_now()
             with Session(gpu_assignment_service.engine) as session:
                 remaining = gpu_assignment_service.free_slots_by_node(
                     mapping_id,
                     session=session,
                     node=node,
                     vmid=-1,
-                    window=(now, open_ended_window_end(now)),
+                    window=_gpu_occupancy_window(occupied_until),
+                    exclude_vm_request_id=vm_request_id,
                     requested=[
                         gpu_assignment_service.GpuSpec(mapping_id, mdev_profile)
                     ],
+                    # 上面讀 mapping 時的用量比申請單舊，中間別的行程可能剛掛好一台
+                    fresh_usage=True,
                 ).get(node, -1)
             if remaining < 0:
                 raise ProxmoxError(
@@ -437,15 +652,30 @@ _is_q35_machine = gpu_assignment_service.is_q35_machine
 
 
 def build_gpu_hostpci_for_vm(
-    node: str, vmid: int, mapping_id: str, mdev_profile: str | None
+    node: str,
+    vmid: int,
+    mapping_id: str,
+    mdev_profile: str | None,
+    *,
+    vm_request_id: uuid.UUID | None = None,
+    occupied_until: datetime | None = None,
 ) -> str:
     """要寫進這台 VM 的 GPU hostpci 字串；q35 機型會啟用 PCI-Express。
 
     ``pcie=1`` 只有 q35 機型能用，其他機型帶了會開不了機，所以依這台機器
     （克隆後沿用範本的機型）實際的 ``machine`` 決定。機型讀不到就讓建機
     失敗，不猜。
+
+    依申請單建的機器要帶 ``vm_request_id`` 與 ``occupied_until``（申請的結束
+    時間），見 ``_build_gpu_hostpci``；直接建立或克隆的機器沒有申請單，不帶。
     """
-    hostpci = _build_gpu_hostpci(mapping_id, mdev_profile, node=node)
+    hostpci = _build_gpu_hostpci(
+        mapping_id,
+        mdev_profile,
+        node=node,
+        vm_request_id=vm_request_id,
+        occupied_until=occupied_until,
+    )
     machine = proxmox_service.get_config(node, vmid, "qemu").get("machine")
     if _is_q35_machine(machine):
         return f"{hostpci},pcie=1"
@@ -566,6 +796,32 @@ def _select_request_placement(
         effective_resource_type, resource_type_reason = (
             placement_advisor.decide_resource_type(placement_request)
         )
+        gpu_free_by_node = None
+        if getattr(placement_request, "gpu_required", 0):
+            # 與時段選點同一套逐檢查點算法：只扣當下生效的預留，不把
+            # 整段時段所有重疊預約加總。
+            window_start, window_end = occupancy_window(
+                getattr(db_request, "start_at", None),
+                getattr(db_request, "end_at", None),
+            )
+            if window_start and window_end:
+                reserved_requests = [
+                    item
+                    for item in vm_request_repo.get_approved_vm_requests_overlapping_window(
+                        session=session,
+                        window_start=window_start,
+                        window_end=window_end,
+                    )
+                    if item.id != db_request.id
+                ]
+                gpu_free_by_node = placement_support.gpu_free_by_node_over_window(
+                    session=session,
+                    request=placement_request,
+                    node_names=[item.node for item in node_capacities],
+                    reserved_requests=reserved_requests,
+                    start_at=window_start,
+                    end_at=window_end,
+                )
         placement = vm_request_placement_service.CurrentPlacementSelection(
             node=str(pinned_node),
             strategy=placement_strategy,
@@ -579,6 +835,7 @@ def _select_request_placement(
                 node_priorities=vm_request_placement_service.get_node_priorities(
                     session
                 ),
+                gpu_free_by_node=gpu_free_by_node,
             ),
         )
         if not placement.plan.feasible or not placement.node:
@@ -650,6 +907,15 @@ def get_vm_target_node(template_id: int) -> str:
     return template["node"]
 
 
+class _NoSuitableStorageError(ProxmoxError):
+    """受管挑選沒有符合條件的儲存區（例如沒有共享儲存）。
+
+    只用在這種「明確沒有合適儲存區」的情況：跨節點建機退回範本節點時只接
+    這個子類別，連線不可用、節點登記讀不到等其他 ``ProxmoxError`` 必須往上拋，
+    不能被當成沒有共享儲存。
+    """
+
+
 def _resolve_managed_storage(
     *,
     session: Session,
@@ -669,7 +935,7 @@ def _resolve_managed_storage(
         shared_only=shared_only,
     )
     if preferred_storage is None:
-        raise ProxmoxError(
+        raise _NoSuitableStorageError(
             f"No enabled managed storage is available on node {node} for {resource_type}"
         )
     resolved = proxmox_service.resolve_target_storage(
@@ -677,12 +943,18 @@ def _resolve_managed_storage(
         preferred_storage,
         required_content=required_content,
     )
-    if shared_only and resolved != preferred_storage:
-        # resolve_target_storage 找不到指定的儲存區時會退回節點上第一個可用的，
-        # 那個未必是共享儲存，跨節點 clone 會被 PVE 拒絕
-        raise ProxmoxError(
-            f"Shared storage {preferred_storage} is unavailable on node {node}"
+    if resolved != preferred_storage:
+        # resolve_target_storage 找不到指定的儲存區時會退回節點上第一個相容的，
+        # 那個未必符合受管挑選的啟用狀態、用途與容量。平台有受管儲存紀錄時
+        # 不接受退回（shared_only 更是會讓跨節點 clone 被 PVE 拒絕）；只有平台
+        # 沒有登記任何受管儲存時，才保留 PVE 自己的退回行為。
+        _pools, has_managed_storage = placement_support.build_storage_pool_state(
+            session=session, node_names=[node]
         )
+        if has_managed_storage:
+            raise _NoSuitableStorageError(
+                f"Managed storage {preferred_storage} is unavailable on node {node}"
+            )
     return resolved
 
 
@@ -723,7 +995,10 @@ def _cross_node_template_storage(
             required_content=required_content,
             shared_only=True,
         )
-    except Exception as exc:
+    except (_NoSuitableStorageError, BadRequestError) as exc:
+        # 明確的「沒有符合條件的共享儲存」才是退回範本節點的理由；連線不可用、
+        # 節點登記讀不到、PVE 逾時與資料庫錯誤往上拋，讓這台建置失敗後重試，
+        # 不假裝沒有共享儲存
         logger.info(
             "No shared storage on %s for a %s clone from %s; using the template node: %s",
             target_node,
@@ -732,6 +1007,14 @@ def _cross_node_template_storage(
             exc,
         )
         return None
+    except Exception:
+        logger.exception(
+            "Failed to check shared storage on %s for a %s clone from %s",
+            target_node,
+            resource_type,
+            template_node,
+        )
+        raise
 
 
 def _pve_shared_storage(
@@ -769,11 +1052,13 @@ def allocate_free_vmid(session: Session) -> int:
     ``plan_provision`` 在鎖內只把 VMID 寫進 DB（IP 配發紀錄）就放鎖，
     PVE 上的 clone 稍後才送出，這段時間 cluster.nextid 仍會回同一個號碼；
     所以每個配發 VMID 的路徑都要跳過 DB 已預留（IP 配發紀錄／資源列）的號碼。
+    操作租約還擋著的號碼也要跳過：配出去也拿不到租約，會每次都撞在同一個號碼上。
     """
     new_vmid = proxmox_service.next_vmid()
     while (
         resource_repo.get_allocated_ip_address(session=session, vmid=new_vmid)
         or resource_repo.get_resource_by_vmid(session=session, vmid=new_vmid)
+        or operation_lease_service.blocks_vmid(session, new_vmid)
     ):
         new_vmid += 1
     return new_vmid
@@ -820,11 +1105,14 @@ def create_lxc(
     net_cfg = ip_management_service.get_network_config_for_vm(session)
     vmid: int | None = None
     allocated_ip: str | None = None
+    ip_committed = False
+    guest_name = ""
     created = False
     lease_stack = ExitStack()
+    operation_lease_service.settle_abandoned_leases(session)
     try:
-        # ``next_vmid`` 與第一個 create 呼叫必須在同一個跨 worker 鎖內，
-        # 否則不同批次執行緒仍可能讀到相同的 cluster.nextid。
+        # 挑 VMID 到把它寫進 DB（IP 配發紀錄、操作租約）必須在同一個跨 worker
+        # 鎖內，否則不同批次執行緒仍可能讀到相同的 cluster.nextid。
         with proxmox_service.vmid_allocation_lock(
             db_engine=session.get_bind()
         ):
@@ -836,9 +1124,10 @@ def create_lxc(
             # Generate SSH key pair for platform access
             private_key_pem, public_key = generate_ed25519_keypair()
 
+            guest_name = to_punycode_hostname(lxc_data.hostname)
             config = {
                 "vmid": vmid,
-                "hostname": to_punycode_hostname(lxc_data.hostname),
+                "hostname": guest_name,
                 "ostemplate": lxc_data.ostemplate,
                 "cores": lxc_data.cores,
                 "memory": lxc_data.memory,
@@ -846,7 +1135,9 @@ def create_lxc(
                 "rootfs": f"{target_storage}:{lxc_data.rootfs_size}",
                 "password": lxc_data.password,
                 "net0": _lxc_net0(net_cfg, allocated_ip),
-                "unprivileged": int(lxc_data.unprivileged),
+                # 送給 PVE 一律非特權：特權容器的 root 就是主機的 root，請求
+                # 帶什麼值都不照做（上游已擋，這裡是最後一道防線）
+                "unprivileged": 1,
                 # 一律先建成關機狀態：套完預設防火牆才開機（見下方）
                 "start": 0,
                 "pool": get_proxmox_settings_for_node(target_node).pool_name,
@@ -856,6 +1147,10 @@ def create_lxc(
             if net_cfg.get("dns_servers"):
                 config["nameserver"] = net_cfg["dns_servers"]
 
+            # VMID 與 IP 先寫進 DB 再放鎖，別的建機就會跳過它們；建立可能要很久，
+            # 不能讓全平台的 VMID 與 IP 配發都等這一台
+            session.commit()
+            ip_committed = True
             # Keep the allocation lock first, then hold the VM lease through
             # the first PVE write and every later cleanup writer.
             lease_stack.enter_context(
@@ -866,8 +1161,9 @@ def create_lxc(
                     ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
                 )
             )
-            result = proxmox_service.create_lxc(target_node, **config)
-            created = True
+
+        result = proxmox_service.create_lxc(target_node, **config)
+        created = True
 
         with operation_lease_service.lease(
             session,
@@ -880,6 +1176,8 @@ def create_lxc(
                 # 開機失敗走下方 except 整台回滾，與範本克隆路徑一致
                 proxmox_service.control(target_node, vmid, "lxc", "start")
                 _open_lxc_ssh_login(target_node, vmid, public_key)
+            # 停頓太久、租約已經過期時，對帳可能已經把這台當成沒人登記的機器刪掉
+            operation_lease_service.ensure_current_owner(session, vmid)
 
         db_lxc_resource = resource_repo.create_resource(
             session=session,
@@ -929,17 +1227,35 @@ def create_lxc(
         )
     except Exception as e:
         session.rollback()
-        _release_ip_after_failure(
-            session.get_bind(), vmid, ip_reservation_key, label="LXC"
-        )
-        if created and vmid is not None:
-            _rollback_created_resource(target_node, vmid, "lxc")
+        # IP 還沒提交就失敗時沒有東西要收。VMID 配發鎖這時已經放開，同一個號碼可能
+        # 剛配給別台，用 VMID 去放會放掉別台的 IP
+        if ip_committed and vmid is not None and undo_failed_creation(
+            target_node,
+            vmid,
+            "lxc",
+            name=guest_name,
+            created=created,
+        ):
+            _release_ip_after_failure(
+                session.get_bind(), vmid, ip_reservation_key, label="LXC"
+            )
         logger.error(f"Failed to create LXC container: {e}")
         raise ProxmoxError(f"Failed to create LXC container: {e}")
     finally:
         # The exception handler above runs before this close, so rollback PVE
         # writes remain inside the outer lease.
         lease_stack.close()
+
+
+def _ensure_template_node_not_disabled(template_node: str) -> None:
+    """退回範本節點建機前，確認它沒被管理員停用（停用＝不再接收新 VM）。
+
+    選點時已排除停用節點，退回範本節點是繞過選點的捷徑，必須自己再把關。
+    """
+    if str(template_node) in proxmox_service.admin_disabled_node_names():
+        raise ProxmoxError(
+            t("provisioning.template_node_disabled", node=template_node)
+        )
 
 
 def _clone_vm_to_node(
@@ -950,8 +1266,17 @@ def _clone_vm_to_node(
     clone_config: dict[str, Any],
     cross_node: str | None,
     cross_node_storage: str | None,
+    fallback_storage: str | None = None,
+    fallback_guard: Callable[[Exception], None] | None = None,
+    on_fallback: Callable[[], None] | None = None,
 ) -> tuple[str, str]:
-    """full clone 一台 VM；有指定別台節點就跨節點，失敗退回範本節點。回傳 (UPID, 節點)。"""
+    """full clone 一台 VM；有指定別台節點就跨節點，失敗退回範本節點。回傳 (UPID, 節點)。
+
+    跨節點失敗時，先確認不是撞號、租約沒有結果不明的任務、退回的把關都通過，
+    再清掉目標節點可能留下的半成品，才用同一個 VMID 在範本節點重來。
+    ``fallback_guard`` 在退回前最後把關（例如 GPU 節點相容性），拋例外就不要退回；
+    ``on_fallback`` 在開始退回的複製之前呼叫，給呼叫端把實際節點改成範本節點。
+    """
     if cross_node and cross_node_storage:
         try:
             upid = proxmox_service.clone_vm(
@@ -965,6 +1290,13 @@ def _clone_vm_to_node(
 
             if clone_service._is_vmid_collision(exc):
                 raise
+            if operation_lease_service.has_unresolved_tasks():
+                # 不知道這次 clone 的結果，PVE 可能還在建這個 VMID：
+                # 不能清掉它，也不能用同一個號碼再建一台
+                raise
+            if fallback_guard is not None:
+                fallback_guard(exc)
+            _ensure_template_node_not_disabled(template_node)
             logger.warning(
                 "Cross-node clone of VM template %s -> %s on %s failed (%s); "
                 "falling back to the template node %s",
@@ -974,15 +1306,28 @@ def _clone_vm_to_node(
                 exc,
                 template_node,
             )
-            try:
-                cleanup_provisioned_resource(new_vmid)
-            except Exception:
-                logger.debug(
-                    "Cleanup of leftover VM %s before fallback failed",
-                    new_vmid,
-                    exc_info=True,
-                )
+            discard_failed_attempt(new_vmid)
+            fallback_config = {**clone_config}
+            fallback_config.pop("target", None)
+            if fallback_storage:
+                fallback_config["storage"] = fallback_storage
+            if on_fallback is not None:
+                on_fallback()
+            return (
+                proxmox_service.clone_vm(template_node, template_id, **fallback_config),
+                template_node,
+            )
     return proxmox_service.clone_vm(template_node, template_id, **clone_config), template_node
+
+
+def _source_applies_cloud_init(session: Session, template_id: int) -> bool | None:
+    """來源範本有沒有會套用平台設定的 cloud-init；不是平台註冊的範本回 None（不知道）。
+
+    給 ``firewall_service.setup_default_rules`` 決定要不要限制來源 IP。PVE 設定看不出來：
+    平台一律會寫 IP，``cipassword`` 與 cloud-init 磁碟則會跟著母機複製過來。
+    """
+    template = password_policy.find_template(session, pve_vmid=template_id)
+    return None if template is None else template.password_settable
 
 
 def create_vm(
@@ -1006,6 +1351,7 @@ def create_vm(
     ):
         password_policy.require_windows_password(vm_data.password)
     template_node = get_vm_target_node(vm_data.template_id)
+    applies_cloud_init = _source_applies_cloud_init(session, vm_data.template_id)
     target_storage = _resolve_managed_storage(
         session=session,
         node=template_node,
@@ -1028,6 +1374,9 @@ def create_vm(
         else None
     )
     cross_node_target = target_node if cross_node_storage else None
+    if target_node and target_node != template_node and cross_node_storage is None:
+        # 指定的節點沒有共享儲存，只能退回範本節點建；範本節點被停用時不能退回
+        _ensure_template_node_not_disabled(template_node)
     # clone 完之後所有操作都在機器實際所在的節點上做（失敗回滾也是）
     target_node = template_node
 
@@ -1035,8 +1384,11 @@ def create_vm(
     net_cfg = ip_management_service.get_network_config_for_vm(session)
     new_vmid: int | None = None
     allocated_ip: str | None = None
+    ip_committed = False
+    guest_name = ""
     created = False
     lease_stack = ExitStack()
+    operation_lease_service.settle_abandoned_leases(session)
     try:
         with proxmox_service.vmid_allocation_lock(
             db_engine=session.get_bind()
@@ -1049,14 +1401,19 @@ def create_vm(
             # Generate SSH key pair for platform access
             private_key_pem, public_key = generate_ed25519_keypair()
 
+            guest_name = to_punycode_hostname(vm_data.hostname)
             clone_config = {
                 "newid": new_vmid,
-                "name": to_punycode_hostname(vm_data.hostname),
+                "name": guest_name,
                 "full": 1,
                 "storage": target_storage,
                 "pool": get_proxmox_settings_for_node(target_node).pool_name,
             }
 
+            # VMID 與 IP 先寫進 DB 再放鎖，別的建機就會跳過它們；複製可能要很久，
+            # 不能讓全平台的 VMID 與 IP 配發都等這一台
+            session.commit()
+            ip_committed = True
             lease_stack.enter_context(
                 operation_lease_service.lease(
                     session,
@@ -1065,15 +1422,16 @@ def create_vm(
                     ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
                 )
             )
-            result, target_node = _clone_vm_to_node(
-                template_node=template_node,
-                template_id=vm_data.template_id,
-                new_vmid=new_vmid,
-                clone_config=clone_config,
-                cross_node=cross_node_target,
-                cross_node_storage=cross_node_storage,
-            )
-            created = True
+
+        result, target_node = _clone_vm_to_node(
+            template_node=template_node,
+            template_id=vm_data.template_id,
+            new_vmid=new_vmid,
+            clone_config=clone_config,
+            cross_node=cross_node_target,
+            cross_node_storage=cross_node_storage,
+        )
+        created = True
 
         with operation_lease_service.lease(
             session,
@@ -1083,6 +1441,9 @@ def create_vm(
         ):
             config_updates = {
                 "cores": vm_data.cores,
+                # clone 會沿用範本的 sockets，總 vCPU 是 sockets × cores；
+                # 只寫 cores 會讓多 socket 範本開出好幾倍的 vCPU
+                "sockets": 1,
                 "memory": vm_data.memory,
                 "cipassword": vm_data.password,
                 "sshkeys": quote(public_key, safe=""),
@@ -1100,20 +1461,32 @@ def create_vm(
                     gpu_mapping_id,
                     getattr(vm_data, "gpu_mdev_profile", None),
                 )
+            # 克隆機沿用範本的 balloon，範本 balloon 大於新 memory 時
+            # PVE 會拒絕整筆設定；和 memory 放在同一筆寫入裡降下來
+            config_updates.update(
+                balloon_update_for_memory(target_node, new_vmid, vm_data.memory)
+            )
             _ensure_resource_stopped(target_node, new_vmid, "qemu")
             proxmox_service.update_config(
                 target_node, new_vmid, "qemu", **config_updates
             )
+            if gpu_mapping_id:
+                # 顯卡調整、申請表單與管理頁馬上看到新的用量
+                gpu_service.invalidate_caches()
 
             _resize_clone_disk_if_needed(
                 target_node, new_vmid, vm_data.template_id, vm_data.disk_size
             )
 
-            firewall_service.setup_default_rules(target_node, new_vmid, "qemu")
+            firewall_service.setup_default_rules(
+                target_node, new_vmid, "qemu", applies_cloud_init=applies_cloud_init
+            )
 
             if vm_data.start:
                 proxmox_service.control(target_node, new_vmid, "qemu", "start")
                 guest_ssh_login.schedule_after_start(target_node, new_vmid, "qemu")
+            # 理由見 create_lxc
+            operation_lease_service.ensure_current_owner(session, new_vmid)
 
         db_vm_resource = resource_repo.create_resource(
             session=session,
@@ -1165,11 +1538,17 @@ def create_vm(
         )
     except Exception as e:
         session.rollback()
-        _release_ip_after_failure(
-            session.get_bind(), new_vmid, ip_reservation_key, label="VM"
-        )
-        if created and new_vmid is not None:
-            _rollback_created_resource(target_node, new_vmid, "qemu")
+        # IP 還沒提交就失敗時不能用 VMID 去放 IP，理由見 create_lxc
+        if ip_committed and new_vmid is not None and undo_failed_creation(
+            target_node,
+            new_vmid,
+            "qemu",
+            name=guest_name,
+            created=created,
+        ):
+            _release_ip_after_failure(
+                session.get_bind(), new_vmid, ip_reservation_key, label="VM"
+            )
         logger.error(f"Failed to create VM: {e}")
         raise ProxmoxError(f"Failed to create VM: {e}")
     finally:
@@ -1258,6 +1637,7 @@ def plan_provision(*, session: Session, db_request) -> dict:
     )
 
     plan: dict = {
+        "request_id": getattr(db_request, "id", None),
         "vmid": new_vmid,
         "target_node": target_node,
         "placement_strategy": placement.strategy,
@@ -1321,6 +1701,7 @@ def plan_provision(*, session: Session, db_request) -> dict:
             plan["fallback_storage"] = template_storage
             plan["cross_node_clone"] = True
         else:
+            _ensure_template_node_not_disabled(template_row.node)
             plan["target_node"] = template_row.node
             plan["target_storage"] = template_storage
         plan["rootfs_size"] = db_request.rootfs_size or 8
@@ -1364,8 +1745,13 @@ def plan_provision(*, session: Session, db_request) -> dict:
         plan["template_node"] = template["node"]
         plan["disk_size"] = db_request.disk_size
         plan["username"] = db_request.username
+        plan["applies_cloud_init"] = _source_applies_cloud_init(
+            session, db_request.template_id
+        )
         if db_request.gpu_mapping_id:
             plan["gpu_mapping_id"] = db_request.gpu_mapping_id
+            # 掛卡前算名額用：這張申請佔用顯卡到什麼時候（None＝無期限）
+            plan["gpu_occupied_until"] = getattr(db_request, "end_at", None)
             if getattr(db_request, "gpu_mdev_profile", None):
                 plan["gpu_mdev_profile"] = db_request.gpu_mdev_profile
         cross_node_storage = _cross_node_template_storage(
@@ -1385,6 +1771,7 @@ def plan_provision(*, session: Session, db_request) -> dict:
             # 目標節點沒有共享儲存，跨節點 clone 一定被 PVE 拒絕：直接在範本
             # 節點建，不先送一次注定失敗的 clone。範本節點掛不上指定的 GPU
             # 時不改，讓下面的跨節點失敗明確回報 GPU 不相容。
+            _ensure_template_node_not_disabled(template["node"])
             target_node = template["node"]
             plan["target_node"] = target_node
         plan["target_storage"] = cross_node_storage or _resolve_managed_storage(
@@ -1409,11 +1796,54 @@ def plan_provision(*, session: Session, db_request) -> dict:
     return plan
 
 
+# 遠小於 scheduling.policy.PROVISIONING_STALE_MINUTES（30 分鐘）
+_PROVISIONING_HEARTBEAT_SECONDS = 300.0
+
+
+def _provisioning_heartbeat(request_id: uuid.UUID) -> Callable[[], None]:
+    """等 PVE 複製、或排隊等同一個範本的前一台時，定期更新 ``provisioning_started_at``。
+
+    排程看到 running 超過 30 分鐘就當成建機中斷，接手認領或再建一台。大磁碟的
+    複製可以跑更久，不回報的話同一張申請單會建出兩台，或把還在複製的機器開機。
+    行程死掉就不再回報，排程照舊接手。
+    """
+    last_beat = time.monotonic()
+
+    def beat() -> None:
+        nonlocal last_beat
+        now = time.monotonic()
+        if now - last_beat < _PROVISIONING_HEARTBEAT_SECONDS:
+            return
+        last_beat = now
+        from app.core.db import engine
+
+        try:
+            with Session(engine) as session:
+                session.execute(
+                    sa.update(VMRequest)
+                    .where(
+                        col(VMRequest.id) == request_id,
+                        col(VMRequest.provisioning_status)
+                        == VMProvisioningStatus.running,
+                        col(VMRequest.vmid).is_(None),
+                    )
+                    .values(provisioning_started_at=_utc_now())
+                )
+                session.commit()
+        except Exception:
+            # 回報不了不代表複製失敗；下一輪會再試
+            logger.exception("Failed to refresh provisioning of request %s", request_id)
+
+    return beat
+
+
 def execute_provision(plan: dict) -> tuple[int, str]:
     """Execute a provisioning plan — Proxmox-only, NO database session needed.
 
     Returns (vmid, actual_node).  The caller is responsible for recording the
-    result in the database afterwards.
+    result in the database afterwards.  When this raises,
+    ``plan["machine_may_exist"]`` tells whether PVE may still have the machine; its
+    IP must not be released then.
     """
     new_vmid = plan["vmid"]
     target_node = plan["target_node"]
@@ -1442,6 +1872,7 @@ def execute_provision(plan: dict) -> tuple[int, str]:
 
         lease_session = Session(engine)
         lease_stack.callback(lease_session.close)
+        operation_lease_service.settle_abandoned_leases(lease_session)
         lease_stack.enter_context(
             operation_lease_service.lease(
                 lease_session,
@@ -1450,6 +1881,12 @@ def execute_provision(plan: dict) -> tuple[int, str]:
                 ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
             )
         )
+        if plan.get("request_id"):
+            lease_stack.enter_context(
+                proxmox_service.task_poll_hook(
+                    _provisioning_heartbeat(plan["request_id"])
+                )
+            )
         if resource_type == "lxc":
             if not allocated_ip or not net_cfg or not net_cfg.get("bridge_name"):
                 raise ProxmoxError(
@@ -1535,7 +1972,8 @@ def execute_provision(plan: dict) -> tuple[int, str]:
                 "swap": 512,
                 "rootfs": f"{plan['target_storage']}:{plan['rootfs_size']}",
                 "net0": net0_parts,
-                "unprivileged": int(plan["unprivileged"]),
+                # 送給 PVE 一律非特權：plan 存的是請求的值，特權容器不建
+                "unprivileged": 1,
                 # 先建成關機狀態，套完預設防火牆才開機，不留沒有防火牆的開機空窗
                 "start": 0,
                 "pool": pool_name,
@@ -1571,26 +2009,20 @@ def execute_provision(plan: dict) -> tuple[int, str]:
                 )
                 actual_node = template_node
             else:
-                # 跨節點只能 full clone（linked clone 需與範本同 storage）
+                # 跨節點只能 full clone（linked clone 需與範本同 storage）。
+                # 失敗退回範本節點的把關、撞號判斷與半成品清理共用
+                # _clone_vm_to_node：退回範本節點會繞過 _select_request_placement
+                # 做過的 GPU 節點相容性檢查，範本節點未必有這張卡；範本節點
+                # 被停用時由 _clone_vm_to_node 的退路把關。
                 clone_config = {
                     "newid": new_vmid,
                     "name": hostname,
                     "full": 1,
                     "storage": plan["target_storage"],
                     "pool": pool_name,
-                    "target": target_node,
                 }
-                try:
-                    proxmox_service.clone_vm(
-                        template_node,
-                        plan["template_id"],
-                        **clone_config,
-                    )
-                    actual_node = target_node
-                except Exception as exc:
-                    # 退回範本節點會繞過 _select_request_placement 做過的 GPU
-                    # 節點相容性檢查：範本節點未必有這張卡。與其建出一台掛不上
-                    # GPU 的機器，不如讓這次建機明確失敗。
+
+                def _guard_template_node_fallback(exc: Exception) -> None:
                     if not _template_node_accepts_gpu(plan, template_node):
                         raise ProxmoxError(
                             t(
@@ -1600,28 +2032,31 @@ def execute_provision(plan: dict) -> tuple[int, str]:
                                 mapping_id=plan.get("gpu_mapping_id"),
                             )
                         ) from exc
-                    logger.warning(
-                        "Cross-node clone failed for VMID %s; falling back to template node %s",
-                        new_vmid,
-                        template_node,
-                    )
+
+                def _note_fallback() -> None:
+                    nonlocal actual_node
                     actual_node = template_node
-                    fallback_storage = plan.get(
+
+                _, actual_node = _clone_vm_to_node(
+                    template_node=template_node,
+                    template_id=plan["template_id"],
+                    new_vmid=new_vmid,
+                    clone_config=clone_config,
+                    cross_node=target_node,
+                    cross_node_storage=plan["target_storage"],
+                    fallback_storage=plan.get(
                         "fallback_storage", plan["target_storage"]
-                    )
-                    proxmox_service.clone_vm(
-                        template_node,
-                        plan["template_id"],
-                        newid=new_vmid,
-                        name=hostname,
-                        full=1,
-                        storage=fallback_storage,
-                        pool=pool_name,
-                    )
+                    ),
+                    fallback_guard=_guard_template_node_fallback,
+                    on_fallback=_note_fallback,
+                )
             created = True
 
             config_updates = {
                 "cores": plan["cores"],
+                # clone 會沿用範本的 sockets，總 vCPU 是 sockets × cores；
+                # 只寫 cores 會讓多 socket 範本開出好幾倍的 vCPU
+                "sockets": 1,
                 "memory": plan["memory"],
                 "sshkeys": quote(plan.get("ssh_public_key", ""), safe=""),
                 "ciupgrade": 0,
@@ -1646,23 +2081,41 @@ def execute_provision(plan: dict) -> tuple[int, str]:
                     new_vmid,
                     plan["gpu_mapping_id"],
                     plan.get("gpu_mdev_profile"),
+                    vm_request_id=plan.get("request_id"),
+                    occupied_until=plan.get("gpu_occupied_until"),
                 )
+            # 克隆機沿用範本的 balloon，範本 balloon 大於新 memory 時
+            # PVE 會拒絕整筆設定；和 memory 放在同一筆寫入裡降下來
+            config_updates.update(
+                balloon_update_for_memory(actual_node, new_vmid, plan["memory"])
+            )
             _ensure_resource_stopped(actual_node, new_vmid, "qemu")
             proxmox_service.update_config(
                 actual_node, new_vmid, "qemu", **config_updates
             )
+            if plan.get("gpu_mapping_id"):
+                # 記下 VMID 之後，這張申請就不再算「還沒建機」：顯卡調整與申請表單
+                # 要從 PVE 的用量看到這張卡，不能讀掛卡前的快取
+                gpu_service.invalidate_caches()
 
             _resize_clone_disk_if_needed(
                 actual_node, new_vmid, plan["template_id"], plan.get("disk_size")
             )
 
-            firewall_service.setup_default_rules(actual_node, new_vmid, "qemu")
+            firewall_service.setup_default_rules(
+                actual_node,
+                new_vmid,
+                "qemu",
+                applies_cloud_init=plan.get("applies_cloud_init"),
+            )
             if plan["start_immediately"]:
                 proxmox_service.control(actual_node, new_vmid, "qemu", "start")
                 guest_ssh_login.schedule_after_start(actual_node, new_vmid, "qemu")
     except Exception:
-        if created:
-            _rollback_created_resource(actual_node, new_vmid, resource_type)
+        # 呼叫端據此決定能不能放掉這個 VMID 的 IP
+        plan["machine_may_exist"] = not undo_failed_creation(
+            actual_node, new_vmid, resource_type, name=hostname, created=created
+        )
         raise
     finally:
         # Direct callers close their own lease after rollback; coordinator
@@ -1753,19 +2206,37 @@ def _template_disk_gb(template: dict) -> int:
 
 
 def template_disk_floor_gb(template_id: int) -> int:
-    """未註冊 PVE 範本的磁碟大小（GB）；查不到回 0。
+    """未註冊 PVE 範本的磁碟大小（GB）；查不到就拋 ``ProxmoxError``。
 
     克隆磁碟只能放大，所以範本大小就是克隆機的下限。呼叫端拿它把申請值
-    提高到實際會開出來的大小，避免配額與實體資源對不上。
+    提高到實際會開出來的大小，避免配額與實體資源對不上；查不到大小時
+    不能退回節點填的值記帳，否則會把比範本小的數字永久寫進班級節點。
+    只有 ``_resize_clone_disk_if_needed`` 可以接住這個例外：它照舊 resize，
+    交由 PVE 端把關縮小。
     """
     try:
-        return _template_disk_gb(proxmox_service.find_vm_template(int(template_id)))
-    except Exception:
-        # 查不到範本磁碟大小時回 0，代表「無下限資訊」，交由 PVE 端把關
-        logger.debug(
-            "Unable to determine template %s disk size", template_id, exc_info=True
+        floor = _template_disk_gb(
+            proxmox_service.find_vm_template(int(template_id))
         )
-        return 0
+    except Exception as exc:
+        logger.exception("Unable to determine template %s disk size", template_id)
+        raise ProxmoxError(
+            t(
+                "provisioning.template_disk_size_unavailable",
+                template=template_id,
+            )
+        ) from exc
+    if not floor:
+        logger.error(
+            "Template %s has no disk size reported by PVE", template_id
+        )
+        raise ProxmoxError(
+            t(
+                "provisioning.template_disk_size_unavailable",
+                template=template_id,
+            )
+        )
+    return floor
 
 
 def clone_source_disk_gb(session: Session, node) -> int:
@@ -1785,10 +2256,14 @@ def clone_source_disk_gb(session: Session, node) -> int:
             floor = int(template.default_disk or 0)
     elif str(node.resource_type).lower() != "lxc" and node.custom_image_ref:
         # 自訂規格的 VM 來源就是一台未註冊的 PVE 範本，下限只能問 PVE。
+        # 問不到就讓建立失敗，不可用節點填的值代替範本大小記帳；
+        # custom_image_ref 不是 VMID 時沒有範本可問，維持不設下限。
         try:
-            floor = template_disk_floor_gb(int(node.custom_image_ref))
+            ref = int(node.custom_image_ref)
         except ValueError:
             floor = 0
+        else:
+            floor = template_disk_floor_gb(ref)
     return max(int(node.disk_gb), floor)
 
 
@@ -1803,7 +2278,16 @@ def _resize_clone_disk_if_needed(
     """
     if not disk_size:
         return
-    template_gb = template_disk_floor_gb(template_id)
+    try:
+        template_gb = template_disk_floor_gb(template_id)
+    except Exception:
+        # 這裡是唯一可以放棄下限的呼叫端：照舊 resize，縮小會被 PVE 擋下。
+        logger.exception(
+            "Unable to determine template %s disk size; resizing VM %d anyway",
+            template_id,
+            vmid,
+        )
+        template_gb = 0
     if template_gb and int(disk_size) <= template_gb:
         logger.info(
             "Skip disk resize for VM %d: requested %dG <= template %dG",
@@ -1932,6 +2416,12 @@ def get_vm_templates() -> list[VMTemplateSchema]:
     ]
     templates: list[VMTemplateSchema] = []
     for vm in all_vms:
+        if "vmid" not in vm or "node" not in vm:
+            # 欄位不全的條目（例如節點離線時的殘缺統計）不能讓整份清單失敗
+            logger.warning(
+                "Skipping template entry without vmid/node: %s", vm
+            )
+            continue
         ostype = _template_ostype(vm)
         # cluster resources 的 maxcpu/maxmem/maxdisk 即範本自身規格
         maxcpu = vm.get("maxcpu")
@@ -1939,7 +2429,9 @@ def get_vm_templates() -> list[VMTemplateSchema]:
         templates.append(
             VMTemplateSchema(
                 vmid=vm["vmid"],
-                name=vm["name"],
+                # 節點離線時 PVE 只回少數欄位，name 來自該節點的統計資料，
+                # 沒有時退回 VMID，整份清單仍要列得出來
+                name=str(vm.get("name") or vm["vmid"]),
                 node=vm["node"],
                 ostype=ostype,
                 is_windows=_is_windows_ostype(ostype),

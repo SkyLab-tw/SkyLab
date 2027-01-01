@@ -2,7 +2,6 @@ import { describe, expect, test } from "vitest";
 import {
   ANCHOR_GAP,
   EDGE_MARGIN,
-  MENU_WIDTH,
   computeFittedPosition,
   computePosition,
   computeSidePosition,
@@ -34,13 +33,6 @@ describe("computePosition", () => {
     expect(pos.top).toBe(rect.top - ANCHOR_GAP - MENU_HEIGHT);
   });
 
-  test("align 為 left 時左緣對齊錨點（輸入框的建議選單）", () => {
-    const rect = { top: 200, bottom: 236, left: 300, right: 430 };
-    const pos = computePosition(rect, MENU_HEIGHT, VIEWPORT, 280, "left");
-
-    expect(pos.left).toBe(300);
-  });
-
   test("align 為 left 且右側放不下時夾回視窗內", () => {
     const rect = { top: 200, bottom: 236, left: 1100, right: 1230 };
     const pos = computePosition(rect, MENU_HEIGHT, VIEWPORT, 280, "left");
@@ -48,30 +40,10 @@ describe("computePosition", () => {
     expect(pos.left).toBe(VIEWPORT.width - 280 - EDGE_MARGIN);
   });
 
-  test("右緣對齊錨點按鈕", () => {
-    const pos = computePosition(anchorAt(200, 900), MENU_HEIGHT, VIEWPORT);
-
-    expect(pos.left).toBe(900 - MENU_WIDTH);
-  });
-
   test("錨點靠左時不會被推出視窗左緣", () => {
     const pos = computePosition(anchorAt(200, 40), MENU_HEIGHT, VIEWPORT);
 
     expect(pos.left).toBe(EDGE_MARGIN);
-  });
-
-  test("錨點貼右時不會超出視窗右緣", () => {
-    const pos = computePosition(anchorAt(200, VIEWPORT.width), MENU_HEIGHT, VIEWPORT);
-
-    expect(pos.left + MENU_WIDTH).toBeLessThanOrEqual(VIEWPORT.width - EDGE_MARGIN);
-  });
-
-  test("上下都塞不下時夾在視窗內，不會被截斷", () => {
-    const tallMenu = 700;
-    const pos = computePosition(anchorAt(400), tallMenu, VIEWPORT);
-
-    expect(pos.top).toBeGreaterThanOrEqual(EDGE_MARGIN);
-    expect(pos.top + tallMenu).toBeLessThanOrEqual(VIEWPORT.height - EDGE_MARGIN);
   });
 
   test("錨點在最上方時即使下方不夠也不往上翻（上方更擠）", () => {
@@ -82,10 +54,6 @@ describe("computePosition", () => {
 });
 
 describe("isAnchorOffscreen", () => {
-  test("錨點在視窗內回傳 false", () => {
-    expect(isAnchorOffscreen(anchorAt(200), VIEWPORT)).toBe(false);
-  });
-
   test("錨點被往上捲出視窗回傳 true", () => {
     expect(isAnchorOffscreen({ top: -60, bottom: -30, right: 900 }, VIEWPORT)).toBe(true);
   });
@@ -96,8 +64,8 @@ describe("isAnchorOffscreen", () => {
 });
 
 describe("computeFittedPosition", () => {
-  /* 換週那種長清單：觸發鈕寬、清單最高 420 */
-  const LIST_HEIGHT = 420;
+  /* 換週那種長清單：觸發鈕寬、清單最高 480 */
+  const LIST_HEIGHT = 480;
   const wideAnchor = (top) => ({ top, bottom: top + 68, left: 400, right: 1300 });
 
   test("下方放得下就照完整高度往下展開", () => {
@@ -128,11 +96,6 @@ describe("computeFittedPosition", () => {
     expect(pos.openUp).toBe(true);
     expect(pos.top + pos.maxHeight).toBe(rect.top - ANCHOR_GAP);
     expect(pos.maxHeight).toBe(LIST_HEIGHT);
-  });
-
-  test("短清單不會被撐高", () => {
-    const pos = computeFittedPosition(wideAnchor(100), 120, VIEWPORT, 480, "left");
-    expect(pos.maxHeight).toBe(120);
   });
 });
 

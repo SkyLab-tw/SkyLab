@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import GatewayStep from "./GatewayStep";
 import { setupKeys } from "../../queries/setup";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
+import { deferred, flushChain as flush, host, root, setupRoot, typeInto } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getGateway: vi.fn(),
@@ -64,42 +64,20 @@ const INSTALL_IDLE = {
   log: "",
 };
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
-/* 設定讀到之後才讀安裝狀態（兩段請求、兩次通知），所以多等幾輪 */
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
-
-let host;
-let root;
 let client;
 let onConfigured;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
   onConfigured = vi.fn();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 async function renderStep() {
   await act(async () => {
@@ -111,6 +89,13 @@ async function renderStep() {
   await flush();
 }
 
+const listenPortInput = () => {
+  const label = [...host.querySelectorAll("label")].find((el) =>
+    el.textContent.includes("GatewayPage.installListenPort"),
+  );
+  return label?.querySelector("input");
+};
+
 const spinner = () => host.querySelector("[data-testid='spinner']");
 const hostInput = () => host.querySelector("input[placeholder='SetupPage.gatewayHostPlaceholder']");
 const installSection = () => host.textContent.includes("SetupPage.gatewayInstallTitle");
@@ -121,15 +106,16 @@ async function click(el) {
   await flush();
 }
 
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  act(() => {
-    setter.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
-
 describe("GatewayStep", () => {
+  test("載入中時 spinner 旁邊有讀屏可讀的狀態", async () => {
+    mocks.getGateway.mockReturnValue(new Promise(() => {}));
+    await renderStep();
+    const status = host.querySelector('[role="status"]');
+    expect(status).not.toBeNull();
+    expect(status.getAttribute("aria-label")).toBe("GatewayPage.loadingConfig");
+    expect(status.querySelector("[data-testid='spinner']")).not.toBeNull();
+  });
+
   test("a configured gateway keeps the spinner until the install probe answers, then counts as connected", async () => {
     const probe = deferred();
     mocks.getGateway.mockResolvedValue(CONFIG);
@@ -235,6 +221,27 @@ describe("GatewayStep", () => {
     expect(host.textContent).toContain("GatewayPage.installState_running");
     expect(host.textContent).toContain("starting");
     expect(mocks.toast.success).toHaveBeenCalledWith("GatewayPage.toastInstallStarted");
+  });
+
+  test("the listen port is read-only and sent as the backend default", async () => {
+    mocks.getGateway.mockResolvedValue(CONFIG);
+    mocks.getGatewayInstallStatus.mockResolvedValue({
+      ...INSTALL_IDLE,
+      defaults: { ...INSTALL_IDLE.defaults, listen_port: 51900 },
+    });
+    mocks.startGatewayInstall.mockResolvedValue({ ...INSTALL_IDLE, state: "running", log: "starting" });
+
+    await renderStep();
+
+    const input = listenPortInput();
+    expect(input).not.toBeNull();
+    expect(input.readOnly).toBe(true);
+    expect(input.value).toBe("51900");
+
+    await click(button("GatewayPage.installStart"));
+
+    expect(mocks.startGatewayInstall).toHaveBeenCalledTimes(1);
+    expect(mocks.startGatewayInstall).toHaveBeenCalledWith(expect.objectContaining({ listen_port: 51900 }));
   });
 
   test("a failed settings read shows its error under the empty form", async () => {

@@ -87,6 +87,54 @@ def _probe_qga(node: str, vmid: int) -> od.GuestOS | None:
     return od.normalize_qga_osinfo(payload)
 
 
+def _is_qemu_ostype_hint(existing: dict[str, Any], normalized_type: str) -> bool:
+    """QEMU 的既有身份只是 PVE ``ostype`` hint，值得用 Guest Agent 補齊。
+
+    建置時寫入的 QEMU hint（linux low、Windows medium）只代表 family，
+    來源不是 ``qemu_guest_agent``、可信度也不是 high。LXC 的 ``ostype``
+    是真實發行版欄位，來源已是 Guest Agent 的身份也都直接信任。
+    """
+    if normalized_type != _RESOURCE_TYPE_QEMU:
+        return False
+    source = str(existing.get("source") or "").strip().lower()
+    confidence = str(existing.get("confidence") or "").strip().lower()
+    return source == od.OS_SOURCE_PVE_OSTYPE and confidence != od.CONFIDENCE_HIGH
+
+
+def _upgrade_qemu_hint(
+    session: Session,
+    resource: Any,
+    existing: dict[str, Any],
+    *,
+    node: str,
+    vmid: Any,
+) -> dict[str, Any]:
+    """用 Guest Agent 升級 QEMU 的 ostype hint；探不到就保留原值。
+
+    不退回 ``ostype``：重新讀到的只會是同一個 hint。探測失敗、agent
+    不回應或回應無法判讀時一律不動 DB，並回傳既有身份。
+    """
+    if not isinstance(vmid, int) or not node:
+        return existing
+    try:
+        payload = _probe_qga(node, vmid)
+    except Exception as exc:
+        logger.warning(
+            "Guest OS QGA upgrade failed for qemu %s on %s: %s",
+            vmid,
+            node,
+            exc,
+        )
+        return existing
+    if not isinstance(payload, dict) or payload.get("family") == od.OS_FAMILY_UNKNOWN:
+        return existing
+    _stamp(payload)
+    resource.guest_os = payload
+    session.add(resource)
+    session.flush()
+    return payload
+
+
 def ensure_guest_os(
     session: Session,
     resource: Any,
@@ -94,26 +142,37 @@ def ensure_guest_os(
     node: str,
     resource_type: str,
 ) -> od.GuestOS | None:
-    """Lazy 補偵測：``guest_os`` 為空時探測一次並回寫（flush，由呼叫端 commit）。
+    """Lazy 補偵測：``guest_os`` 為空或只是 QEMU ostype hint 時探測並回寫。
 
     - QEMU：先走 Guest Agent（high）；agent 不回應時退回 config
-      ``ostype`` family hint（low），不標示成特定發行版。
+      ``ostype`` family hint（low），不標示成特定發行版。既有身份若
+      只是建置時寫入的 ``pve_ostype`` hint（可信度不是 high），先試
+      Guest Agent 補齊，成功才覆寫，探不到就保留原值。
     - LXC：config ``ostype``（medium）。
-    - 已有結構化身份、探測失敗、或 PVE 連線問題時不動 DB。
+    - 來源已是 Guest Agent、LXC 的既有身份、探測失敗、或 PVE 連線
+      問題時不動 DB。
     """
     if resource is None:
         return None
     existing = getattr(resource, "guest_os", None)
+    normalized_type = (resource_type or "").strip().lower()
     if isinstance(existing, dict) and existing.get("family") in {
         od.OS_FAMILY_LINUX,
         od.OS_FAMILY_WINDOWS,
     }:
+        if _is_qemu_ostype_hint(existing, normalized_type):
+            return _upgrade_qemu_hint(
+                session,
+                resource,
+                existing,
+                node=node,
+                vmid=getattr(resource, "vmid", None),
+            )
         return existing
 
     vmid = getattr(resource, "vmid", None)
     if not isinstance(vmid, int) or not node:
         return None
-    normalized_type = (resource_type or "").strip().lower()
     try:
         if normalized_type == _RESOURCE_TYPE_QEMU:
             payload = _probe_qga(node, vmid)

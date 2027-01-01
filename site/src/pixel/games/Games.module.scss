@@ -1238,6 +1238,8 @@
   .provCard,
   .flowArrow i,
   .seat,
+  .seat i,
+  .blockedCard,
   .topoNodeOn,
   .dropVm,
   .caret,
@@ -1246,5 +1248,10 @@
   .lcMachine *,
   .provCard span {
     animation: none !important;
+  }
+
+  /* 進度格只靠 px-fill 的動畫終點變主色，關掉動畫後要補靜態填滿樣式，否則十格一直是未填的底色 */
+  .progress i {
+    background: var(--px-primary);
   }
 }

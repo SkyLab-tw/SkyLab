@@ -1,29 +1,33 @@
 /**
  * SetupPage — 首次安裝初始化精靈（/setup）。
  *
- * 免登入頁面，只在後端 `system_setup.completed` 為 false 時有作用：
+ * 只在後端 `system_setup.completed` 為 false 時有作用：第一步建立管理員
+ * 免登入，之後的步驟只接受該管理員的登入 token：
  *   開始 → 管理員 → PVE 連線（可略過）→ IP 網段（可略過）→ Gateway（可略過）
  *   → 平台入口（可略過）→ 完成並登入。
  * 每一步存檔都直接打 /api/v1/setup/*，重新整理後會依 status.steps 顯示「已設定」讓人直接往下走。
  * 完成後呼叫 markSetupCompleted()，登入頁就不會再把人導回來。
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import MIcon from "../../components/MIcon";
 import Disclosure from "../../components/Disclosure/Disclosure";
 import PasswordInput from "../../components/PasswordInput/PasswordInput";
 import PasswordRules from "../../components/PasswordRules/PasswordRules";
+import Turnstile from "../../components/Turnstile/Turnstile";
 import RotatingWelcome from "../../components/RotatingWelcome/RotatingWelcome";
 import Stepper from "../../components/Stepper/Stepper";
 import { LoadingSpinner } from "../../components/LoadingState/LoadingState";
 import { useAuth } from "../../contexts/AuthContext";
 import { useTheme } from "../../contexts/ThemeContext";
 import { useToast } from "../../hooks/useToast";
+import { apiPostForm } from "../../services/api";
+import { AuthStorage, getLoginMethods, loginTotp, turnstileHeaders } from "../../services/auth";
 import { SetupService } from "../../services/setup";
 import { isPasswordStrong } from "../../utils/passwordPolicy";
-import { markSetupCompleted, useSetupStatus } from "./useSetupStatus";
+import { fetchSetupStatus, markSetupCompleted, useSetupStatus } from "./useSetupStatus";
 import { pickDefaultNode } from "./setupDefaults";
 import { LanguagePicker, Notice } from "./wizardParts";
 import GatewayStep from "./GatewayStep";
@@ -175,20 +179,77 @@ function LanguageWelcome({ onContinue }) {
 
 /* ─── 步驟 1：管理員 ─────────────────────────────────────── */
 
-function AdminStep({ alreadyDone, savedEmail, onSaved, onBack, onNext }) {
+/* 管理員建立後只把登入 token 存進 AuthStorage，不走 useAuth().login()：
+   login() 會立起登入後服務檢查與首次登入引導，精靈還沒完成就被攔下。
+   token 存好後，後續 /setup 請求會自動帶 Authorization，後端才認得
+   這是剛建立的管理員本人；完成精靈時 FinishStep 仍用正式登入進系統。
+   帳號綁了兩步驟驗證時第一階段只回挑戰 token：回傳給呼叫端切到驗證碼
+   畫面，驗證碼通過後由 loginTotp 存入正式 token。 */
+async function requestSetupAdminToken(email, password, { turnstileToken } = {}) {
+  const tokens = await apiPostForm(
+    "/api/v1/login/access-token",
+    { username: email, password },
+    { headers: turnstileHeaders(turnstileToken) },
+  );
+  if (tokens?.totp_required) {
+    return { totpToken: tokens.totp_token };
+  }
+  AuthStorage.setTokens(tokens);
+  return null;
+}
+
+export function AdminStep({ alreadyDone, savedEmail, onSaved, onBack, onNext }) {
   const { t } = useTranslation("login");
   const toast = useToast();
+  const { user } = useAuth();
   const [form, setForm] = useState(EMPTY_ADMIN_FORM);
-  const [editing, setEditing] = useState(!alreadyDone);
+  const [loginForm, setLoginForm] = useState({ email: "", password: "" });
+  const [showLogin, setShowLogin] = useState(false);
+  const [totpChallenge, setTotpChallenge] = useState(null);
+  const [totpCode, setTotpCode] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   /* 送出時密碼不合複雜度規則：規則清單把未滿足的項目標紅 */
   const [rulesFlagged, setRulesFlagged] = useState(false);
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const turnstileRef = useRef(null);
   const set = (name, value) => setForm((prev) => ({ ...prev, [name]: value }));
+  const setLogin = (name, value) => setLoginForm((prev) => ({ ...prev, [name]: value }));
+  const turnstilePending = Boolean(turnstileSiteKey) && !turnstileToken;
+
+  /* 後端啟用 Turnstile 時，登入（自動或手動）都要帶機器人驗證 token；
+     取不到登入方式時先不顯示驗證框，後端啟用時送出會回錯誤訊息 */
+  useEffect(() => {
+    let cancelled = false;
+    getLoginMethods()
+      .then((methods) => {
+        if (!cancelled) setTurnstileSiteKey(methods?.turnstile_site_key ?? "");
+      })
+      .catch(() => {
+        if (!cancelled) setTurnstileSiteKey("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const resetTurnstile = () => {
+    setTurnstileToken("");
+    turnstileRef.current?.reset();
+  };
+
+  /* 管理員已建好但沒有登入身分（換瀏覽器、清掉儲存或 token 過期）時，
+     後續步驟一律 403：只能先登入，不能直接往下 */
+  const needsLogin = alreadyDone && !user && !AuthStorage.getAccessToken();
 
   async function handleSubmit(e) {
     e.preventDefault();
     setError("");
+    if (turnstilePending) {
+      setError(t("LoginPage.turnstileRequired"));
+      return;
+    }
     if (!isPasswordStrong(form.password)) {
       setRulesFlagged(true);
       setError(t("PasswordRules.notMet", { ns: "common" }));
@@ -207,15 +268,193 @@ function AdminStep({ alreadyDone, savedEmail, onSaved, onBack, onNext }) {
         disable_default_admin: Boolean(form.disable_default_admin),
       });
       toast.success(result.created ? t("SetupPage.adminSaved") : t("SetupPage.adminTakenOver"));
+      /* 管理員已建好：先取得登入 token，後續步驟才帶得上身分。
+         自動登入失敗（例如接管的帳號綁了兩步驟驗證、或 Turnstile 沒過）
+         就切到登入表單讓使用者自己登入，不要讓他卡在沒身分的精靈裡 */
+      try {
+        const challenge = await requestSetupAdminToken(result.email, form.password, {
+          turnstileToken,
+        });
+        if (challenge) {
+          setLoginForm({ email: result.email, password: "" });
+          setShowLogin(true);
+          resetTurnstile();
+          setTotpChallenge({
+            totpToken: challenge.totpToken,
+            email: result.email,
+            password: form.password,
+          });
+          return;
+        }
+      } catch {
+        resetTurnstile();
+        setLoginForm({ email: result.email, password: "" });
+        setShowLogin(true);
+        setError(t("SetupPage.adminLoginFailed"));
+        return;
+      }
       onSaved({ email: result.email, password: form.password });
     } catch (err) {
+      resetTurnstile();
       setError(err?.message ?? t("SetupPage.adminSaveFailed"));
     } finally {
       setSaving(false);
     }
   }
 
-  if (!editing) {
+  async function handleLoginSubmit(e) {
+    e.preventDefault();
+    setError("");
+    if (turnstilePending) {
+      setError(t("LoginPage.turnstileRequired"));
+      return;
+    }
+    setSaving(true);
+    try {
+      const challenge = await requestSetupAdminToken(loginForm.email.trim(), loginForm.password, {
+        turnstileToken,
+      });
+      if (challenge) {
+        resetTurnstile();
+        setTotpChallenge({
+          totpToken: challenge.totpToken,
+          email: loginForm.email.trim(),
+          password: loginForm.password,
+        });
+        return;
+      }
+      onSaved({ email: loginForm.email.trim(), password: loginForm.password });
+    } catch (err) {
+      resetTurnstile();
+      setError(err?.message ?? t("SetupPage.adminLoginFailed"));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleTotpSubmit(e) {
+    e.preventDefault();
+    setError("");
+    const digits = totpCode.replace(/\D/g, "");
+    if (digits.length !== 6) {
+      setError(t("LoginPage.totpCodeLength"));
+      return;
+    }
+    setSaving(true);
+    try {
+      await loginTotp(totpChallenge.totpToken, digits);
+      onSaved({ email: totpChallenge.email, password: totpChallenge.password });
+    } catch (err) {
+      setError(err?.message ?? t("LoginPage.totpErrorDefault"));
+      setTotpCode("");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (totpChallenge) {
+    return (
+      <form className={styles.section} onSubmit={handleTotpSubmit}>
+        <h2 className={styles.sectionTitle}>{t("LoginPage.totpTitle")}</h2>
+        <p className={styles.sectionDesc}>{t("LoginPage.totpHelp")}</p>
+        <div className={styles.formGrid}>
+          <label className={styles.field}>
+            <span>{t("LoginPage.totpCodeLabel")} *</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              pattern="[0-9 ]*"
+              maxLength={7}
+              placeholder="000000"
+              value={totpCode}
+              onChange={(e) => setTotpCode(e.target.value.replace(/[^\d ]/g, ""))}
+              disabled={saving}
+              required
+            />
+          </label>
+        </div>
+        {error && <p className={styles.error}>{error}</p>}
+        <div className={styles.actions}>
+          <button
+            type="button"
+            className={styles.btnSecondary}
+            onClick={() => {
+              setTotpChallenge(null);
+              setTotpCode("");
+              setError("");
+            }}
+            disabled={saving}
+          >
+            <MIcon name="arrow_back" size={18} />
+            {t("LoginPage.backToLogin")}
+          </button>
+          <button type="submit" className={styles.btnPrimary} disabled={saving}>
+            {saving ? t("LoginPage.totpVerifying") : t("LoginPage.totpVerify")}
+          </button>
+        </div>
+      </form>
+    );
+  }
+
+  if (showLogin || needsLogin) {
+    return (
+      <form className={styles.section} onSubmit={handleLoginSubmit}>
+        <h2 className={styles.sectionTitle}>{t("SetupPage.adminLoginTitle")}</h2>
+        <p className={styles.sectionDesc}>{t("SetupPage.adminLoginDesc")}</p>
+        <div className={styles.formGrid}>
+          <label className={styles.field}>
+            <span>{t("SetupPage.emailLabel")} *</span>
+            <input
+              type="email"
+              autoComplete="username"
+              value={loginForm.email}
+              onChange={(e) => setLogin("email", e.target.value)}
+              placeholder={t("SetupPage.emailPlaceholder")}
+              disabled={saving}
+              required
+            />
+          </label>
+          <label className={styles.field}>
+            <span>{t("SetupPage.passwordLabel")} *</span>
+            <PasswordInput
+              autoComplete="current-password"
+              value={loginForm.password}
+              onChange={(e) => setLogin("password", e.target.value)}
+              placeholder={t("SetupPage.passwordPlaceholder")}
+              disabled={saving}
+              required
+            />
+          </label>
+        </div>
+        {turnstileSiteKey && (
+          <Turnstile
+            ref={turnstileRef}
+            siteKey={turnstileSiteKey}
+            action="login"
+            onToken={setTurnstileToken}
+          />
+        )}
+        {error && <p className={styles.error}>{error}</p>}
+        <div className={styles.actions}>
+          <button type="button" className={styles.btnSecondary} onClick={onBack} disabled={saving}>
+            <MIcon name="arrow_back" size={18} />
+            {t("SetupPage.back")}
+          </button>
+          <button
+            type="submit"
+            className={styles.btnPrimary}
+            disabled={saving || turnstilePending}
+          >
+            {saving ? t("SetupPage.saving") : t("SetupPage.adminLoginSubmit")}
+            {!saving && <MIcon name="arrow_forward" size={18} />}
+          </button>
+        </div>
+      </form>
+    );
+  }
+
+  if (alreadyDone) {
     return (
       <section className={styles.section}>
         <h2 className={styles.sectionTitle}>{t("SetupPage.adminTitle")}</h2>
@@ -228,15 +467,10 @@ function AdminStep({ alreadyDone, savedEmail, onSaved, onBack, onNext }) {
             <MIcon name="arrow_back" size={18} />
             {t("SetupPage.back")}
           </button>
-          <div className={styles.actionGroup}>
-            <button type="button" className={styles.btnSecondary} onClick={() => setEditing(true)}>
-              {t("SetupPage.adminReconfigure")}
-            </button>
-            <button type="button" className={styles.btnPrimary} onClick={onNext}>
-              {t("SetupPage.next")}
-              <MIcon name="arrow_forward" size={18} />
-            </button>
-          </div>
+          <button type="button" className={styles.btnPrimary} onClick={onNext}>
+            {t("SetupPage.next")}
+            <MIcon name="arrow_forward" size={18} />
+          </button>
         </div>
       </section>
     );
@@ -307,6 +541,15 @@ function AdminStep({ alreadyDone, savedEmail, onSaved, onBack, onNext }) {
         </span>
       </label>
 
+      {turnstileSiteKey && (
+        <Turnstile
+          ref={turnstileRef}
+          siteKey={turnstileSiteKey}
+          action="login"
+          onToken={setTurnstileToken}
+        />
+      )}
+
       {error && <p className={styles.error}>{error}</p>}
 
       <div className={styles.actions}>
@@ -314,7 +557,7 @@ function AdminStep({ alreadyDone, savedEmail, onSaved, onBack, onNext }) {
           <MIcon name="arrow_back" size={18} />
           {t("SetupPage.back")}
         </button>
-        <button type="submit" className={styles.btnPrimary} disabled={saving}>
+        <button type="submit" className={styles.btnPrimary} disabled={saving || turnstilePending}>
           {saving ? t("SetupPage.saving") : t("SetupPage.saveAndNext")}
           {!saving && <MIcon name="arrow_forward" size={18} />}
         </button>
@@ -333,7 +576,36 @@ function storageLabel(s, t) {
   }) + (s.is_shared ? "" : ` @ ${s.nodes.join(", ")}`);
 }
 
-function ProxmoxStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
+/* 測試成功後挑 ISO storage：原本選的若仍在這次偵測到的可放 ISO 清單中就保留，
+   否則才改用 local、再不行用第一個可放 ISO 的（換主機或只改逾時重測時，
+   使用者選過的 storage 不能被悄悄換掉） */
+function pickIsoStorage(prevIso, storages) {
+  const list = storages ?? [];
+  if (prevIso && list.some((s) => s.can_iso && s.storage === prevIso)) return prevIso;
+  return list.find((s) => s.can_iso && s.storage === "local")?.storage
+    ?? list.find((s) => s.can_iso)?.storage
+    ?? prevIso;
+}
+
+/* 後端對非共享 storage 逐節點各回一筆，同名的（例如叢集各節點的 local）
+   選項 value 相同時受控 select 只能對到第一個；依名稱去重並合併節點，
+   儲存的仍只是一個名稱 */
+function dedupeIsoStorages(storages) {
+  const byName = new Map();
+  for (const s of storages ?? []) {
+    const existing = byName.get(s.storage);
+    if (!existing) {
+      byName.set(s.storage, { ...s, nodes: [...(s.nodes ?? [])] });
+    } else {
+      for (const node of s.nodes ?? []) {
+        if (!existing.nodes.includes(node)) existing.nodes.push(node);
+      }
+    }
+  }
+  return [...byName.values()];
+}
+
+export function ProxmoxStep({ alreadyDone, onSaved, onSkip, onBack, onNext, refreshStatus }) {
   const { t } = useTranslation("login");
   const toast = useToast();
   const [form, setForm] = useState(EMPTY_PROXMOX_FORM);
@@ -342,11 +614,17 @@ function ProxmoxStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
   const [testedSignature, setTestedSignature] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  /* 上一次測試自動帶入的連線名稱：欄位值仍等於它時才重新帶入，
+     使用者自己改過的名稱一律保留（換主機再測時不能把舊主機的節點名稱存進新連線） */
+  const [autoFilledName, setAutoFilledName] = useState("");
   const set = (name, value) => setForm((prev) => ({ ...prev, [name]: value }));
 
   const stale = Boolean(testResult?.success) && connectionSignature(form) !== testedSignature;
   const tested = Boolean(testResult?.success) && !stale;
-  const isoStorages = useMemo(() => (testResult?.storages ?? []).filter((s) => s.can_iso), [testResult]);
+  const isoStorages = useMemo(
+    () => dedupeIsoStorages((testResult?.storages ?? []).filter((s) => s.can_iso)),
+    [testResult],
+  );
 
   async function handleTest() {
     setError("");
@@ -356,16 +634,16 @@ function ProxmoxStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
       setTestResult(result);
       setTestedSignature(connectionSignature(form));
       if (result.success) {
-        // 用偵測到的資料帶入預設值：主節點、第一個能放 ISO 的 storage
+        // 用偵測到的資料帶入預設值：主節點、能放 ISO 的 storage
         // （機器磁碟放哪個 storage 之後在「儲存空間」頁設定，這裡不問）
         const primary = result.nodes.find((n) => n.is_primary) ?? result.nodes[0];
-        const iso = result.storages.find((s) => s.can_iso && s.storage === "local")
-          ?? result.storages.find((s) => s.can_iso);
+        const suggestedName = result.is_cluster ? "cluster" : primary?.name || form.host;
+        setAutoFilledName(suggestedName);
         setForm((prev) => ({
           ...prev,
           default_node: pickDefaultNode(prev.default_node, result.nodes),
-          iso_storage: iso?.storage ?? prev.iso_storage,
-          name: prev.name || (result.is_cluster ? "cluster" : primary?.name || prev.host),
+          iso_storage: pickIsoStorage(prev.iso_storage, result.storages),
+          name: !prev.name || prev.name === autoFilledName ? suggestedName : prev.name,
         }));
       }
     } catch (err) {
@@ -404,6 +682,22 @@ function ProxmoxStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
       }
       onSaved(result);
     } catch (err) {
+      /* 後端先寫入連線、再同步節點：逾時或回應遺失時連線可能已經建好，
+         只顯示錯誤會讓使用者重送撞名或多出一筆。重讀一次進度，
+         若 steps.proxmox 已是 true 就當作已存好往下走 */
+      let fresh = null;
+      if (typeof refreshStatus === "function") {
+        try {
+          fresh = await refreshStatus();
+        } catch {
+          fresh = null;
+        }
+      }
+      if (fresh?.steps?.proxmox) {
+        toast.success(t("SetupPage.proxmoxDoneNotice"));
+        onSaved(null);
+        return;
+      }
       setError(err?.message ?? t("SetupPage.proxmoxSaveFailed"));
     } finally {
       setSaving(false);
@@ -542,6 +836,11 @@ function ProxmoxStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
                 ))}
               </div>
             )}
+            {testResult.success && testResult.storage_failed_nodes?.length > 0 && (
+              <p className={styles.hintWarn} role="alert">
+                {t("SetupPage.storageReadPartialWarning", { nodes: testResult.storage_failed_nodes.join(", ") })}
+              </p>
+            )}
           </div>
         </div>
       )}
@@ -627,11 +926,50 @@ export function SubnetStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
   const [form, setForm] = useState(EMPTY_SUBNET_FORM);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const vlanInputRef = useRef(null);
   const set = (name, value) => setForm((prev) => ({ ...prev, [name]: value }));
 
   async function handleSubmit(e) {
     e.preventDefault();
     setError("");
+    /* 表單用 noValidate：進階設定收合時欄位是 inert，原生驗證會擋下送出
+       卻顯示不了提示。改在這裡驗證並顯示錯誤訊息 */
+    const ipv4Pattern = new RegExp(IPV4_PATTERN);
+    if (!form.cidr.trim() || !form.bridge_name.trim() || !form.gateway.trim() || !form.gateway_vm_ip.trim()) {
+      setError(t("SetupPage.subnetMissingRequired"));
+      return;
+    }
+    if (
+      !ipv4Pattern.test(form.gateway.trim())
+      || !ipv4Pattern.test(form.gateway_vm_ip.trim())
+      || (form.platform_ip.trim() && !ipv4Pattern.test(form.platform_ip.trim()))
+    ) {
+      setError(t("SetupPage.subnetInvalidIp"));
+      return;
+    }
+    /* type="number" 輸入不成數字的內容（例如 1e）時瀏覽器給的 value 是空字串，
+       會被當成沒填 VLAN；原生驗證關掉後要靠 validity.badInput 擋下 */
+    if (vlanInputRef.current?.validity?.badInput) {
+      setError(t("SetupPage.subnetInvalidVlan"));
+      return;
+    }
+    if (form.vlan_tag.trim()) {
+      const vlan = Number(form.vlan_tag);
+      if (!Number.isInteger(vlan) || vlan < 1 || vlan > 4094) {
+        setError(t("SetupPage.subnetInvalidVlan"));
+        return;
+      }
+    }
+    const portStart = Number(form.forward_port_start);
+    const portEnd = Number(form.forward_port_end);
+    if (
+      !Number.isInteger(portStart)
+      || !Number.isInteger(portEnd)
+      || !(1024 <= portStart && portStart <= portEnd && portEnd <= 65535)
+    ) {
+      setError(t("SetupPage.subnetPortRangeInvalid"));
+      return;
+    }
     setSaving(true);
     try {
       const result = await SetupService.configureSubnet({
@@ -668,7 +1006,7 @@ export function SubnetStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
   }
 
   return (
-    <form className={styles.section} onSubmit={handleSubmit}>
+    <form className={styles.section} onSubmit={handleSubmit} noValidate>
       <h2 className={styles.sectionTitle}>{t("SetupPage.subnetTitle")}</h2>
       <p className={styles.sectionDesc}>{t("SetupPage.subnetDesc")}</p>
 
@@ -729,6 +1067,7 @@ export function SubnetStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
         <label className={styles.field}>
           <span>{t("SetupPage.vlanLabel")}</span>
           <input
+            ref={vlanInputRef}
             type="number" min="1" max="4094" step="1"
             value={form.vlan_tag}
             onChange={(e) => set("vlan_tag", e.target.value)}
@@ -810,7 +1149,7 @@ export function SubnetStep({ alreadyDone, onSaved, onSkip, onBack, onNext }) {
 
 /* ─── 步驟 4：完成 ───────────────────────────────────────── */
 
-function FinishStep({ steps, adminCreds, proxmoxResult, subnetResult, gatewayConfig, platformResult, onBack }) {
+export function FinishStep({ steps, adminCreds, proxmoxResult, subnetResult, gatewayConfig, platformResult, onBack }) {
   const { t } = useTranslation("login");
   const toast = useToast();
   const navigate = useNavigate();
@@ -822,7 +1161,14 @@ function FinishStep({ steps, adminCreds, proxmoxResult, subnetResult, gatewayCon
     setError("");
     setFinishing(true);
     try {
-      await SetupService.complete();
+      try {
+        await SetupService.complete();
+      } catch (err) {
+        /* 後端可能已經標記完成、只是回應遺失（逾時、斷線），或另一個分頁已完成。
+           重問一次狀態：completed 已是 true 就當作成功，不要卡在重複的 403 */
+        const fresh = await fetchSetupStatus({ force: true }).catch(() => null);
+        if (!fresh?.completed) throw err;
+      }
       markSetupCompleted();
       if (adminCreds) {
         try {
@@ -1013,6 +1359,7 @@ export default function SetupPage() {
         {step === STEP_PROXMOX && (
           <ProxmoxStep
             alreadyDone={steps.proxmox}
+            refreshStatus={refresh}
             onSaved={(result) => {
               setProxmoxResult(result);
               setStep(STEP_SUBNET);
@@ -1047,7 +1394,8 @@ export default function SetupPage() {
             gatewayReady={steps.gateway}
             onSaved={(result) => {
               setPlatformResult(result);
-              setStep(STEP_FINISH);
+              /* 存檔期間使用者可能已從步驟列跳走：只有還停在平台入口時才前進 */
+              setStep((current) => (current === STEP_PLATFORM ? STEP_FINISH : current));
             }}
             onSkip={() => setStep(STEP_FINISH)}
             onBack={() => setStep(STEP_GATEWAY)}

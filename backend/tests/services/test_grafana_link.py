@@ -201,15 +201,28 @@ async def test_auth_result_is_cached_briefly(monkeypatch: pytest.MonkeyPatch) ->
     user = _user()
     session = _FakeSession(user)
     token = _token(user)
+    clock = [1000.0]
+    # 以可控的單調時鐘驗證有效時間，而不是清空快取後重新查資料庫：
+    # 清空快取時不論到期判斷對不對，下一次查詢都會重查。
+    monkeypatch.setattr(
+        grafana_service,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0]),
+    )
 
-    await grafana_service.resolve_proxy_headers(session, token)  # type: ignore[arg-type]
-    await grafana_service.resolve_proxy_headers(session, token)  # type: ignore[arg-type]
+    headers = await grafana_service.resolve_proxy_headers(session, token)  # type: ignore[arg-type]
+    assert headers["X-WEBAUTH-ROLE"] == "Admin"
     assert session.gets == 1
 
-    monkeypatch.setattr(grafana_service, "AUTH_CACHE_TTL_SECONDS", 0.0)
-    grafana_service._AuthCache.entries.clear()
+    # 帳號停用但還在快取有效時間內，仍命中快取、不重新查資料庫。
     user.is_active = False
+    assert await grafana_service.resolve_proxy_headers(session, token) == headers  # type: ignore[arg-type]
+    assert session.gets == 1
+
+    # 時鐘推過有效時間後必須重新查資料庫，並看到帳號已被停用。
+    clock[0] += grafana_service.AUTH_CACHE_TTL_SECONDS + 1
     assert await grafana_service.resolve_proxy_headers(session, token) == {}  # type: ignore[arg-type]
+    assert session.gets == 2
 
 
 # ─── 路由：發 cookie、nginx auth_request 端點 ─────────────────────────────

@@ -13,6 +13,10 @@ export const NODE_GAP = 24;
 /* 量到實際尺寸前的備援（與 .vmNode 一致） */
 const FALLBACK_SIZE = { w: 180, h: 68 };
 
+/* 座標相減再加回來可能差一個浮點最小位數（拖曳座標本來就是小數），間距判斷留一點容差，
+   免得剛好隔 gap 的位置被誤判成擋住，改選較遠的一側 */
+const SPACING_EPSILON = 1e-6;
+
 function sizeOf(node) {
   return {
     w: node.measured?.width ?? node.width ?? node.style?.width ?? FALLBACK_SIZE.w,
@@ -31,8 +35,8 @@ function sizeOf(node) {
  */
 export function nearestFreeSpot(rect, obstacles, gap = NODE_GAP) {
   const blocked = (x, y) => obstacles.some((o) => (
-    x < o.x + o.w + gap && o.x - gap < x + rect.w
-    && y < o.y + o.h + gap && o.y - gap < y + rect.h
+    x + SPACING_EPSILON < o.x + o.w + gap && o.x - gap + SPACING_EPSILON < x + rect.w
+    && y + SPACING_EPSILON < o.y + o.h + gap && o.y - gap + SPACING_EPSILON < y + rect.h
   ));
   if (!blocked(rect.x, rect.y)) return null;
 
@@ -90,18 +94,20 @@ export function settleDroppedNodes(nodes, droppedIds, { gap = NODE_GAP, movable 
  *
  * @param {Array} nodes 畫布上所有節點（固定的節點已是新的位置與尺寸）
  * @param {Iterable<string>} fixedIds 不動、要讓位給它的節點
- * @param {{ gap?: number }} [options]
+ * @param {{ gap?: number, touchGap?: number }} [options]
+ *   touchGap：多近就算被蓋住、要推開（預設等於 gap）；設 0 時只在真的重疊才推，
+ *   推開後仍用 gap 找新位置
  * @returns {Map<string, { x: number, y: number }>} 要挪的節點 → 新位置
  */
-export function makeRoomFor(nodes, fixedIds, { gap = NODE_GAP } = {}) {
+export function makeRoomFor(nodes, fixedIds, { gap = NODE_GAP, touchGap = gap } = {}) {
   const topLevel = nodes.filter((node) => !node.parentId && !node.hidden);
   const rects = new Map(topLevel.map((node) => [node.id, { ...sizeOf(node), x: node.position.x, y: node.position.y }]));
   const settled = new Set([...fixedIds].filter((id) => rects.has(id)));
   const queue = [...settled];
   const moves = new Map();
   const tooClose = (a, b) => (
-    a.x < b.x + b.w + gap && b.x - gap < a.x + a.w
-    && a.y < b.y + b.h + gap && b.y - gap < a.y + a.h
+    a.x + SPACING_EPSILON < b.x + b.w + touchGap && b.x - touchGap + SPACING_EPSILON < a.x + a.w
+    && a.y + SPACING_EPSILON < b.y + b.h + touchGap && b.y - touchGap + SPACING_EPSILON < a.y + a.h
   );
   while (queue.length) {
     const pusher = rects.get(queue.shift());
@@ -120,6 +126,22 @@ export function makeRoomFor(nodes, fixedIds, { gap = NODE_GAP } = {}) {
   return moves;
 }
 
+/* expandParent 的子節點往左／上拖出父框時，React Flow 會把畫布上的子節點夾到 0
+   並把父框往左／上移；onNodeDragStop 給的 position 卻仍是相對於移動前父框算出來的負值，
+   套到已經移過的父框上會多減一次位移。畫布位置若已等於把負值夾到 0 的結果，代表那次
+   移動已寫回畫布，改用畫布位置；畫布還停在上一格時（位置不合夾法），保留拖曳給的
+   位置，免得把最後一段移動弄丟。 */
+function draggedPosition(canvasNode, draggedNode) {
+  const position = draggedNode.position;
+  if (!canvasNode?.position || !position) return position;
+  if (!(draggedNode.expandParent ?? canvasNode.expandParent)
+    || !(draggedNode.parentId ?? canvasNode.parentId)) return position;
+  return {
+    x: canvasNode.position.x === Math.max(0, position.x) ? canvasNode.position.x : position.x,
+    y: canvasNode.position.y === Math.max(0, position.y) ? canvasNode.position.y : position.y,
+  };
+}
+
 /**
  * 給 onNodeDragStop 用：畫布上的節點以拖曳結束時的最終位置為準（store 可能還慢一拍），算出要挪的。
  * @param {Array} canvasNodes 畫布上所有節點（rfInstance.getNodes() 或頁面的 nodes state）
@@ -128,7 +150,11 @@ export function makeRoomFor(nodes, fixedIds, { gap = NODE_GAP } = {}) {
  *   moves 給 applyMoves 套到畫布；dragged 是挪好位置的拖曳節點（存佈局用）
  */
 export function settleDraggedNodes(canvasNodes, draggedNodes, options) {
-  const finalById = new Map((draggedNodes ?? []).map((node) => [node.id, node]));
+  const canvasById = new Map((canvasNodes ?? []).map((node) => [node.id, node]));
+  const finalById = new Map((draggedNodes ?? []).map((node) => {
+    const position = draggedPosition(canvasById.get(node.id), node);
+    return [node.id, position === node.position ? node : { ...node, position }];
+  }));
   const current = canvasNodes.map((node) => (
     finalById.has(node.id) ? { ...node, position: finalById.get(node.id).position } : node
   ));

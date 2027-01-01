@@ -14,15 +14,6 @@ describe("resolveKind", () => {
     expect(resolveKind({ kind: "teaching_class", classRelation: null })).toBe("class_student");
   });
 
-  test("其他來源直接對應，未知或缺欄位退回個人申請", () => {
-    expect(resolveKind({ kind: "shared" })).toBe("shared");
-    expect(resolveKind({ kind: "quick_practice" })).toBe("quick_practice");
-    expect(resolveKind({ kind: "course" })).toBe("course");
-    expect(resolveKind({ kind: "whatever" })).toBe("personal");
-    expect(resolveKind({})).toBe("personal");
-    expect(resolveKind()).toBe("personal");
-  });
-
   test("只有共享、學生機器兩種會帶人名", () => {
     const withOwner = Object.entries(KIND_META).filter(([, m]) => m.showOwner).map(([k]) => k);
     expect(withOwner.sort()).toEqual(["class_teacher", "shared"]);

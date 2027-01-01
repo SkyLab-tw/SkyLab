@@ -6,6 +6,8 @@ import json
 import logging
 from typing import Any
 
+from fastapi import HTTPException
+
 from app.ai.adherence_check import ADHERENCE_MAX_TOKENS
 from app.ai.teacher_judge import chat_transport
 from app.ai.teacher_judge._types import VLLMMetrics
@@ -20,8 +22,11 @@ from app.ai.teacher_judge.proposal_dispatch import ToolTurnState
 from app.ai.teacher_judge.proposal_replies import tool_error_reply
 from app.ai.teacher_judge.proposal_rules import (
     finalizer_completion_blockers,
+    normalized_title_key,
 )
 from app.ai.teacher_judge.proposal_tool_calls import (
+    _STAGED_REVISIT_ERROR,
+    _UNKNOWN_TOOL_ERROR,
     LoopState,
     function_choice,
     normalize_tool_calls,
@@ -32,6 +37,7 @@ from app.ai.teacher_judge.proposal_tools import (
     EDIT_CHECKLIST_ITEM_TOOL_NAME,
     GET_CHECKLIST_ITEM_TOOL_NAME,
     LIST_CHECKLIST_TOOL_NAME,
+    PROPOSAL_TOOL_NAMES,
     build_proposal_tools,
 )
 from app.ai.teacher_judge.reply_payload import (
@@ -44,6 +50,7 @@ from app.ai.teacher_judge.reply_payload import (
 from app.ai.teacher_judge.rubric_normalization import rubric_context_data
 from app.ai.teacher_judge.schemas import TeacherJudgeRubricItem
 from app.ai.utils import apply_thinking_control
+from app.infrastructure.ai.vllm_client import VLLMTruncatedError
 from app.models.teacher_judge_template_command import TeacherJudgeTemplateCommand
 
 logger = logging.getLogger(__name__)
@@ -74,6 +81,20 @@ _PENDING_ERROR_INSTRUCTION = (
     "上一則回覆是文字，但仍有 retryable=true 的工具錯誤未修正，未被採用。"
     "依該工具結果的 issues 與 repair_hint 修正參數，再呼叫一次工具。"
 )
+
+# 剩餘額度低於此值時，工具呼叫或 JSON 回覆幾乎必然被截斷成 502；
+# 此時直接以已取得的 staged_ops／原文收尾，而不是再發一個注定失敗的請求。
+_MIN_REMAINING_TOKENS = 256
+
+_TRUNCATION_BATCH_INSTRUCTION = (
+    "上一輪輸出達到上限被截斷，未被採用。請改為每一輪最多呼叫 3 個 "
+    "create_checklist_item 或 edit_checklist_item；list_checklist 與 "
+    "get_checklist_item 不受此限，可在同一輪一次讀取多個項目。"
+    "依序分批處理尚未完成的寫入項目；已 staged 的提案不要重送，"
+    "只補上尚未建立的項目。"
+)
+
+_MAX_TRUNCATION_RETRIES = 1
 
 
 def _empty_metrics() -> VLLMMetrics:
@@ -118,9 +139,27 @@ async def _call_round(state: LoopState, payload: dict[str, Any]) -> dict[str, An
     request = apply_thinking_control(
         payload, chat_transport.settings.VLLM_ENABLE_THINKING
     )
-    raw_message, round_metrics = await chat_transport.call_vllm_message(
-        request, timeout=float(chat_transport.settings.VLLM_TIMEOUT)
-    )
+    try:
+        raw_message, round_metrics = await chat_transport.call_vllm_message(
+            request, timeout=float(chat_transport.settings.VLLM_TIMEOUT)
+        )
+    except Exception as exc:
+        # A failed round still spent tokens (truncated replies and rejected
+        # generations carry their usage on the exception). Fold that usage
+        # into the run and carry the cumulative total on the exception so
+        # callers above the loop can account for it even when the loop
+        # re-raises instead of returning.
+        failed_metrics = getattr(exc, "metrics", None)
+        if isinstance(failed_metrics, dict) and failed_metrics:
+            state.metrics = merge_vllm_metrics(state.metrics, failed_metrics)
+        else:
+            # A timeout or upstream error carries no usage of its own, so
+            # the run's usage is incomplete even if earlier rounds reported
+            # theirs. Mark it before attaching, so callers (and a loop
+            # return that keeps staged proposals) do not report it complete.
+            state.metrics = {**state.metrics, "usage_reported": False}
+        exc.metrics = dict(state.metrics)  # type: ignore[attr-defined]
+        raise
     round_metrics = charge_missing_completion_usage(
         round_metrics, int(payload["max_tokens"])
     )
@@ -137,35 +176,228 @@ async def _call_tool_round(state: LoopState) -> dict[str, Any]:
     return await _call_round(state, payload)
 
 
-def _retry_pending_error(state: LoopState, content: str) -> bool:
-    """Send the model back to a retryable tool error it answered with prose."""
-    retry = next(
-        (
+def _append_guard_result(
+    state: LoopState, call: dict[str, Any], result: dict[str, Any]
+) -> None:
+    state.messages.append(
+        {
+            "role": "tool",
+            "tool_call_id": str(call["id"]),
+            "content": json.dumps(result, ensure_ascii=False),
+        }
+    )
+
+
+def _guarded_tool_call(state: LoopState, call: dict[str, Any]) -> bool:
+    """Answer unknown tools and same-turn duplicate creates without dispatch.
+
+    ``_chat_guard`` in ``proposal_tool_calls`` only runs in chat mode, so
+    Finalizer rounds would otherwise record an unknown name as a retryable
+    pending error and later force that (non-existent) name as
+    ``tool_choice``. The same gap let a repeated create of an item already
+    staged this turn fall through to a duplicate pending error. Handling
+    both here keeps them out of ``pending_errors`` in every mode.
+    """
+    function = call.get("function")
+    function = function if isinstance(function, dict) else {}
+    tool_name = str(function.get("name") or "")
+    if tool_name not in PROPOSAL_TOOL_NAMES:
+        state.unknown_tool_calls += 1
+        logger.warning(
+            "Teacher Judge ignored unknown tool call: %s",
+            tool_name or "(missing name)",
+        )
+        _append_guard_result(
+            state,
+            call,
+            {
+                "error": _UNKNOWN_TOOL_ERROR.format(name=tool_name),
+                "reason_code": "unknown_tool",
+                "retryable": False,
+            },
+        )
+        return True
+    parsed_arguments = chat_transport.tool_arguments(function.get("arguments"))
+    if parsed_arguments is None:
+        return False
+    if state.chat_mode and tool_name == CREATE_CHECKLIST_ITEM_TOOL_NAME:
+        title_key = normalized_title_key(parsed_arguments.get("title"))
+        if title_key and any(
+            entry.get("item") is not None
+            and normalized_title_key(entry["item"].title) == title_key
+            for entry in state.turn.staged_ops
+        ):
+            state.staged_revisit = True
+            state.stop_tools = True
+            _append_guard_result(
+                state,
+                call,
+                {
+                    "error": _STAGED_REVISIT_ERROR,
+                    "reason_code": "already_staged",
+                    "retryable": False,
+                },
+            )
+            return True
+    return False
+
+
+def _classify_pending_errors(state: LoopState) -> None:
+    """Give duplicate-title and not-found errors their own reason codes.
+
+    The dispatch layer returns those errors without a ``reason_code``, so
+    ``execute_checklist_tool`` fills in ``tool_arguments_invalid``. Without
+    a distinct code the retry would force the same failing tool again.
+    """
+    for error in state.pending_errors.values():
+        if error.get("reason_code") in {"duplicate_title", "item_not_found"}:
+            continue
+        text = str(error.get("error") or "")
+        if error.get("tool") == CREATE_CHECKLIST_ITEM_TOOL_NAME and (
+            "同標題" in text or "未建立重複" in text
+        ):
+            error["reason_code"] = "duplicate_title"
+        elif (
+            error.get("tool")
+            in {
+                GET_CHECKLIST_ITEM_TOOL_NAME,
+                EDIT_CHECKLIST_ITEM_TOOL_NAME,
+            }
+            and "找不到檢查項目" in text
+        ):
+            error["reason_code"] = "item_not_found"
+
+
+def _in_later_assistant_message(state: LoopState, error: dict[str, Any]) -> bool:
+    """Whether the current call came after the assistant message that failed.
+
+    Calls in one assistant response share the same last-assistant
+    position, so a sibling success in that response was not a reaction
+    to the failure and must not clear it.
+    """
+    recorded = error.get("assistant_message_index")
+    if not isinstance(recorded, int):
+        return False
+    current = -1
+    for index, message in enumerate(state.messages):
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            current = index
+    return recorded != current
+
+
+def _clear_resolved_pending_after_tool_call(state: LoopState) -> None:
+    """Clear pending errors a successful read/write has now resolved.
+
+    ``_record_tool_success`` only clears a read when the pending error was
+    for the same tool, so a duplicate ``create`` is not cleared by the
+    ``get_checklist_item`` the error message tells the model to call next,
+    and a not-found error is not cleared by ``list_checklist``.
+    """
+    _classify_pending_errors(state)
+    if not state.turn.tool_calls:
+        return
+    outcome = state.turn.tool_calls[-1]
+    tool = outcome.get("tool")
+    if outcome.get("status") == "read" and tool == LIST_CHECKLIST_TOOL_NAME:
+        keys = [
             key
             for key, error in state.pending_errors.items()
-            if error.get("retryable") and key not in state.error_reply_reminders
-        ),
-        None,
-    )
-    if retry is None:
-        return False
-    state.error_reply_reminders.add(retry)
-    state.messages.extend(
-        [
-            {"role": "assistant", "content": content},
-            {"role": "system", "content": _PENDING_ERROR_INSTRUCTION},
+            if error.get("reason_code") == "item_not_found"
+            and _in_later_assistant_message(state, error)
         ]
-    )
-    state.forced_tool_choice = function_choice(
-        GET_CHECKLIST_ITEM_TOOL_NAME
-        if state.pending_errors[retry].get("reason_code") == "checklist_item_not_read"
-        else state.pending_errors[retry]["tool"]
-    )
-    return True
+    elif outcome.get("status") == "read" and tool == GET_CHECKLIST_ITEM_TOOL_NAME:
+        keys = [
+            key
+            for key, error in state.pending_errors.items()
+            if error.get("reason_code") in {"duplicate_title", "item_not_found"}
+            and error.get("item_id") == outcome.get("item_id")
+            and _in_later_assistant_message(state, error)
+        ]
+    elif outcome.get("status") == "staged" and tool == CREATE_CHECKLIST_ITEM_TOOL_NAME:
+        # A new create with a different title resolves the duplicate-title
+        # question instead of repeating it, but only when the model made
+        # that create after seeing the duplicate error. Duplicate
+        # failures sent in one assistant response share an index, and
+        # this one create can only have fixed the earliest of them;
+        # failures from different messages keep one candidate each.
+        # ``_record_tool_success`` no longer clears duplicate-title
+        # failures for creates, so this branch is the only place that
+        # does and one successful create clears at most one failure
+        # per assistant message.
+        keys = []
+        seen_indices: set[Any] = set()
+        for key, error in state.pending_errors.items():
+            if error.get("reason_code") != "duplicate_title" or not (
+                _in_later_assistant_message(state, error)
+            ):
+                continue
+            index = error.get("assistant_message_index")
+            if index in seen_indices:
+                continue
+            seen_indices.add(index)
+            keys.append(key)
+    else:
+        return
+    for key in keys:
+        state.pending_errors.pop(key, None)
+        state.error_reply_reminders.discard(key)
+        # service 會再從 tool_calls 檢查未解決的錯誤；只清 pending
+        # 不標 resolved 的話，回覆仍會被 tool_error_reply 取代。
+        for tool_outcome in state.turn.tool_calls:
+            if tool_outcome.get("attempt_key") == key:
+                tool_outcome["resolved"] = True
+
+
+def _forced_tool_for_pending(error: dict[str, Any]) -> str | None:
+    reason_code = error.get("reason_code")
+    if reason_code in {"checklist_item_not_read", "duplicate_title"}:
+        # Read the existing item first; editing without a read is rejected.
+        return GET_CHECKLIST_ITEM_TOOL_NAME
+    if reason_code == "item_not_found":
+        return LIST_CHECKLIST_TOOL_NAME
+    text = str(error.get("error") or "")
+    tool = str(error.get("tool") or "")
+    if tool == CREATE_CHECKLIST_ITEM_TOOL_NAME and (
+        "同標題" in text or "未建立重複" in text
+    ):
+        return GET_CHECKLIST_ITEM_TOOL_NAME
+    if tool in {GET_CHECKLIST_ITEM_TOOL_NAME, EDIT_CHECKLIST_ITEM_TOOL_NAME} and (
+        "找不到檢查項目" in text
+    ):
+        return LIST_CHECKLIST_TOOL_NAME
+    if tool not in PROPOSAL_TOOL_NAMES:
+        return None
+    return tool or None
+
+
+def _retry_pending_error(state: LoopState, content: str) -> bool:
+    """Send the model back to a retryable tool error it answered with prose."""
+    for key, error in list(state.pending_errors.items()):
+        if not error.get("retryable") or key in state.error_reply_reminders:
+            continue
+        forced_tool = _forced_tool_for_pending(error)
+        if forced_tool is None:
+            continue
+        state.error_reply_reminders.add(key)
+        state.messages.extend(
+            [
+                {"role": "assistant", "content": content},
+                {"role": "system", "content": _PENDING_ERROR_INSTRUCTION},
+            ]
+        )
+        state.forced_tool_choice = function_choice(forced_tool)
+        return True
+    return False
 
 
 def _repair_finalizer_candidate(state: LoopState) -> bool:
-    """Ask the Finalizer to fix a candidate that still fails typed Check Plan checks."""
+    """Ask the Finalizer to fix a candidate that still fails typed Check Plan checks.
+
+    Missing ``target_node_key`` on an auto item is repairable the same way:
+    the model must read the item and edit it with a node from the machine
+    topology (or report that it cannot be determined) instead of leaving
+    the whole table blocked on one item.
+    """
     turn = state.turn
     blockers = finalizer_completion_blockers(
         turn.snapshot_items,
@@ -179,10 +411,17 @@ def _repair_finalizer_candidate(state: LoopState) -> bool:
             "reason_code": blocker.get("reason_code"),
             "detail": blocker.get("detail"),
             "issues": blocker.get("issues", []),
+            "missing_information": blocker.get("missing_information", []),
         }
         for blocker in blockers
-        if blocker.get("reason_code") == "check_plan_contract_invalid"
-        and blocker.get("item_id")
+        if blocker.get("item_id")
+        and (
+            blocker.get("reason_code") == "check_plan_contract_invalid"
+            or (
+                blocker.get("reason_code") == "automatic_detection_information_missing"
+                and "target_node_key" in (blocker.get("missing_information") or [])
+            )
+        )
     ]
     if not repairable:
         return False
@@ -194,23 +433,33 @@ def _repair_finalizer_candidate(state: LoopState) -> bool:
     if fingerprint in state.finalizer_repair_fingerprints:
         return False
     state.finalizer_repair_fingerprints.add(fingerprint)
+    has_target_gap = any(
+        issue.get("reason_code") == "automatic_detection_information_missing"
+        for issue in repairable
+    )
+    instruction = (
+        "Finalizer 候選內容仍未通過 typed Check Plan 驗證，"
+        "上一則文字回覆不算完成。下一步：尚未讀過的項目先呼叫 "
+        "get_checklist_item，再依下列問題呼叫 edit_checklist_item "
+        "修正對應欄位，已有效的步驟與已知路徑照留。" + TYPED_STEP_REPAIR_HINT
+    )
+    if has_target_gap:
+        instruction += (
+            "缺少 target_node_key 的項目：依機器拓撲填入可唯一確定的"
+            "執行節點，保留既有步驟與已知路徑；無法唯一確定時不要猜測，"
+            "維持缺資訊並說明需要老師指定哪一台機器。"
+        )
     state.messages = [
         *state.messages,
         {"role": "assistant", "content": state.final_content},
         {
             "role": "system",
-            "content": (
-                "Finalizer 候選內容仍未通過 typed Check Plan 驗證，"
-                "上一則文字回覆不算完成。下一步：尚未讀過的項目先呼叫 "
-                "get_checklist_item，再依下列問題呼叫 edit_checklist_item "
-                "修正對應欄位，已有效的步驟與已知路徑照留。"
-                + TYPED_STEP_REPAIR_HINT
-                + "\n"
-                + json.dumps(
-                    repairable,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
+            "content": instruction
+            + "\n"
+            + json.dumps(
+                repairable,
+                ensure_ascii=False,
+                separators=(",", ":"),
             ),
         },
     ]
@@ -278,6 +527,26 @@ def _continue_after_plain_reply(state: LoopState, content: str) -> bool:
     return _remind_unbacked_ready_claim(state, claims_ready)
 
 
+def _staged_reply_content(state: LoopState) -> str:
+    """Neutral reply naming the staged proposals, for a failed final round."""
+    titles = "、".join(
+        f"「{title}」"
+        for title in dict.fromkeys(
+            entry["item"].title for entry in state.turn.staged_ops
+        )
+    )
+    text = f"我已把{titles}整理成提案。請先查看提案內容，確認後再套用。"
+    if state.truncated_abort:
+        text += (
+            "另外，模型輸出超過上限，可能還有其餘需求尚未處理；請把其餘需求分批送出。"
+        )
+    if state.reply_format:
+        return json.dumps(
+            {"reply": text, "proposal_status": "ready"}, ensure_ascii=False
+        )
+    return text
+
+
 async def _force_plain_reply(state: LoopState) -> None:
     """The model kept calling tools: one plain reply round so the teacher gets an answer."""
     reply_payload = {
@@ -292,17 +561,31 @@ async def _force_plain_reply(state: LoopState) -> None:
     if state.reply_format:
         reply_payload["response_format"] = state.reply_format
     remaining_tokens = state.remaining_tokens()
-    if remaining_tokens > 0 and not state.pending_errors:
-        reply_payload["max_tokens"] = min(state.per_call_max_tokens, remaining_tokens)
+    if remaining_tokens < _MIN_REMAINING_TOKENS or state.pending_errors:
+        return
+    reply_payload["max_tokens"] = min(state.per_call_max_tokens, remaining_tokens)
+    try:
         raw_message = await _call_round(state, reply_payload)
-        state.final_content = str(assistant_message(raw_message).get("content") or "")
+    except (HTTPException, VLLMTruncatedError):
+        if not state.turn.staged_ops:
+            raise
+        # 已通過驗證的提案不能因為最後一輪回覆失敗而整輪變成 502；
+        # 沒有 staged 提案時仍回報失敗（契約 6.3）。
+        logger.error(
+            "Teacher Judge final reply round failed with staged proposals; "
+            "keeping staged proposals",
+            exc_info=True,
+        )
+        state.final_content = _staged_reply_content(state)
+        return
+    state.final_content = str(assistant_message(raw_message).get("content") or "")
 
 
 async def _restate_reply_as_json(state: LoopState) -> None:
     """Chat final reply came back as prose: one no-tool JSON-mode round restates it
     so proposal_status / focus are not lost."""
     remaining_tokens = state.remaining_tokens()
-    if remaining_tokens <= 0:
+    if remaining_tokens < _MIN_REMAINING_TOKENS:
         return
     repair_payload = {
         **state.base_request,
@@ -317,7 +600,16 @@ async def _restate_reply_as_json(state: LoopState) -> None:
     repair_payload.pop("tools", None)
     repair_payload.pop("tool_choice", None)
     logger.warning("Teacher Judge chat final reply was not JSON; restating it")
-    raw_message = await _call_round(state, repair_payload)
+    try:
+        raw_message = await _call_round(state, repair_payload)
+    except (HTTPException, VLLMTruncatedError):
+        # 改寫是選用步驟：失敗時保留原本的文字回覆與 staged 提案，
+        # 不能讓一次 JSON 模式呼叫把整輪變成 502／504。
+        logger.error(
+            "Teacher Judge reply restatement failed; keeping original reply",
+            exc_info=True,
+        )
+        return
     repaired = str(assistant_message(raw_message).get("content") or "")
     if reply_payload_object(repaired)[1] is not None:
         state.final_content = repaired
@@ -391,10 +683,48 @@ async def run_proposal_tool_loop(
 
     max_rounds = max(int(chat_transport.settings.VLLM_CHAT_MAX_TOOL_ROUNDS), 1)
     tools_exhausted = False
+    truncation_retries = 0
     for _ in range(max_rounds):
-        if state.remaining_tokens() <= 0:
+        if state.remaining_tokens() < _MIN_REMAINING_TOKENS:
             break
-        assistant = assistant_message(await _call_tool_round(state))
+        try:
+            assistant = assistant_message(await _call_tool_round(state))
+        except VLLMTruncatedError:
+            # _call_round 已把截斷輪的用量計入 state.metrics。先請模型
+            # 分批重送一次（不是重送同一份請求），已有 staged 提案也
+            # 一樣先分批補上尚未建立的項目；重送次數用完後仍無提案時，
+            # 把截斷例外帶用量拋出；已有 staged 提案時保留已建立的
+            # 部分收尾，並標記截斷中止讓收尾回覆提醒老師分批送出。
+            if (
+                truncation_retries < _MAX_TRUNCATION_RETRIES
+                and state.remaining_tokens() >= _MIN_REMAINING_TOKENS
+            ):
+                truncation_retries += 1
+                state.messages.append(
+                    {"role": "system", "content": _TRUNCATION_BATCH_INSTRUCTION}
+                )
+                continue
+            if not turn.staged_ops:
+                raise
+            state.truncated_abort = True
+            state.final_content = ""
+            logger.error(
+                "Teacher Judge tool round truncated with staged proposals; "
+                "keeping staged proposals",
+                exc_info=True,
+            )
+            break
+        except HTTPException:
+            if not turn.staged_ops:
+                raise
+            # 已 staged 的提案不能因為後續一輪失敗而整輪變成 502／504；
+            # 保留已取得的回覆與提案，讓上層以中性說明收尾。
+            logger.error(
+                "Teacher Judge tool round failed with staged proposals; "
+                "keeping staged proposals",
+                exc_info=True,
+            )
+            break
         content = str(assistant.get("content") or "")
         tool_calls = assistant.get("tool_calls")
         if not tool_calls:
@@ -407,7 +737,10 @@ async def run_proposal_tool_loop(
             break
         state.messages = [*state.messages, {**assistant, "content": content or None}]
         for call in calls:
+            if _guarded_tool_call(state, call):
+                continue
             run_tool_call(state, call)
+            _clear_resolved_pending_after_tool_call(state)
         if state.pending_errors and all(
             not error.get("retryable") for error in state.pending_errors.values()
         ):
@@ -443,6 +776,13 @@ async def run_proposal_tool_loop(
         and reply_payload_object(state.final_content)[1] is None
     ):
         await _restate_reply_as_json(state)
+
+    if turn.staged_ops and not state.final_content.strip():
+        # The loop ended without a usable final reply (a truncated final
+        # round, or the budget ran out before one). The staged proposals
+        # are server-validated, so answer with server-generated text
+        # instead of returning an empty reply that loses them upstream.
+        state.final_content = _staged_reply_content(state)
 
     if state.pending_errors:
         state.final_content = json.dumps(

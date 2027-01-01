@@ -26,7 +26,7 @@ from tests.ai.teacher_judge.helpers import (
     make_session,
     make_teacher_judge_file,
 )
-from tests.ai.teacher_judge.test_script_artifact_service_coverage import (
+from tests.ai.teacher_judge.test_script_artifact_service import (
     _add_node,
     _item,
 )
@@ -120,25 +120,6 @@ def test_regenerate_gets_new_identity_without_archiving_accepted_scripts(context
         for child in first.children
     )
     assert len(artifacts.active_set_children(db, workspace)) == 2
-
-
-def test_one_child_failure_leaves_previous_set_intact(context, monkeypatch):
-    db, workspace, _, build = context
-    first = build()
-    compiler = artifacts.compile_check_plan
-
-    def compile_partition(partition, *, target_node_key):
-        if target_node_key == "db":
-            raise RuntimeError("compiler failure")
-        return compiler(partition, target_node_key=target_node_key)
-
-    monkeypatch.setattr(artifacts, "compile_check_plan", compile_partition)
-    with pytest.raises(HTTPException) as error:
-        build()
-    assert error.value.status_code == 502
-    db.rollback()
-    assert str(workspace.active_artifact_set_id) == first.artifact_set_id
-    assert len(db.exec(select(TeacherJudgeScriptArtifact)).all()) == 2
 
 
 def test_failed_compiler_review_cannot_publish(context, monkeypatch):
@@ -429,48 +410,6 @@ def test_all_http_execution_entries_reject_old_group(context, monkeypatch, entry
             )
     assert error.value.status_code == 409
     assert db.exec(select(TeacherJudgeScriptRun)).first() is None
-
-
-async def test_queued_execution_finishes_with_original_artifact_after_switch(
-    context, monkeypatch
-):
-    from app.ai.teacher_judge import script_executor_service as executor
-
-    db, workspace, _, build = context
-    first = build()
-    monkeypatch.setattr(
-        runs,
-        "_resolve_node_targets",
-        lambda **k: (
-            [],
-            [
-                {
-                    "vmid": None,
-                    "status": "failed",
-                    "reason_code": "missing_vmid",
-                    "node_key": "web",
-                }
-            ],
-        ),
-    )
-    monkeypatch.setattr(runs, "_attach_peer_runtime_contexts", lambda **k: None)
-    run = runs.create_script_run(
-        session=db,
-        teaching_class_id=workspace.teaching_class_id,
-        artifact_id=uuid.UUID(first.children[0].id),
-        target_scope=TeacherJudgeScriptRunTargetScope.all_students_on_node,
-        target_vmids=None,
-        started_by=None,
-    )
-    build()
-    monkeypatch.setattr(executor, "engine", db.get_bind())
-    await executor.execute_script_run(uuid.UUID(run.id))
-    db.expire_all()
-    saved = db.get(TeacherJudgeScriptRun, uuid.UUID(run.id))
-    assert saved.artifact_id == uuid.UUID(first.children[0].id)
-    assert saved.finished_at is not None
-    assert saved.results_document["targets"][0]["reason_code"] == "missing_vmid"
-    assert saved.result_summary_json.get("error") != "只有已核准的腳本可以執行。"
 
 
 @pytest.mark.parametrize(

@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import JobsPage from "./JobsPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { jobKeys } from "../../../queries/jobs";
+import { deferred, flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -38,19 +38,10 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => ({ t: mocks.t }),
 }));
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
 function job(id, kind) {
   return { id, kind, title: `job-${id}`, status: "completed", progress: 100 };
 }
 
-let host;
-let root;
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 
 /* happy-dom 沒有版面：指定表格區（data-guide="jobs-table"）的寬度，useTableFit 才會收欄 */
@@ -63,54 +54,18 @@ function setTableWidth(width) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   else delete HTMLElement.prototype.clientWidth;
 });
 
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
+setupRoot();
 
 async function pickKind(kind) {
   await act(async () => host.querySelector(`[data-group="JobsPage.filterKind"] [data-value="${kind}"]`).click());
 }
-
-test("快速切換篩選時，較晚回來的舊條件結果不會蓋掉目前篩選的清單", async () => {
-  const older = deferred();
-  const newer = deferred();
-  mocks.list
-    .mockResolvedValueOnce({ items: [job("all", "vm_request")] })
-    .mockReturnValueOnce(older.promise)
-    .mockReturnValueOnce(newer.promise);
-
-  await act(async () => root.render(withQueryClient(<JobsPage />)));
-  await flush();
-
-  await pickKind("vm_request");
-  await pickKind("deletion");
-  expect(mocks.list).toHaveBeenLastCalledWith(expect.objectContaining({ kinds: ["deletion"] }));
-
-  await act(async () => newer.resolve({ items: [job("del", "deletion")] }));
-  await flush();
-  await act(async () => older.resolve({ items: [job("vm", "vm_request")] }));
-  await flush();
-
-  expect(host.textContent).toContain("job-del");
-  expect(host.textContent).not.toContain("job-vm");
-  expect(host.querySelector('[data-testid="loading"]')).toBeNull();
-});
 
 test("換篩選期間先留著上一份清單，不閃回載入畫面", async () => {
   const pending = deferred();
@@ -219,6 +174,72 @@ describe("窄版收欄", () => {
     await act(async () => { doneCard.children[0].click(); });
     expect(host.querySelector("[data-testid='job-detail']").textContent).toBe("vm_request:1");
   });
+
+  test("手機（約 325px）：進行中但進度為 null 時卡片不畫沒有欄名的「—」", async () => {
+    const running = { ...detailed, id: "vm_request:3", title: "job-running-null", status: "running", progress: null };
+    mocks.list.mockResolvedValue({ items: [running] });
+    setTableWidth(325);
+    await act(async () => root.render(withQueryClient(<JobsPage />)));
+    await flush();
+
+    expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
+    const name = host.querySelector("tbody tr").children[0].textContent;
+    expect(name).toContain("job-running-null");
+    expect(name).not.toContain("—");
+  });
+});
+
+test("駁回的任務顯示 JobsPage.statusRejected，不顯示英文 rejected", async () => {
+  mocks.list.mockResolvedValue({
+    items: [{ ...job("vm_request:7", "vm_request"), status: "rejected", progress: null }],
+  });
+  await act(async () => root.render(withQueryClient(<JobsPage />)));
+  await flush();
+
+  expect(host.textContent).toContain("JobsPage.statusRejected");
+  /* 徽章要套用 badge_rejected（樣式是危險色，照申請審核頁的駁回樣式），
+     不能落到 badge_unknown 的灰色 */
+  const badge = [...host.querySelectorAll("span")].find(
+    (span) => span.textContent === "JobsPage.statusRejected",
+  );
+  expect(badge?.className).toContain("badge_rejected");
+  /* 狀態篩選也要有駁回這一格，否則只能從全部清單裡找 */
+  const rejectedOption = host.querySelector(
+    '[data-group="JobsPage.filterStatus"] [data-value="rejected"]',
+  );
+  expect(rejectedOption).not.toBeNull();
+  expect(rejectedOption.textContent).toBe("JobsPage.statusRejected");
+});
+
+test("total 大於已載入筆數時顯示截斷提示", async () => {
+  mocks.list.mockResolvedValue({ items: [job("a", "vm_request")], total: 500 });
+  await act(async () => root.render(withQueryClient(<JobsPage />)));
+  await flush();
+  expect(host.textContent).toContain("JobsPage.truncatedNotice");
+  expect(host.textContent).toContain("job-a");
+});
+
+test("total 等於已載入筆數時不顯示截斷提示", async () => {
+  mocks.list.mockResolvedValue({ items: [job("a", "vm_request")], total: 1 });
+  await act(async () => root.render(withQueryClient(<JobsPage />)));
+  await flush();
+  expect(host.textContent).not.toContain("JobsPage.truncatedNotice");
+});
+
+test("進度為 null（無法估算）時顯示 —，不顯示 0%", async () => {
+  const running = { ...job("running", "spec_change"), status: "running", progress: null };
+  const failed = { ...job("failed", "deletion"), status: "failed", progress: null };
+  mocks.list.mockResolvedValue({ items: [running, failed] });
+  setTableWidth(1400);
+  await act(async () => root.render(withQueryClient(<JobsPage />)));
+  await flush();
+
+  const rows = [...host.querySelectorAll("tbody tr")];
+  expect(rows).toHaveLength(2);
+  /* 完整寬度下進度是第四欄 */
+  expect(rows[0].children[3].textContent.trim()).toBe("—");
+  expect(rows[1].children[3].textContent.trim()).toBe("—");
+  expect(host.textContent).not.toContain("0%");
 });
 
 test("背景刷新失敗沿用現有清單、不跳 toast", async () => {

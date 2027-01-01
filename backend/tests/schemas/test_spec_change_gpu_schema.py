@@ -78,6 +78,41 @@ def test_gpu_selection_blank_profile_is_none() -> None:
     assert created.requested_gpus == [GpuSelection(mapping_id="a", mdev_profile=None)]
 
 
+def test_schema_expiry_cannot_carry_spec_fields() -> None:
+    # 延期核准時不改規格、不查配額：夾帶 CPU／記憶體／磁碟要在 schema 階段擋下，
+    # 否則審核頁與稽核會寫「已套用」，機器實際卻沒變
+    for extra in (
+        {"requested_cpu": 16},
+        {"requested_memory": 8192},
+        {"requested_disk": 100},
+    ):
+        with pytest.raises(ValidationError):
+            _create(
+                change_type="expiry", requested_expiry_date=date(2027, 1, 31), **extra
+            )
+        with pytest.raises(ValidationError):
+            _create(change_type="expiry", requested_no_expiry=True, **extra)
+    created = _create(change_type="expiry", requested_expiry_date=date(2027, 1, 31))
+    assert created.requested_expiry_date == date(2027, 1, 31)
+
+
+def test_schema_non_expiry_cannot_carry_expiry_fields() -> None:
+    for change_type, fields in (
+        ("cpu", {"requested_cpu": 4}),
+        ("memory", {"requested_memory": 4096}),
+        ("disk", {"requested_disk": 40}),
+        ("combined", {"requested_cpu": 4}),
+    ):
+        with pytest.raises(ValidationError):
+            _create(
+                change_type=change_type,
+                requested_expiry_date=date(2027, 1, 31),
+                **fields,
+            )
+        with pytest.raises(ValidationError):
+            _create(change_type=change_type, requested_no_expiry=True, **fields)
+
+
 def test_gpu_selection_limits() -> None:
     with pytest.raises(ValidationError):
         GpuSelection(mapping_id="")

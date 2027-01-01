@@ -9,7 +9,8 @@ import TeacherDashboardPage, {
   teacherDisplayName,
 } from "./TeacherDashboardPage";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
-import { taipeiClock } from "../taipeiDate";
+import { taipeiClock, taipeiDateKey } from "../taipeiDate";
+import { flush } from "../../../../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), toastError: vi.fn() }));
 vi.mock("react-i18next", async (original) => ({ ...await original(),
@@ -21,14 +22,6 @@ vi.mock("../../../../hooks/useToast", () => {
   return { useToast: () => api };
 });
 vi.mock("../../../../services/teachingClasses", () => ({ TeachingClassesService: { list: mocks.list } }));
-
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage(client) {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -60,12 +53,95 @@ describe("TeacherDashboardPage", () => {
     const metrics = page.host.querySelector('[data-guide="teacher-home-metrics"]');
     expect(metrics.querySelector("strong").textContent).toBe("—");
     expect(mocks.toastError).toHaveBeenCalledExactlyOnceWith("班級載入失敗");
+    /* 面板也要顯示讀取失敗，不能把失敗說成「尚無近期班級」 */
+    const panel = page.host.querySelector('[data-guide="teacher-home-classes"]');
+    expect(panel.textContent).toContain("TeacherDashboardPage.loadError");
+    expect(panel.textContent).not.toContain("TeacherDashboardPage.noUpcomingClasses");
+    expect([...panel.querySelectorAll("button")].some((button) => button.textContent.includes("Error.retry"))).toBe(true);
 
     await act(async () => { await client.refetchQueries({ queryKey: ["teachingClasses", "list"] }); });
     await flush();
     expect(mocks.list).toHaveBeenCalledTimes(2);
     expect(mocks.toastError).toHaveBeenCalledTimes(1);
     await page.unmount();
+  });
+
+  it("excludes archived classes from upcoming even when their end_date has not passed", async () => {
+    mocks.list.mockReset().mockResolvedValue({ data: [
+      { id: 1, name: "Archived class", status: "archived", start_date: "2020-01-01", end_date: "2099-12-31", schedule_slots: [{ weekday: 1, start_time: "09:10:00", end_time: "12:00:00" }] },
+      { id: 2, name: "Active class", status: "active", start_date: "2020-01-01", end_date: "2099-12-31", schedule_slots: [{ weekday: 1, start_time: "09:10:00", end_time: "12:00:00" }] },
+    ] });
+    const page = await renderPage(createTestQueryClient());
+    const panel = page.host.querySelector('[data-guide="teacher-home-classes"]');
+    expect(panel.textContent).toContain("Active class");
+    expect(panel.textContent).not.toContain("Archived class");
+    await page.unmount();
+  });
+
+  it("retries the class list from the panel when the first load fails", async () => {
+    mocks.list.mockReset().mockRejectedValue(new Error("班級載入失敗"));
+    const page = await renderPage(createTestQueryClient());
+    const panel = page.host.querySelector('[data-guide="teacher-home-classes"]');
+    const retryButton = [...panel.querySelectorAll("button")].find((button) => button.textContent.includes("Error.retry"));
+    expect(retryButton).toBeDefined();
+    await act(async () => { retryButton.click(); });
+    await flush();
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    await page.unmount();
+  });
+});
+
+/* 假時鐘版本：先把系統時間定住再掛載，等 0ms 讓查詢回來 */
+async function renderPageWithClock(client) {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(withQueryClient(createElement(MemoryRouter, null, createElement(TeacherDashboardPage)), client)));
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  return { host, unmount: async () => { await act(async () => root.unmount()); host.remove(); } };
+}
+
+describe("TeacherDashboardPage clock", () => {
+  it("moves past a session that has started without new class data", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-08T08:00:00+08:00"));
+    try {
+      /* 同一個回應物件：輪詢拿回相同內容時 select 會沿用舊結果，只有頁面的時鐘能推動重算 */
+      const payload = { data: [
+        { id: 1, name: "Tuesday class", status: "active", start_date: "2026-09-01", end_date: "2026-12-31", schedule_slots: [{ weekday: 1, start_time: "13:10:00", end_time: "16:00:00" }], member_count: 10, machine_nodes: [], ready_machines: 0, total_machines: 0 },
+      ] };
+      mocks.list.mockReset().mockResolvedValue(payload);
+      const page = await renderPageWithClock(createTestQueryClient());
+      const panel = page.host.querySelector('[data-guide="teacher-home-classes"]');
+      expect(panel.textContent).toContain("9/8");
+      expect(panel.textContent).toContain("13:10");
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(6 * 3600_000); });
+      expect(panel.textContent).toContain("9/15");
+      expect(panel.textContent).not.toContain("9/8");
+      await page.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the Taipei calendar date next to the Taipei clock time", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-08T08:00:00+08:00"));
+    try {
+      /* 週二 00:30 台北時間在 UTC 與西半球是前一天：日期必須跟時間一樣用台北日曆日 */
+      mocks.list.mockReset().mockResolvedValue({ data: [
+        { id: 1, name: "Early class", status: "active", start_date: "2026-09-01", end_date: "2026-12-31", schedule_slots: [{ weekday: 1, start_time: "00:30:00", end_time: "02:00:00" }], member_count: 10, machine_nodes: [], ready_machines: 0, total_machines: 0 },
+      ] });
+      const page = await renderPageWithClock(createTestQueryClient());
+      const panel = page.host.querySelector('[data-guide="teacher-home-classes"]');
+      expect(panel.textContent).toContain("9/15");
+      expect(panel.textContent).toContain("00:30");
+      await page.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -135,6 +211,28 @@ describe("taipeiClock", () => {
     expect(taipeiClock(new Date("2026-09-08T13:10:00+08:00"))).toBe("13:10");
     // 午夜是 00，不是 24
     expect(taipeiClock(new Date("2026-09-08T00:05:00+08:00"))).toBe("00:05");
+  });
+
+  it("takes the class time zone instead of always using Taipei", () => {
+    expect(taipeiClock(new Date("2026-09-08T00:00:00Z"), "Asia/Tokyo")).toBe("09:00");
+    expect(taipeiDateKey(new Date("2026-09-07T15:30:00Z"), "Asia/Tokyo")).toBe("2026-09-08");
+    expect(taipeiDateKey(new Date("2026-09-07T15:30:00Z"))).toBe("2026-09-07");
+  });
+});
+
+describe("nextClassSession with a class time zone", () => {
+  it("computes a Tokyo 09:00 session as 00:00Z and shows 09:00", () => {
+    const item = {
+      start_date: "2026-09-01",
+      end_date: "2026-12-31",
+      timezone: "Asia/Tokyo",
+      schedule_slots: [{ weekday: 1, start_time: "09:00:00", end_time: "12:00:00" }],
+    };
+    // 2026-09-08 是週二；東京 08:00 時今天的課還沒開始
+    const next = nextClassSession(item, new Date("2026-09-07T23:00:00Z"));
+    expect(next.toISOString()).toBe("2026-09-08T00:00:00.000Z");
+    expect(taipeiClock(next, "Asia/Tokyo")).toBe("09:00");
+    expect(taipeiDateKey(next, "Asia/Tokyo")).toBe("2026-09-08");
   });
 });
 

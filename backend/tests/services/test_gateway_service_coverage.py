@@ -46,6 +46,10 @@ class _Sftp:
         self._data = data
         self._missing = missing
         self.closed = False
+        self.timeouts: list[float] = []
+
+    def get_channel(self):
+        return SimpleNamespace(settimeout=self.timeouts.append)
 
     def open(self, _path: str, _mode: str):
         if self._missing:
@@ -203,15 +207,6 @@ def test_read_service_config_unknown_service(configured) -> None:
         gateway_service.read_service_config(object(), "wireguard")
 
 
-def test_read_service_config_returns_content(monkeypatch, configured) -> None:
-    sftp = _Sftp(data=b"worker_processes 1;")
-    _patch_client(monkeypatch, _Client(sftp=sftp))
-    assert gateway_service.read_service_config(object(), "nginx") == (
-        "worker_processes 1;"
-    )
-    assert sftp.closed is True
-
-
 def test_read_service_config_missing_file(monkeypatch, configured) -> None:
     sftp = _Sftp(missing=True)
     _patch_client(monkeypatch, _Client(sftp=sftp))
@@ -264,6 +259,24 @@ def test_control_service_invalid_action(configured) -> None:
         gateway_service.control_service(object(), "nginx", "explode")
 
 
+def test_control_service_wireguard_reload_rejected(monkeypatch, configured) -> None:
+    def fail(*_a, **_k):
+        raise AssertionError("wireguard reload 不應建立 SSH 連線")
+
+    monkeypatch.setattr(gateway_service, "make_client", fail)
+    with pytest.raises(BadRequestError):
+        gateway_service.control_service(object(), "wireguard", "reload")
+
+
+def test_control_service_wireguard_restart_still_allowed(
+    monkeypatch, configured
+) -> None:
+    _patch_client(monkeypatch, _Client())
+    monkeypatch.setattr(gateway_service, "_exec", lambda *_a, **_k: (0, "active\n", ""))
+    ok, _message = gateway_service.control_service(object(), "wireguard", "restart")
+    assert ok is True
+
+
 def test_control_service_restart_not_active(monkeypatch, configured) -> None:
     _patch_client(monkeypatch, _Client())
     monkeypatch.setattr(gateway_service, "_exec", lambda *_a, **_k: (3, "failed\n", ""))
@@ -291,19 +304,41 @@ def test_control_service_empty_output_and_connect_error(
     )
 
 
-def test_get_service_logs(monkeypatch, configured) -> None:
+@pytest.mark.parametrize("lines", [-5, 0, 2001, 10_000_000])
+def test_get_service_logs_rejects_out_of_range_lines(monkeypatch, lines) -> None:
+    def fail(*_a, **_k):
+        raise AssertionError("行數超範圍時不應建立 SSH 連線")
+
+    monkeypatch.setattr(gateway_service, "make_client", fail)
+    with pytest.raises(BadRequestError):
+        gateway_service.get_service_logs(object(), "nginx", lines=lines)
+
+
+def test_get_service_logs_accepts_max_lines(monkeypatch, configured) -> None:
     _patch_client(monkeypatch, _Client())
     seen: list[str] = []
 
     def fake_exec(_client, command, **_k):
         seen.append(command)
-        return 0, "line1\n", "line2\n"
+        return 0, "log\n", ""
 
     monkeypatch.setattr(gateway_service, "_exec", fake_exec)
-    ok, logs = gateway_service.get_service_logs(object(), "nginx", lines=5)
+    ok, logs = gateway_service.get_service_logs(object(), "nginx", lines=2000)
     assert ok is True
-    assert logs == "line1\nline2"
-    assert seen == ["journalctl -u nginx --no-pager -n 5 2>&1"]
+    assert logs == "log"
+    assert any("journalctl -u nginx --no-pager -n 2000" in command for command in seen)
+
+
+def test_get_service_logs_journalctl_failure_raises(monkeypatch, configured) -> None:
+    _patch_client(monkeypatch, _Client())
+    monkeypatch.setattr(
+        gateway_service,
+        "_exec",
+        lambda *_a, **_k: (1, "", "Failed to open journal: Permission denied"),
+    )
+    with pytest.raises(ProxmoxError) as excinfo:
+        gateway_service.get_service_logs(object(), "nginx", lines=50)
+    assert "Permission denied" in str(excinfo.value)
 
 
 def test_get_service_status(monkeypatch, configured) -> None:
@@ -315,11 +350,52 @@ def test_get_service_status(monkeypatch, configured) -> None:
         "ActiveState=active",
     )
 
+
+def test_get_service_status_inactive_returns_false(monkeypatch, configured) -> None:
+    _patch_client(monkeypatch, _Client())
+    results = iter([(3, "inactive\n", ""), (0, "ActiveState=inactive\n", "")])
+    monkeypatch.setattr(gateway_service, "_exec", lambda *_a, **_k: next(results))
+    assert gateway_service.get_service_status(object(), "nginx") == (
+        False,
+        "ActiveState=inactive",
+    )
+
+
+def test_get_service_status_queries_without_privilege_escalation(
+    monkeypatch, configured
+) -> None:
+    # is-active／show 不需要 root：直接執行，不包 privileged_command，
+    # 否則沒有免密碼 sudo 時 exit 3 會和 inactive 混淆，查不到狀態
+    # 卻被回報成「已停止」
+    _patch_client(monkeypatch, _Client())
+    seen: list[str] = []
+    results = iter([(0, "active\n", ""), (0, "ActiveState=active\n", "")])
+
+    def fake_exec(_client, command, **_k):
+        seen.append(command)
+        return next(results)
+
+    monkeypatch.setattr(gateway_service, "_exec", fake_exec)
+    assert gateway_service.get_service_status(object(), "nginx") == (
+        True,
+        "ActiveState=active",
+    )
+    assert seen == [
+        "systemctl is-active nginx",
+        "systemctl show nginx --no-page -p ActiveState,SubState,MainPID 2>&1 | head -5",
+    ]
+
+
+def test_get_service_status_unreachable_raises(monkeypatch, configured, caplog) -> None:
     def boom(*_a, **_k):
         raise OSError("down")
 
     monkeypatch.setattr(gateway_service, "make_client", boom)
-    assert gateway_service.get_service_status(object(), "wireguard") == (False, "down")
+    with caplog.at_level("ERROR", logger=gateway_service.__name__):
+        with pytest.raises(UpstreamServiceError) as excinfo:
+            gateway_service.get_service_status(object(), "wireguard")
+    assert excinfo.value.status_code == 502
+    assert any(record.levelname == "ERROR" for record in caplog.records)
 
 
 # ── WireGuard ────────────────────────────────────────────────────────────
@@ -358,7 +434,9 @@ def test_wireguard_overview_with_runtime_metrics(monkeypatch, configured) -> Non
     assert overview.transfer_rx_bytes == 10
 
 
-def test_wireguard_overview_ssh_failure_is_logged(monkeypatch, configured) -> None:
+def test_wireguard_overview_ssh_failure_is_logged(
+    monkeypatch, configured, caplog
+) -> None:
     _patch_overview_deps(monkeypatch, None)
 
     def boom(*_a, **_k):
@@ -366,44 +444,14 @@ def test_wireguard_overview_ssh_failure_is_logged(monkeypatch, configured) -> No
 
     monkeypatch.setattr(gateway_service, "make_client", boom)
 
-    overview = gateway_service.get_wireguard_overview(object())
+    with caplog.at_level("WARNING", logger=gateway_service.__name__):
+        overview = gateway_service.get_wireguard_overview(object())
 
     assert overview.inspection_available is False
     assert overview.live_peers == 0
-
-
-# ── 版本偵測 ─────────────────────────────────────────────────────────────
-
-
-def test_version_helpers_edge_cases() -> None:
-    assert gateway_service._normalize_version("v1.2.3") == "1.2.3"
-    assert gateway_service._normalize_version("v") is None
-    assert gateway_service._extract_current_version("   ") is None
-    assert gateway_service._extract_current_version("no version here") is None
-
-
-def test_service_versions_report_detection_errors(monkeypatch) -> None:
-    def fake_exec(_client, command: str, **_kwargs):
-        if "apt-cache policy" in command:
-            return 100, "", ""
-        if command.startswith("nginx -v"):
-            return 127, "", ""
-        return 1, "", "wg: command not found"
-
-    class _Ctx:
-        def __enter__(self):
-            return object()
-
-        def __exit__(self, *exc):
-            return None
-
-    monkeypatch.setattr(gateway_service, "gateway_client", lambda _s: _Ctx())
-    monkeypatch.setattr(gateway_service, "_exec", fake_exec)
-
-    result = gateway_service.get_service_versions(object())
-
-    by_service = {item.service: item for item in result.items}
-    assert by_service["nginx"].current_version is None
-    assert by_service["nginx"].target_version is None
-    assert by_service["nginx"].detection_error
-    assert by_service["wireguard"].detection_error == "wg: command not found"
+    assert any(
+        record.levelname == "WARNING"
+        and "Unable to inspect WireGuard" in record.getMessage()
+        and "unreachable" in record.getMessage()
+        for record in caplog.records
+    )

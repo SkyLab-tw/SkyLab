@@ -88,7 +88,7 @@
             "uid": "skylab-loki"
           },
           "refId": "A",
-          "expr": "sum by (level) (count_over_time({service=~\"$service\"} |~ \"$search\" [$__auto]))",
+          "expr": "sum by (level) (count_over_time({service=~\"$service\"} |~ `$search` [$__auto]))",
           "legendFormat": "{{level}}",
           "queryType": "range"
         }
@@ -164,7 +164,7 @@
             "uid": "skylab-loki"
           },
           "refId": "A",
-          "expr": "{service=~\"backend|worker\", level=~\"ERROR|CRITICAL\"} |~ \"$search\"",
+          "expr": "{service=~\"backend|worker\", level=~\"ERROR|CRITICAL\"} |~ `$search`",
           "queryType": "range"
         }
       ],
@@ -198,7 +198,7 @@
             "uid": "skylab-loki"
           },
           "refId": "A",
-          "expr": "{service=~\"$service\"} |~ \"$search\"",
+          "expr": "{service=~\"$service\"} |~ `$search`",
           "queryType": "range"
         }
       ],
@@ -232,7 +232,7 @@
             "uid": "skylab-loki"
           },
           "refId": "A",
-          "expr": "{service=~\".+\"} | request_id=\"$request_id\"",
+          "expr": "{service=~\"nginx|backend|worker|prestart\"} | request_id!=\"\" | request_id=\"$request_id\"",
           "queryType": "range"
         }
       ],

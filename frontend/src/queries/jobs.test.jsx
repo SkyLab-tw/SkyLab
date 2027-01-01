@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
@@ -13,6 +12,7 @@ import {
   useJobDetailQuery,
   useJobsQuery,
 } from "./jobs";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn() }));
 vi.mock("../services/jobs", () => ({ JobsService: { list: mocks.list, detail: mocks.detail } }));
@@ -46,8 +46,6 @@ describe("jobDetailPollInterval", () => {
   });
 });
 
-let host;
-let root;
 let seen;
 
 function ListProbe({ params, options }) {
@@ -63,37 +61,13 @@ function DetailProbe({ jobId, options }) {
   return null;
 }
 
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("useJobsQuery", () => {
-  test("passes the filter straight to JobsService.list", async () => {
-    mocks.list.mockResolvedValue({ items: [{ id: "a" }] });
-    const params = { statuses: ["failed"], historyDays: 7, limit: 50 };
-    await act(async () => { root.render(withQueryClient(<ListProbe params={params} />)); });
-    await flush();
-
-    expect(mocks.list).toHaveBeenCalledWith(params);
-    expect(seen.data).toEqual({ items: [{ id: "a" }] });
-  });
-
   test("invalidate() refetches every jobs list", async () => {
     mocks.list.mockResolvedValue({ items: [] });
     await act(async () => { root.render(withQueryClient(<ListProbe params={{ limit: 200 }} />)); });

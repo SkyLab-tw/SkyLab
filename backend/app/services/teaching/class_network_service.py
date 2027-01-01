@@ -109,11 +109,37 @@ class PlannedRule:
     rule: dict[str, Any]
 
 
+def _rule_content_matches(existing: dict[str, Any], planned: PlannedRule) -> bool:
+    """既有規則的內容是否和 ``planned`` 一致（comment 已由呼叫端比對過）。
+
+    comment 只含來源與目標的 vmid、協定與 port，不含 IP：重建後 vmid 可能
+    沿用舊號、IP 卻換了，所以只比 comment 會把指向舊 IP 的規則當成已存在。
+    比對 type、action、source／dest、proto、dport 與 enable（PVE 回傳的數字
+    可能是字串或 int，一律轉成小寫字串比）。期望值有的欄位既有規則缺席就
+    視為不同：PVE 上缺 source 代表任何來源都放行、缺 proto 或 dport 代表
+    全部協定與埠，比預期的還寬，不可當成正確而留著；期望值沒有、既有規則
+    卻帶著的欄位（例如全協定的規則被改成只開某個協定）同樣視為不同。
+    ``pos`` 不比：位置由 PVE 與排版決定，不影響規則內容。
+    """
+    desired = {**planned.rule, "enable": 1}
+    for key in ("type", "action", "source", "dest", "proto", "dport", "enable"):
+        if key in desired:
+            existing_value = existing.get(key)
+            if existing_value in (None, ""):
+                return False
+            if str(existing_value).strip().lower() != str(desired[key]).strip().lower():
+                return False
+        elif existing.get(key) not in (None, ""):
+            return False
+    return True
+
+
 def sync_scope_rules(
     *,
     comment_prefix: str,
     scope_vmids: set[int],
     planned: list[PlannedRule],
+    delete_protected_vmids: set[int] | Iterable[int] | None = None,
 ) -> list[str]:
     """把每台機器上帶 ``comment_prefix`` 的規則同步成 ``planned``。
 
@@ -123,7 +149,13 @@ def sync_scope_rules(
     一樣，先把帶自家前綴、卻不在目標清單內的孤兒刪掉，再補建缺的規則。
 
     只碰自己前綴的規則，gateway、extra-block、反向代理等其他來源不受影響。
+
+    ``delete_protected_vmids`` 是規劃失敗的機器（某個方向算不出來）：它們
+    這次的 ``planned`` 不完整，帶自家前綴的既有規則不論在不在 ``planned``
+    裡都不可刪、也不要為內容不同的既有規則再建一條重複的，等下次規劃成功
+    再清理。這樣「這次沒算出來」不會被當成「不該存在」。
     """
+    protected = set(delete_protected_vmids or ())
     desired: dict[int, dict[str, PlannedRule]] = {vmid: {} for vmid in scope_vmids}
     for item in planned:
         desired.setdefault(item.vmid, {})[item.comment] = item
@@ -155,14 +187,21 @@ def sync_scope_rules(
             continue
 
         present = set()
+        seen = set()
         stale: list[tuple[int, str]] = []
         for row in existing:
             comment = row.get("comment") or ""
             if not comment.startswith(comment_prefix):
                 continue
+            seen.add(comment)
             if comment in wanted:
-                present.add(comment)
-            elif row.get("pos") is not None:
+                if _rule_content_matches(row, wanted[comment]):
+                    present.add(comment)
+                elif vmid not in protected and row.get("pos") is not None:
+                    # comment 相同但 IP／協定等內容已過期：先刪掉再建新的，
+                    # 不可因為 comment 相同就當成已存在。
+                    stale.append((int(row["pos"]), comment))
+            elif vmid not in protected and row.get("pos") is not None:
                 stale.append((int(row["pos"]), comment))
 
         # 先刪孤兒、再建新規則：PVE 新規則一律插在最前面（out 規則還明確帶 pos 0），
@@ -183,6 +222,10 @@ def sync_scope_rules(
 
         for comment, item in wanted.items():
             if comment in present:
+                continue
+            if vmid in protected and comment in seen:
+                # 規劃失敗的機器保留既有規則，等下次規劃成功再比對更新，
+                # 不為內容不同的舊規則再建一條重複的。
                 continue
             try:
                 firewall_service.create_rule(
@@ -304,6 +347,7 @@ def apply_class_topology(
     errors: list[str] = []
     planned: list[PlannedRule] = []
     scope_vmids: set[int] = set()
+    plan_failed_vmids: set[int] = set()
 
     def plan(source_vmid: int, target_vmid: int, protocol: str, port: int | None) -> None:
         try:
@@ -328,6 +372,9 @@ def apply_class_topology(
             errors.append(
                 f"{source_vmid} → {target_vmid}: firewall configuration failed"
             )
+            # 這兩個方向沒算出來，同步時不可把它們既有的規則當孤兒刪掉
+            plan_failed_vmids.add(source_vmid)
+            plan_failed_vmids.add(target_vmid)
 
     for enrollment in enrollments:
         machines = [
@@ -368,6 +415,7 @@ def apply_class_topology(
             comment_prefix=COMMENT_PREFIX,
             scope_vmids=scope_vmids,
             planned=planned,
+            delete_protected_vmids=plan_failed_vmids,
         )
     )
     return errors

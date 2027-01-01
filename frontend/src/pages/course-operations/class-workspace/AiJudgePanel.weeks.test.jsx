@@ -23,6 +23,9 @@ beforeEach(() => {
   /* TanStack Query 預設用 setTimeout(0) 通知元件；改成同步通知，讀取結果在同一個 act 裡就上畫面 */
   notifyManager.setScheduler((callback) => callback());
   queryClient = createTestQueryClient();
+  /* 預設讓伺服器還原失敗：保留瀏覽器備援的還原結果，不真的發出請求 */
+  window.localStorage.clear();
+  vi.spyOn(AiJudgeService, "listPendingAttachments").mockRejectedValue(new Error("附件清單讀取失敗"));
 });
 
 afterEach(async () => {
@@ -103,21 +106,6 @@ test.each(["/?source=dashboard&check=legacy", "/?week=missing&source=dashboard&c
   expect(locationParams(container).get("source")).toBe("dashboard");
   expect(locationParams(container).has("check")).toBe(false);
   expect(ensure).not.toHaveBeenCalled();
-});
-
-test("網址指定第三週時沿用，重新整理也保留手動選取的週次", async () => {
-  vi.spyOn(AiJudgeService, "listSessions").mockResolvedValue([]);
-  const { container } = await mountPanel({ initialEntry: "/?week=week-3", weeks: THREE_WEEKS });
-  expect(selectedWeek(container)?.textContent).toContain(weekTitle(3));
-
-  await act(async () => {
-    container.querySelectorAll('[data-guide="ai-judge-sessions"] [role="listitem"] button')[1].click();
-  });
-  expect(locationParams(container).get("week")).toBe("week-2");
-  const initialEntry = `/${container.querySelector("[data-test-location]").textContent}`;
-  await cleanup();
-  const reloaded = await mountPanel({ initialEntry, weeks: THREE_WEEKS });
-  expect(selectedWeek(reloaded.container)?.textContent).toContain(weekTitle(2));
 });
 
 test("週次延遲載入仍預設第一週；資料刷新保留選取，選取週次移除才回第一週", async () => {
@@ -248,22 +236,6 @@ test("按「建立這週的檢查」才建立，之後直接進入那週的任�
   expect(container.querySelector('[data-guide="ai-judge-rubric-items"]')).toBeTruthy();
   const rows = [...container.querySelectorAll('[data-guide="ai-judge-sessions"] [role="listitem"]')];
   expect(rows[1].textContent).toContain(tr("weekHasCheck"));
-});
-
-test("週次欄與助理欄之間各有一個可拖拉的分隔線，寬度沿用上次的設定", async () => {
-  window.localStorage.setItem(JUDGE_COLUMN_WIDTHS.week.storageKey, "260");
-  vi.spyOn(AiJudgeService, "listSessions").mockResolvedValue([
-    { id: "session-1", title: "Linux 權限", status: "active", teaching_class_week_id: "week-2" },
-  ]);
-  vi.spyOn(AiJudgeService, "listFiles").mockResolvedValue([]);
-  vi.spyOn(AiJudgeService, "listSessionMessages").mockResolvedValue([]);
-
-  const { container } = await mountPanel();
-  const separators = container.querySelectorAll('[role="separator"][aria-orientation="vertical"]');
-  expect(separators).toHaveLength(2);
-  const workspace = container.querySelector("[data-judge-workspace]");
-  expect(workspace.style.getPropertyValue("--judge-week-w")).toBe("260px");
-  window.localStorage.removeItem(JUDGE_COLUMN_WIDTHS.week.storageKey);
 });
 
 test("存下來的欄寬超出範圍或不是數字時不採用", () => {

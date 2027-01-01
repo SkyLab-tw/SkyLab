@@ -42,21 +42,21 @@ Note: some tasks swallow exceptions internally and return 0 (for example `proces
 
 ### System alerts
 
-The scheduler task `process_system_health_alerts` evaluates at the alert check interval ("Check Interval (seconds)" under "Resource Alerts" on the "Resource Policies" page, minimum 60 seconds), and only while "Enable Alerts" in that section is on. When it finds any of the following it writes an alert with `scope=system`, which appears under "Resource Monitoring → Active Alerts" and is emailed to all administrators when the "Email Notifications" switch in the same section is on:
+The scheduler task `process_system_health_alerts` evaluates at the alert check interval ("Check Interval (seconds)" under "Resource Alerts" on the "Resource Policies" page, minimum 60 seconds), whether or not "Enable Alerts" in that section is on. When it finds any of the following it writes an alert with `scope=system`, which appears under "Resource Monitoring → Active Alerts" and is emailed to all administrators when the "Email Notifications" switch in the same section is on. With "Enable Alerts" off, it still probes and resolves alerts for problems that have recovered, but it does not write new alerts and sends no email:
 
 - A scheduler task has failed ≥ 3 times in a row, or is stale
 - A background loop is stale (no process holds the leader lock)
 - The worker has no heartbeat, Redis is unreachable, or one of the PVE connections is unreachable
-- Gateway: SSH unreachable, nginx or WireGuard not running, `nginx -t` failing (status "Unreachable"); HTTPS certificate expiring within 14 days or already expired (status "Needs attention"; the administrator supplies and renews the certificate, see [Gateway HTTPS certificate](/guides/deployment#_5-gateway-https-certificate-supplied-by-the-administrator))
-- AI: LiteLLM unreachable or its database disconnected (`component:ai_gateway`; both the user API and the built-in AI features fail); the upstream inference service of some model (for example vLLM on a DGX) failing its health check (`component:ai_model:<alias>`; "Unreachable" when every deployment is down, "Needs attention" when only some are)
+- Gateway: SSH unreachable, nginx or WireGuard not running, `nginx -t` failing (status "Unreachable", target `component:gateway`); HTTPS certificate expiring within 14 days or already expired (status "Needs attention", target `component:gateway:attention`; the administrator supplies and renews the certificate, see [Gateway HTTPS certificate](/guides/deployment#_5-gateway-https-certificate-supplied-by-the-administrator))
+- AI: LiteLLM unreachable or its database disconnected (`component:ai_gateway`; both the user API and the built-in AI features fail); the upstream inference service of some model (for example vLLM on a DGX) failing its health check (`component:ai_model:<alias>` when every deployment is down, `component:ai_model:<alias>:attention` when only some are)
 
 The Gateway check is one command the backend runs on the Gateway over SSH (`systemctl is-active`, `nginx -t`, reading the expiry date of the certificate referenced by `http.conf`; the self-signed fallback certificate does not count), with the result cached for 60 seconds. When no Gateway is configured the card shows "Disabled".
 
 The AI check asks LiteLLM using the restricted runtime key (`LITELLM_RUNTIME_API_KEY`; no master key required): `/health/liveliness`, `/health/readiness` (whether the DB is connected), `/model/info` (public model names) and `/health` (the result of LiteLLM's own background health check that runs every 60 seconds; it reads the cache and never hits an inference service just to probe), with the result cached for 60 seconds. When no runtime key is set the card shows "Disabled"; models whose background check has not completed yet right after LiteLLM starts show "Not yet run", which neither affects the overall status nor raises an alert.
 
-The same problem has to show up in **two consecutive rounds** before an alert is opened (this absorbs a worker starting late during deployment or a brief PVE blip); it resolves automatically once the problem disappears, and the cooldown is the same "Cooldown (minutes)" setting as for resource alerts.
+The same problem has to show up in **two consecutive rounds** before an alert is opened (this absorbs a worker starting late during deployment or a brief PVE blip); it resolves automatically once the problem disappears, and the cooldown is the same "Cooldown (minutes)" setting as for resource alerts. A round whose status cannot be determined (`unknown` / `pending`) is not recovery: an alert already open stays open until a later round actually shows the problem gone.
 
-**When the database is down, or the whole backend is down, the alert itself can neither be written nor emailed**; both situations are visible on the "System health" card and on the Grafana "SkyLab 平台" (platform) dashboard, but no notification is sent. If you need one, point any external probing service on another machine at `/api/v1/utils/health-check/ready` (anything other than 200 means unhealthy).
+**When the database is down, or the whole backend is down, the alert itself can neither be written nor emailed**. When the database is down the "System health" card cannot show it either: `/monitoring/system-health` authenticates by looking the user up in the database, so the card only reports that it could not refresh and the current state cannot be confirmed; while the backend is still running, the Grafana "SkyLab 平台" (platform) dashboard still shows the database outage. When the whole backend is down, the same dashboard shows the backend as stopped (its `up{job="skylab-backend"}` panel). No notification is sent in either case; if you need one, point any external probing service on another machine at `/api/v1/utils/health-check/ready` (anything other than 200 means unhealthy).
 
 ### Request ID
 
@@ -66,7 +66,7 @@ nginx generates a `$request_id` for every request, forwards it to the backend as
 
 - Backend and worker: set `SENTRY_DSN` in `.env` (optionally `SENTRY_RELEASE` and `SENTRY_TRACES_SAMPLE_RATE`).
 - Frontend (browser): set `VITE_SENTRY_DSN` in `.env`, then **rebuild the frontend image** (`docker compose build frontend`). The SDK is a separate chunk that is only loaded when a DSN was set at build time. We recommend a separate Browser project in Sentry so it can be viewed apart from the backend.
-- Neither side sends personal data (`send_default_pii=False`). Tests (pytest) always disable Sentry, so exceptions raised by tests never reach the production project.
+- Neither side sends personal data: request bodies, cookies and local variables are not collected, and the backend masks passwords, tokens and IP addresses before an event is sent. Tests (pytest) always disable Sentry, so exceptions raised by tests never reach the production project.
 
 ### Container log rotation
 
@@ -171,8 +171,21 @@ SkyLab administrators get the Admin role of Grafana's main organization, which c
 ### Proxmox VE Metric Server setup
 
 1. Set in `.env`:
+   - `INFLUXDB_ADMIN_PASSWORD`: replace with a unique password (not the `changethis-*` example); InfluxDB refuses to start bound to a non-loopback address while it is still the example or empty
    - `INFLUXDB_ADMIN_TOKEN`: replace with a long random string (`openssl rand -hex 32`)
    - `INFLUXDB_BIND_ADDRESS`: the SkyLab host IP reachable from the PVE nodes (or `0.0.0.0`); the default binds only 127.0.0.1
+
+   If the `influxdb-data` volume was already initialized, editing `.env` does not change the password or token stored in it: InfluxDB only reads the `DOCKER_INFLUXDB_INIT_*` values on first setup. Keep `INFLUXDB_BIND_ADDRESS` at `127.0.0.1` and run the following commands in order, noting the old operator token ID from the first command and the new token from the second:
+
+   ```bash
+   docker compose exec influxdb influx auth list
+   docker compose exec influxdb influx auth create --org skylab --operator --description "skylab admin"
+   docker compose exec influxdb influx config set --config-name default --token <new token>
+   docker compose exec influxdb influx user password --name admin
+   docker compose exec influxdb influx auth delete --id <old token id>
+   ```
+
+   The container's CLI authenticates with the old token saved in the `influxdb-config` volume, so switch it to the new token with `influx config set` before deleting the old token; otherwise the remaining commands have no permission. Only after these commands, edit `.env`: set `INFLUXDB_ADMIN_TOKEN` to the new token just created (not a separately generated `openssl` value, because Grafana's data source connects with this variable) and `INFLUXDB_ADMIN_PASSWORD` to the new password, then run `docker compose --profile monitoring up -d influxdb grafana`. Alternatively, delete both the `influxdb-data` and `influxdb-config` volumes and reinitialize from scratch (existing metrics are lost). Deleting only `influxdb-data` leaves the CLI configuration named `default` in `influxdb-config`, and the official entrypoint's `influx setup` then fails with `config name "default" already exists`, leaving the container restarting.
 2. `docker compose --profile monitoring up -d influxdb`
 3. **Create a PVE-only, write-only token** (never put the admin token on PVE):
    ```bash
@@ -218,7 +231,7 @@ If the exporters fail to install or start (for example a port is already in use)
 
 `stub_status` only covers http (the public URLs); port forwarding (nginx stream) has no corresponding connection statistics, so look at the TCP connection count and NIC traffic on the "SkyLab Gateway" dashboard instead.
 
-Notifications for Gateway service failures and certificates about to expire come from the built-in system alerts (`component:gateway`); the monitoring stack only shows the graphs.
+Notifications for Gateway service failures (`component:gateway`) and for certificates about to expire (`component:gateway:attention`) come from the built-in system alerts; the monitoring stack only shows the graphs.
 
 ### AI module monitoring
 
@@ -235,7 +248,7 @@ AI data comes from three places, all scraped automatically by Prometheus without
 - **LiteLLM `/metrics` is unauthenticated**: `config.template.yaml` sets `require_auth_for_metrics_endpoint: false`, otherwise only the master key could read it (and the master key must not go into Prometheus). LiteLLM is only on the Compose internal network and the host's `127.0.0.1:4000`, and nginx does not forward it, so it is not exposed publicly. The `litellm` job drops unbounded labels such as `requested_model`, `client_ip`, `user_agent` and key hashes; for a per-model view use the deployment-level `litellm_model_name` / `model` instead.
 - **The GPU itself** (temperature, VRAM, utilization) is not covered here; when needed, run the NVIDIA DCGM exporter on the DGX separately and add a Prometheus job the same way as for the Gateway.
 
-Notifications for unhealthy models, or for LiteLLM or its database being down, come from the built-in system alerts (`component:ai_gateway`, `component:ai_model:<alias>`); the monitoring stack only shows the graphs.
+Notifications for unhealthy models, or for LiteLLM or its database being down, come from the built-in system alerts (`component:ai_gateway`, `component:ai_model:<alias>` when every deployment is down and `component:ai_model:<alias>:attention` when only some are); the monitoring stack only shows the graphs.
 
 ### /metrics authentication (optional)
 
@@ -244,6 +257,8 @@ Notifications for unhealthy models, or for LiteLLM or its database being down, c
 1. Set `METRICS_TOKEN=<random string>` in `.env`
 2. Write the same string into `monitoring/prometheus/metrics_token` (single line; do not commit it to git)
 3. Uncomment the three `authorization` lines of the `skylab-backend` job in `monitoring/prometheus/prometheus.yml`, add the same block to the `http_sd_configs` of the `gateway-node` and `gateway-nginx` jobs (`/metrics/gateway-targets` checks the same token), and restart prometheus
+
+The deployment workflow does steps 2 and 3 by itself (`scripts/configure-prometheus-token.py`), because every deployment starts from a clean checkout. There, only `METRICS_TOKEN` in `/opt/skylab/.env` has to be set.
 
 ### Metric reference (backend `/metrics`)
 

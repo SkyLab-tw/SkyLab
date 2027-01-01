@@ -2,7 +2,9 @@
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.core.i18n import t
 
 
 class CloudflareConfigPublic(BaseModel):
@@ -12,6 +14,9 @@ class CloudflareConfigPublic(BaseModel):
     has_default_dns_target: bool
     default_dns_target_type: str | None = None
     default_dns_target_value: str | None = None
+    # 預設 DNS 目標剛變更時，仍指向舊目標的受管紀錄筆數；None 代表
+    # 變更後無法確認（查 Cloudflare 失敗），畫面仍要提供重新套用的操作。
+    stale_dns_record_count: int | None = None
     updated_at: datetime | None = None
     last_verified_at: datetime | None = None
 
@@ -22,11 +27,26 @@ class CloudflareConfigUpdate(BaseModel):
     default_dns_target_type: str | None = Field(default=None, max_length=16)
     default_dns_target_value: str | None = Field(default=None, max_length=255)
 
+    @field_validator("api_token")
+    @classmethod
+    def _validate_api_token_characters(cls, value: str | None) -> str | None:
+        # Authorization 標頭只能用可見 ASCII；複製貼上夾帶的零寬空白
+        # 等隱藏字元若存進去，之後每次 Cloudflare 呼叫都會失敗。
+        if value is not None and not all(33 <= ord(char) <= 126 for char in value):
+            raise ValueError(t("cloudflare.apiTokenInvalidCharacters"))
+        return value
+
 
 class CloudflareConnectionTestResult(BaseModel):
     success: bool
     message: str
     token_status: str | None = None
+
+
+class CloudflareDnsReapplyResult(BaseModel):
+    total_count: int = 0
+    updated_count: int = 0
+    failed_count: int = 0
 
 
 class CloudflarePageInfoPublic(BaseModel):
@@ -108,6 +128,7 @@ __all__ = [
     "CloudflareConfigPublic",
     "CloudflareConfigUpdate",
     "CloudflareConnectionTestResult",
+    "CloudflareDnsReapplyResult",
     "CloudflarePageInfoPublic",
     "CloudflareZonePublic",
     "CloudflareZonesPublic",

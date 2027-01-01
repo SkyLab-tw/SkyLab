@@ -15,12 +15,12 @@
  */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import GpuMgmtPage from "./GpuMgmtPage";
+import { advance, deferred, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMappings: vi.fn(),
@@ -41,40 +41,27 @@ vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => mocks.confirm }));
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => null }));
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
+vi.mock("../../../components/ErrorState/ErrorState", () => ({
+  default: ({ onRetry }) => (
+    <div data-testid="load-error">
+      <button type="button" data-testid="retry" onClick={onRetry}>retry</button>
+    </div>
+  ),
+}));
 vi.mock("../../../components/EmptyState/EmptyState", () => ({ default: () => <div data-testid="empty" /> }));
-
-let root;
-let host;
-
-async function advance(ms) {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms);
-  });
-}
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
 
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
   notifyManager.setScheduler((cb) => cb());
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   notifyManager.setScheduler((cb) => setTimeout(cb, 0));
   vi.useRealTimers();
 });
+
+setupRoot();
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<GpuMgmtPage />)); });
@@ -106,18 +93,34 @@ describe("GpuMgmtPage：GPU 對應清單一直載不到", () => {
     mocks.listMappings.mockReturnValueOnce(retry.promise);
 
     await renderPage();
-    /* 首載失敗：顯示空清單 */
+    /* 首載失敗：顯示錯誤狀態（不是「尚未偵測到 GPU」的空清單） */
     expect(host.querySelector("[data-testid='loading']")).toBeNull();
-    expect(host.querySelector("[data-testid='empty']")).not.toBeNull();
+    expect(host.querySelector("[data-testid='load-error']")).not.toBeNull();
+    expect(host.querySelector("[data-testid='empty']")).toBeNull();
 
     /* 30 秒後背景輪詢重試，請求還在路上 */
     await advance(30_005);
     expect(mocks.listMappings).toHaveBeenCalledTimes(2);
 
-    /* 舊版：背景刷新不動 loading，畫面維持空清單 */
+    /* 背景刷新不動 loading，畫面維持錯誤狀態 */
     expect(host.querySelector("[data-testid='loading']")).toBeNull();
+    expect(host.querySelector("[data-testid='load-error']")).not.toBeNull();
 
     await act(async () => { retry.reject(new Error("PVE 連線失敗")); });
     await advance(10);
+  });
+
+  test("按重試會重新抓清單，成功後回到空清單", async () => {
+    mocks.listMappings.mockRejectedValueOnce(new Error("PVE 連線失敗"));
+    mocks.listMappings.mockResolvedValueOnce({ data: [] });
+
+    await renderPage();
+    expect(host.querySelector("[data-testid='load-error']")).not.toBeNull();
+
+    await act(async () => { host.querySelector("[data-testid='retry']").click(); });
+    await advance(10);
+    expect(mocks.listMappings).toHaveBeenCalledTimes(2);
+    expect(host.querySelector("[data-testid='load-error']")).toBeNull();
+    expect(host.querySelector("[data-testid='empty']")).not.toBeNull();
   });
 });

@@ -12,7 +12,7 @@ import json
 import posixpath
 import re
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import parse_qsl, quote, unquote, urlparse, urlunparse
 
 from psycopg import ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
@@ -31,7 +31,27 @@ from app.ai.teacher_judge.script_policy import (
 from app.ai.teacher_judge.script_quality_validator import check_script_quality
 
 CHECK_PLAN_SCHEMA_VERSION = "teacher_judge_check_plan.v1"
-DETERMINISTIC_COMPILER_VERSION = "teacher_judge_compiler.v6"
+DETERMINISTIC_COMPILER_VERSION = "teacher_judge_compiler.v7"
+# ping 收不到回應時會等滿 -W（預設 10 秒）才以非零結束碼離開；指令時限要比它長，
+# 不通的 peer 才會得到 ping 自己的結果，而不是「指令執行逾時」。需小於執行器每步驟
+# 預留的 _STEP_OVERHEAD_SECONDS（script_executor_service）。
+_PING_EXIT_GRACE_SECONDS = 2
+# 執行端把整支腳本封頂在 900 秒（script_executor_service 的
+# MAX_RUN_TIMEOUT_SECONDS），預算公式是各步驟時限加每步驟 5 秒預留與
+# 30 秒餘裕。編譯器以相近的公式檢查：檔案類步驟只算 1 秒，其餘與執行端
+# 相同；執行端對檔案類步驟仍留 5 秒，所以編譯器算出的期限一定不大於
+# 執行端的時限。超過上限的檢查表在製作時就拒絕，不讓執行端把整支腳本
+# 殺掉、已完成的步驟一起遺失。
+_MAX_RUN_TIMEOUT_SECONDS = 900
+_STEP_OVERHEAD_SECONDS = 5
+# 檔案類收集沒有等待時限，預留只算讀檔的固定成本，不按一般步驟的
+# 預留計價，否則純檔案檢查表很容易被預算誤擋。
+_FILE_COLLECTOR_TYPES = frozenset({"file_text", "file_stat"})
+_FILE_STEP_OVERHEAD_SECONDS = 1
+_RUN_TIMEOUT_MARGIN_SECONDS = 30
+# 產生碼在執行端期限前先停下來把剩餘步驟記為 unknown，預留時間印出結果。
+_RUN_DEADLINE_SAFETY_SECONDS = 10
+_DEFAULT_STEP_TIMEOUTS = {"command": 30, "localhost_http": 10, "peer_ping": 10}
 _ASSERTION_TYPES_BY_COLLECTOR = {
     "command": {"returncode_equals", "text_equals", "text_contains", "number_compare", "json_path_equals"},
     "file_text": {"text_equals", "text_contains", "number_compare", "json_path_equals"},
@@ -65,6 +85,8 @@ def _is_safe_command_argv(argv: list[str]) -> bool:
     if not argv or any(not isinstance(part, str) or not part.strip() for part in argv):
         return False
     if argv[0].strip().lower() in SHELL_LAUNCHERS:
+        return False
+    if any(ord(char) < 32 or ord(char) == 127 for part in argv for char in part):
         return False
     joined = " ".join(argv).lower()
     return not any(token in joined for token in ("|", ">", "<", "$(", "`", "&&", ";"))
@@ -114,6 +136,50 @@ _SYSTEMCTL_READ_SUBCOMMANDS = frozenset(
     {"status", "is-active", "is-enabled", "is-failed", "show", "list-units",
      "list-unit-files", "list-timers", "cat", "list-dependencies"}
 )
+# systemctl 旗標白名單（_scan_options 用）：帶值的旗標必須吃掉下一個
+# 參數，子命令才是第一個位置參數，否則 ``-o cat stop`` 會把 cat 誤認為
+# 子命令。-H／--host 與 -M／--machine 會經 SSH／機箱連到其他機器，一律
+# 在掃描前由 _has_systemd_host_option 擋下，不在白名單內。
+_SYSTEMCTL_SHORT_FLAGS = "alqhr"
+_SYSTEMCTL_SHORT_VALUES = "npotP"
+_SYSTEMCTL_LONG_FLAGS = frozenset(
+    {"--all", "--full", "--quiet", "--help", "--version", "--no-pager",
+     "--no-legend", "--no-block", "--plain", "--user", "--system",
+     "--global", "--runtime", "--follow", "--reverse", "--recursive",
+     "--value", "--failed", "--after", "--before", "--show-types",
+     "--no-ask-password"}
+)
+# --legend 帶值（例如 --legend=false），放在帶值旗標才不會把下一個
+# 參數誤認為子命令。
+_SYSTEMCTL_LONG_VALUES = frozenset(
+    {"--lines", "--property", "--output", "--type", "--state", "--root", "--image",
+     "--legend", "--timestamp"}
+)
+# hostnamectl／timedatectl／loginctl 旗標白名單（_scan_options 用）。
+_HOSTNAMECTL_SHORT_FLAGS = "hj"
+_HOSTNAMECTL_LONG_FLAGS = frozenset(
+    {"--help", "--version", "--no-pager", "--no-legend",
+     "--static", "--transient", "--pretty"}
+)
+_HOSTNAMECTL_LONG_VALUES = frozenset({"--root", "--json"})
+_TIMEDATECTL_SHORT_FLAGS = "ha"
+_TIMEDATECTL_SHORT_VALUES = "pP"
+_TIMEDATECTL_LONG_FLAGS = frozenset(
+    {"--help", "--version", "--no-pager", "--no-legend", "--all", "--value"}
+)
+_TIMEDATECTL_LONG_VALUES = frozenset({"--root", "--property"})
+_LOGINCTL_SHORT_FLAGS = "hal"
+_LOGINCTL_SHORT_VALUES = "ponP"
+_LOGINCTL_LONG_FLAGS = frozenset(
+    {"--help", "--version", "--no-pager", "--no-legend", "--all", "--value",
+     "--full"}
+)
+_LOGINCTL_LONG_VALUES = frozenset(
+    {"--property", "--output", "--root", "--lines", "--json"}
+)
+# ip 物件後的動作只收完整單字：iproute2 用前綴比對，``se``／``f``／``d``
+# 分別等於 set／flush／del，縮寫一律不收。
+_IP_READ_ACTIONS = frozenset({"show", "list", "get", "dump", "help"})
 _DOCKER_READ_SUBCOMMANDS = frozenset(
     {"ps", "images", "inspect", "logs", "version", "info", "stats", "port",
      "top", "network", "volume", "compose"}
@@ -159,9 +225,6 @@ _GIT_BRANCH_LIST_FLAGS = frozenset(
 _GIT_BRANCH_COMMIT_FLAGS = frozenset({"--contains", "--merged", "--no-merged"})
 _GIT_LIST_PREFIX_FLAGS = ("--format=", "--sort=", "--contains=", "--merged=",
                           "--no-merged=")
-_GIT_CONFIG_READ_FLAGS = frozenset(
-    {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"}
-)
 _GIT_CONFIG_WRITE_FLAGS = frozenset(
     {"--add", "--unset", "--unset-all", "--replace-all", "--rename-section",
      "--remove-section", "--edit", "-e"}
@@ -171,22 +234,8 @@ _GIT_CONFIG_VALUE_FLAGS = frozenset({"-f", "--file", "--blob", "--type", "--defa
 _GIT_CONFIG_WRITE_ACTIONS = frozenset(
     {"set", "unset", "rename-section", "remove-section", "edit"}
 )
-_NC_DENY_LONG = frozenset(
-    {"--exec", "--sh-exec", "--lua-exec", "--listen", "--output",
-     "--append-output", "--keep-open", "--broker", "--chat",
-     # 經代理連線等於連到代理主機
-     "--proxy", "--proxy-type", "--proxy-auth", "--proxy-dns"}
-)
-_NC_VALUE_FLAGS = frozenset(
-    {"-w", "-p", "-s", "-i", "-q", "-I", "-O", "-T", "-m", "-M",
-     "--source", "--source-port", "--wait", "--idle-timeout", "--delay",
-     "--max-conns", "--ssl-cert", "--ssl-key", "--ssl-trustfile",
-     "--ssl-ciphers", "--ssl-alpn", "--ssl-servername"}
-)
 _IP_READ_SUBCOMMANDS = frozenset({"addr", "address", "a", "link", "l", "route", "r",
                                   "neigh", "n", "-4", "-6", "-br", "-brief", "-o", "-s"})
-_FW_READ_FLAGS = frozenset({"-L", "--list", "-S", "--list-rules", "-n", "-v", "-t",
-                            "--line-numbers", "list", "status", "ruleset"})
 _FW_WRITE_PARTS = frozenset(
     {"-A", "-I", "-D", "-F", "-X", "-P", "-Z", "-N", "-E", "-R", "--append",
      "--insert", "--delete", "--flush", "--delete-chain", "--policy", "--zero",
@@ -243,6 +292,89 @@ _DB_INDIRECT_HOST_FLAGS = frozenset(
         "--login-path",
     }
 )
+# 資料庫客戶端的長選項白名單（精確比對）：psql／pg_isready 用 getopt_long、
+# mysql／mariadb 也接受長選項前綴，--hos 等縮寫等同 --host，所以不認得的
+# -- 選項一律拒絕。名單內的送語句旗標仍由 _service_tool_issue 擋下。
+_DB_LONG_OPTIONS: dict[str, frozenset[str]] = {
+    "psql": frozenset(
+        {
+            "--command", "--dbname", "--file", "--host",
+            "--log-file", "--output", "--password", "--port", "--pset", "--set",
+            "--username", "--variable",
+            "--echo-queries", "--echo-all", "--echo-hidden", "--echo-errors",
+            "--help", "--list",
+            "--no-align", "--no-readline", "--no-password",
+            "--quiet", "--single-transaction", "--single-step", "--single-line",
+            "--tuples-only", "--version", "--expanded", "--csv",
+            "--field-separator", "--field-separator-zero", "--format",
+            "--table-attr", "--record-separator", "--record-separator-zero",
+            "--html", "--no-psqlrc",
+        }
+    ),
+    "pg_isready": frozenset(
+        {
+            "--dbname", "--host", "--port", "--timeout",
+            "--username", "--quiet", "--version", "--help", "--no-password",
+        }
+    ),
+    "mysql": frozenset(
+        {
+            "--host", "--port", "--user", "--password", "--socket", "--protocol",
+            "--database", "--default-character-set", "--character-sets-dir",
+            "--init-command", "--init-file", "--login-path", "--plugin-dir",
+            "--pager", "--tee", "--compress", "--ssl-ca", "--ssl-cert",
+            "--ssl-key", "--ssl-mode", "--ssl-cipher", "--ssl-crl",
+            "--ssl-crlpath", "--ssl-verify-server-cert", "--connect-timeout",
+            "--max-allowed-packet", "--binary-mode", "--column-names",
+            "--comments", "--execute", "--force", "--get-server-public-key",
+            "--html", "--line-numbers", "--list", "--local-infile",
+            "--no-auto-rehash", "--no-beep", "--no-column-names",
+            "--no-line-numbers", "--one-database", "--quick", "--raw",
+            "--safe-updates", "--secure-auth", "--secure-password",
+            "--server-public-key", "--silent", "--skip-column-names",
+            "--skip-comments", "--skip-line-numbers", "--skip-quick",
+            "--skip-result-meta", "--skip-ssl", "--skip-vertical",
+            "--ssl", "--unbuffered", "--verbose", "--vertical", "--version",
+            "--xml", "--help", "--debug", "--debug-check", "--debug-info",
+            "--net-buffer-length", "--net-read-timeout", "--net-write-timeout",
+            "--opt", "--pipe", "--reconnect", "--show-warnings",
+            "--syslog", "--wait", "--defaults-file", "--defaults-extra-file",
+            "--defaults-group-suffix", "--column-type-info", "--no-defaults",
+            "--batch", "--table", "--auto-rehash", "--skip-auto-rehash",
+            "--print-defaults",
+        }
+    ),
+    "mariadb": frozenset(
+        {
+            "--host", "--port", "--user", "--password", "--socket", "--protocol",
+            "--database", "--default-character-set", "--character-sets-dir",
+            "--init-command", "--init-file", "--login-path", "--plugin-dir",
+            "--pager", "--tee", "--compress", "--ssl-ca", "--ssl-cert",
+            "--ssl-key", "--ssl-mode", "--ssl-cipher", "--ssl-crl",
+            "--ssl-crlpath", "--ssl-verify-server-cert", "--connect-timeout",
+            "--max-allowed-packet", "--binary-mode", "--column-names",
+            "--comments", "--execute", "--force", "--get-server-public-key",
+            "--html", "--line-numbers", "--list", "--local-infile",
+            "--no-auto-rehash", "--no-beep", "--no-column-names",
+            "--no-line-numbers", "--one-database", "--quick", "--raw",
+            "--safe-updates", "--secure-auth", "--secure-password",
+            "--server-public-key", "--silent", "--skip-column-names",
+            "--skip-comments", "--skip-line-numbers", "--skip-quick",
+            "--skip-result-meta", "--skip-ssl", "--skip-vertical",
+            "--ssl", "--unbuffered", "--verbose", "--vertical", "--version",
+            "--xml", "--help", "--debug", "--debug-check", "--debug-info",
+            "--net-buffer-length", "--net-read-timeout", "--net-write-timeout",
+            "--opt", "--pipe", "--reconnect", "--show-warnings",
+            "--syslog", "--wait", "--defaults-file", "--defaults-extra-file",
+            "--defaults-group-suffix", "--column-type-info", "--no-defaults",
+            "--batch", "--table", "--auto-rehash", "--skip-auto-rehash",
+            "--print-defaults",
+        }
+    ),
+}
+# redis-cli 不放進 _DB_LONG_OPTIONS：它的長選項只用 _REDIS_LONG_FLAGS 與
+# _REDIS_LONG_VALUE_FLAGS 一份（見 _db_host_issue 與 _service_tool_issue），
+# 兩份名單各自維護時 --no-raw、--csv 等寫法會在其中一份被擋下。
 _CONNINFO_KEY = r"[A-Za-z_][A-Za-z0-9_-]*"
 _CONNINFO_KEY_RE = re.compile(rf"^{_CONNINFO_KEY}$")
 _CONNINFO_START = re.compile(rf"^\s*{_CONNINFO_KEY}\s*=")
@@ -305,10 +437,51 @@ _INTERPRETER_SHORT_RULES: dict[str, tuple[str, str]] = {
     "ruby": ("eri", "ICFEKWx"),
     "php": ("raSBRFE", "cdfzt"),
 }
-_INTERPRETER_DENY_LONG = frozenset(
-    {"--command", "--eval", "--print", "--require", "--import", "--loader",
-     "--experimental-loader", "--exec", "--module", "--run"}
+# 直譯器長旗標逐語言白名單：(無值旗標, 帶值旗標, 只可寫成 --name=值 的可選值旗標)。
+# 不在名單的長旗標一律拒絕（php 的 --process-*／--define／--php-ini／--server
+# 等短旗標對應的寫法因此擋得住）；帶值旗標要吃掉下一個參數，否則檢查的
+# 是旗標的值而非真正執行的腳本。node 把底線視同破折號，比對前先正規化。
+# Python 只有 --help、--version、--check-hash-based-pycs 這幾個長旗標，
+# 其他設定都是短旗標（例如 -W、-I、-u）。
+_PYTHON_INTERPRETER_LONG_FLAGS: tuple[frozenset[str], frozenset[str], frozenset[str]] = (
+    frozenset({"--version", "--help"}),
+    frozenset({"--check-hash-based-pycs"}),
+    frozenset(),
 )
+_NODE_INTERPRETER_LONG_FLAGS: tuple[frozenset[str], frozenset[str], frozenset[str]] = (
+    frozenset({"--version", "--help", "--check", "--no-warnings",
+               "--trace-warnings", "--expose-gc", "--frozen-intrinsics",
+               "--enable-source-maps", "--experimental-strip-types",
+               "--no-deprecation"}),
+    frozenset({"--title", "--max-old-space-size", "--max-semi-space-size",
+               "--stack-trace-limit"}),
+    frozenset(),
+)
+_INTERPRETER_LONG_FLAGS: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str]]] = {
+    "python": _PYTHON_INTERPRETER_LONG_FLAGS,
+    "python3": _PYTHON_INTERPRETER_LONG_FLAGS,
+    "python.exe": _PYTHON_INTERPRETER_LONG_FLAGS,
+    "py": _PYTHON_INTERPRETER_LONG_FLAGS,
+    "node": _NODE_INTERPRETER_LONG_FLAGS,
+    "nodejs": _NODE_INTERPRETER_LONG_FLAGS,
+    "perl": (
+        frozenset({"--version", "--help", "--verbose", "--warn", "--no-warnings"}),
+        frozenset(),
+        frozenset({"--warnings"}),
+    ),
+    "ruby": (
+        frozenset({"--version", "--help", "--verbose", "--debug", "--warn",
+                   "--disable-gems"}),
+        frozenset({"--backtrace-limit"}),
+        frozenset({"--warnings"}),
+    ),
+    "php": (
+        frozenset({"--version", "--help", "--info", "--ini", "--modules",
+                   "--no-php-ini"}),
+        frozenset(),
+        frozenset(),
+    ),
+}
 # 直譯器只能執行學生作業檔：檔案必須是該語言的原始碼副檔名，且不可指到
 # 系統目錄或套件目錄，否則 `python3 /usr/bin/pip3 install x`、
 # `node .../npm-cli.js install x` 就能以 root 安裝並執行任意套件。
@@ -374,8 +547,11 @@ _RESOLVECTL_READ_SUBCOMMANDS = frozenset(
 _JOURNALCTL_WRITE_PREFIXES = (
     "--vacuum", "--rotate", "--flush", "--sync", "--relinquish-var",
     "--smart-relinquish-var", "--setup-keys", "--update-catalog",
+    "--cursor-file",
 )
-# redis-cli 只檢查第一個位置參數（命令名稱），後面是 key／section 等參數
+# redis-cli 只檢查第一個位置參數（命令名稱），後面是 key／section 等參數。
+# 旗標採白名單解析：-D／-X 等帶值旗標的值不能被誤認為命令名稱，否則
+# `redis-cli -D get flushall` 會把 get 當成唯讀命令、放行真正的 flushall。
 _REDIS_READ_COMMANDS = frozenset(
     {"ping", "info", "dbsize", "time", "role", "lastsave", "get", "mget",
      "exists", "ttl", "pttl", "type", "strlen", "getrange", "llen", "lrange",
@@ -385,23 +561,105 @@ _REDIS_READ_COMMANDS = frozenset(
 )
 # 兩段式命令：第二個位置參數也要是唯讀動作
 _REDIS_READ_SUBCOMMANDS = {"config": frozenset({"get"})}
-_REDIS_VALUE_FLAGS = frozenset(
-    {"-h", "-p", "-a", "-n", "-s", "-u", "-t", "-r", "-i", "-d", "--user",
-     "--pass", "--sni", "--cacert", "--cacertdir", "--cert", "--key"}
+# redis-cli 旗標白名單（_scan_options 用）：無值短旗標、帶值短旗標、
+# 無值長旗標、帶值長旗標。不認得的旗標一律拒絕。
+_REDIS_SHORT_FLAGS = "23"
+_REDIS_SHORT_VALUE_FLAGS = "hpansuridDX"
+_REDIS_LONG_FLAGS = frozenset(
+    {"--help", "--version", "--raw", "--no-raw", "--verbose", "--no-auth-warning",
+     "--insecure", "--tls", "--scan", "--csv", "--json"}
 )
-_SERVER_CHECK_FLAGS = frozenset({"-t", "-T", "-v", "-V", "configtest", "-q", "-S", "-M"})
-_SERVER_VALUE_FLAGS = frozenset({"-c", "-f", "-p"})
-# openssl 只允許離線檢視：s_client 能連任意主機，所以不在名單內
+_REDIS_LONG_VALUE_FLAGS = frozenset(
+    {"--host", "--port", "--user", "--pass", "--sni", "--cacert",
+     "--cacertdir", "--cert", "--key", "--pattern", "--count"}
+)
+# --tls-ciphers 不放進白名單：它的值若被誤認為命令名稱，會把後面的
+# 寫入命令誤判成唯讀查詢。
+# --askpass 是無值旗標（要從終端讀密碼），腳本裡用不到，一律拒絕，
+# 不放進無值或帶值名單；--unix-socket／--socket／--db／--timeout／
+# --tls-ca-cert 等帶值情形無法確定，一律從白名單拿掉。
+# 檢查旗標依程式分開：-T 在 nginx／sshd 是印出設定／延伸測試，在 Apache
+# httpd 卻是略過 DocumentRoot 檢查後照常啟動；Apache 唯讀的 -M／-S 則是
+# 檢查旗標。帶值旗標也依程式分開（nginx -g、sshd -o、httpd -D 等）。
+_SERVER_CHECK_FLAGS: dict[str, frozenset[str]] = {
+    "nginx": frozenset({"-t", "-T", "-v", "-V"}),
+    "sshd": frozenset({"-t", "-T", "-V"}),
+    "httpd": frozenset({"-t", "-v", "-V", "-M", "-S"}),
+    "apache2ctl": frozenset({"-t", "-v", "-V", "-M", "-S", "configtest"}),
+}
+_SERVER_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "nginx": frozenset({"-c", "-p", "-g"}),
+    "sshd": frozenset({"-f", "-p", "-o"}),
+    "httpd": frozenset({"-f", "-d", "-D"}),
+    "apache2ctl": frozenset({"-f", "-d", "-D"}),
+}
+# -q 只減少輸出，可搭配檢查旗標使用，但單獨的 -q 不算檢查（會真的啟動服務）。
+_SERVER_QUIET_FLAGS: dict[str, frozenset[str]] = {
+    "nginx": frozenset({"-q"}),
+    "sshd": frozenset({"-q"}),
+    "httpd": frozenset(),
+    "apache2ctl": frozenset(),
+}
+# openssl 只允許離線檢視：s_client 能連任意主機，所以不在名單內。
+# 子命令之後的旗標採白名單（單橫線與雙橫線、旗標=值 都正規化後比對）：
+# 寫檔旗標（-out 等）、載入 .so／設定檔的旗標（-engine、-provider-path
+# 等，腳本以 root 執行，一載入就是任意程式碼執行）都不在名單內。
 _OPENSSL_READ_SUBCOMMANDS = frozenset({"version", "x509", "verify", "rsa", "ec"})
-_OPENSSL_WRITE_FLAGS = frozenset(
-    {"-out", "-keyout", "-writerand", "-sess_out", "-msgfile", "-keylogfile"}
+# 旗標是否帶值依子命令而不同（例如 -purpose 在 verify 帶值、在 x509
+# 不帶值），所以名單分開；每個子命令只收離線檢視用的旗標。
+_OPENSSL_HASH_FLAGS = frozenset(
+    {"sha1", "sha224", "sha256", "sha384", "sha512", "sha512_224",
+     "sha512_256", "md5", "ripemd160"}
 )
-# 會載入動態程式庫或設定檔的旗標：腳本以 root 執行，openssl 一載入 .so
-# 就是任意程式碼執行
-_OPENSSL_LOAD_FLAGS = frozenset(
-    {"-engine", "-engine_impl", "-provider", "-provider-path", "-provider_path",
-     "-module", "-config", "-conf"}
-)
+_OPENSSL_FLAG_SETS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "version": (
+        frozenset({"v", "b", "o", "f", "p", "d", "a", "help"}),
+        frozenset(),
+    ),
+    "x509": (
+        frozenset(
+            {"noout", "text", "dates", "date", "subject", "issuer", "serial",
+             "startdate", "enddate", "modulus", "fingerprint", "pubkey", "pubin",
+             "check", "hash", "issuer_hash", "subject_hash", "email",
+             "ocsp_uri", "purpose", "help", "clrtext", "clrext", "a"}
+            | _OPENSSL_HASH_FLAGS
+        ),
+        frozenset(
+            {"in", "inform", "outform", "CAfile", "CApath", "CAstore",
+             "untrusted", "trusted", "CRLfile", "cert", "cert_chain", "key",
+             "nameopt", "checkend", "ext", "certopt", "checkhost",
+             "checkemail", "checkip", "passin", "rand"}
+        ),
+    ),
+    "verify": (
+        frozenset(
+            {"verbose", "brief", "show_chain", "no_check_time", "partial_chain",
+             "trusted_first", "no_alt_chains", "x509_strict", "ignore_critical",
+             "crl_check", "crl_check_all", "check_ss_sig", "noalt", "help"}
+        ),
+        frozenset(
+            {"in", "CAfile", "CApath", "CAstore", "untrusted", "trusted",
+             "CRLfile", "nameopt", "purpose", "attime", "auth_level",
+             "policy", "sigopt", "verify_hostname", "verify_ip",
+             "verify_email", "verify_depth", "verify_name", "passin",
+             "rand"}
+        ),
+    ),
+    "rsa": (
+        frozenset(
+            {"noout", "text", "modulus", "pubin", "check", "help"}
+            | _OPENSSL_HASH_FLAGS
+        ),
+        frozenset({"in", "inform", "outform", "passin", "rand"}),
+    ),
+    "ec": (
+        frozenset(
+            {"noout", "text", "pubin", "check", "help"}
+            | _OPENSSL_HASH_FLAGS
+        ),
+        frozenset({"in", "inform", "outform", "passin", "rand"}),
+    ),
+}
 
 
 def _short_letters(arg: str) -> str:
@@ -426,6 +684,26 @@ def _cluster_has(args: list[str], denied: str, value_letters: str = "") -> bool:
             if letter in denied:
                 return True
     return False
+
+
+def _long_matches(arg: str, targets: tuple[str, ...]) -> bool:
+    """Whether a long option is, extends, or abbreviates a dangerous target.
+
+    ``getopt_long`` accepts a unique prefix, so ``--kil`` is ``--kill`` and
+    ``--outp=...`` is ``--output=...``; an exact-name check misses both, as
+    does one that only looks at the part before ``=`` for a full target.
+    ``targets`` may themselves be prefixes (``--vacuum`` for
+    ``--vacuum-size``), and an abbreviation of a prefix also matches.
+    """
+
+    if not arg.startswith("--") or arg == "--":
+        return False
+    name = arg.partition("=")[0]
+    return any(
+        arg.startswith(target)
+        or (len(name) > 2 and target.startswith(name))
+        for target in targets
+    )
 
 
 def _scan_options(
@@ -546,12 +824,22 @@ def _wget_issue(args: list[str]) -> str | None:
     return None
 
 
+def _interpreter_long_name(arg: str) -> tuple[str, bool]:
+    """Normalized long-option name (``--max_old_space_size`` -> ``--max-old-space-size``)."""
+
+    name, has_inline, _ = arg.partition("=")
+    return name.replace("_", "-"), bool(has_inline)
+
+
 def _interpreter_operand(command: str, args: list[str]) -> tuple[str | None, bool]:
     """``(script operand, uses a denied value flag)`` of an interpreter argv."""
 
     _denied, value_letters = _INTERPRETER_SHORT_RULES[command]
     deny_values = _INTERPRETER_DENY_VALUE_LETTERS.get(command, "")
     script_values = _INTERPRETER_SCRIPT_VALUE_LETTERS.get(command, "")
+    long_flags, long_values, _long_optional = _INTERPRETER_LONG_FLAGS.get(
+        command, (frozenset(), frozenset(), frozenset())
+    )
     index = 0
     while index < len(args):
         arg = args[index]
@@ -559,6 +847,13 @@ def _interpreter_operand(command: str, args: list[str]) -> tuple[str | None, boo
         if arg == "--":
             return (args[index] if index < len(args) else None), False
         if arg.startswith("--"):
+            name, has_inline = _interpreter_long_name(arg)
+            if name in long_values and not has_inline and index < len(args):
+                index += 1
+            elif name not in long_flags and name not in long_values and name not in _long_optional:
+                # 不認得的長旗標：檢查權交給 _interpreter_issue 的白名單，
+                # 這裡不把下一個參數誤認為腳本
+                return None, False
             continue
         letters = _short_letters(arg)
         if not letters:
@@ -665,7 +960,7 @@ def _java_execution_paths(args: list[str]) -> list[str]:
                 value = "=" + value
             if option == "-jar":
                 return paths + [value]
-            paths.extend(value.split(":"))
+            paths.extend(_split_java_classpath(value))
         elif not arg.startswith("-"):
             if arg.endswith(".java"):
                 paths.append(arg)
@@ -685,7 +980,7 @@ def _command_option_paths(command: str, args: list[str]) -> list[str]:
         "pip3": "--path --python --cert --client-cert --cache-dir --log",
         "npm": "--prefix --cache --userconfig --globalconfig --cafile",
         "nginx": "-c -p", "apache2ctl": "-f -d", "httpd": "-f -d", "sshd": "-f",
-        "openssl": "-in -CAfile -CApath -CAstore -cert -cert_chain -key -untrusted -trusted -CRLfile -provider-path",
+        "openssl": "-in -CAfile -CApath -CAstore -cert -cert_chain -key -untrusted -trusted -CRLfile -provider-path --in --CAfile --CApath --CAstore --cert --cert_chain --key --untrusted --trusted --CRLfile --provider-path",
         "ssh-keygen": "-f", "date": "-r --reference -f --file",
         "journalctl": "-D --directory --file --root --image",
         "systemctl": "--root --image", "lsblk": "--sysroot", "lscpu": "-s --sysroot",
@@ -757,14 +1052,14 @@ def _command_option_paths(command: str, args: list[str]) -> list[str]:
         # Without -f it prompts for a key in the login user's home directory.
         paths.append("未指定金鑰檔案")
     elif command == "openssl":
-        for value in _path_option_values(args, frozenset({"-rand"})):
+        for value in _path_option_values(args, frozenset({"-rand", "--rand"})):
             paths.extend(value.split(":"))
-        for value in _path_option_values(args, frozenset({"-passin"})):
+        for value in _path_option_values(args, frozenset({"-passin", "--passin"})):
             if value.startswith("file:"):
                 paths.append(value[5:])
         if args[:1] == ["verify"]:
             # verify accepts certificate operands after its options.
-            values = flags | {"-purpose", "-verify_hostname", "-verify_email", "-verify_ip", "-auth_level", "-attime", "-verify_depth", "-policy", "-verify_name", "-nameopt", "-provider", "-propquery", "-rand", "-passin"}
+            values = flags | {"-purpose", "-verify_hostname", "-verify_email", "-verify_ip", "-auth_level", "-attime", "-verify_depth", "-policy", "-verify_name", "-nameopt", "-provider", "-propquery", "-rand", "-passin", "--purpose", "--verify_hostname", "--verify_email", "--verify_ip", "--auth_level", "--attime", "--verify_depth", "--policy", "--verify_name", "--nameopt", "--provider", "--propquery", "--rand", "--passin"}
             paths.extend(_positionals(args[1:], values))
     elif command == "java":
         paths.extend(_java_execution_paths(args))
@@ -962,10 +1257,49 @@ def missing_execution_location(collector: dict[str, Any]) -> list[str]:
     ]
 
 
+def _interpreter_has_unknown_long(command: str, args: list[str]) -> bool:
+    """Whether a long flag before the script operand is outside the whitelist.
+
+    Scanning stops at the first positional (the script) or at a short flag
+    whose value is the script, so the program's own arguments are not checked.
+    """
+
+    _denied, value_letters = _INTERPRETER_SHORT_RULES[command]
+    script_values = _INTERPRETER_SCRIPT_VALUE_LETTERS.get(command, "")
+    long_flags, long_values, long_optional = _INTERPRETER_LONG_FLAGS.get(
+        command, (frozenset(), frozenset(), frozenset())
+    )
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg == "--":
+            return False
+        if arg.startswith("--"):
+            name, _has_inline = _interpreter_long_name(arg)
+            if name in long_values and not _has_inline and index < len(args):
+                index += 1
+            elif name not in long_flags and name not in long_values and name not in long_optional:
+                return True
+            continue
+        letters = _short_letters(arg)
+        if not letters:
+            return False
+        for position, letter in enumerate(letters):
+            if letter not in value_letters:
+                continue
+            if letter in script_values:
+                return False
+            if not letters[position + 1 :] and index < len(args):
+                index += 1
+            break
+    return False
+
+
 def _interpreter_issue(command: str, args: list[str]) -> str | None:
     denied, value_letters = _INTERPRETER_SHORT_RULES[command]
     denied += _INTERPRETER_EXTRA_DENIED.get(command, "")
-    if any(arg.partition("=")[0] in _INTERPRETER_DENY_LONG for arg in args) or (
+    if _interpreter_has_unknown_long(command, args) or (
         _cluster_has(args, denied, value_letters)
     ):
         return "command collector 不允許 interpreter inline code 或 eval"
@@ -980,6 +1314,187 @@ def _interpreter_issue(command: str, args: list[str]) -> str | None:
             "（需為該語言副檔名，且不可位於系統或套件目錄）"
         )
     return None
+
+
+def _java_location_is_unsafe(path: str) -> bool:
+    """Whether a jar／classpath／.java 路徑指向系統或套件目錄。"""
+
+    normalized = re.sub(
+        r"^/+", "/", posixpath.normpath(path.replace("\\", "/"))
+    ).lower()
+    segments = normalized.split("/")
+    return (
+        ".." in segments
+        or any(segment in _PACKAGE_PATH_SEGMENTS for segment in segments)
+        # 前綴多半以 / 結尾，頂層目錄本身（例如 /etc、/usr）也要比對
+        # 加上 / 的寫法，否則只寫目錄名稱時會漏掉。
+        or normalized.startswith(_SYSTEM_PATH_PREFIXES)
+        or (normalized + "/").startswith(_SYSTEM_PATH_PREFIXES)
+        or re.match(
+            r"^[a-z]:/(?:windows|program files[^/]*|programdata)/", normalized + "/"
+        )
+        is not None
+    )
+
+
+def _split_java_classpath(value: str) -> list[str]:
+    """Split a classpath on ``:``／``;``, keeping a drive prefix (``C:``) intact.
+
+    A single letter followed by ``:`` is ambiguous: on Windows it is a
+    drive prefix, but these commands also run on Linux machines where
+    ``:`` is the classpath separator, so ``a:/usr/share/java/*`` is two
+    entries there (``a`` and ``/usr/share/java/*``), not one Windows
+    path. Every entry with a ``<letter>:`` prefix is therefore returned
+    both as written and with the prefix stripped, regardless of
+    whether the entry follows ``:`` or ``;``: ``;`` is not a
+    separator on Linux, so the JVM still splits on ``:`` there, and
+    either form being unsafe rejects the value.
+    """
+
+    entries: list[str] = []
+    current = ""
+    has_drive_prefix = False
+
+    def flush() -> None:
+        nonlocal current, has_drive_prefix
+        if current:
+            entries.append(current)
+            if has_drive_prefix and len(current) > 2:
+                entries.append(current[2:])
+        current = ""
+        has_drive_prefix = False
+
+    for char in value:
+        if char in ":;":
+            if char == ":" and len(current) == 1 and current.isalpha():
+                current += char
+                has_drive_prefix = True
+                continue
+            flush()
+        else:
+            current += char
+    flush()
+    return entries
+
+
+def _java_classpath_entry_is_unsafe(entry: str) -> bool:
+    """Whether a classpath entry points at a system or package directory.
+
+    A trailing ``/*`` is the JVM's own wildcard for every jar in that
+    directory (argv never passes through a shell), so only the directory
+    before it is judged; a ``*`` anywhere else is not a wildcard form and
+    is still rejected.
+    """
+
+    if entry.endswith("/*") or entry.endswith("\\*"):
+        base = entry[:-2]
+        return (
+            not base
+            or base == "/"
+            or "*" in base
+            or _java_location_is_unsafe(base)
+        )
+    if "*" in entry:
+        return True
+    return _java_location_is_unsafe(entry)
+
+
+def _java_issue(args: list[str]) -> str | None:
+    """Whitelist-parse JVM flags before the launch target.
+
+    Only ``-version``／``--version``、``-cp``／``-classpath``、``-jar``、
+    ``-D`` and ``-Xmx``／``-Xms`` are allowed before the target. Other flags
+    (``-Xlog:…:file=``、``-agentpath``、``-XX:OnOutOfMemoryError=…``,
+    ``--module-path`` …) can write files, load native libraries or run shell
+    commands, and ``@argfile`` can pull in more flags. After the target the
+    remaining arguments belong to the student program.
+    """
+
+    message = "command collector 不允許危險的 JVM 旗標或 argfile"
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg.startswith("@"):
+            return message
+        if arg in {"-version", "--version"}:
+            continue
+        if arg in {"-cp", "-classpath", "-jar"}:
+            if index >= len(args):
+                return message
+            value = args[index]
+            index += 1
+            if arg == "-jar":
+                if _java_location_is_unsafe(value):
+                    return (
+                        "command collector 的 java jar 不可位於系統或套件目錄"
+                    )
+                return None
+            for entry in _split_java_classpath(value):
+                if entry and _java_classpath_entry_is_unsafe(entry):
+                    return (
+                        "command collector 的 java classpath 不可位於系統或套件目錄"
+                    )
+            continue
+        option, has_inline, inline = arg.partition("=")
+        if option in {"-cp", "-classpath", "-jar"} and has_inline:
+            if option == "-jar":
+                if _java_location_is_unsafe(inline):
+                    return "command collector 的 java jar 不可位於系統或套件目錄"
+                return None
+            for entry in _split_java_classpath(inline):
+                if entry and _java_classpath_entry_is_unsafe(entry):
+                    return (
+                        "command collector 的 java classpath 不可位於系統或套件目錄"
+                    )
+            continue
+        if arg.startswith("-D") and len(arg) > 2:
+            continue
+        if re.fullmatch(r"-Xm[xs][0-9]+(?:\.[0-9]+)?[kmgtKMGT]?", arg):
+            continue
+        if arg.startswith("-"):
+            return message
+        # First non-flag argument is the launch target.
+        if arg.endswith(".java"):
+            if _java_location_is_unsafe(arg):
+                return (
+                    "command collector 的 java 來源檔不可位於系統或套件目錄"
+                )
+        elif "/" in arg or "\\" in arg or arg.startswith("."):
+            return message
+        return None
+    return None
+
+
+def _java_classpath_semicolons_removed(argv: list[str]) -> list[str]:
+    """Copy of ``argv`` with ``;`` removed from classpath values only.
+
+    ``;`` is the Windows classpath separator inside a single argv
+    element; the generated script passes argv to ``subprocess.run``
+    without a shell, so it is data there, not shell syntax. Removing
+    it only from classpath values lets ``_is_safe_command_argv`` keep
+    rejecting ``;`` everywhere else, while ``_java_issue`` still
+    checks every classpath entry, including the ``;``-separated ones.
+    """
+
+    result = list(argv)
+    index = 1
+    while index < len(result):
+        arg = result[index]
+        if arg in {
+            "-cp", "-classpath", "-p", "--module-path",
+            "--upgrade-module-path", "--class-path",
+        } and index + 1 < len(result):
+            result[index + 1] = result[index + 1].replace(";", "")
+            index += 2
+            continue
+        if arg.startswith(
+            ("-cp=", "-classpath=", "-p=", "--class-path=",
+             "--module-path=", "--upgrade-module-path=")
+        ):
+            result[index] = arg.replace(";", "")
+        index += 1
+    return result
 
 
 def _sed_script_is_read_only(script: str) -> bool:
@@ -1062,16 +1577,32 @@ def _uniq_issue(args: list[str]) -> str | None:
     return None
 
 
+_NC_PORT_RE = re.compile(r"\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*")
+
+
 def _nc_issue(args: list[str]) -> str | None:
-    # -x／-X 是 OpenBSD nc 的代理設定，連出去的是代理主機
-    if any(arg.partition("=")[0] in _NC_DENY_LONG for arg in args) or _cluster_has(
-        args, "eclokxX", "wpsiqIOTmM"
-    ):
+    # 旗標白名單逐字母解析：-P（代理使用者名稱）、-x／-X（代理）等不在
+    # 名單內，合併寫法 -zw 1 的值也正確吃掉，不會把值誤認為主機
+    scanned = _scan_options(
+        args,
+        short_flags="zvnu46",
+        short_values="wpsiq",
+        long_flags=frozenset({"--verbose", "--numeric", "--udp", "--ipv4", "--ipv6"}),
+        long_values=frozenset(
+            {"--wait", "--source", "--source-port", "--idle-timeout", "--delay",
+             "--max-conns"}
+        ),
+    )
+    if scanned is None:
         return "command collector 不允許 nc 執行程式、監聽或經代理連線"
-    if not any("z" in _short_letters(arg) for arg in args):
+    if not _cluster_has(args, "z", "wpsiq"):
         return "command collector 只允許 nc -z 做連接埠探測"
-    positionals = _positionals(args, _NC_VALUE_FLAGS)
-    if not positionals or not _is_local_probe_host(positionals[0]):
+    positionals = scanned[0]
+    if (
+        len(positionals) != 2
+        or not _is_local_probe_host(positionals[0])
+        or _NC_PORT_RE.fullmatch(positionals[1]) is None
+    ):
         return "command collector 的 nc 連接埠探測只允許本機"
     return None
 
@@ -1525,6 +2056,18 @@ def _db_host_issue(args: list[str], command: str | None = None) -> str | None:
                 continue
             name, has_value, value = arg.partition("=")
             normalized_name = name.strip().lower()
+            if arg.startswith("--"):
+                if command == "redis-cli":
+                    # redis-cli 只用 _REDIS_LONG_FLAGS／_REDIS_LONG_VALUE_FLAGS
+                    # 一份名單，與 _service_tool_issue 的掃描共用。
+                    allowed = _REDIS_LONG_FLAGS | _REDIS_LONG_VALUE_FLAGS
+                else:
+                    allowed = _DB_LONG_OPTIONS.get(
+                        command,
+                        frozenset().union(*_DB_LONG_OPTIONS.values()) if command is None else frozenset(),
+                    )
+                if normalized_name not in allowed:
+                    return message
             if (
                 normalized_name in _DB_INDIRECT_HOST_FLAGS
                 or arg.strip().lower() in _DB_INDIRECT_HOST_FLAGS
@@ -1556,6 +2099,114 @@ def _db_host_issue(args: list[str], command: str | None = None) -> str | None:
     return None
 
 
+# 套件工具子命令之後的旗標白名單：(無值短旗標, 帶值短旗標, 無值長旗標, 帶值長旗標)。
+# 不認得的旗標一律拒絕，pip 的 --log／--python／--cache-dir 等寫檔或執行
+# 其他程式的選項不在名單內。
+_PACKAGE_FLAG_WHITELIST: dict[
+    str, tuple[str, str, frozenset[str], frozenset[str]]
+] = {
+    "pip": (
+        "vquolef",
+        "",
+        frozenset(
+            {"--outdated", "--uptodate", "--user", "--pre", "--local", "--all",
+             "--upgrade", "--editable", "--not-required", "--exclude-editable",
+             "--verbose", "--quiet", "--help", "--version", "--files",
+             "--no-cache", "--disable-pip-version-check", "--no-index",
+             "--no-color", "--no-input"}
+        ),
+        frozenset(
+            {"--format", "--path", "--cert", "--client-cert", "--ca-bundle",
+             "--timeout", "--retries", "--root", "--prefix", "--target",
+             "--python-version", "--implementation", "--abi", "--platform",
+             "--exclude"}
+        ),
+    ),
+    "pip3": (
+        "vquolef",
+        "",
+        frozenset(
+            {"--outdated", "--uptodate", "--user", "--pre", "--local", "--all",
+             "--upgrade", "--editable", "--not-required", "--exclude-editable",
+             "--verbose", "--quiet", "--help", "--version", "--files",
+             "--no-cache", "--disable-pip-version-check", "--no-index",
+             "--no-color", "--no-input"}
+        ),
+        frozenset(
+            {"--format", "--path", "--cert", "--client-cert", "--ca-bundle",
+             "--timeout", "--retries", "--root", "--prefix", "--target",
+             "--python-version", "--implementation", "--abi", "--platform",
+             "--exclude"}
+        ),
+    ),
+    "npm": (
+        "gva",
+        "",
+        frozenset(
+            {"--global", "--local", "--long", "--parseable", "--json",
+             "--workspaces", "--include-workspace-root", "--silent",
+             "--verbose", "--version", "--help", "--all", "--production",
+             "--link"}
+        ),
+        frozenset({"--depth", "--prefix", "--cafile", "--omit"}),
+    ),
+    "apt": (
+        "anq",
+        "t",
+        frozenset(
+            {"--installed", "--upgradable", "--all-versions", "--names-only",
+             "--no-release", "--no-description", "--print-uris",
+             "--show-versions", "--version", "--help", "--verbose", "--quiet",
+             "--just-print", "--no-download", "--download-only", "--yes",
+             "--assume-yes", "--fix-missing", "--no-install-recommends",
+             "--no-install-suggests", "--manual-installed"}
+        ),
+        frozenset({"--format", "--target-release"}),
+    ),
+    "apt-cache": (
+        "anq",
+        "t",
+        frozenset(
+            {"--installed", "--upgradable", "--all-versions", "--names-only",
+             "--no-release", "--no-description", "--print-uris",
+             "--show-versions", "--version", "--help", "--verbose", "--quiet",
+             "--generate"}
+        ),
+        frozenset({"--format", "--target-release"}),
+    ),
+    "yum": (
+        "qvC",
+        "",
+        frozenset(
+            {"--quiet", "--verbose", "--version", "--help", "--obsoletes",
+             "--showduplicates", "--cacheonly", "--installed", "--available",
+             "--upgrades", "--all"}
+        ),
+        frozenset(
+            {"--disablerepo", "--enablerepo", "--releasever", "--color"}
+        ),
+    ),
+    "dnf": (
+        "qvC",
+        "",
+        frozenset(
+            {"--quiet", "--verbose", "--version", "--help", "--obsoletes",
+             "--showduplicates", "--cacheonly", "--installed", "--available",
+             "--upgrades", "--all"}
+        ),
+        frozenset(
+            {"--disablerepo", "--enablerepo", "--releasever", "--color"}
+        ),
+    ),
+    "snap": (
+        "",
+        "",
+        frozenset({"--all", "--version", "--help"}),
+        frozenset({"--color"}),
+    ),
+}
+
+
 def _package_issue(command: str, args: list[str], lowered: list[str]) -> str | None:
     if command in {"dpkg", "dpkg-query"}:
         first = args[0].partition("=")[0] if args else ""
@@ -1579,30 +2230,144 @@ def _package_issue(command: str, args: list[str], lowered: list[str]) -> str | N
         return None
     if args in _VERSION_ONLY_ARGS:
         return None
+    # 指定查詢來源的旗標會主動連到任意主機（pip --index-url、npm
+    # --registry 等），查詢也只能走預設來源；與旗標白名單互為備援。
+    if any(
+        arg.partition("=")[0]
+        in {"--index-url", "--extra-index-url", "--find-links", "--registry",
+            "--repofrompath", "--setopt", "--trusted-host", "--proxy"}
+        for arg in args
+    ):
+        return "command collector 只允許查詢套件，不允許安裝或移除"
     sub = lowered[0] if lowered else ""
     # `npm version major` 會改寫 package.json 並跑 lifecycle scripts，
     # version 只在單獨出現（查版本）時才收
     if sub not in _PACKAGE_READ_SUBCOMMANDS or (sub == "version" and len(args) > 1):
         return "command collector 只允許查詢套件，不允許安裝或移除"
+    spec = _PACKAGE_FLAG_WHITELIST.get(command)
+    if spec is not None:
+        short_flags, short_values, long_flags, long_values = spec
+        scanned = _scan_options(
+            args[1:],
+            short_flags=short_flags,
+            short_values=short_values,
+            long_flags=long_flags,
+            long_values=long_values,
+        )
+        if scanned is None:
+            return "command collector 只允許查詢套件，不允許安裝或移除"
+        for positional in scanned[0]:
+            if (
+                "://" in positional
+                or positional.startswith(("git@", "git+"))
+                or positional.startswith(("/", "."))
+            ):
+                return "command collector 只允許查詢套件，不允許安裝或移除"
+            # 含 : 與 / 的限制只套用在 npm：apt 的 nginx:amd64、nginx/stable、
+            # dnf 的 kernel-1:5.0 這類正常查詢值不可誤擋；npm 的位置參數
+            # 仍只允許套件名稱（含 @scope/package 形式）。
+            if command == "npm" and (
+                ":" in positional
+                or (
+                    "/" in positional
+                    and not re.fullmatch(
+                        r"@[^/\s]+/[^/\s]+(?:@[^/\s]+)?", positional
+                    )
+                )
+            ):
+                return "command collector 只允許查詢套件，不允許安裝或移除"
     return None
 
 
-def _firewall_issue(command: str, args: list[str], lowered: list[str]) -> str | None:
-    if (
-        not any(flag in _FW_READ_FLAGS for flag in lowered)
-        or any(part in _FW_WRITE_PARTS for part in args)
-        or (command == "iptables" and _cluster_has(args, "AIDFXPZNER", "t"))
-        or (
-            command == "nft"
-            and (_cluster_has(args, "fi") or any(arg in {"--file", "--interactive"} for arg in args))
+def _firewall_issue(command: str, args: list[str], _lowered: list[str]) -> str | None:
+    message = "command collector 只允許列出防火牆規則"
+    if command == "iptables":
+        # 旗標白名單：getopt_long 接受 --append=INPUT、--flus 這類縮寫，
+        # 精確比對寫入旗標擋不住，所以只收列出／檢查的寫法
+        scanned = _scan_options(
+            args,
+            short_flags="LSnvxchVw46",
+            short_values="t",
+            long_flags=frozenset(
+                {"--list", "--list-rules", "--numeric", "--verbose", "--exact",
+                 "--line-numbers", "--help", "--version", "--check", "--wait"}
+            ),
+            long_values=frozenset({"--table"}),
         )
+        if scanned is None or not (
+            _cluster_has(args, "LS", "t")
+            or any(
+                arg.partition("=")[0] in {"--list", "--list-rules", "--check"}
+                for arg in args
+            )
+            # -V／--version 只查版本，不需要 -L／-S
+            or _cluster_has(args, "V", "t")
+            or any(arg.partition("=")[0] == "--version" for arg in args)
+        ):
+            return message
+        return None
+    if command == "nft":
+        # nft 會把剩餘參數以空白接成一段再解析，所以先把每個 argv 元素
+        # 以空白拆開：只收去掉顯示旗標後第一個字是 list／describe 的
+        # 唯讀查詢，其餘一律拒絕（包括把整句放在同一個元素的寫入）。
+        tokens: list[str] = []
+        for arg in args:
+            tokens.extend(arg.split())
+        if any("{" in token or "}" in token or ";" in token for token in tokens):
+            return message
+        rest: list[str] = []
+        for token in tokens:
+            if token.startswith("--"):
+                if token.partition("=")[0] not in {
+                    "--numeric", "--handle", "--json", "--expand", "--debug",
+                }:
+                    return message
+                continue
+            if token.startswith("-") and token != "-":
+                if not token[1:] or any(char not in "najed" for char in token[1:]):
+                    return message
+                continue
+            rest.append(token)
+        if not rest or rest[0] not in {"list", "describe"}:
+            return message
+        if len(rest) > 1 and rest[1] not in {
+            "ruleset", "table", "chain", "set", "map", "element",
+            "handle", "handles", "tables", "chains", "sets", "maps",
+            "counters", "flowtables", "hooks", "limits", "quotas", "meters",
+        }:
+            return message
+        if rest[1:2] == ["ruleset"] and (
+            len(rest) > 3
+            or (
+                len(rest) == 3
+                and rest[2]
+                not in {"ip", "ip6", "inet", "arp", "bridge", "netdev"}
+            )
+        ):
+            return message
+        if any(
+            token in _FW_WRITE_PARTS
+            or not re.fullmatch(r"[A-Za-z0-9_@.\-]+", token)
+            for token in rest[2:]
+        ):
+            return message
+        return None
+    # ufw：第一個位置參數必須是唯讀子命令，且不可夾帶寫入動詞
+    positionals = _positionals(args)
+    if (
+        not positionals
+        or positionals[0] not in {"status", "show", "version", "help", "app"}
+        or any(part in _FW_WRITE_PARTS for part in args)
     ):
-        return "command collector 只允許列出防火牆規則"
+        return message
     return None
 
 
 def _network_config_issue(command: str, args: list[str]) -> str | None:
-    if command == "ss" and (_cluster_has(args, "K", "AfF") or "--kill" in args):
+    if command == "ss" and (
+        _cluster_has(args, "KD", "AfF")
+        or any(_long_matches(arg, ("--kill", "--diag")) for arg in args)
+    ):
         return "command collector 只允許查詢網路設定"
     if command == "ifconfig" and (
         any(arg.startswith("-") and arg not in {"-a", "-s", "-v"} for arg in args)
@@ -1613,13 +2378,95 @@ def _network_config_issue(command: str, args: list[str]) -> str | None:
         return "command collector 只允許查詢網路設定"
     if command == "arp" and (
         _cluster_has(args, "dsf", "iHAt")
-        or any(arg.partition("=")[0] in {"--delete", "--set", "--file"} for arg in args)
+        or any(_long_matches(arg, ("--delete", "--set", "--file")) for arg in args)
     ):
         return "command collector 只允許查詢網路設定"
     if command == "resolvectl":
         positionals = _positionals(args)
         if positionals and positionals[0] not in _RESOLVECTL_READ_SUBCOMMANDS:
             return "command collector 只允許查詢網路設定"
+    return None
+
+
+def _has_systemd_host_option(args: list[str], short_value_letters: str = "") -> bool:
+    """Whether ``-H``／``--host``／``-M``／``--machine`` appears in any form.
+
+    These options make systemd tools connect (via SSH) to another machine.
+    Short clusters are checked letter by letter and long options by unique
+    prefix (``--ho`` is ``--host``), so combined and abbreviated spellings
+    cannot slip past. Once a letter that takes a value is seen, the rest of
+    the cluster is that option's attached value (``-pMainPID``), not more
+    flags, so it is not checked for ``H``／``M``.
+    """
+
+    for arg in args:
+        if _long_matches(arg, ("--host", "--machine")):
+            return True
+        for letter in _short_letters(arg):
+            if letter in short_value_letters:
+                break
+            if letter in "HM":
+                return True
+    return False
+
+
+def _systemctl_issue(args: list[str]) -> str | None:
+    if _has_systemd_host_option(args, _SYSTEMCTL_SHORT_VALUES):
+        return "command collector 只允許查詢本機服務狀態，不允許連到其他主機"
+    scanned = _scan_options(
+        args,
+        short_flags=_SYSTEMCTL_SHORT_FLAGS,
+        short_values=_SYSTEMCTL_SHORT_VALUES,
+        long_flags=_SYSTEMCTL_LONG_FLAGS,
+        long_values=_SYSTEMCTL_LONG_VALUES,
+    )
+    if scanned is None:
+        return "command collector 只允許查詢服務狀態，不允許啟停或啟用服務"
+    positionals = scanned[0]
+    if not positionals or positionals[0].lower() not in _SYSTEMCTL_READ_SUBCOMMANDS:
+        return "command collector 只允許查詢服務狀態，不允許啟停或啟用服務"
+    return None
+
+
+def _is_ip_batch_flag(part: str) -> bool:
+    """Whether a token is the ``ip`` batch flag, including prefix spellings.
+
+    iproute2 accepts unique long-option prefixes, so ``--b``／``--ba``／
+    ``--bat``／``--batc`` are ``--batch`` and the short spellings ``-ba``／
+    ``-bat``／``-batc`` read the next argument as a batch file. ``-br``／
+    ``--brief`` is a different flag and stays allowed.
+    """
+
+    if part.startswith("--"):
+        return part.partition("=")[0] in {"--b", "--ba", "--bat", "--batc", "--batch"}
+    if part.startswith("-") and part != "-":
+        return part[1:] in {"b", "ba", "bat", "batc", "batch"}
+    return False
+
+
+def _ip_issue(lowered: list[str]) -> str | None:
+    message = "command collector 只允許查詢網路設定"
+    if any(_is_ip_batch_flag(part) or part in {"-force", "--force"} for part in lowered):
+        return message
+    object_index = next(
+        (index for index, part in enumerate(lowered) if not part.startswith("-")),
+        None,
+    )
+    if object_index is None or lowered[object_index] not in _IP_READ_SUBCOMMANDS:
+        return message
+    # First non-flag argument after the object is the action. Flags with a
+    # value are skipped only as dash tokens; iproute2 actions are full
+    # words, so abbreviations such as ``se``/``f``/``d`` are rejected.
+    action = next(
+        (
+            part
+            for part in lowered[object_index + 1 :]
+            if not part.startswith("-")
+        ),
+        None,
+    )
+    if action is not None and action not in _IP_READ_ACTIONS:
+        return message
     return None
 
 
@@ -1633,30 +2480,114 @@ def _system_state_issue(command: str, args: list[str]) -> str | None:
     if command == "hostname" and any(arg not in _HOSTNAME_READ_FLAGS for arg in args):
         return message
     if command in {"hostnamectl", "timedatectl", "loginctl"}:
+        if _has_systemd_host_option(
+            args,
+            {
+                "hostnamectl": "",
+                "timedatectl": _TIMEDATECTL_SHORT_VALUES,
+                "loginctl": _LOGINCTL_SHORT_VALUES,
+            }[command],
+        ):
+            return "command collector 只允許查詢本機系統狀態，不允許連到其他主機"
+        scanned = _scan_options(
+            args,
+            short_flags={
+                "hostnamectl": _HOSTNAMECTL_SHORT_FLAGS,
+                "timedatectl": _TIMEDATECTL_SHORT_FLAGS,
+                "loginctl": _LOGINCTL_SHORT_FLAGS,
+            }[command],
+            short_values={
+                "hostnamectl": "",
+                "timedatectl": _TIMEDATECTL_SHORT_VALUES,
+                "loginctl": _LOGINCTL_SHORT_VALUES,
+            }[command],
+            long_flags={
+                "hostnamectl": _HOSTNAMECTL_LONG_FLAGS,
+                "timedatectl": _TIMEDATECTL_LONG_FLAGS,
+                "loginctl": _LOGINCTL_LONG_FLAGS,
+            }[command],
+            long_values={
+                "hostnamectl": _HOSTNAMECTL_LONG_VALUES,
+                "timedatectl": _TIMEDATECTL_LONG_VALUES,
+                "loginctl": _LOGINCTL_LONG_VALUES,
+            }[command],
+        )
+        if scanned is None:
+            return message
         allowed = {
             "hostnamectl": _HOSTNAMECTL_READ_SUBCOMMANDS,
             "timedatectl": _TIMEDATECTL_READ_SUBCOMMANDS,
             "loginctl": _LOGINCTL_READ_SUBCOMMANDS,
         }[command]
-        positionals = _positionals(args)
+        positionals = scanned[0]
         max_positionals = 2 if command == "loginctl" else 1
         if positionals and (
             positionals[0] not in allowed or len(positionals) > max_positionals
         ):
             return message
     if command == "journalctl" and any(
-        arg.startswith(_JOURNALCTL_WRITE_PREFIXES) for arg in args
+        # --cursor=<cursor> 是唯讀旗標，完整名稱優先，不會被解讀成
+        # --cursor-file；只有名稱剛好等於 --cursor 時才放行。
+        arg.partition("=")[0] != "--cursor"
+        and _long_matches(arg, _JOURNALCTL_WRITE_PREFIXES)
+        for arg in args
     ):
         return message
     if command == "dmesg" and (
         _cluster_has(args, "cCnDE", "fls")
         or any(
-            arg.startswith(("--clear", "--read-clear", "--console-"))
+            arg.startswith("--console-")
+            or _long_matches(
+                arg, ("--clear", "--read-clear", "--console-level", "--console-mark")
+            )
             for arg in args
         )
     ):
         return message
     return None
+
+
+def _awk_has_disallowed_flag(args: list[str]) -> bool:
+    """Whether awk options before the program use a non-whitelisted flag.
+
+    Only -F／-v／-f (with a value), --field-separator／--assign／--file
+    (with a value) and the no-side-effect --version／--posix／--re-interval
+    (plus --help) are allowed. Anything else, including -W (which turns the
+    next argument into a long option such as dump-variables=… or
+    pretty-print=…), --pretty-print, --exec and -o／-d／-p／-D, can write
+    files or run programs, so it is rejected. The first non-option argument
+    is the program; everything after it is an input file, not an option.
+    """
+
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name, has_inline, _inline = arg.partition("=")
+            if name in {"--field-separator", "--assign", "--file"}:
+                if not has_inline:
+                    if index >= len(args):
+                        return True
+                    index += 1
+                continue
+            if name in {"--version", "--posix", "--re-interval", "--help"} and not has_inline:
+                continue
+            return True
+        letters = _short_letters(arg)
+        if not letters:
+            break
+        for position, letter in enumerate(letters):
+            if letter in "Fvf":
+                if not letters[position + 1 :] and index >= len(args):
+                    return True
+                if not letters[position + 1 :]:
+                    index += 1
+                break
+            return True
+    return False
 
 
 def _text_tool_issue(command: str, args: list[str], lowered: list[str]) -> str | None:
@@ -1669,7 +2600,10 @@ def _text_tool_issue(command: str, args: list[str], lowered: list[str]) -> str |
     ):
         return "command collector 不允許 find 執行、刪除或寫檔"
     if command == "sort" and (
-        any(arg.startswith(("--output", "--compress-program")) for arg in args)
+        any(
+            _long_matches(arg, ("--output", "--compress-program"))
+            for arg in args
+        )
         or _cluster_has(args, "o", "ktST")
     ):
         return "command collector 不允許 sort 寫出檔案或執行壓縮程式"
@@ -1684,55 +2618,140 @@ def _text_tool_issue(command: str, args: list[str], lowered: list[str]) -> str |
             or "@include" in part
             for part in lowered
         )
-        or any(arg.startswith(("-i", "-l", "--include", "--load")) for arg in args)
+        # gawk 的間接呼叫 @識別字(…) 會繞過 system( 的檢查；識別字可含
+        # 命名空間分隔 ::，例如 @awk::f(…)
+        or any(
+            re.search(r"@\s*[A-Za-z_][A-Za-z0-9_:]*\s*\(", part) for part in args
+        )
+        # 旗標白名單：-W／--pretty-print／-o／-d／-p／-D 等會寫檔或執行程式
+        or _awk_has_disallowed_flag(args)
     ):
         return "command collector 不允許 awk 執行外部程式或載入擴充"
     if command == "yq" and (
         any(
-            arg.startswith(("--inplace", "--in-place", "--split-exp"))
+            _long_matches(arg, ("--inplace", "--in-place", "--split-exp"))
             for arg in args
         )
         # mikefarah yq 的 -s／--split-exp 會依結果各寫出一個檔案
         or _cluster_has(args, "is", "Iop")
     ):
         return "command collector 不允許 yq 原地修改或寫出檔案"
-    if command == "xmllint" and any(arg.startswith(("--output", "-o")) for arg in args):
+    if command == "xmllint" and any(
+        arg.startswith("-o") or _long_matches(arg, ("--output",)) for arg in args
+    ):
         return "command collector 不允許 xmllint 寫出檔案"
     if command == "file" and (
-        "--compile" in args or _cluster_has(args, "C", "mfFeP")
+        any(
+            _long_matches(arg, ("--compile", "--compress-program"))
+            for arg in args
+        )
+        or _cluster_has(args, "C", "mfFeP")
     ):
         return "command collector 不允許 file 編譯 magic 檔"
     return None
 
 
+def _openssl_flags_issue(subcommand: str, args: list[str]) -> str | None:
+    """Whitelist-parse the flags after an openssl subcommand.
+
+    openssl accepts ``-flag``, ``--flag`` and ``flag=value``; normalise by
+    stripping one or two leading dashes and cutting the value at ``=`` before
+    comparing, so ``--out`` and ``-out=/etc/x`` are seen as ``out``.
+    Anything not on the read-only whitelist for this subcommand is rejected.
+    A value flag whose next argv element starts with ``-`` is rejected too:
+    the next element is a flag, not a value, so it must be checked itself.
+    """
+
+    no_value_flags, value_flags = _OPENSSL_FLAG_SETS.get(
+        subcommand, (frozenset(), frozenset())
+    )
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg == "--":
+            break
+        if not arg.startswith("-") or arg == "-":
+            continue
+        name, has_value, _value = arg.lstrip("-").partition("=")
+        if name in value_flags:
+            if not has_value:
+                if index >= len(args) or args[index].startswith("-"):
+                    return "missing openssl flag value"
+                index += 1
+        elif name in no_value_flags:
+            if has_value:
+                return "openssl flag takes no value"
+        else:
+            return "openssl flag is not read-only"
+    return None
+
+
 def _service_tool_issue(command: str, args: list[str], lowered: list[str]) -> str | None:
-    if command in {"psql", "mysql", "mariadb", "redis-cli"} and any(
-        flag in {"-c", "--command", "-e", "--execute", "-f", "--file"} for flag in lowered
-    ):
-        return "command collector 不允許對資料庫送出語句"
-    if command == "psql" and any(
-        arg.startswith(("-o", "--output", "-L", "--log-file")) for arg in args
-    ):
-        return "command collector 不允許對資料庫送出語句"
-    if command in {"mysql", "mariadb"} and any(
-        arg.startswith(("--tee", "--pager", "--init-command", "--plugin-dir"))
-        for arg in args
-    ):
-        return "command collector 不允許對資料庫送出語句"
+    # 送語句／寫檔的旗標要逐字母與逐前綴檢查：--execute=…、-e<SQL>、
+    # --exec（getopt_long 縮寫）都不能靠整個參數等於完整旗標擋下。
+    # 短旗標掃描遇到帶值的字母就停，避免把值裡的字母誤認為旗標。
+    _db_execution_longs: dict[str, tuple[str, ...]] = {
+        "psql": ("--command", "--file", "--output", "--log-file",
+                 "--load-extension"),
+        "mysql": ("--execute", "--init-command", "--init-file", "--tee",
+                  "--pager", "--plugin-dir", "--command", "--file"),
+        "mariadb": ("--execute", "--init-command", "--init-file", "--tee",
+                    "--pager", "--plugin-dir", "--command", "--file"),
+        "redis-cli": ("--eval", "--rdb", "--functions-rdb", "--pipe",
+                      "--pipe-stdin"),
+    }
+    _db_execution_shorts: dict[str, str] = {
+        "psql": "cfoLe",
+        "mysql": "ef",
+        "mariadb": "ef",
+        "redis-cli": "x",
+    }
+    _db_value_letters: dict[str, str] = {
+        "psql": "cdfFhLopPRTUV",
+        "mysql": "hPupSDe",
+        "mariadb": "hPupSDe",
+        "redis-cli": "hpansurid",
+    }
+    if command in _db_execution_longs:
+        for arg in args:
+            if arg == "--":
+                break
+            if arg.startswith("--"):
+                if _long_matches(arg, _db_execution_longs[command]):
+                    return "command collector 不允許對資料庫送出語句"
+                continue
+            if not _short_letters(arg):
+                continue
+            for letter in _short_letters(arg):
+                if letter in _db_execution_shorts[command]:
+                    return "command collector 不允許對資料庫送出語句"
+                if letter in _db_value_letters[command]:
+                    break
     if command == "redis-cli":
-        redis_positionals = [part.lower() for part in _positionals(args, _REDIS_VALUE_FLAGS)]
+        scanned = _scan_options(
+            args,
+            short_flags=_REDIS_SHORT_FLAGS,
+            short_values=_REDIS_SHORT_VALUE_FLAGS,
+            long_flags=_REDIS_LONG_FLAGS,
+            long_values=_REDIS_LONG_VALUE_FLAGS,
+        )
+        if scanned is None:
+            return "command collector 不允許對資料庫送出語句"
+        redis_positionals = [part.lower() for part in scanned[0]]
         redis_command = redis_positionals[0] if redis_positionals else ""
         redis_sub = redis_positionals[1] if len(redis_positionals) > 1 else ""
-        if any(
-            arg.startswith(("--eval", "--rdb", "--functions-rdb", "--pipe")) or arg == "-x"
-            for arg in args
-        ) or (
-            redis_positionals
-            and redis_command not in _REDIS_READ_COMMANDS
+        if not redis_positionals:
+            # 沒有命令會進入互動模式等 stdin；只有 --help／--version／--scan
+            # 這類不送命令的模式可以沒有位置參數
+            if not any(arg in {"--help", "--version", "--scan"} for arg in args):
+                return "command collector 不允許對資料庫送出語句"
+        elif (
+            redis_command not in _REDIS_READ_COMMANDS
             and redis_sub not in _REDIS_READ_SUBCOMMANDS.get(redis_command, frozenset())
         ):
             return "command collector 不允許對資料庫送出語句"
-    if command in {"nginx", "apache2ctl", "httpd", "sshd"}:
+    if command in _SERVER_CHECK_FLAGS:
         server_message = "command collector 只允許用伺服器程式檢查設定或查版本"
         has_check = False
         skip = False
@@ -1740,22 +2759,22 @@ def _service_tool_issue(command: str, args: list[str], lowered: list[str]) -> st
             if skip:
                 skip = False
                 continue
-            if arg in _SERVER_VALUE_FLAGS:
+            if arg in _SERVER_VALUE_FLAGS[command]:
                 skip = True
                 continue
-            if arg not in _SERVER_CHECK_FLAGS:
+            if arg in _SERVER_QUIET_FLAGS.get(command, frozenset()):
+                continue
+            if arg not in _SERVER_CHECK_FLAGS[command]:
                 return server_message
-            has_check = has_check or arg in {"-t", "-T", "-v", "-V", "configtest"}
+            has_check = True
         if not has_check:
             return server_message
-    if command == "openssl" and (
+    if command == "openssl":
         # 沒有子命令會進入互動模式等 stdin
-        not lowered
-        or lowered[0] not in _OPENSSL_READ_SUBCOMMANDS
-        or any(arg in _OPENSSL_WRITE_FLAGS for arg in args)
-        or any(arg.partition("=")[0] in _OPENSSL_LOAD_FLAGS for arg in args)
-    ):
-        return "command collector 只允許用 openssl 檢視憑證"
+        if not lowered or lowered[0] not in _OPENSSL_READ_SUBCOMMANDS:
+            return "command collector 只允許用 openssl 檢視憑證"
+        if _openssl_flags_issue(lowered[0], args[1:]) is not None:
+            return "command collector 只允許用 openssl 檢視憑證"
     if command == "ssh-keygen":
         scanned = _scan_options(args, short_flags="lyevq", short_values="fEm")
         if scanned is None or scanned[0] or not _cluster_has(args, "lye", "fEm"):
@@ -1807,6 +2826,14 @@ def _git_tag_is_listing(args: list[str]) -> bool:
     return list_mode or not positionals
 
 
+def _git_remote_name_is_plain(name: str) -> bool:
+    # remote 名稱不能是 URL 或含路徑／使用者資訊：`git remote show <URL>`
+    # 會實際連到該主機查詢 refs，不只是本機列出。
+    return bool(name) and not name.startswith("-") and not any(
+        marker in name for marker in (":", "/", "@")
+    )
+
+
 def _git_remote_is_listing(args: list[str]) -> bool:
     rest = list(args)
     while rest and rest[0] in {"-v", "--verbose"}:
@@ -1816,28 +2843,130 @@ def _git_remote_is_listing(args: list[str]) -> bool:
     action, operands = rest[0], rest[1:]
     if action == "get-url":
         names = [arg for arg in operands if arg not in {"--push", "--all"}]
-        return len(names) == 1 and not names[0].startswith("-")
+        return len(names) == 1 and _git_remote_name_is_plain(names[0])
     if action == "show":
-        names = [arg for arg in operands if arg != "-n"]
-        return not any(name.startswith("-") for name in names)
+        # show 不帶 -n 會連到 remote 的 URL 查詢；只收 -n（不連線）加一個
+        # 純名稱的寫法。
+        if "-n" not in operands:
+            return False
+        names = [
+            arg for arg in operands if arg not in {"-n", "-v", "--verbose"}
+        ]
+        return len(names) == 1 and _git_remote_name_is_plain(names[0])
     return False
 
 
 def _git_config_is_read(args: list[str]) -> bool:
+    # 旗標白名單：git 接受不會混淆的長旗標縮寫（--unset-a 即 --unset-all），
+    # 完整名稱黑名單擋不住；不認得的旗標一律拒絕，照 branch／tag 的做法。
     if any(
         arg.partition("=")[0] in _GIT_CONFIG_WRITE_FLAGS for arg in args
-    ) or _cluster_has(args, "e", "f"):
+    ):
         return False
-    if any(arg in _GIT_CONFIG_READ_FLAGS for arg in args):
+    # 只有真正的讀取動作才設 saw_read_flag；--show-origin、--null、
+    # --includes 等只是修飾旗標，仍要套用「剛好一個位置參數才是讀取」。
+    read_no_value = {"--get", "--get-all", "--list"}
+    modifier_no_value = {
+        "--show-origin", "--show-scope", "--name-only", "--null",
+        "--includes", "--no-includes",
+    }
+    scope_flags = {"--global", "--system", "--local", "--worktree"}
+    # --get-regexp／--get-urlmatch 既是讀取旗標又帶值
+    read_value_flags = {"--get-regexp", "--get-urlmatch"}
+    positionals: list[str] = []
+    saw_read_flag = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg.startswith("--"):
+            name, has_value, _value = arg.partition("=")
+            if name in read_no_value or name in modifier_no_value or name in scope_flags:
+                # --get／--get-all 帶必要參數，--get=key 是合法寫法
+                if has_value and name not in {"--get", "--get-all"}:
+                    return False
+                saw_read_flag = saw_read_flag or name in read_no_value
+                continue
+            if name in read_value_flags or name in _GIT_CONFIG_VALUE_FLAGS:
+                saw_read_flag = saw_read_flag or name in read_value_flags
+                if not has_value:
+                    if index >= len(args):
+                        return False
+                    index += 1
+                continue
+            return False
+        letters = _short_letters(arg)
+        if letters:
+            for position, letter in enumerate(letters):
+                if letter == "f":
+                    if not letters[position + 1 :] and index < len(args):
+                        index += 1
+                    break
+                if letter != "l":
+                    return False
+                saw_read_flag = True
+            continue
+        if arg.startswith("-"):
+            return False
+        positionals.append(arg)
+    if saw_read_flag:
         return True
-    positionals = _positionals(args, _GIT_CONFIG_VALUE_FLAGS)
     # 只有一個 key（讀取）；兩個以上是寫入 `git config key value`
     return len(positionals) == 1 and positionals[0].lower() not in _GIT_CONFIG_WRITE_ACTIONS
 
 
+def _strip_leading_git_scope(args: list[str]) -> list[str]:
+    """Drop leading scope options, including a ``-c safe.directory=…`` pair.
+
+    Only the compiler-injected ``safe.directory`` form is accepted; any other
+    ``-c`` stops the scan so the subcommand check rejects it. Scope options
+    (``-C``／``--git-dir``／``--work-tree``) keep using _scoped_subcommand's
+    attached-value handling.
+    """
+
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "-c" and index + 1 < len(args) and args[index + 1].startswith(
+            "safe.directory="
+        ):
+            index += 2
+            continue
+        if arg.startswith("-c") and arg[2:].startswith("safe.directory="):
+            index += 1
+            continue
+        option, inline, _ = arg.partition("=")
+        if option in _GIT_SCOPE_OPTIONS:
+            index += 1 if inline else 2
+            continue
+        if any(len(flag) == 2 and arg.startswith(flag) for flag in _GIT_SCOPE_OPTIONS):
+            index += 1
+            continue
+        break
+    return args[index:]
+
+
+def _with_git_safe_directory(argv: list[str]) -> list[str]:
+    """Inject ``-c safe.directory=*`` for git commands.
+
+    Scripts run as root, so a repository owned by a student account is
+    refused by git's dubious-ownership check (exit 128) and every Git check
+    comes back unknown. git compares against the repository root it finds,
+    not a ``-C`` subdirectory, so a fixed wildcard is used instead of
+    deriving a path from the scope option.
+    """
+
+    if not argv:
+        return argv
+    command = argv[0].replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    if command != "git":
+        return argv
+    return [argv[0], "-c", "safe.directory=*", *argv[1:]]
+
+
 def _git_issue(args: list[str]) -> str | None:
     message = "command collector 只允許唯讀 Git 子命令"
-    args = _scoped_subcommand(args, _GIT_SCOPE_OPTIONS)
+    args = _strip_leading_git_scope(args)
     lowered = [part.lower() for part in args]
     sub = lowered[0] if lowered else ""
     if any(arg.startswith("--output") for arg in args):
@@ -1857,7 +2986,12 @@ def _git_issue(args: list[str]) -> str | None:
 
 
 def _command_argv_issue(argv: list[str]) -> str | None:
-    if not _is_safe_command_argv(argv):
+    first = argv[0] if argv and isinstance(argv[0], str) else ""
+    command_name = first.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    if command_name == "java":
+        if not _is_safe_command_argv(_java_classpath_semicolons_removed(argv)):
+            return "command collector argv 含 shell launcher 或控制字元"
+    elif not _is_safe_command_argv(argv):
         return "command collector argv 含 shell launcher 或控制字元"
     command = argv[0].replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
     args = [part.strip() for part in argv[1:]]
@@ -1868,6 +3002,9 @@ def _command_argv_issue(argv: list[str]) -> str | None:
 
     if command in _INTERPRETER_SHORT_RULES:
         if issue := _interpreter_issue(command, args):
+            return issue
+    if command == "java":
+        if issue := _java_issue(args):
             return issue
     if command in _BUILD_TOOLS and args not in _VERSION_ONLY_ARGS:
         return "command collector 對建置工具只允許查詢版本"
@@ -1882,10 +3019,11 @@ def _command_argv_issue(argv: list[str]) -> str | None:
         return issue
     if issue := _system_state_issue(command, args):
         return issue
-    if command in {"systemctl", "service"}:
-        sub = next((part for part in lowered if not part.startswith("-")), "")
-        if command == "service":
-            sub = lowered[1] if len(lowered) > 1 else ""
+    if command == "systemctl":
+        if issue := _systemctl_issue(args):
+            return issue
+    elif command == "service":
+        sub = lowered[1] if len(lowered) > 1 else ""
         if sub not in _SYSTEMCTL_READ_SUBCOMMANDS:
             return "command collector 只允許查詢服務狀態，不允許啟停或啟用服務"
     if command in {"docker", "podman"}:
@@ -1930,17 +3068,8 @@ def _command_argv_issue(argv: list[str]) -> str | None:
         if issue := _db_host_issue(args, command):
             return issue
     if command == "ip":
-        sub = next((part for part in lowered if not part.startswith("-")), "")
-        if (
-            sub not in _IP_READ_SUBCOMMANDS
-            or any(part in {"-b", "-batch", "--batch", "-force"} for part in lowered)
-            or any(
-                part in {"add", "del", "delete", "set", "flush", "replace", "change",
-                         "append", "prepend", "exec"}
-                for part in lowered
-            )
-        ):
-            return "command collector 只允許查詢網路設定"
+        if issue := _ip_issue(lowered):
+            return issue
     if command in {"iptables", "nft", "ufw"}:
         if issue := _firewall_issue(command, args, lowered):
             return issue
@@ -1950,6 +3079,67 @@ def _command_argv_issue(argv: list[str]) -> str | None:
         return issue
     # git 的 branch／tag／remote／config 已由 _git_issue 限定為列出／讀取
     return dangerous_command_issue(" ".join(argv), git_args_checked=command == "git")
+
+
+def _collector_effective_timeout_seconds(collector: dict[str, Any]) -> int:
+    """實際會等多久：peer_ping 的 run_command 比 collector 時限多等
+    _PING_EXIT_GRACE_SECONDS，file 類收集沒有等待時限。"""
+
+    collector_type = str(collector.get("type") or "")
+    raw = collector.get("timeout_seconds")
+    if raw is None:
+        timeout = _DEFAULT_STEP_TIMEOUTS.get(collector_type, 0)
+    else:
+        try:
+            timeout = max(0, int(raw))
+        except (TypeError, ValueError):
+            timeout = _DEFAULT_STEP_TIMEOUTS.get(collector_type, 0)
+    if collector_type == "peer_ping":
+        timeout += _PING_EXIT_GRACE_SECONDS
+    return timeout
+
+
+def _plan_step_timeout_sum_seconds(plan_items: list[dict[str, Any]]) -> int:
+    """各步驟實際等待時限的總和（file 類收集沒有等待時限）。"""
+
+    total = 0
+    for item in plan_items:
+        for step in item.get("check_steps") or []:
+            if not isinstance(step, dict):
+                continue
+            collector = step.get("collector")
+            if not isinstance(collector, dict):
+                continue
+            total += _collector_effective_timeout_seconds(collector)
+    return total
+
+
+def _plan_run_budget_seconds(plan_items: list[dict[str, Any]]) -> int:
+    """預算公式接近 script_executor_service.script_run_timeout_seconds，
+    但檔案類步驟只算 1 秒，其餘與執行端相同；執行端對檔案類步驟仍留
+    5 秒，所以編譯器算出的期限一定不大於執行端的時限。
+
+    檔案類步驟沒有等待時限，預留以較小的固定值計價，不用一般步驟的
+    預留，否則同一節點上數百個純檔案檢查會被誤擋。
+    """
+
+    overhead = 0
+    for item in plan_items:
+        for step in item.get("check_steps") or []:
+            if not isinstance(step, dict):
+                continue
+            collector = step.get("collector")
+            if not isinstance(collector, dict):
+                continue
+            if str(collector.get("type") or "") in _FILE_COLLECTOR_TYPES:
+                overhead += _FILE_STEP_OVERHEAD_SECONDS
+            else:
+                overhead += _STEP_OVERHEAD_SECONDS
+    return (
+        _plan_step_timeout_sum_seconds(plan_items)
+        + overhead
+        + _RUN_TIMEOUT_MARGIN_SECONDS
+    )
 
 
 def canonicalize_check_plan(
@@ -2021,6 +3211,15 @@ def canonicalize_check_plan(
             for gap in missing_execution_location(collector):
                 issues.append(_issue(item_id, gap, step_id=step_id))
             assertion = step.assertion.model_dump(mode="json") if step.assertion else None
+            if (
+                assertion is not None
+                and assertion.get("type") in {"text_equals", "text_contains"}
+                and assertion.get("normalize") == "strip"
+                and isinstance(assertion.get("expected"), str)
+            ):
+                # normalize=strip 只去掉實際值的頭尾空白；預期值也要一起
+                # 處理，否則預期值帶換行時實際值永遠不可能相等。
+                assertion["expected"] = assertion["expected"].strip()
             collector_type = str(collector.get("type") or "")
             if collector_type == "command":
                 argv = list(collector.get("argv") or [])
@@ -2029,6 +3228,13 @@ def canonicalize_check_plan(
                     issues.append(
                         _issue(item_id, command_issue, step_id=step_id)
                     )
+                # git 指令由編譯器注入 safe.directory，否則以 root 執行時
+                # 學生帳號擁有的儲存庫會被 dubious ownership 拒絕。
+                if argv:
+                    injected = _with_git_safe_directory(argv)
+                    if injected != argv:
+                        argv = injected
+                        collector["argv"] = injected
                 peer_parts = [part for part in argv if PEER_IP_TOKEN in part]
                 if peer_parts and (not item.peer_node_key or any(part != PEER_IP_TOKEN for part in peer_parts)):
                     issues.append(
@@ -2091,6 +3297,29 @@ def canonicalize_check_plan(
                 }
             )
 
+    if plan_items and not issues:
+        # 預算以執行節點分組：每個節點是獨立的一支腳本，各自有
+        # 執行端上限，跨節點加總會誤擋。檔案類步驟只算 1 秒，其餘與
+        # 執行端 script_run_timeout_seconds 相同（步驟時限加每步驟
+        # 預留與餘裕）；執行端對檔案類步驟仍留 5 秒，所以編譯器算出的
+        # 期限一定不大於執行端的時限。超過就製作時拒絕，不讓執行端
+        # 砍掉整支腳本、已完成的步驟一起遺失。
+        by_node: dict[str, list[dict[str, Any]]] = {}
+        for plan_item in plan_items:
+            by_node.setdefault(str(plan_item.get("target_node_key") or ""), []).append(
+                plan_item
+            )
+        for node_key, node_items in by_node.items():
+            budget = _plan_run_budget_seconds(node_items)
+            if budget > _MAX_RUN_TIMEOUT_SECONDS:
+                issues.append(
+                    _issue(
+                        None,
+                        f"同一執行節點 {node_key or '未指定'} 的檢查預算為 {budget} 秒，"
+                        f"超過執行端上限 {_MAX_RUN_TIMEOUT_SECONDS} 秒；"
+                        "請拆分檢查表、縮短步驟時限或減少檢查項目數",
+                    )
+                )
     if not plan_items and not issues:
         issues.append(_issue(None, "沒有可編譯的 typed Check Plan"))
     if issues:
@@ -2112,6 +3341,27 @@ def _python_literal(value: Any) -> str:
     return "None" if value is None else repr(value)
 
 
+def _encode_localhost_url(url: str) -> str:
+    """Percent-encode non-ASCII path/query parts for ``urllib.request``.
+
+    ``urlopen`` encodes the request line as ASCII, so a raw Chinese path
+    (``http://localhost/首頁``) raises ``UnicodeEncodeError`` at runtime.
+    The schema already normalizes URLs this way; encoding again here keeps
+    the generated script safe even if a plan dict bypassed validation.
+    ``%`` stays in ``safe`` so an already-encoded URL is left unchanged.
+    """
+
+    parsed = urlparse(url)
+    return urlunparse(
+        parsed._replace(
+            path=quote(parsed.path, safe="/%:@&=+$,;~!$'()*_-."),
+            params=quote(parsed.params, safe="%=&;:@/?~!$'()*+$,.-_"),
+            query=quote(parsed.query, safe="%=&;:@/?~!$'()*+$,.-_"),
+            fragment=quote(parsed.fragment, safe="%=&;:@/?~!$'()*+$,.-_"),
+        )
+    )
+
+
 def _render_step_function(index: int, item_index: int, step_index: int, step: dict[str, Any]) -> str:
     check_id = _json_literal(step["id"])
     title = _json_literal(step["title"])
@@ -2124,26 +3374,44 @@ def _render_step_function(index: int, item_index: int, step_index: int, step: di
     ]
     if collector_type == "command":
         peer_key = step.get("peer_node_key")
-        lines.extend(
-            [
-                f"        argv = json.loads({_json_literal(collector['argv'])!r})",
-                "        peer_ip = None",
-                "        if '{{peer.ip}}' in argv:",
-                "            context = json.loads(Path('runtime_context.json').read_text(encoding='utf-8'))",
-                f"            peer = context['peers'][{_python_literal(peer_key)}]",
-                "            resolution_status = peer['resolution_status']",
-                "            ip_address = peer['ip_address']",
-                "            if resolution_status != 'ready' or not ip_address:",
-                f"                errors.append({_json_literal(step['id'] + ': peer_unavailable')})",
-                f"                return record_check({check_id}, {title}, 'unknown', 'peer unavailable', {{'error_code': 'peer_unavailable'}})",
-                "            argv = [ip_address if value == '{{peer.ip}}' else value for value in argv]",
-                "        if not command_available(argv[0]):",
-                f"            errors.append({_json_literal(step['id'] + ': command_missing')})",
-                f"            return record_check({check_id}, {title}, 'unknown', 'command unavailable', {{'error_code': 'command_missing'}})",
-                f"        collected = run_command(argv, {int(collector.get('timeout_seconds', 30))})",
-                f"        collected['raw']['argv'] = json.loads({_json_literal(collector['argv'])!r})",
-            ]
-        )
+        if PEER_IP_TOKEN in collector["argv"]:
+            # check_peer_runtime_policy only accepts a literal ping argv
+            # list whose elements are constants or ``ip_address`` itself;
+            # json.loads + a list comprehension taints the whole argv and
+            # ``command_available(argv[0])`` leaks the peer IP to another
+            # API. Emit the literal list instead.
+            argv_literal = ", ".join(
+                "ip_address" if element == PEER_IP_TOKEN else _python_literal(element)
+                for element in collector["argv"]
+            )
+            lines.extend(
+                [
+                    "        context = json.loads(Path('runtime_context.json').read_text(encoding='utf-8'))",
+                    f"        peer = context['peers'][{_python_literal(peer_key)}]",
+                    "        resolution_status = peer['resolution_status']",
+                    "        ip_address = peer['ip_address']",
+                    "        if resolution_status != 'ready' or not ip_address:",
+                    f"            errors.append({_json_literal(step['id'] + ': peer_unavailable')})",
+                    f"            return record_check({check_id}, {title}, 'unknown', 'peer unavailable', {{'error_code': 'peer_unavailable'}})",
+                    f"        argv = [{argv_literal}]",
+                    f"        if not command_available({_python_literal(collector['argv'][0])}):",
+                    f"            errors.append({_json_literal(step['id'] + ': command_missing')})",
+                    f"            return record_check({check_id}, {title}, 'unknown', 'command unavailable', {{'error_code': 'command_missing'}})",
+                    f"        collected = run_command(argv, {int(collector.get('timeout_seconds', 30))})",
+                    f"        collected['raw']['argv'] = json.loads({_json_literal(collector['argv'])!r})",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"        argv = json.loads({_json_literal(collector['argv'])!r})",
+                    "        if not command_available(argv[0]):",
+                    f"            errors.append({_json_literal(step['id'] + ': command_missing')})",
+                    f"            return record_check({check_id}, {title}, 'unknown', 'command unavailable', {{'error_code': 'command_missing'}})",
+                    f"        collected = run_command(argv, {int(collector.get('timeout_seconds', 30))})",
+                    f"        collected['raw']['argv'] = json.loads({_json_literal(collector['argv'])!r})",
+                ]
+            )
     elif collector_type == "file_text":
         lines.extend(
             [
@@ -2162,19 +3430,27 @@ def _render_step_function(index: int, item_index: int, step_index: int, step: di
     elif collector_type == "localhost_http":
         method = collector.get("method", "GET")
         request = (
-            f"urllib.request.Request({_json_literal(collector['url'])}, method={_json_literal(method)})"
+            f"urllib.request.Request({_json_literal(_encode_localhost_url(collector['url']))}, method={_json_literal(method)})"
         )
+        max_chars = int(collector.get("max_chars", 12000))
         lines.extend(
             [
                 f"        request = {request}",
                 f"        with urllib.request.urlopen(request, timeout={int(collector.get('timeout_seconds', 10))}) as response:",
-                f"            body = response.read({int(collector.get('max_chars', 12000)) + 1})",
+                f"            body = response.read(({max_chars} + 1) * 4 + 1)",
+                "            status_code = getattr(response, 'status', None)",
                 "        text = body.decode('utf-8', errors='replace')",
-                f"        collected = {{'ok': True, 'value': text[:{int(collector.get('max_chars', 12000))}], 'status_code': getattr(response, 'status', None), 'raw': {{'status_code': getattr(response, 'status', None), 'text': text[:{int(collector.get('max_chars', 12000))}]}}}}",
+                f"        incomplete = len(text) > {max_chars}",
+                f"        text = text[:{max_chars}]",
+                "        raw = {'status_code': status_code, 'text': text}",
+                "        if incomplete:",
+                "            raw.update({'error_code': 'content_truncated', 'error_message': '回應內容超過收集上限，資料不完整；請縮小檢查範圍後重試。'})",
+                "        collected = {'ok': True, 'value': text, 'incomplete': incomplete, 'status_code': status_code, 'raw': raw}",
             ]
         )
     elif collector_type == "peer_ping":
         peer_key = step.get("peer_node_key")
+        ping_wait = int(collector.get("timeout_seconds", 10))
         lines.extend(
             [
                 "        context = json.loads(Path('runtime_context.json').read_text(encoding='utf-8'))",
@@ -2187,9 +3463,9 @@ def _render_step_function(index: int, item_index: int, step_index: int, step: di
                 "        if not command_available('ping'):",
                 f"            errors.append({_json_literal(step['id'] + ': command_missing')})",
                 f"            return record_check({check_id}, {title}, 'unknown', 'ping unavailable', {{'error_code': 'command_missing'}})",
-                "        argv = ['ping', '-c', '1', ip_address]",
-                f"        collected = run_command(argv, None, {int(collector.get('timeout_seconds', 10))})",
-                "        collected['raw']['argv'] = ['ping', '-c', '1', '{{peer.ip}}']",
+                f"        argv = ['ping', '-c', '1', '-W', '{ping_wait}', ip_address]",
+                f"        collected = run_command(argv, {ping_wait + _PING_EXIT_GRACE_SECONDS})",
+                f"        collected['raw']['argv'] = ['ping', '-c', '1', '-W', '{ping_wait}', '{{{{peer.ip}}}}']",
             ]
         )
     else:
@@ -2238,18 +3514,33 @@ def _render_script(plan: dict[str, Any]) -> str:
     for item_index, item in enumerate(plan["items"]):
         for step_index, step in enumerate(item["check_steps"]):
             functions.append(_render_step_function(index, item_index, step_index, step))
-            calls.append(f"checks.append(_collect_{index}())")
+            calls.append(
+                f"checks.append(_deadline_unknown({ _json_literal(step['id']) }, { _json_literal(step['title']) })"
+                f" if _deadline_exceeded() else _collect_{index}())"
+            )
             index += 1
     plan_json = _json_literal(plan)
+    deadline_seconds = max(
+        1,
+        min(_plan_run_budget_seconds(plan["items"]), _MAX_RUN_TIMEOUT_SECONDS)
+        - _RUN_DEADLINE_SAFETY_SECONDS,
+    )
     return (
         "import json\n"
+        "import os\n"
         "import platform\n"
+        "import select\n"
+        "import signal\n"
         "import subprocess\n"
+        "import time\n"
         "import urllib.request\n"
         "from datetime import datetime, timezone\n"
         "from pathlib import Path\n\n"
         f"PLAN = json.loads({plan_json!r})\n"
         f"RESULT_TEXT_LIMIT = {_result_text_limit(plan)}\n"
+        "_COMMAND_OUTPUT_LIMIT = 65536\n"
+        f"_RUN_START = time.monotonic()\n"
+        f"_SCRIPT_DEADLINE_SECONDS = {deadline_seconds}\n"
         "errors: list[str] = []\n\n"
         "def truncate_output(value, limit=RESULT_TEXT_LIMIT):\n"
         "    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)\n"
@@ -2258,6 +3549,11 @@ def _render_script(plan: dict[str, Any]) -> str:
         "def record_check(check_id, title, status, evidence, raw=''):\n"
         "    raw_text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str)\n"
         "    return {'id': check_id, 'title': title, 'status': status, 'evidence': truncate_output(evidence), 'raw': truncate_output(raw_text)}\n\n"
+        "def _deadline_exceeded():\n"
+        "    return time.monotonic() - _RUN_START >= _SCRIPT_DEADLINE_SECONDS\n\n"
+        "def _deadline_unknown(check_id, title):\n"
+        "    errors.append(check_id + ': script_deadline_exceeded')\n"
+        "    return record_check(check_id, title, 'unknown', '整份檢查逾時，剩餘步驟未執行', {'error_code': 'script_deadline_exceeded', 'error_message': '整份檢查逾時，剩餘步驟未執行'})\n\n"
         "def read_file_text(path, mode, line_count, max_chars):\n"
         "    byte_limit = (max_chars + 1) * 4\n"
         "    start = 0\n"
@@ -2287,14 +3583,261 @@ def _render_script(plan: dict[str, Any]) -> str:
         "def command_available(command):\n"
         "    import shutil\n"
         "    return bool(shutil.which(command))\n\n"
-        "def run_command(argv, timeout):\n"
-        "    command_raw = {'timeout_seconds': timeout}\n"
+        "def _git_repo_owner_uid(argv):\n"
+        "    # 以 root 直接執行時，git 會拒絕擁有者不同的儲存庫。-c\n"
+        "    # safe.directory=* 只對認得它的 git 有效：Ubuntu 20.04 的 git\n"
+        "    # 2.25.1 已回補 dubious ownership 檢查卻不認命令列的\n"
+        "    # safe.directory，且 GIT_CONFIG_GLOBAL 是 git 2.32 才有的，\n"
+        "    # 所以改用 git 以 root 執行時會接受的 SUDO_UID：從 -C、\n"
+        "    # --git-dir 或 --work-tree 指定的路徑（都沒有就用目前目錄）\n"
+        "    # 往上找第一個含有 .git 的目錄，找不到就用該路徑本身，\n"
+        "    # 取其擁有者。SUDO_UID 不影響 HOME，git config 也一併適用。\n"
+        "    if not argv or argv[0].rsplit('/', 1)[-1].strip().lower() != 'git':\n"
+        "        return None\n"
         "    try:\n"
-        "        completed = subprocess.run(argv, timeout=timeout, capture_output=True, text=True, check=False)\n"
-        "        return {'ok': True, 'value': completed.stdout, 'stdout': completed.stdout, 'stderr': completed.stderr, 'returncode': completed.returncode, 'raw': {**command_raw, 'stdout': completed.stdout, 'stderr': completed.stderr, 'returncode': completed.returncode}}\n"
-        "    except subprocess.TimeoutExpired as exc:\n"
-        "        message = f'指令執行逾時（{timeout} 秒）'\n"
-        "        return {'stdout': '', 'stderr': str(exc), 'returncode': None, 'error_code': 'command_timeout', 'error_message': message, 'raw': {**command_raw, 'stdout': '', 'stderr': str(exc), 'returncode': None, 'error_code': 'command_timeout', 'error_message': message}}\n"
+        "        if os.geteuid() != 0:\n"
+        "            return None\n"
+        "    except AttributeError:\n"
+        "        return None\n"
+        "    start = None\n"
+        "    index = 1\n"
+        "    while index < len(argv):\n"
+        "        arg = argv[index]\n"
+        "        if arg in ('-C', '--git-dir', '--work-tree'):\n"
+        "            if index + 1 < len(argv):\n"
+        "                start = argv[index + 1]\n"
+        "            index += 2\n"
+        "            continue\n"
+        "        if arg.startswith('--git-dir=') or arg.startswith('--work-tree='):\n"
+        "            start = arg.partition('=')[2]\n"
+        "        elif arg.startswith('-C='):\n"
+        "            start = arg[3:]\n"
+        "        elif arg.startswith('-C') and len(arg) > 2:\n"
+        "            start = arg[2:]\n"
+        "        index += 1\n"
+        "    if not start:\n"
+        "        start = '.'\n"
+        "    candidate = os.path.abspath(start)\n"
+        "    current = candidate\n"
+        "    found = False\n"
+        "    while not found:\n"
+        "        try:\n"
+        "            os.stat(os.path.join(current, '.git'))\n"
+        "            found = True\n"
+        "            break\n"
+        "        except OSError:\n"
+        "            parent = os.path.dirname(current)\n"
+        "            if parent == current:\n"
+        "                break\n"
+        "            current = parent\n"
+        "    target = current if found else candidate\n"
+        "    try:\n"
+        "        return os.stat(target).st_uid\n"
+        "    except OSError:\n"
+        "        return None\n\n"
+        "def run_command(argv, timeout):\n"
+        "    # POSIX 執行端用 fork 自己的程序群組執行指令：逾時與結束時都能用\n"
+        "    # killpg 收掉 go run 這類再開子程序的指令，輸出只保留上限內的\n"
+        "    # 前段並標記截斷，不讓無限輸出把記憶體撐爆；stdin 一律給 /dev/null。\n"
+        "    command_raw = {'timeout_seconds': timeout}\n"
+        "    if os.name != 'posix':\n"
+        "        try:\n"
+        "            completed = subprocess.run(argv, timeout=timeout, capture_output=True, text=True, encoding='utf-8', errors='replace', stdin=subprocess.DEVNULL, check=False)\n"
+        "            stdout = completed.stdout\n"
+        "            stderr = completed.stderr\n"
+        "            truncated = len(stdout) > _COMMAND_OUTPUT_LIMIT or len(stderr) > _COMMAND_OUTPUT_LIMIT\n"
+        "            stdout = stdout[:_COMMAND_OUTPUT_LIMIT]\n"
+        "            stderr = stderr[:_COMMAND_OUTPUT_LIMIT]\n"
+        "            result = {'ok': True, 'value': stdout, 'stdout': stdout, 'stderr': stderr, 'returncode': completed.returncode, 'raw': {**command_raw, 'stdout': stdout, 'stderr': stderr, 'returncode': completed.returncode}}\n"
+        "            if truncated:\n"
+        "                result['incomplete'] = True\n"
+        "                result['raw'].update({'error_code': 'content_truncated', 'error_message': '指令輸出超過收集上限，資料不完整；請縮小檢查範圍後重試。'})\n"
+        "            return result\n"
+        "        except subprocess.TimeoutExpired as exc:\n"
+        "            message = f'指令執行逾時（{timeout} 秒）'\n"
+        "            return {'stdout': '', 'stderr': str(exc), 'returncode': None, 'error_code': 'command_timeout', 'error_message': message, 'raw': {**command_raw, 'stdout': '', 'stderr': str(exc), 'returncode': None, 'error_code': 'command_timeout', 'error_message': message}}\n"
+        "        except Exception as exc:\n"
+        "            message = '指令無法執行：' + str(exc)\n"
+        "            return {'stdout': '', 'stderr': str(exc), 'returncode': None, 'error_code': 'command_exception', 'error_message': message, 'raw': {**command_raw, 'stdout': '', 'stderr': str(exc), 'returncode': None, 'error_code': 'command_exception', 'error_message': message, 'error': str(exc)}}\n"
+        "    git_owner_uid = _git_repo_owner_uid(argv)\n"
+        "    try:\n"
+        "        stdout_read, stdout_write = os.pipe()\n"
+        "        stderr_read, stderr_write = os.pipe()\n"
+        "        error_read, error_write = os.pipe2(os.O_CLOEXEC)\n"
+        "        devnull_fd = os.open(os.devnull, os.O_RDONLY)\n"
+        "        pid = os.fork()\n"
+        "        if pid == 0:\n"
+        "            try:\n"
+        "                os.setsid()\n"
+        "                os.dup2(devnull_fd, 0)\n"
+        "                os.dup2(stdout_write, 1)\n"
+        "                os.dup2(stderr_write, 2)\n"
+        "                for fd in (stdout_read, stderr_read, stdout_write, stderr_write, devnull_fd, error_read):\n"
+        "                    try:\n"
+        "                        os.close(fd)\n"
+        "                    except OSError:\n"
+        "                        pass\n"
+        "                if git_owner_uid:\n"
+        "                    os.execvpe(argv[0], argv, {**os.environ, 'SUDO_UID': str(git_owner_uid)})\n"
+        "                else:\n"
+        "                    os.execvp(argv[0], argv)\n"
+        "            except BaseException as exc:\n"
+        "                try:\n"
+        "                    os.write(error_write, (str(exc) + '\\n').encode('utf-8', errors='replace'))\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        "                os._exit(127)\n"
+        "        for fd in (stdout_write, stderr_write, devnull_fd, error_write):\n"
+        "            os.close(fd)\n"
+        "        exec_error = b''\n"
+        "        reading_error = True\n"
+        "        while reading_error:\n"
+        "            try:\n"
+        "                chunk = os.read(error_read, 4096)\n"
+        "            except OSError:\n"
+        "                break\n"
+        "            if not chunk:\n"
+        "                break\n"
+        "            exec_error += chunk\n"
+        "        os.close(error_read)\n"
+        "        if exec_error:\n"
+        "            try:\n"
+        "                os.waitpid(pid, 0)\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "            for fd in (stdout_read, stderr_read):\n"
+        "                try:\n"
+        "                    os.close(fd)\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        "            message = '指令無法執行：' + exec_error.decode('utf-8', errors='replace').strip()\n"
+        "            return {'stdout': '', 'stderr': message, 'returncode': None, 'error_code': 'command_exception', 'error_message': message, 'raw': {**command_raw, 'stdout': '', 'stderr': message, 'returncode': None, 'error_code': 'command_exception', 'error_message': message, 'error': exec_error.decode('utf-8', errors='replace').strip()}}\n"
+        "        os.set_blocking(stdout_read, False)\n"
+        "        os.set_blocking(stderr_read, False)\n"
+        "        stdout_parts = bytearray()\n"
+        "        stderr_parts = bytearray()\n"
+        "        stdout_truncated = False\n"
+        "        stderr_truncated = False\n"
+        "        open_fds = {stdout_read: 'stdout', stderr_read: 'stderr'}\n"
+        "        deadline = time.monotonic() + timeout\n"
+        "        exit_status = None\n"
+        "        drain_deadline = None\n"
+        "        group_ready = False\n"
+        "        timed_out = False\n"
+        "        while exit_status is None or open_fds:\n"
+        "            if exit_status is not None and drain_deadline is not None and time.monotonic() >= drain_deadline:\n"
+        "                break\n"
+        "            if exit_status is None:\n"
+        "                try:\n"
+        "                    if os.getpgid(pid) == pid:\n"
+        "                        group_ready = True\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        "                done_pid, status = os.waitpid(pid, os.WNOHANG)\n"
+        "                if done_pid == pid:\n"
+        "                    exit_status = status\n"
+        "                    drain_deadline = min(deadline, time.monotonic() + 1.0)\n"
+        "                    if group_ready:\n"
+        "                        try:\n"
+        "                            os.killpg(pid, signal.SIGKILL)\n"
+        "                        except OSError:\n"
+        "                            pass\n"
+        "            if exit_status is None and time.monotonic() >= deadline:\n"
+        "                timed_out = True\n"
+        "                if group_ready:\n"
+        "                    try:\n"
+        "                        os.killpg(pid, signal.SIGKILL)\n"
+        "                    except OSError:\n"
+        "                        pass\n"
+        "                else:\n"
+        "                    try:\n"
+        "                        os.kill(pid, signal.SIGKILL)\n"
+        "                    except OSError:\n"
+        "                        pass\n"
+        "                _, exit_status = os.waitpid(pid, 0)\n"
+        "                break\n"
+        "            if not open_fds:\n"
+        "                if exit_status is None:\n"
+        "                    time.sleep(0.05)\n"
+        "                    continue\n"
+        "                break\n"
+        "            wait_seconds = 0.05\n"
+        "            if exit_status is None:\n"
+        "                wait_seconds = min(0.05, max(0.0, deadline - time.monotonic()))\n"
+        "            elif drain_deadline is not None:\n"
+        "                wait_seconds = min(0.05, max(0.0, drain_deadline - time.monotonic()))\n"
+        "            readable, _, _ = select.select(list(open_fds), [], [], wait_seconds)\n"
+        "            for fd in readable:\n"
+        "                try:\n"
+        "                    chunk = os.read(fd, 65536)\n"
+        "                except BlockingIOError:\n"
+        "                    continue\n"
+        "                except InterruptedError:\n"
+        "                    continue\n"
+        "                except OSError:\n"
+        "                    chunk = b''\n"
+        "                if not chunk:\n"
+        "                    os.close(fd)\n"
+        "                    del open_fds[fd]\n"
+        "                elif fd == stdout_read:\n"
+        "                    if len(stdout_parts) + len(chunk) <= _COMMAND_OUTPUT_LIMIT:\n"
+        "                        stdout_parts.extend(chunk)\n"
+        "                    else:\n"
+        "                        room = _COMMAND_OUTPUT_LIMIT - len(stdout_parts)\n"
+        "                        if room > 0:\n"
+        "                            stdout_parts.extend(chunk[:room])\n"
+        "                        stdout_truncated = True\n"
+        "                else:\n"
+        "                    if len(stderr_parts) + len(chunk) <= _COMMAND_OUTPUT_LIMIT:\n"
+        "                        stderr_parts.extend(chunk)\n"
+        "                    else:\n"
+        "                        room = _COMMAND_OUTPUT_LIMIT - len(stderr_parts)\n"
+        "                        if room > 0:\n"
+        "                            stderr_parts.extend(chunk[:room])\n"
+        "                        stderr_truncated = True\n"
+        "        drain_end = time.monotonic() + 1.0\n"
+        "        for fd in list(open_fds):\n"
+        "            draining = True\n"
+        "            while draining and time.monotonic() < drain_end:\n"
+        "                try:\n"
+        "                    chunk = os.read(fd, 65536)\n"
+        "                except OSError:\n"
+        "                    break\n"
+        "                if not chunk:\n"
+        "                    break\n"
+        "                if fd == stdout_read:\n"
+        "                    if len(stdout_parts) + len(chunk) <= _COMMAND_OUTPUT_LIMIT:\n"
+        "                        stdout_parts.extend(chunk)\n"
+        "                    else:\n"
+        "                        room = _COMMAND_OUTPUT_LIMIT - len(stdout_parts)\n"
+        "                        if room > 0:\n"
+        "                            stdout_parts.extend(chunk[:room])\n"
+        "                        stdout_truncated = True\n"
+        "                else:\n"
+        "                    if len(stderr_parts) + len(chunk) <= _COMMAND_OUTPUT_LIMIT:\n"
+        "                        stderr_parts.extend(chunk)\n"
+        "                    else:\n"
+        "                        room = _COMMAND_OUTPUT_LIMIT - len(stderr_parts)\n"
+        "                        if room > 0:\n"
+        "                            stderr_parts.extend(chunk[:room])\n"
+        "                        stderr_truncated = True\n"
+        "            try:\n"
+        "                os.close(fd)\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "        if exit_status is None:\n"
+        "            _, exit_status = os.waitpid(pid, 0)\n"
+        "        if timed_out:\n"
+        "            message = f'指令執行逾時（{timeout} 秒）'\n"
+        "            return {'stdout': '', 'stderr': message, 'returncode': None, 'error_code': 'command_timeout', 'error_message': message, 'raw': {**command_raw, 'stdout': '', 'stderr': message, 'returncode': None, 'error_code': 'command_timeout', 'error_message': message}}\n"
+        "        returncode = -os.WTERMSIG(exit_status) if os.WIFSIGNALED(exit_status) else os.WEXITSTATUS(exit_status)\n"
+        "        stdout = bytes(stdout_parts).decode('utf-8', errors='replace')\n"
+        "        stderr = bytes(stderr_parts).decode('utf-8', errors='replace')\n"
+        "        result = {'ok': True, 'value': stdout, 'stdout': stdout, 'stderr': stderr, 'returncode': returncode, 'raw': {**command_raw, 'stdout': stdout, 'stderr': stderr, 'returncode': returncode}}\n"
+        "        if stdout_truncated or stderr_truncated:\n"
+        "            result['incomplete'] = True\n"
+        "            result['raw'].update({'error_code': 'content_truncated', 'error_message': '指令輸出超過收集上限，資料不完整；請縮小檢查範圍後重試。'})\n"
+        "        return result\n"
         "    except Exception as exc:\n"
         "        message = '指令無法執行：' + str(exc)\n"
         "        return {'stdout': '', 'stderr': str(exc), 'returncode': None, 'error_code': 'command_exception', 'error_message': message, 'raw': {**command_raw, 'stdout': '', 'stderr': str(exc), 'returncode': None, 'error_code': 'command_exception', 'error_message': message, 'error': str(exc)}}\n\n"
@@ -2303,15 +3846,72 @@ def _render_script(plan: dict[str, Any]) -> str:
         "    detail = str(collected.get('stderr') or collected.get('stdout') or '').strip().splitlines()\n"
         "    message = f'指令執行失敗（returncode {returncode}）'\n"
         "    return message + (f'：{detail[0][:300]}' if detail else '')\n\n"
+        "_JSON_PATH_MISSING = object()\n"
+        "def _parse_json_path(path):\n"
+        "    if not isinstance(path, str) or not path:\n"
+        "        return None\n"
+        "    if path.startswith('$'):\n"
+        "        path = path[1:]\n"
+        "        if path.startswith('.'):\n"
+        "            path = path[1:]\n"
+        "    if not path:\n"
+        "        return []\n"
+        "    tokens = []\n"
+        "    index = 0\n"
+        "    while index < len(path):\n"
+        "        if path[index] == '.':\n"
+        "            index += 1\n"
+        "            start = index\n"
+        "            while index < len(path) and path[index] not in '.[':\n"
+        "                index += 1\n"
+        "            if start == index:\n"
+        "                return None\n"
+        "            tokens.append(path[start:index])\n"
+        "        elif path[index] == '[':\n"
+        "            end = path.find(']', index)\n"
+        "            if end == -1:\n"
+        "                return None\n"
+        "            inner = path[index + 1:end].strip()\n"
+        "            if inner.isdigit() or (inner.startswith('-') and inner[1:].isdigit()):\n"
+        "                tokens.append(int(inner))\n"
+        "            elif len(inner) >= 2 and inner[0] in \"'\\\"\" and inner[-1] == inner[0]:\n"
+        "                tokens.append(inner[1:-1])\n"
+        "            else:\n"
+        "                return None\n"
+        "            index = end + 1\n"
+        "            if index < len(path) and path[index] not in '.[':\n"
+        "                return None\n"
+        "        else:\n"
+        "            start = index\n"
+        "            while index < len(path) and path[index] not in '.[':\n"
+        "                index += 1\n"
+        "            tokens.append(path[start:index])\n"
+        "    return tokens\n"
         "def _json_path(value, path):\n"
+        "    tokens = _parse_json_path(path)\n"
+        "    if tokens is None:\n"
+        "        return _JSON_PATH_MISSING\n"
         "    current = value\n"
-        "    for part in path.lstrip('$.').split('.'):\n"
-        "        if not part:\n"
-        "            continue\n"
-        "        if not isinstance(current, dict) or part not in current:\n"
-        "            return None\n"
-        "        current = current[part]\n"
+        "    for token in tokens:\n"
+        "        if isinstance(token, int):\n"
+        "            if not isinstance(current, list) or not -len(current) <= token < len(current):\n"
+        "                return _JSON_PATH_MISSING\n"
+        "            current = current[token]\n"
+        "        elif isinstance(current, dict) and token in current:\n"
+        "            current = current[token]\n"
+        "        else:\n"
+        "            return _JSON_PATH_MISSING\n"
         "    return current\n\n"
+        "def _json_values_equal(actual, expected):\n"
+        "    if isinstance(actual, bool) or isinstance(expected, bool):\n"
+        "        return isinstance(actual, bool) and isinstance(expected, bool) and actual == expected\n"
+        "    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):\n"
+        "        return actual == expected\n"
+        "    if isinstance(actual, dict) and isinstance(expected, dict):\n"
+        "        return actual.keys() == expected.keys() and all(_json_values_equal(actual[key], expected[key]) for key in actual)\n"
+        "    if isinstance(actual, list) and isinstance(expected, list):\n"
+        "        return len(actual) == len(expected) and all(_json_values_equal(item, wanted) for item, wanted in zip(actual, expected))\n"
+        "    return type(actual) is type(expected) and actual == expected\n\n"
         "def judge(step, collected):\n"
         "    if not collected.get('ok'):\n"
         "        return 'unknown', str(collected.get('error_message') or collected.get('error') or collected.get('error_code') or '收集失敗'), dict(collected.get('raw') or collected)\n"
@@ -2328,7 +3928,7 @@ def _render_script(plan: dict[str, Any]) -> str:
         "    if step.get('judgement_mode') == 'teacher':\n"
         "        notice = str(collected['raw']['error_message']) + '\\n' if collected.get('incomplete') else ''\n"
         "        return 'collected', notice + ('' if actual is None else str(actual)), dict(collected.get('raw') or collected)\n"
-        "    if collected.get('incomplete'):\n"
+        "    if collected.get('incomplete') and kind != 'returncode_equals':\n"
         "        return 'unknown', str(collected['raw']['error_message']), dict(collected['raw'])\n"
         "    if kind == 'returncode_equals':\n"
         "        passed = collected.get('returncode') == expected\n"
@@ -2336,11 +3936,15 @@ def _render_script(plan: dict[str, Any]) -> str:
         "        value = str(actual or '')\n"
         "        if assertion.get('normalize', 'strip') == 'strip':\n"
         "            value = value.strip()\n"
+        "            if isinstance(expected, str):\n"
+        "                expected = expected.strip()\n"
         "        passed = value == expected\n"
         "    elif kind == 'text_contains':\n"
         "        value = str(actual or '')\n"
         "        if assertion.get('normalize') == 'strip':\n"
         "            value = value.strip()\n"
+        "            if isinstance(expected, str):\n"
+        "                expected = expected.strip()\n"
         "        passed = expected in value\n"
         "    elif kind == 'exists':\n"
         "        passed = actual is expected\n"
@@ -2350,10 +3954,20 @@ def _render_script(plan: dict[str, Any]) -> str:
         "        passed = operators.get(assertion.get('operator'), False)\n"
         "    elif kind == 'json_path_equals':\n"
         "        parsed = actual if isinstance(actual, (dict, list)) else json.loads(str(actual))\n"
-        "        passed = _json_path(parsed, str(assertion.get('path') or '')) == expected\n"
+        "        actual_value = _json_path(parsed, str(assertion.get('path') or ''))\n"
+        "        if actual_value is _JSON_PATH_MISSING:\n"
+        "            message = f'找不到 JSON 路徑：{assertion.get(\"path\") or \"\"}'\n"
+        "            raw = dict(collected.get('raw') or collected)\n"
+        "            raw.update({'error_code': 'json_path_not_found', 'error_message': message})\n"
+        "            return 'unknown', message, raw\n"
+        "        passed = _json_values_equal(actual_value, expected)\n"
         "    else:\n"
         "        return 'unknown', 'unsupported assertion', {'error_code': 'unsupported_assertion'}\n"
         "    raw = dict(collected.get('raw') or collected)\n"
+        "    if passed and kind == 'returncode_equals' and raw.get('error_code') == 'content_truncated':\n"
+        "        raw.pop('error_code', None)\n"
+        "        raw.pop('error_message', None)\n"
+        "        raw['truncated'] = True\n"
         "    if not passed and kind == 'returncode_equals':\n"
         "        message = f'指令檢查未通過：預期 returncode {expected}，實際為 {returncode}'\n"
         "        raw.update({'error_code': 'unexpected_returncode', 'error_message': message})\n"
@@ -2385,13 +3999,35 @@ _POLICY_VIEW_KEPT_KEYS = frozenset(
 )
 
 
+def _policy_placeholder_url(url: str) -> str:
+    """只保留 scheme 與 netloc，路徑換成中性佔位、查詢與片段清空。
+
+    政策檢視只用來確認主機與方法是否合法；路徑裡的 reset／fix
+    等字是 GET 檢查的目標，不是危險操作。保留 netloc（含 IPv6
+    括號與連接埠）讓網路檢查仍能辨識主機，特殊字元不影響
+    這裡的解析，因為直接以 urlparse 處理完整網址字串。
+    """
+
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return "http://localhost/policy-placeholder"
+    if not parsed.scheme or not parsed.netloc:
+        return "http://localhost/policy-placeholder"
+    return urlunparse(
+        parsed._replace(path="/policy-placeholder", params="", query="", fragment="")
+    )
+
+
 def _policy_view_plan(value: Any) -> Any:
     """Return the plan with inert data strings replaced by a neutral placeholder."""
 
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
-            if key in _POLICY_VIEW_KEPT_KEYS:
+            if key == "url" and isinstance(item, str):
+                result[key] = _policy_placeholder_url(item)
+            elif key in _POLICY_VIEW_KEPT_KEYS:
                 result[key] = item
             elif key == "path" and isinstance(item, str):
                 result[key] = "/policy-placeholder"

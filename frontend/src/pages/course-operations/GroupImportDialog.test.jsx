@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import GroupImportDialog from "./GroupImportDialog";
+import { flush, root, setupRoot } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -17,16 +17,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => ({ t: mocks.t }),
 }));
 
-let root;
-let host;
 let client;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function render(props = {}) {
   const onImport = vi.fn();
@@ -42,20 +33,16 @@ function submitButton() {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
   client = createTestQueryClient();
   mocks.list.mockReset();
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 describe("GroupImportDialog", () => {
   test("preselects the first group that has students and imports it", async () => {
@@ -112,5 +99,22 @@ describe("GroupImportDialog", () => {
 
     expect(document.body.textContent).toContain("boom");
     expect(submitButton().disabled).toBe(true);
+  });
+
+  test("匯入進行中取消鈕停用，匯入鈕也停用，不會關掉對話框卻讓匯入照樣完成", async () => {
+    const cls = { id: "g1", name: "資管三甲", member_count: 41, student_count: 40 };
+    mocks.list.mockResolvedValue({ data: [cls], count: 1 });
+    const onClose = vi.fn();
+
+    await render({ busy: true, onClose });
+
+    const cancelButton = [...document.querySelectorAll("button")].find(
+      (button) => button.textContent === "GroupImportDialog.cancel",
+    );
+    expect(cancelButton).toBeTruthy();
+    expect(cancelButton.disabled).toBe(true);
+    expect(submitButton().disabled).toBe(true);
+    await act(async () => { cancelButton.click(); });
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

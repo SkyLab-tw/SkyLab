@@ -5,12 +5,14 @@ import MachineTerminal from "./MachineTerminal";
 import { buildTerminal } from "./terminalLines";
 import styles from "./MachineCard.module.scss";
 
-const KNOWN_STATUSES = ["running", "starting", "stopped", "provisioning", "failed", "expired"];
-const STATUS_DOT = { running: styles.dotSuccess, starting: styles.dotPending, provisioning: styles.dotPending, failed: styles.dotDanger };
+const KNOWN_STATUSES = ["running", "starting", "stopped", "provisioning", "failed", "expired", "scheduled", "paused", "deleting"];
+const STATUS_DOT = { running: styles.dotSuccess, starting: styles.dotPending, provisioning: styles.dotPending, scheduled: styles.dotPending, deleting: styles.dotDanger, failed: styles.dotDanger };
 /* 終端亮著＝機器有在動；其餘（關機、失敗、到期、未知）螢幕轉灰 */
 const SCREEN_ON = ["running", "starting", "provisioning"];
-/* 使用時段擋住開機時，按鈕的文字與滑過看到的完整說明 */
+/* 不能開機的原因（班級非 active、到期、時段沒開始／已結束）時，按鈕的文字與滑過看到的完整說明 */
 const WINDOW_BLOCKED = {
+  class_inactive: { action: "HomeOverview.actionClassInactive", hint: "HomeOverview.classInactiveHint" },
+  expired: { action: "HomeOverview.actionExpired", hint: "HomeOverview.expiredHint" },
   window_ended: { action: "HomeOverview.actionWindowEnded", hint: "HomeOverview.windowEndedHint" },
   window_not_started: { action: "HomeOverview.actionWindowNotStarted", hint: "HomeOverview.windowNotStartedHint" },
 };
@@ -44,22 +46,39 @@ export default function MachineCard({ machine, openingMachineId, onOpen, onInfo,
   /* 按下「啟動並進入」後父層要等開完才更新狀態，這段期間卡片就當作開機中 */
   const booting = machine.status === "starting" || (openingThis && machine.status === "stopped");
   const shownStatus = booting ? "starting" : status;
-  /* 個人申請的使用時段沒開始／已結束：後端一定擋開機，卡片先講清楚，不讓人按了才失敗 */
+  /* 不能開機的原因：後端一定擋開機，卡片先講清楚，不讓人按了才失敗 */
   const windowBlocked = machine.status !== "running" ? machine.start_blocked_reason ?? null : null;
-  const launchable = ["running", "stopped"].includes(machine.status) && !windowBlocked;
+  const blockedInfo = windowBlocked ? WINDOW_BLOCKED[windowBlocked] : null;
+  /* 班級不是 active 時後端把 can_control 設為 false，操作一律會被拒絕：卡片先停用，不讓人按了才看到錯誤 */
+  const canControl = machine.can_control !== false;
+  const launchable = canControl && ["running", "stopped"].includes(machine.status) && !windowBlocked;
   const provisioning = machine.status === "provisioning";
   const actionKey = opening
     ? "StudentHomePage.actionStarting"
-    : windowBlocked
-      ? WINDOW_BLOCKED[windowBlocked].action
-      : machine.status === "running"
-        ? "StudentHomePage.actionEnter"
-        : machine.status === "stopped"
-          ? "StudentHomePage.actionStartAndEnter"
-          : provisioning ? "HomeOverview.actionProvisioning" : "HomeOverview.unavailable";
-  const actionIcon = windowBlocked ? "event_busy" : opening || provisioning ? "hourglass_top" : "play_arrow";
+    : blockedInfo
+      ? blockedInfo.action
+      : machine.status === "scheduled"
+        ? "HomeOverview.actionScheduled"
+        : machine.status === "deleting"
+          ? "HomeOverview.actionDeleting"
+          : machine.status === "paused"
+            ? "HomeOverview.actionPaused"
+            : provisioning
+              ? "HomeOverview.actionProvisioning"
+              : (machine.status === "running" || machine.status === "stopped") && !canControl
+                ? "HomeOverview.actionControlUnavailable"
+                : machine.status === "running"
+                  ? "StudentHomePage.actionEnter"
+                  : machine.status === "stopped"
+                    ? "StudentHomePage.actionStartAndEnter"
+                    : "HomeOverview.unavailable";
+  const actionIcon = windowBlocked
+    ? "event_busy"
+    : opening || provisioning || machine.status === "scheduled" || machine.status === "deleting"
+      ? "hourglass_top"
+      : machine.status === "paused" ? "pause_circle" : "play_arrow";
   /* 關機只給執行中、且沒有正在開機／連線的機器 */
-  const canShutdown = Boolean(onShutdown) && machine.status === "running" && !openingThis;
+  const canShutdown = Boolean(onShutdown) && canControl && machine.status === "running" && !openingThis;
   const view = openingThis && status === "running" ? "connecting" : shownStatus;
   const terminal = buildTerminal(machine, { view, now, lang: i18n?.language, t });
   /* 班級機、快速練習機標題用課程環境名稱（cls-xxx-1-1 這種主機名學生看不懂），滑過仍看得到主機名；
@@ -82,7 +101,9 @@ export default function MachineCard({ machine, openingMachineId, onOpen, onInfo,
       <div className={styles.actions}>
         <button type="button" className={styles.launchButton} onClick={() => onOpen(machine)}
           disabled={openingMachineId !== null || !launchable || shuttingDown}
-          title={windowBlocked ? t(WINDOW_BLOCKED[windowBlocked].hint) : undefined}>
+          title={blockedInfo ? t(blockedInfo.hint)
+            : !canControl && (machine.status === "running" || machine.status === "stopped")
+              ? t("HomeOverview.controlUnavailableHint") : undefined}>
           {/* 開機中／環境配置中的沙漏：全站處理中圖示統一轉圈（MIcon spin） */}
           <MIcon name={actionIcon} size={18} spin={!windowBlocked && (opening || provisioning)} />
           {t(actionKey)}

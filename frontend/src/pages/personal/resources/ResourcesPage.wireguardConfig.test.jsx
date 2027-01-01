@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 /* 資源頁的「WireGuard 設定檔」按鈕：按了才掛上對話框（沒按之前不會去問後端），關掉就卸載 */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { withQueryClient } from "../../../queries/testing";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -39,34 +39,17 @@ vi.mock("./WireGuardConfigDialog", () => ({
   ),
 }));
 
-let root;
-let host;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 const dialog = () => host.querySelector("[data-testid='wireguard-dialog']");
 const button = (label) => [...host.querySelectorAll("button")].find((el) => el.textContent.includes(label));
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.list.mockResolvedValue([]);
   mocks.listMySessions.mockResolvedValue([]);
   mocks.listRequests.mockResolvedValue({ data: [] });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("the WireGuard config button opens the dialog and closing unmounts it", async () => {
   await act(async () => { root.render(withQueryClient(<ResourcesPage />)); });

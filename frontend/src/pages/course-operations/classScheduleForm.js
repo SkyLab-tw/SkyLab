@@ -28,6 +28,9 @@ export function rocTermOf(date) {
 /** 一週最多幾個時段（後端 app/domain/class_schedule.py 的 MAX_SLOTS，改一邊要改另一邊） */
 export const MAX_SLOTS = 7;
 
+/** 課程期間最多幾週（後端 class_lifecycle_service 的 MAX_CLASS_WEEKS，改一邊要改另一邊） */
+export const MAX_CLASS_WEEKS = 104;
+
 /** 後端的時段（snake_case、時間帶秒）→ 表單用的時段；key 給清單當穩定的 React key */
 function formSlot(slot) {
   return {
@@ -113,10 +116,53 @@ export function countMeetings(form) {
 }
 
 /**
- * 這份課表為什麼還不能存；可以存回 null。規則與後端相同
- * （class_schedule.slot_problem 加上「期間內至少要有一次上課」），先擋下來老師不必等伺服器回錯。
+ * 期間是不是超過後端的上限：結束日離開始日超過 104 週就算；另外週次是從
+ * 第一次上課那週的週一算起（後端 week_one_monday），第一次上課落在開始日
+ * 之後幾天時，期間還不到 728 天也可能落進第 105 週，兩種都要擋。
  */
-export function scheduleProblem(form) {
+function scheduleTooLong(first, last, slots) {
+  if ((last - first) / DAY_MS > MAX_CLASS_WEEKS * 7) return true;
+  const days = Math.round((last - first) / DAY_MS) + 1;
+  const firstWeekday = (new Date(first).getUTCDay() + 6) % 7;
+  let firstOffset = null;
+  for (const slot of slots) {
+    const offset = (Number(slot.weekday) - firstWeekday + 7) % 7;
+    if (offset < days && (firstOffset === null || offset < firstOffset)) firstOffset = offset;
+  }
+  if (firstOffset === null) return false;
+  const firstMeeting = first + firstOffset * DAY_MS;
+  const weekOneMonday = firstMeeting - ((new Date(firstMeeting).getUTCDay() + 6) % 7) * DAY_MS;
+  return Math.floor((last - weekOneMonday) / DAY_MS / 7) + 1 > MAX_CLASS_WEEKS;
+}
+
+/**
+ * 課表是不是已經結束了：結束日當天最晚的下課時間已過（後端 class_end_at
+ * 取所有時段裡最晚的下課時間，不看星期幾）。表單沒有班級時區，結束時刻
+ * 以瀏覽器當地時間解讀，後端仍以班級時區為準，只差在時區偏移內的邊界。
+ */
+function scheduleAlreadyEnded(form, now) {
+  if (!(now instanceof Date) || Number.isNaN(now.getTime())) return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(form.endDate ?? ""));
+  if (!match) return false;
+  const latestEnd = form.slots
+    .map((slot) => String(slot.endTime ?? ""))
+    .filter(Boolean)
+    .sort()
+    .at(-1);
+  if (!latestEnd) return false;
+  const [hour, minute] = latestEnd.split(":").map(Number);
+  if (Number.isNaN(hour) || Number.isNaN(minute)) return false;
+  const endsAt = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), hour, minute);
+  return now >= endsAt;
+}
+
+/**
+ * 這份課表為什麼還不能存；可以存回 null。規則與後端相同
+ * （class_schedule.slot_problem、validate_schedule_span、ensure_schedule_not_ended
+ * 加上「期間內至少要有一次上課」），先擋下來老師不必等伺服器回錯。
+ * now 只是給測試用的，畫面不傳就用實際時間。
+ */
+export function scheduleProblem(form, now = new Date()) {
   const first = dayStamp(form.startDate);
   const last = dayStamp(form.endDate);
   if (Number.isNaN(first) || Number.isNaN(last)) return "dates_missing";
@@ -136,7 +182,9 @@ export function scheduleProblem(form) {
     ),
   );
   if (overlaps) return "overlap";
+  if (scheduleTooLong(first, last, form.slots)) return "too_long";
   if (countMeetings(form) === 0) return "no_sessions";
+  if (scheduleAlreadyEnded(form, now)) return "already_ended";
   return null;
 }
 

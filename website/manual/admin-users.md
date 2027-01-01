@@ -46,7 +46,7 @@ This switch is separate from self-registration and needs no mail server. When it
 ### Approve or reject a pending registration
 
 1. Look at the **Pending registrations** panel. The number in the title is how many accounts are waiting. The panel starts collapsed; click the title to show the accounts.
-2. For each account, click **Approve** to let it sign in, or **Reject** to leave it unusable.
+2. For each account, click **Approve** to let it sign in, or **Reject** to leave it unusable. Clicking **Reject** first asks for confirmation; a rejected account can't sign in, and the same email address can't register again. If you reject by mistake, click the check-mark icon, **Re-approve registration**, on that account's row in the user list.
 3. When nothing is pending, the panel shows "No registrations await review".
 
 Click the **Pending registrations** title again to collapse the panel; the number in the title stays visible while it is collapsed. The browser on this computer remembers whether you left it open the next time you come back.
@@ -85,7 +85,7 @@ To change this person's AI API limits, expand **AI API quota** before clicking *
 2. Untick **Enable account** to disable it, or tick it to enable it again.
 3. Click **Save**.
 
-A disabled account cannot sign in until it is enabled again. **Enable account** is locked for accounts that have not finished registration (email not verified yet, awaiting approval, or rejected); use **Approve** in the pending list for accounts waiting for review.
+A disabled account cannot sign in until it is enabled again. **Enable account** is locked for accounts that have not finished registration (email not verified yet, awaiting approval, or rejected); use **Approve** in the pending list for accounts waiting for review. Use **Re-approve registration** in the user list for rejected accounts.
 
 ![Disable or enable an account (numbers match the steps above)](/manual-shots/en/admin-users/s07.webp)
 
@@ -199,10 +199,10 @@ The summary cards above the list show **Total Users**, **Active**, **Teachers** 
 
 - You cannot delete, disable or change the role of your own account, and your own row has no selection box.
 - The last active administrator cannot be disabled or given another role, so the platform always keeps at least one administrator.
-- Deleting a user fails while the user still owns provisioned machines (including machines in the Recycle Bin), or while a teacher still owns teaching classes (disable the account or hand the class over first).
+- Deleting a user fails while the user still owns provisioned machines (including machines in the Recycle Bin); delete the machines first and permanently delete them from the Recycle Bin before deleting the account. A teacher account with class records (including archived classes) cannot be deleted; disable the account instead if it is no longer used.
 - Accounts that users delete themselves on [Account Settings](/manual/account) also go to the Recycle Bin, and only an administrator can restore them.
 - An account's email cannot be changed while its registration is not yet approved.
-- LDAP accounts get their role from directory groups at every LDAP sign-in when group mapping is configured, so a role you change here can be overwritten. See [LDAP](/manual/ldap).
+- LDAP accounts get their role from directory groups at every LDAP sign-in, so a role you change here can be overwritten; however, an administrator role is kept when no administrator group is set, and a teacher role is not demoted to student when no teacher group is set. See [LDAP](/manual/ldap).
 - Administrators are not limited by quotas; per-user quotas for other users are set on [Resource Policies](/manual/governance).
 - Deleted accounts no longer count as members of any group.
 - The list refreshes itself in the background while the page is open.

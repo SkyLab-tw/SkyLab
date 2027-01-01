@@ -207,6 +207,7 @@
 .badge_running   { background: color-mix(in srgb, var(--color-info)    14%, transparent); color: var(--color-info); }
 .badge_completed { background: color-mix(in srgb, var(--color-success) 12%, transparent); color: var(--color-success); }
 .badge_failed    { background: color-mix(in srgb, var(--color-danger)  12%, transparent); color: var(--color-danger); }
+.badge_rejected  { background: color-mix(in srgb, var(--color-danger)  12%, transparent); color: var(--color-danger); }
 .badge_blocked   { background: color-mix(in srgb, var(--color-pending) 14%, transparent); color: var(--color-pending); }
 .badge_cancelled { background: var(--color-hover); color: var(--color-text-muted); }
 .badge_unknown   { background: var(--color-hover); color: var(--color-text-muted); }

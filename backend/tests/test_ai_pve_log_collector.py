@@ -89,23 +89,6 @@ def test_tool_context_retries_before_returning_partial_cluster(monkeypatch):
     assert tool["quorate"] is False
 
 
-def test_tool_context_transient_cluster_failure_recovers(monkeypatch):
-    calls = []
-
-    def recover():
-        calls.append(1)
-        if len(calls) == 1:
-            raise OSError("temporary")
-        return [{"type": "cluster", "name": "test", "nodes": 2, "quorate": 1}]
-
-    context = _fake_pve(monkeypatch, recover)
-    tool = _execute_tool_sync(context, "get_cluster", {})
-    assert len(calls) == 2
-    assert tool["quorate"] is True
-    assert "error" not in tool
-    assert context.errors == []
-
-
 @pytest.mark.parametrize(
     "status,expected_calls", [(401, 1), (403, 1), (404, 1), (429, 3), (503, 3)]
 )

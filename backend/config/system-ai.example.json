@@ -1,7 +1,6 @@
 {
   "route_mode": "auto",
   "template_recommendation": {
-    "backend_node_gpu_map": {},
     "vllm": {
       "enable_thinking": false,
       "timeout": 30,
@@ -99,7 +98,7 @@
     }
   },
   "assistant": {
-    "thinking": "none",
+    "thinking": "low",
     "max_rounds": 4,
     "timeout": 60,
     "temperature": 0.2,

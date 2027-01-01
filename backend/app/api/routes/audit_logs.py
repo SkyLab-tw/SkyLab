@@ -160,8 +160,7 @@ def get_resource_audit_logs(
     skip: SkipParam = 0,
     limit: LimitParam = 100,
 ):
-    # 用 resource_vmid 而不是 vmid：VMID 會被新機器回收，只比對 vmid 會把前一任
-    # 擁有者（別的租戶）的信箱、IP、操作細節一起回給現任擁有者
-    return audit_service.get_all(
-        session=session, resource_vmid=vmid, skip=skip, limit=limit
+    # 截點與遮罩規則在 service（audit_service.get_resource_logs）
+    return audit_service.get_resource_logs(
+        session=session, viewer=current_user, vmid=vmid, skip=skip, limit=limit
     )

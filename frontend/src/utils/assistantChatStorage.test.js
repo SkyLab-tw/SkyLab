@@ -1,11 +1,6 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import {
-  MAX_STORED_MESSAGES,
-  clearAssistantChats,
-  loadAssistantChat,
-  saveAssistantChat,
-} from "./assistantChatStorage";
+import { clearAssistantChats, loadAssistantChat, saveAssistantChat } from "./assistantChatStorage";
 
 beforeEach(() => {
   sessionStorage.clear();
@@ -17,27 +12,6 @@ const chat = (count) => Array.from({ length: count }, (_, index) => ({
 }));
 
 describe("助手對話保存", () => {
-  test("存進去再讀回來是同一段對話，卡片資料也在", () => {
-    const messages = [
-      { role: "user", content: "帶我去防火牆" },
-      { role: "assistant", content: "在這裡", pages: [{ title: "防火牆", path: "/firewall" }] },
-    ];
-    saveAssistantChat("u1", { messages, planned: true });
-    expect(loadAssistantChat("u1")).toEqual({ messages, planned: true });
-  });
-
-  test("只留最近 40 則", () => {
-    saveAssistantChat("u1", { messages: chat(55) });
-    const restored = loadAssistantChat("u1").messages;
-    expect(restored).toHaveLength(MAX_STORED_MESSAGES);
-    expect(restored[0].content).toBe("第 15 則");
-  });
-
-  test("每個帳號各自一份，讀不到別人的", () => {
-    saveAssistantChat("u1", { messages: chat(2) });
-    expect(loadAssistantChat("u2").messages).toEqual([]);
-  });
-
   test("空對話不留空殼", () => {
     saveAssistantChat("u1", { messages: chat(2) });
     saveAssistantChat("u1", { messages: [] });

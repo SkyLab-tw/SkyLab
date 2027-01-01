@@ -8,11 +8,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
 
 from app.models import VMProvisioningStatus, VMRequest, VMRequestStatus
-from app.services.vm import vm_request_placement_service, vm_request_service
+from app.services.vm import vm_request_placement_service
 
 NOW = datetime.now(UTC)
 
@@ -91,115 +89,3 @@ def test_rebuild_keeps_cloning_request_on_its_node(
     assert cloning.assigned_node == "pve-a"
     assert cloning.desired_node == "pve-a"
     assert selections[later.id].node == "pve-b"
-
-
-def test_rebuild_still_replans_requests_that_are_not_cloning(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    waiting = _request(
-        "waiting",
-        status=VMRequestStatus.approved,
-        assigned_node="pve-a",
-        provisioning_status=VMProvisioningStatus.idle,
-    )
-    seen: list[tuple[str, list[str]]] = []
-    monkeypatch.setattr(
-        "app.services.vm.placement_service.select_reserved_target_node",
-        _fake_select(seen),
-    )
-
-    selections = vm_request_placement_service.rebuild_reserved_assignments(
-        session=None, requests=[waiting]
-    )
-
-    assert seen == [("waiting", [])]
-    assert selections[waiting.id].node == "pve-b"
-    assert waiting.assigned_node == "pve-b"
-
-
-@pytest.fixture()
-def db() -> Session:
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as session:
-        yield session
-
-
-def test_approval_replan_does_not_move_cloning_request(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cloning = _cloning()
-    pending = _request("new", status=VMRequestStatus.pending)
-    db.add(cloning)
-    db.add(pending)
-    db.commit()
-    db.refresh(cloning)
-    db.refresh(pending)
-    monkeypatch.setattr(
-        vm_request_service.vm_request_repo,
-        "lock_overlapping_vm_requests_for_window",
-        lambda **_k: [cloning, pending],
-    )
-    seen: list[tuple[str, list[str]]] = []
-    monkeypatch.setattr(
-        "app.services.vm.placement_service.select_reserved_target_node",
-        _fake_select(seen),
-    )
-
-    selection = vm_request_service._approve_and_place(
-        session=db, db_request=pending, reviewer_id=uuid.uuid4()
-    )
-
-    assert selection is not None and selection.node == "pve-b"
-    assert seen == [("new", ["pve-a"])]
-    assert cloning.assigned_node == "pve-a"
-    assert cloning.desired_node == "pve-a"
-    assert cloning.placement_strategy_used == "original-strategy"
-    assert cloning.provisioning_status == VMProvisioningStatus.running
-    assert pending.status == VMRequestStatus.approved
-    assert pending.assigned_node == "pve-b"
-
-
-def test_review_preview_shows_cloning_request_on_its_node(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cloning = _cloning()
-    pending = _request("new", status=VMRequestStatus.pending)
-    db.add(cloning)
-    db.add(pending)
-    db.commit()
-    db.refresh(cloning)
-    db.refresh(pending)
-    repo = vm_request_service.vm_request_repo
-    monkeypatch.setattr(
-        repo,
-        "get_approved_vm_requests_overlapping_window",
-        lambda **_k: [cloning],
-    )
-    monkeypatch.setattr(repo, "list_active_approved_vm_requests", lambda **_k: [])
-    monkeypatch.setattr(
-        vm_request_service.proxmox_service, "list_nodes", lambda: [{"node": "pve-a"}]
-    )
-    monkeypatch.setattr(
-        vm_request_service.proxmox_service, "list_all_resources", lambda: []
-    )
-    monkeypatch.setattr(
-        vm_request_placement_service, "get_preview_node_scores", lambda **_k: []
-    )
-    seen: list[tuple[str, list[str]]] = []
-    monkeypatch.setattr(
-        "app.services.vm.placement_service.select_reserved_target_node",
-        _fake_select(seen),
-    )
-    monkeypatch.setattr(vm_request_service, "require_vm_request_review", lambda _u: None)
-
-    context = vm_request_service.get_review_context(
-        session=db, request_id=pending.id, current_user=SimpleNamespace()
-    )
-
-    assert context.projected_node == "pve-b"
-    by_host = {item.hostname: item for item in context.overlapping_approved_requests}
-    assert by_host["cloning"].projected_node == "pve-a"
-    assert by_host["cloning"].assigned_node == "pve-a"

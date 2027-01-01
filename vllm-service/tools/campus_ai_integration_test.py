@@ -1,8 +1,14 @@
-"""SkyLab 主 backend 的 AI 整合測試（範本推薦聊天、AI-PVE 聊天）。
+"""SkyLab 主 backend 的 AI 整合測試（範本推薦、AI-PVE 聊天）。
 
-以一般帳號登入 backend 後呼叫 /ai/template-recommendation/chat 與
-/ai/pve-log/chat，確認 backend → LiteLLM → vLLM 整條路徑可用。帳號已綁定
-兩步驟驗證時，以 --totp-code（或 CAMPUS_BACKEND_TOTP_CODE）提供當下的驗證碼。
+範本推薦 /ai/template-recommendation/recommend 一般帳號即可呼叫；AI-PVE 聊天
+/ai/pve-log/chat 只給管理員（後端 AdminUser），一般帳號會回 403。所以完整執行
+需要管理員帳號；只想驗一般帳號路徑時加 --skip-pve-chat，只跑範本推薦。
+
+啟用 Cloudflare Turnstile 的部署上，帳密登入需要 X-Turnstile-Token，這支腳本
+無法產生。改用事先取得的存取 token 免登入執行：設環境變數
+CAMPUS_BACKEND_ACCESS_TOKEN（只從環境變數讀，不接受命令列參數），腳本會略過
+登入直接用它。帳號已綁定兩步驟驗證時，以 --totp-code（或
+CAMPUS_BACKEND_TOTP_CODE）提供當下的驗證碼。
 
     python tools/campus_ai_integration_test.py --username user@example.com --password ... --strict
 """
@@ -30,6 +36,27 @@ class CaseResult:
     detail: dict[str, Any]
 
 
+def _http_error_detail(exc: httpx.HTTPError) -> str:
+    """例外說明：類別名稱必帶（httpx.ReadTimeout 的 str() 是空字串）。"""
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
+def _is_turnstile_error(text: str) -> bool:
+    """後端回應是否表示登入被 Cloudflare Turnstile 擋下。"""
+    lowered = text.lower()
+    return any(
+        marker in lowered or marker in text
+        for marker in (
+            "turnstile",
+            "機器人",
+            "我不是機器人",
+            "i am human",
+            "human verification",
+            "ロボット",
+        )
+    )
+
+
 class CampusAIIntegrationTester:
     def __init__(
         self,
@@ -41,6 +68,7 @@ class CampusAIIntegrationTester:
         timeout: float,
         verify_ssl: bool,
         totp_code: str = "",
+        access_token: str = "",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_v1_str = api_v1_str
@@ -49,7 +77,9 @@ class CampusAIIntegrationTester:
         self.timeout = timeout
         self.verify_ssl = verify_ssl
         self.totp_code = totp_code
-        self._access_token = ""
+        # 預先簽發的存取 token（只從 CAMPUS_BACKEND_ACCESS_TOKEN 讀）：
+        # 有給就直接用、略過帳密登入（啟用 Turnstile 的部署登入會被擋）。
+        self._access_token = access_token.strip()
 
     @property
     def api_base(self) -> str:
@@ -87,9 +117,16 @@ class CampusAIIntegrationTester:
             data={"username": self.username, "password": self.password},
         )
         if response.status_code != 200:
-            raise RuntimeError(
+            message = (
                 f"Login failed with status {response.status_code}: {response.text}"
             )
+            if response.status_code == 400 and _is_turnstile_error(response.text):
+                message += (
+                    "（此部署可能已啟用 Cloudflare Turnstile，帳密登入需要 "
+                    "X-Turnstile-Token；請改用環境變數 CAMPUS_BACKEND_ACCESS_TOKEN "
+                    "提供事先取得的存取 token。）"
+                )
+            raise RuntimeError(message)
         payload = response.json()
         if payload.get("totp_required"):
             payload = await self._complete_totp(str(payload.get("totp_token") or ""))
@@ -120,22 +157,31 @@ class CampusAIIntegrationTester:
             raise RuntimeError("Missing access token. Call login() first.")
         return {"Authorization": f"Bearer {self._access_token}"}
 
-    async def run_template_chat(self, prompt: str) -> CaseResult:
+    async def run_template_recommendation(self, prompt: str) -> CaseResult:
         started = time.perf_counter()
-        response = await self._request(
-            "POST",
-            "/ai/template-recommendation/chat",
-            headers=self._auth_headers(),
-            json_body={
-                "messages": [{"role": "user", "content": prompt}],
-                "top_k": 5,
-            },
-        )
+        try:
+            response = await self._request(
+                "POST",
+                "/ai/template-recommendation/recommend",
+                headers=self._auth_headers(),
+                json_body={
+                    "messages": [{"role": "user", "content": prompt}],
+                    "top_k": 5,
+                },
+            )
+        except httpx.HTTPError as exc:
+            return CaseResult(
+                name="template_recommendation",
+                success=False,
+                status_code=None,
+                elapsed_ms=int((time.perf_counter() - started) * 1000),
+                detail={"error": _http_error_detail(exc)},
+            )
         elapsed_ms = int((time.perf_counter() - started) * 1000)
 
         if response.status_code != 200:
             return CaseResult(
-                name="template_recommendation_chat",
+                name="template_recommendation",
                 success=False,
                 status_code=response.status_code,
                 elapsed_ms=elapsed_ms,
@@ -143,29 +189,53 @@ class CampusAIIntegrationTester:
             )
 
         data = response.json()
+        # /recommend 回的是規劃結果，不是自由對話：摘要在 summary
+        # （final_plan.summary 是同一份摘要），token 用量在 ai_metrics。
+        final_plan = data.get("final_plan")
+        summary = str(
+            data.get("summary")
+            or (final_plan.get("summary") if isinstance(final_plan, dict) else "")
+            or ""
+        )
+        metrics = data.get("ai_metrics")
+        metrics = metrics if isinstance(metrics, dict) else {}
+        detail: dict[str, Any] = {
+            "prompt": prompt,
+            "summary_preview": summary[:180],
+            "fallback": bool(data.get("fallback")),
+            "prompt_tokens": int(metrics.get("prompt_tokens") or 0),
+            "completion_tokens": int(metrics.get("completion_tokens") or 0),
+            "total_tokens": int(metrics.get("total_tokens") or 0),
+            "elapsed_seconds": float(metrics.get("elapsed_seconds") or 0.0),
+        }
+        # 200 但摘要為空不算成功，與 run_pve_chat 的標準一致。
+        if not summary.strip():
+            detail["error"] = "推薦摘要為空"
         return CaseResult(
-            name="template_recommendation_chat",
-            success=True,
+            name="template_recommendation",
+            success=bool(summary.strip()),
             status_code=response.status_code,
             elapsed_ms=elapsed_ms,
-            detail={
-                "prompt": prompt,
-                "reply_preview": str(data.get("reply") or "")[:180],
-                "prompt_tokens": int(data.get("prompt_tokens") or 0),
-                "completion_tokens": int(data.get("completion_tokens") or 0),
-                "total_tokens": int(data.get("total_tokens") or 0),
-                "tokens_per_second": float(data.get("tokens_per_second") or 0.0),
-            },
+            detail=detail,
         )
 
     async def run_pve_chat(self, prompt: str) -> CaseResult:
         started = time.perf_counter()
-        response = await self._request(
-            "POST",
-            "/ai/pve-log/chat",
-            headers=self._auth_headers(),
-            json_body={"message": prompt},
-        )
+        try:
+            response = await self._request(
+                "POST",
+                "/ai/pve-log/chat",
+                headers=self._auth_headers(),
+                json_body={"message": prompt},
+            )
+        except httpx.HTTPError as exc:
+            return CaseResult(
+                name="pve_chat",
+                success=False,
+                status_code=None,
+                elapsed_ms=int((time.perf_counter() - started) * 1000),
+                detail={"error": _http_error_detail(exc)},
+            )
         elapsed_ms = int((time.perf_counter() - started) * 1000)
 
         if response.status_code != 200:
@@ -212,7 +282,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--username",
         default=os.getenv("CAMPUS_BACKEND_USERNAME", ""),
-        help="Backend login username/email",
+        help="Backend login username/email（跑 AI-PVE 聊天時必須是管理員帳號；一般帳號請加 --skip-pve-chat）",
     )
     parser.add_argument(
         "--password",
@@ -227,12 +297,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--template-prompt",
         default=os.getenv("CAMPUS_TEMPLATE_PROMPT", "我想建立python環境"),
-        help="Prompt for template recommendation chat",
+        help="Prompt for template recommendation",
     )
     parser.add_argument(
         "--pve-prompt",
         default=os.getenv("CAMPUS_PVE_PROMPT", "請幫我看節點狀態"),
         help="Prompt for AI-PVE chat",
+    )
+    parser.add_argument(
+        "--skip-pve-chat",
+        action="store_true",
+        help="略過 AI-PVE 聊天（只給管理員帳號），只跑一般帳號可用的範本推薦",
     )
     parser.add_argument(
         "--timeout",
@@ -272,10 +347,13 @@ def _print_summary(results: list[CaseResult]) -> None:
 
 
 async def _run(args: argparse.Namespace) -> tuple[list[CaseResult], dict[str, Any]]:
-    if not args.username or not args.password:
+    # 預先簽發的存取 token 只從環境變數讀：啟用 Turnstile 的部署無法以帳密登入。
+    access_token = os.getenv("CAMPUS_BACKEND_ACCESS_TOKEN", "").strip()
+    if not access_token and (not args.username or not args.password):
         raise RuntimeError(
             "Missing credentials. Set --username/--password or env "
-            "CAMPUS_BACKEND_USERNAME/CAMPUS_BACKEND_PASSWORD"
+            "CAMPUS_BACKEND_USERNAME/CAMPUS_BACKEND_PASSWORD, or provide a "
+            "preset access token via CAMPUS_BACKEND_ACCESS_TOKEN"
         )
 
     tester = CampusAIIntegrationTester(
@@ -286,14 +364,17 @@ async def _run(args: argparse.Namespace) -> tuple[list[CaseResult], dict[str, An
         timeout=args.timeout,
         verify_ssl=not args.insecure,
         totp_code=args.totp_code.strip(),
+        access_token=access_token,
     )
 
-    await tester.login()
+    if not access_token:
+        await tester.login()
 
     results: list[CaseResult] = []
 
-    results.append(await tester.run_template_chat(args.template_prompt))
-    results.append(await tester.run_pve_chat(args.pve_prompt))
+    results.append(await tester.run_template_recommendation(args.template_prompt))
+    if not args.skip_pve_chat:
+        results.append(await tester.run_pve_chat(args.pve_prompt))
 
     payload = {
         "base_url": args.base_url,
@@ -312,7 +393,8 @@ def main() -> int:
     try:
         results, payload = asyncio.run(_run(args))
     except Exception as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        # 類別名稱必帶：httpx.ReadTimeout 的 str() 是空字串，只印 {exc} 會看不到原因。
+        print(f"[ERROR] {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 
     _print_summary(results)

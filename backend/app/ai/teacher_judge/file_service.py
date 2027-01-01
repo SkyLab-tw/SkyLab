@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from fastapi import HTTPException
-from sqlalchemy import update
+from sqlalchemy import exists, update
 from sqlalchemy.engine import CursorResult
 from sqlmodel import Session, col, desc, select
 
@@ -33,11 +33,24 @@ from app.core.i18n import t
 from app.models.base import get_datetime_utc as _now
 from app.models.teacher_judge_file import TeacherJudgeFile, TeacherJudgeFileStatus
 from app.models.teacher_judge_script_artifact import TeacherJudgeScriptArtifact
-from app.models.teacher_judge_session import TeacherJudgeSession
+from app.models.teacher_judge_session import (
+    TeacherJudgeSession,
+    TeacherJudgeSessionStatus,
+)
 from app.models.trash import with_trashed
 
 DATA_ROOT = Path(__file__).resolve().parents[4] / "data" / "teacher-judge" / "files"
 logger = logging.getLogger(__name__)
+
+# ``original_filename`` 與 ``display_name`` 的欄位上限（VARCHAR(255)）。
+_MAX_NAME_LENGTH = 255
+_COPY_SUFFIX = "（副本）"
+
+
+def _append_suffix_within_limit(value: str, suffix: str) -> str:
+    if len(value) + len(suffix) <= _MAX_NAME_LENGTH:
+        return f"{value}{suffix}"
+    return f"{value[: max(0, _MAX_NAME_LENGTH - len(suffix)) ]}{suffix}"
 
 
 @dataclass(frozen=True)
@@ -108,7 +121,10 @@ def _copy_filename(
         ).all()
     )
     for index in range(2, 1000):
-        candidate = f"{stem} ({index}){suffix}"
+        suffix_part = f" ({index})"
+        stem_budget = _MAX_NAME_LENGTH - len(suffix) - len(suffix_part)
+        truncated_stem = stem[:stem_budget] if stem_budget > 0 else ""
+        candidate = f"{truncated_stem}{suffix_part}{suffix}"
         if candidate not in existing:
             return candidate
     raise HTTPException(status_code=409, detail=t("file.copy_name_exhausted"))
@@ -144,6 +160,21 @@ def held_by_trashed_session(session: Session, file_id: uuid.UUID) -> bool:
                 )
                 .limit(1)
             )
+        ).first()
+        is not None
+    )
+
+
+def held_by_archived_session(session: Session, file_id: uuid.UUID) -> bool:
+    """持有這份檢查表的對話是否已封存（封存後唯讀，不可改檢查表）。"""
+    return (
+        session.exec(
+            select(TeacherJudgeSession.id)
+            .where(
+                TeacherJudgeSession.selected_file_id == file_id,
+                TeacherJudgeSession.status == TeacherJudgeSessionStatus.archived,
+            )
+            .limit(1)
         ).first()
         is not None
     )
@@ -215,6 +246,8 @@ def update_file_analysis(
     expected_revision: int | None = None,
 ) -> TeacherJudgeFilePublic:
     file = get_file(session=session, teaching_class_id=teaching_class_id, file_id=file_id)
+    if held_by_archived_session(session, file.id):
+        raise HTTPException(status_code=409, detail=t("session.archived_readonly"))
     if file.status != TeacherJudgeFileStatus.active:
         raise HTTPException(
             status_code=409, detail=t("file.replaced_choose_active")
@@ -241,7 +274,7 @@ def update_file_analysis(
             status_code=422,
             detail={
                 "code": "teacher_judge_target_node_not_in_class",
-                "message": "rubric 的 target_node_key 不屬於目前班級。",
+                "message": t("file.target_node_not_in_class"),
                 "target_node_keys": invalid_node_keys,
             },
         )
@@ -258,7 +291,7 @@ def update_file_analysis(
                 status_code=422,
                 detail={
                     "code": "teacher_judge_target_node_required",
-                    "message": "可執行的 rubric 項目必須指定 target_node_key。",
+                    "message": t("file.target_node_required"),
                     "item_ids": missing_target_item_ids,
                 },
             )
@@ -273,7 +306,7 @@ def update_file_analysis(
             status_code=422,
             detail={
                 "code": "teacher_judge_machine_contract_invalid",
-                "message": "rubric 的執行節點、觀察節點或 peer token 不一致。",
+                "message": t("file.machine_contract_invalid"),
                 "items": machine_contract_issues,
             },
         )
@@ -283,7 +316,7 @@ def update_file_analysis(
             status_code=422,
             detail={
                 "code": "teacher_judge_check_plan_contract_invalid",
-                "message": "新增或修改的檢查步驟必須符合 typed Collector／Assertion 契約。",
+                "message": t("file.check_plan_contract_invalid"),
                 "issues": contract_issues,
             },
         )
@@ -297,6 +330,12 @@ def update_file_analysis(
             col(TeacherJudgeFile.teaching_class_id) == teaching_class_id,
             col(TeacherJudgeFile.status) == TeacherJudgeFileStatus.active,
             col(TeacherJudgeFile.analysis_revision) == current_revision,
+            ~exists(
+                select(TeacherJudgeSession.id).where(
+                    TeacherJudgeSession.selected_file_id == file_id,
+                    TeacherJudgeSession.status == TeacherJudgeSessionStatus.archived,
+                )
+            ),
         )
         .values(
             analysis_json=analysis_dump,
@@ -310,6 +349,8 @@ def update_file_analysis(
         file = get_file(session=session, teaching_class_id=teaching_class_id, file_id=file_id)
         if file.status != TeacherJudgeFileStatus.active:
             raise HTTPException(status_code=409, detail=t("file.replaced_choose_active"))
+        if held_by_archived_session(session, file.id):
+            raise HTTPException(status_code=409, detail=t("session.archived_readonly"))
         raise HTTPException(
             status_code=409,
             detail={
@@ -406,7 +447,7 @@ def clone_file_asset(
         file_hash=source.file_hash,
         template_key=source.template_key,
         source_type=source.source_type,
-        display_name=f"{display_name}（副本）",
+        display_name=_append_suffix_within_limit(display_name, _COPY_SUFFIX),
         environment_keys=list(source.environment_keys or [source.template_key]),
         analysis_json=deepcopy(source.analysis_json),
         analysis_revision=1,
@@ -456,39 +497,55 @@ def stage_file_delete(
         if file.original_filename
         else None
     )
+    staged = False
     if path is not None and path.exists():
         assert deleted_path is not None
         _unlink_if_exists(deleted_path)
         os.replace(path, deleted_path)
+        staged = True
 
-    # 資源回收桶裡的腳本與對話也指著這份檔案，一樣要清掉參照
-    linked_artifacts = session.exec(
-        with_trashed(
-            select(TeacherJudgeScriptArtifact).where(
-                TeacherJudgeScriptArtifact.source_file_id == file.id
+    try:
+        # 資源回收桶裡的腳本與對話也指著這份檔案，一樣要清掉參照
+        linked_artifacts = session.exec(
+            with_trashed(
+                select(TeacherJudgeScriptArtifact).where(
+                    TeacherJudgeScriptArtifact.source_file_id == file.id
+                )
             )
-        )
-    ).all()
-    for artifact in linked_artifacts:
-        artifact.source_file_id = None
-        session.add(artifact)
+        ).all()
+        for artifact in linked_artifacts:
+            artifact.source_file_id = None
+            session.add(artifact)
 
-    # Keep the DB consistent even when a backend is configured without
-    # foreign-key enforcement (for example, SQLite test databases).
-    linked_sessions = session.exec(
-        with_trashed(
-            select(TeacherJudgeSession).where(
-                TeacherJudgeSession.selected_file_id == file.id
+        # Keep the DB consistent even when a backend is configured without
+        # foreign-key enforcement (for example, SQLite test databases).
+        linked_sessions = session.exec(
+            with_trashed(
+                select(TeacherJudgeSession).where(
+                    TeacherJudgeSession.selected_file_id == file.id
+                )
             )
-        )
-    ).all()
-    for linked_session in linked_sessions:
-        linked_session.selected_file_id = None
-        linked_session.updated_at = _now()
-        linked_session.last_activity_at = linked_session.updated_at
-        session.add(linked_session)
+        ).all()
+        for linked_session in linked_sessions:
+            linked_session.selected_file_id = None
+            linked_session.updated_at = _now()
+            linked_session.last_activity_at = linked_session.updated_at
+            session.add(linked_session)
 
-    session.delete(file)
+        session.delete(file)
+    except Exception:
+        # 改名之後若資料庫步驟失敗，呼叫端拿不到 stage（仍是 None），
+        # 必須在這裡把檔案搬回原位，否則檔案會停在 .deleted。
+        if staged:
+            try:
+                restore_file_delete(
+                    FileDeleteStage(path=path, deleted_path=deleted_path)
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to restore staged Teacher Judge file: %s", path
+                )
+        raise
     return FileDeleteStage(path=path, deleted_path=deleted_path)
 
 

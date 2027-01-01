@@ -7,6 +7,10 @@
 
 PostgreSQL 無法移除 enum 值，downgrade 只回收欄位與表。
 
+冪等：autocommit_block 會先提交外層交易，所以放在 upgrade() 最前面，
+後面的 DDL 與版本號落在同一個交易；建表、種子列與加欄位再逐項檢查
+存在，中斷後重跑不會撞「已存在」。
+
 Revision ID: totp01_user_totp
 Revises: setup01_system_setup
 Create Date: 2026-09-24
@@ -33,54 +37,72 @@ AUDIT_VALUES = (
 )
 
 
+def _has_table(name: str) -> bool:
+    return sa.inspect(op.get_bind()).has_table(name)
+
+
+def _has_column(table: str, name: str) -> bool:
+    inspector = sa.inspect(op.get_bind())
+    return any(col["name"] == name for col in inspector.get_columns(table))
+
+
 def upgrade() -> None:
-    op.create_table(
-        "auth_policy",
-        sa.Column("id", sa.Integer(), nullable=False),
-        sa.Column(
-            "totp_required",
-            sa.Boolean(),
-            nullable=False,
-            server_default=sa.false(),
-        ),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
-        sa.PrimaryKeyConstraint("id"),
-    )
+    # autocommit_block 進入時會先提交外層交易，放在最前面才能讓後面的
+    # DDL 與版本號落在同一個交易；中斷時兩者一起回滾，重跑不會撞已存在。
+    if op.get_bind().dialect.name == "postgresql":
+        with op.get_context().autocommit_block():
+            for value in AUDIT_VALUES:
+                op.execute(f"ALTER TYPE {_ENUM} ADD VALUE IF NOT EXISTS '{value}'")
+
+    if not _has_table("auth_policy"):
+        op.create_table(
+            "auth_policy",
+            sa.Column("id", sa.Integer(), nullable=False),
+            sa.Column(
+                "totp_required",
+                sa.Boolean(),
+                nullable=False,
+                server_default=sa.false(),
+            ),
+            sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+            sa.PrimaryKeyConstraint("id"),
+        )
     op.execute(
         sa.text(
             "INSERT INTO auth_policy (id, totp_required, updated_at) "
-            "VALUES (1, false, NOW())"
+            "VALUES (1, false, NOW()) ON CONFLICT (id) DO NOTHING"
         )
     )
 
-    op.add_column(
-        "user",
-        sa.Column("totp_secret_encrypted", sa.String(length=512), nullable=True),
-    )
-    op.add_column(
-        "user",
-        sa.Column(
-            "totp_enabled",
-            sa.Boolean(),
-            nullable=False,
-            server_default=sa.false(),
-        ),
-    )
-    op.add_column(
-        "user",
-        sa.Column("totp_last_used_step", sa.Integer(), nullable=True),
-    )
-
-    if op.get_bind().dialect.name != "postgresql":
-        return
-    with op.get_context().autocommit_block():
-        for value in AUDIT_VALUES:
-            op.execute(f"ALTER TYPE {_ENUM} ADD VALUE IF NOT EXISTS '{value}'")
+    if not _has_column("user", "totp_secret_encrypted"):
+        op.add_column(
+            "user",
+            sa.Column("totp_secret_encrypted", sa.String(length=512), nullable=True),
+        )
+    if not _has_column("user", "totp_enabled"):
+        op.add_column(
+            "user",
+            sa.Column(
+                "totp_enabled",
+                sa.Boolean(),
+                nullable=False,
+                server_default=sa.false(),
+            ),
+        )
+    if not _has_column("user", "totp_last_used_step"):
+        op.add_column(
+            "user",
+            sa.Column("totp_last_used_step", sa.Integer(), nullable=True),
+        )
 
 
 def downgrade() -> None:
-    op.drop_column("user", "totp_last_used_step")
-    op.drop_column("user", "totp_enabled")
-    op.drop_column("user", "totp_secret_encrypted")
-    op.drop_table("auth_policy")
+    if _has_column("user", "totp_last_used_step"):
+        op.drop_column("user", "totp_last_used_step")
+    if _has_column("user", "totp_enabled"):
+        op.drop_column("user", "totp_enabled")
+    if _has_column("user", "totp_secret_encrypted"):
+        op.drop_column("user", "totp_secret_encrypted")
+    if _has_table("auth_policy"):
+        op.drop_table("auth_policy")
     # PostgreSQL has no DROP VALUE; leaving the enum labels in place is harmless.

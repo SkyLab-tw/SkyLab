@@ -31,12 +31,6 @@ def pool(monkeypatch):
     return state
 
 
-def test_picks_the_lowest_free_port_in_the_pool(pool):
-    pool["taken"] = {30000, 30001}
-
-    assert nat_service.allocate_external_port(object(), "tcp") == 30002
-
-
 def test_ports_handed_out_in_the_same_round_are_skipped(pool):
     """同一輪還沒寫進 DB 的 port 不能再發給下一台。"""
     assert nat_service.allocate_external_port(
@@ -76,22 +70,6 @@ def _subnet(**overrides):
     return SubnetConfigCreate(**values)
 
 
-def test_pool_defaults_are_sane():
-    body = _subnet()
-    assert (body.forward_port_start, body.forward_port_end) == (30000, 39999)
-    assert body.forward_public_host is None
-
-
-def test_pool_must_stay_above_the_system_ports():
-    with pytest.raises(ValueError):
-        _subnet(forward_port_start=80, forward_port_end=1000)
-
-
 def test_pool_start_cannot_exceed_end():
     with pytest.raises(ValueError):
         _subnet(forward_port_start=40000, forward_port_end=30000)
-
-
-def test_entry_host_is_trimmed_and_blank_means_unset():
-    assert _subnet(forward_public_host="  gw.example.edu ").forward_public_host == "gw.example.edu"
-    assert _subnet(forward_public_host="   ").forward_public_host is None

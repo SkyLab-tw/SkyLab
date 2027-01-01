@@ -516,8 +516,11 @@ export default function AiApiKeysPage() {
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   useEffect(() => {
+    /* 只有這組條件自己的資料才能夾頁碼：讀取失敗時 res 會變成 undefined（total 退成 0），
+       佔位資料是上一組條件的，兩者都不能當成這頁的總數，否則會把使用者推回第一頁 */
+    if (res === undefined || credentialsQuery.isPlaceholderData) return;
     if (page >= totalPages && page > 0) setPage(totalPages - 1);
-  }, [page, totalPages]);
+  }, [page, totalPages, res, credentialsQuery.isPlaceholderData]);
 
   const activeFilterCount = roleFilters.length + (createdRange === "all" ? 0 : 1);
   /* 預設停在「啟用中」，分頁本身不算篩選：一把金鑰都沒有時要說「尚無金鑰紀錄」。

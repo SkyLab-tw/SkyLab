@@ -2,10 +2,10 @@
   "api.authRecoveryMessage": "登入驗證服務暫時無法連線，請稍後重試",
   "api.sessionChangedIgnored": "登入狀態已變更，已忽略舊 session 的回應",
   "api.requestTimeout": "請求逾時，請稍後再試",
+  "api.networkError": "無法連上伺服器，請確認網路連線後再試",
+  "users.listAllTruncated": "帳號超過單次載入上限，目前只載入 {{loaded}} 位（共 {{total}} 位），搜尋與統計只涵蓋已載入的帳號，未載入的帳號無法在此搜尋或編輯。",
   "aiJudge.waitTimeout": "等待 AI 回覆逾時，尚無法確認處理結果。請重新整理此檢查，查看已保存的回覆或提案後再決定是否重送。",
   "aiJudge.linuxTemplateLabel": "一般 Linux/LXC",
-  "aiJudge.defaultBlankSessionTitle": "未命名檢查",
-  "aiJudge.defaultBlankRubricName": "空白檢查表",
   "image.readFailed": "無法讀取圖片檔",
   "image.convertFailed": "圖片轉檔失敗"
 }

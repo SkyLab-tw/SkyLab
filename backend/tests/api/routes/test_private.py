@@ -1,11 +1,10 @@
 from fastapi.testclient import TestClient
-from sqlmodel import Session, select
 
 from app.core.config import settings
-from app.models import User
 
 
-def test_create_user(client: TestClient, db: Session) -> None:
+def test_private_user_creation_endpoint_is_not_mounted(client: TestClient) -> None:
+    """免登入建帳端點不可掛上：任何人都能建立已啟用帳號繞過註冊審核。"""
     r = client.post(
         f"{settings.API_V1_STR}/private/users/",
         json={
@@ -15,12 +14,4 @@ def test_create_user(client: TestClient, db: Session) -> None:
         },
     )
 
-    assert r.status_code == 200
-
-    data = r.json()
-
-    user = db.exec(select(User).where(User.id == data["id"])).first()
-
-    assert user
-    assert user.email == "pollo@listo.com"
-    assert user.full_name == "Pollo Listo"
+    assert r.status_code == 404

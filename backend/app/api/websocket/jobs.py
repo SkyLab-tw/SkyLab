@@ -15,6 +15,8 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlmodel import Session
 
 from app.api.deps.auth import get_ws_current_user
+from app.api.websocket.utils import apply_ws_language as _apply_ws_language
+from app.api.websocket.utils import fetch_valid_user
 from app.core.db import engine, run_db_in_threadpool
 from app.models import User
 from app.schemas.jobs import JobsListResponse
@@ -43,15 +45,7 @@ def _load_authorized_user(
     """
     session.expire_all()
     try:
-        user = session.get(User, user_id)
-        if (
-            user is None
-            or not user.is_active
-            or user.token_version != token_version
-            or (user.totp_required and not user.totp_enabled)
-        ):
-            return None
-        return user
+        return fetch_valid_user(session, user_id, token_version)
     finally:
         session.rollback()
 
@@ -122,6 +116,7 @@ async def _wait_for_client(websocket: WebSocket) -> None:
 
 
 async def jobs_ws_proxy(websocket: WebSocket, token: str) -> None:
+    _apply_ws_language(websocket)
     user, session = await get_ws_current_user(websocket, token=token)
     # eagerly load before entering the loop：之後每輪只用 id 重新查使用者
     user_email = user.email

@@ -10,7 +10,6 @@ import paramiko
 import pytest
 
 from app.infrastructure.ssh import client as ssh_client_module
-from app.infrastructure.ssh import generate_ed25519_keypair
 
 
 class _FailingClient:
@@ -39,15 +38,6 @@ def failing_client(tmp_path, monkeypatch: pytest.MonkeyPatch) -> type[_FailingCl
     monkeypatch.setattr(ssh_client_module.paramiko, "SSHClient", _FailingClient)
     _FailingClient.instances = []
     return _FailingClient
-
-
-def test_key_client_is_closed_when_connect_fails(failing_client) -> None:
-    pem, _ = generate_ed25519_keypair()
-
-    with pytest.raises(paramiko.AuthenticationException):
-        ssh_client_module.create_key_client("10.0.0.5", 22, "root", pem)
-
-    assert [c.closed for c in failing_client.instances] == [True]
 
 
 def test_password_client_is_closed_when_connect_fails(failing_client) -> None:

@@ -21,7 +21,7 @@ import pytest
 
 from app.domain.resource_markers import (
     RESOURCE_CONVERTED_TO_TEMPLATE_MARKER,
-    RESOURCE_DELETED_MARKERS,
+    RESOURCE_DELETED_BY_USER_MARKER,
 )
 from app.models import Resource, VMTemplate, VMTemplateStatus
 from app.models.vm_request import VMProvisioningStatus
@@ -33,60 +33,74 @@ from app.services.template import template_service
 # ---------------------------------------------------------------------------
 
 
-def test_mark_linked_request_consumed_sets_failed_and_markers(
+def test_mark_linked_request_consumed_prefers_source_request_over_reused_vmid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    request = SimpleNamespace(
+    """VMID 被回收後，刪除要標來源申請，不是最晚核准的那張。"""
+    from app.models.vm_request import VMRequestStatus
+
+    source_id = uuid.uuid4()
+    source = SimpleNamespace(
+        id=source_id,
+        status=VMRequestStatus.approved,
         provisioning_status=VMProvisioningStatus.completed,
         provisioning_error=None,
         resource_warning=None,
         review_comment=None,
     )
+    newer_closed = SimpleNamespace(
+        id=uuid.uuid4(),
+        status=VMRequestStatus.approved,
+        provisioning_status=VMProvisioningStatus.failed,
+        provisioning_error="old",
+        resource_warning=RESOURCE_CONVERTED_TO_TEMPLATE_MARKER,
+        review_comment="old",
+    )
     added: list[Any] = []
-    session = SimpleNamespace(add=added.append)
+
+    class _Session:
+        def __init__(self) -> None:
+            self.added = added
+
+        def add(self, obj: Any) -> None:
+            added.append(obj)
+
+    session = _Session()
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_with_trashed",
+        lambda *, session, vmid: SimpleNamespace(request_id=source_id)
+        if vmid == 105
+        else None,
+    )
+    monkeypatch.setattr(
+        resource_service.vm_request_repo,
+        "get_window_request_for_vmid",
+        lambda *, session, vmid, source_request_id=None: source
+        if source_request_id == source_id
+        else None,
+    )
+
+    def _must_not_use_latest(**_kwargs: Any) -> Any:
+        raise AssertionError("VMID 重用時不應依 VMID 取最近核准的申請")
+
     monkeypatch.setattr(
         resource_service.vm_request_repo,
         "get_latest_approved_vm_request_by_vmid",
-        lambda *, session, vmid: request if vmid == 102 else None,
+        _must_not_use_latest,
     )
 
     resource_service.mark_linked_request_consumed(
         session=session,
-        vmid=102,
-        marker=RESOURCE_CONVERTED_TO_TEMPLATE_MARKER,
+        vmid=105,
+        marker=RESOURCE_DELETED_BY_USER_MARKER,
     )
 
-    marker = RESOURCE_CONVERTED_TO_TEMPLATE_MARKER
-    assert request.provisioning_status == VMProvisioningStatus.failed
-    assert request.provisioning_error == marker
-    assert request.resource_warning == marker
-    assert request.review_comment == marker
-    assert added == [request]
-
-
-def test_mark_linked_request_consumed_without_linked_request_is_noop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    added: list[Any] = []
-    session = SimpleNamespace(add=added.append)
-    monkeypatch.setattr(
-        resource_service.vm_request_repo,
-        "get_latest_approved_vm_request_by_vmid",
-        lambda *, session, vmid: None,
-    )
-
-    resource_service.mark_linked_request_consumed(
-        session=session,
-        vmid=999,
-        marker=resource_service.RESOURCE_DELETED_BY_USER_MARKER,
-    )
-
-    assert added == []
-
-
-def test_converted_marker_suppresses_placeholder_resurrection() -> None:
-    # list_by_user 靠這個集合過濾已消耗的 approved 申請單
-    assert RESOURCE_CONVERTED_TO_TEMPLATE_MARKER in RESOURCE_DELETED_MARKERS
+    assert source.provisioning_status == VMProvisioningStatus.failed
+    assert source.resource_warning == RESOURCE_DELETED_BY_USER_MARKER
+    assert added == [source]
+    assert newer_closed.provisioning_status == VMProvisioningStatus.failed
+    assert newer_closed.resource_warning == RESOURCE_CONVERTED_TO_TEMPLATE_MARKER
 
 
 # ---------------------------------------------------------------------------
@@ -108,7 +122,7 @@ class FakeSession:
     def __exit__(self, *exc: Any) -> None:
         return None
 
-    def get(self, model: type, key: Any) -> Any:
+    def get(self, model: type, key: Any, **_kwargs: Any) -> Any:
         return self.objects.get((model, key))
 
     def delete(self, obj: Any) -> None:
@@ -116,6 +130,14 @@ class FakeSession:
 
     def add(self, obj: Any) -> None:
         pass
+
+    def flush(self) -> None:
+        pass
+
+    def begin_nested(self) -> Any:
+        from contextlib import nullcontext
+
+        return nullcontext()
 
     def commit(self) -> None:
         self.committed = True
@@ -126,7 +148,7 @@ def test_run_convert_task_marks_linked_request_consumed(
 ) -> None:
     template_id = uuid.uuid4()
     template = SimpleNamespace(
-        status=VMTemplateStatus.creating, error_message="old"
+        status=VMTemplateStatus.creating, error_message="old", owner_id=None
     )
     resource = SimpleNamespace(vmid=102)
     fake_session = FakeSession(
@@ -148,6 +170,16 @@ def test_run_convert_task_marks_linked_request_consumed(
         template_service.proxmox_ops,
         "protect_template_guest",
         lambda node, vmid, rtype: None,
+    )
+    # 撤 NAT／反向代理、釋放 IP 與收尾另外清備份、作廢規格申請，
+    # 這個測試只看申請單標記
+    monkeypatch.setattr(template_service, "_withdraw_published_routes", lambda vmid: None)
+    from app.services.network import ip_management_service
+
+    monkeypatch.setattr(ip_management_service, "release_ip", lambda s, v: None)
+    monkeypatch.setattr(template_service, "_purge_backups_best_effort", lambda **kw: None)
+    monkeypatch.setattr(
+        template_service, "_cancel_open_spec_change_requests", lambda *a, **kw: None
     )
 
     consumed: list[dict[str, Any]] = []

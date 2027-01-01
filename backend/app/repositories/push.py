@@ -9,6 +9,8 @@ from collections.abc import Sequence
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from sqlalchemy import delete
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
 from app.core.config import settings
@@ -52,6 +54,10 @@ def get_web_push_config(*, session: Session) -> WebPushConfig:
 
     ``vapid_private_key_pem`` 一律以 Fernet 加密後入庫，和 SSH 私鑰、AI 金鑰
     同一套處理；拿到 DB dump 的人不該連帶拿到可以冒名推播的簽章私鑰。
+
+    兩邊同時第一次建立時，後 commit 的一方會撞主鍵：捕捉 ``IntegrityError``
+    後 rollback 並重新讀取先寫入的那一列，而不是把例外往外拋（換鑰會讓所有
+    既有訂閱失效，輸掉競態的一方必須沿用先寫入的金鑰）。
     """
     config = session.get(WebPushConfig, WEB_PUSH_CONFIG_ID)
     if config is None:
@@ -63,7 +69,14 @@ def get_web_push_config(*, session: Session) -> WebPushConfig:
             subject=default_vapid_subject(),
         )
         session.add(config)
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            config = session.get(WebPushConfig, WEB_PUSH_CONFIG_ID)
+            if config is None:
+                raise
+            return config
         session.refresh(config)
     return config
 
@@ -165,6 +178,23 @@ def upsert_subscription(
 def delete_subscription(*, session: Session, subscription: PushSubscription) -> None:
     session.delete(subscription)
     session.commit()
+
+
+def delete_subscriptions_for_user(*, session: Session, user_id: uuid.UUID) -> None:
+    """刪除該使用者的全部推播訂閱（不 commit，隨呼叫端交易）。
+
+    登入被作廢（``token_version`` 遞增）時呼叫：推播 tick 只看訂閱是否存在，
+    訂閱留著，共用電腦上的瀏覽器會繼續收到已登出帳號的任務通知。刪除與
+    ``token_version`` 的變更放在同一筆交易，呼叫端 rollback 時兩邊一起回滾。
+
+    ``no_autoflush``：呼叫端常有尚未 flush 的使用者變更（例如改信箱），
+    刪訂閱不該先把那些變更寫進去，否則唯一索引衝突會在呼叫端的
+    commit／rollback 處理之前就拋出來。
+    """
+    with session.no_autoflush:
+        session.execute(
+            delete(PushSubscription).where(PushSubscription.user_id == user_id)
+        )
 
 
 def delete_subscriptions_by_ids(*, session: Session, ids: Sequence[uuid.UUID]) -> int:

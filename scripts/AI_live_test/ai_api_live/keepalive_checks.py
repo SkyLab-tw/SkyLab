@@ -36,6 +36,8 @@ from .settings import HealthOptions
 TOKENS_MARGIN = 1.3
 CALIBRATION_TOKENS = 256
 LONG_PROMPT_REPLY_TOKENS = 48
+# 長 prompt 以外還要預留聊天範本與隨機前綴的 token，否則照 max_model_len 填會被模型拒絕
+LONG_PROMPT_MARGIN_TOKENS = 128
 MIN_CALIBRATION_TOKENS = 8
 DISCONNECT_SETTLE_SECONDS = 5.0
 DISCONNECT_POLL_SECONDS = 0.5
@@ -207,6 +209,15 @@ def judge_stream(tr: TimedResponse, options: HealthOptions) -> Outcome:
     info = parse_sse(tr.chunks)
     limit = options.keepalive_interval + options.keepalive_slack
     assert tr.headers_at is not None
+    # 只檢查上限：上游若立刻回 headers，串流 headers 早到是正常的；
+    # 晚過保活時間點加容許值才算保活沒有送出（排隊請求已在 judge_combo 平移成 0）
+    high = options.keepalive_after + options.keepalive_slack
+    if tr.headers_at > high:
+        return failed(
+            f"200 headers 在 {tr.headers_at:.1f} 秒到達，預期最晚 {high:g} 秒"
+            "（保活沒有送出）",
+            headers_at=round(tr.headers_at, 1),
+        )
     gap = _max_gap([tr.headers_at, *(chunk.at for chunk in tr.chunks)])
     if gap > limit:
         return failed(
@@ -220,18 +231,25 @@ def judge_stream(tr: TimedResponse, options: HealthOptions) -> Outcome:
     if info.finish_reason is None:
         return failed("沒有 finish_reason")
     first = info.first_token_at
-    if first is not None and first > options.keepalive_after:
+    if first is None:
+        return failed("沒有收到任何內容 token（content／reasoning_content／reasoning 皆為空）")
+    # 後端在保活時間點只先送 headers，約 keepalive_interval 秒後才送第一個註解；
+    # 以 headers 為基準：距離 headers 已超過間隔加容許值時，才要求首字前已有註解
+    if first - tr.headers_at > limit:
         early = [t for t in info.keepalive_at if t < first]
         if not early:
             return failed(
-                f"首字在 {first:.1f} 秒才出現，但之前沒有收到 ': keep-alive'",
+                f"首字在 {first:.1f} 秒才出現，距離 headers 已 {first - tr.headers_at:.1f} 秒，"
+                "但之前沒有收到 ': keep-alive'",
                 first_token_at=round(first, 1),
             )
     return passed(
-        f"耗時 {tr.finished_at:.0f} 秒；首字 {first if first is None else round(first, 1)} 秒；"
+        f"耗時 {tr.finished_at:.0f} 秒；headers 於 {tr.headers_at:.1f} 秒；首字 {first:.1f} 秒；"
         f"{len(info.keepalive_at)} 個 SSE 註解；最長靜默 {gap:.1f} 秒；"
         f"finish_reason={info.finish_reason}；收到 [DONE]",
         elapsed=round(tr.finished_at, 1),
+        headers_at=round(tr.headers_at, 1),
+        first_token_at=round(first, 1),
         keepalive_comments=len(info.keepalive_at),
         max_gap=round(gap, 1),
         finish_reason=info.finish_reason,
@@ -294,42 +312,91 @@ async def _measure(ctx: HealthContext, model: str) -> Calibration | Outcome:
     )
 
 
+def _candidate_models(ctx: HealthContext) -> list[str]:
+    if ctx.options.long_model:
+        return [ctx.options.long_model]
+    status = next(
+        (
+            s
+            for s in ctx.statuses.values()
+            if not s.is_admin and ctx.available_limited_models(s)
+        ),
+        None,
+    )
+    models = (
+        [m.model for m in ctx.available_limited_models(status)] if status else []
+    )
+    if not models and ctx.models:
+        models = [ctx.models[0]]
+    return models
+
+
+async def _measure_all(
+    ctx: HealthContext,
+) -> tuple[list[Calibration], list[Outcome], list[str]]:
+    """量每個候選模型一次，成功與失敗都快取在 ctx.shared，後續檢查不再重送請求。"""
+    cached = ctx.shared.get("calibration_measurements")
+    if cached is not None:
+        return cached
+    models = _candidate_models(ctx)
+    measured: list[Calibration] = []
+    failures: list[Outcome] = []
+    for model in models:
+        result = await _measure(ctx, model)
+        if isinstance(result, Calibration):
+            measured.append(result)
+        else:
+            failures.append(result)
+    result_tuple = (measured, failures, models)
+    ctx.shared["calibration_measurements"] = result_tuple
+    return result_tuple
+
+
+def _no_measurement_outcome(failures: list[Outcome]) -> Outcome:
+    """沒有任何模型量到速度：只要有真正的請求失敗就回 FAIL，否則回 SKIP。"""
+    detail = "；".join(f.evidence for f in failures)
+    if any(f.status == "FAIL" for f in failures):
+        return failed(f"校準失敗：{detail}" if detail else "校準失敗")
+    if detail:
+        return skipped(f"所有候選模型都無法校準：{detail}")
+    return skipped("所有候選模型都無法校準")
+
+
+async def _slowest_calibration(ctx: HealthContext) -> Calibration | Outcome:
+    """只取量到的最慢模型，不檢查 long_tokens_cap（只用模型名稱的檢查用）。"""
+    measured, failures, models = await _measure_all(ctx)
+    if not models:
+        return skipped("沒有可用於保活檢查的模型")
+    if not measured:
+        return _no_measurement_outcome(failures)
+    return min(measured, key=lambda item: item.tokens_per_second)
+
+
 async def calibrate(ctx: HealthContext) -> Calibration | Outcome:
     """量出要測的模型的速度；沒指定模型時量每個有限模型，取最慢者（最容易跨過 30 秒）。"""
     cached = ctx.shared.get("calibration")
     if cached is not None:
         return cached
-    if ctx.options.long_model:
-        models = [ctx.options.long_model]
-    else:
-        status = next(
-            (s for s in ctx.statuses.values() if not s.is_admin and s.limited_models()),
-            None,
-        )
-        models = [m.model for m in status.limited_models()] if status else []
-        if not models and ctx.models:
-            models = [ctx.models[0]]
+    measured, failures, models = await _measure_all(ctx)
     if not models:
         return skipped("沒有可用於保活檢查的模型")
-    measured: list[Calibration] = []
-    for model in models:
-        result = await _measure(ctx, model)
-        if isinstance(result, Calibration):
-            measured.append(result)
-        elif result.status == "FAIL" and len(models) == 1:
-            return result
     if not measured:
-        return skipped("所有候選模型都無法校準")
+        return _no_measurement_outcome(failures)
     chosen = min(measured, key=lambda item: item.tokens_per_second)
     if chosen.max_tokens > ctx.options.long_tokens_cap:
-        return skipped(
+        outcome = skipped(
             f"{chosen.model} 約 {chosen.tokens_per_second:.0f} tokens/秒，要生成 "
             f"{ctx.options.long_seconds:g} 秒需要 {chosen.max_tokens} tokens，超過上限 "
             f"{ctx.options.long_tokens_cap}（模型太快或上限太低；調高 --long-tokens-cap）",
             tokens_per_second=round(chosen.tokens_per_second, 1),
         )
+        if failures:
+            outcome.warnings = [f.evidence for f in failures]
+        return outcome
     ctx.shared["calibration"] = chosen
     ctx.shared["calibrations"] = {m.model: m for m in measured}
+    if failures:
+        ctx.shared["calibration_warnings"] = [f.evidence for f in failures]
     return chosen
 
 
@@ -338,7 +405,7 @@ async def check_calibrate(ctx: HealthContext) -> Outcome:
     if isinstance(result, Outcome):
         return result
     others = ctx.shared.get("calibrations", {})
-    return passed(
+    outcome = passed(
         f"{result.model}：{result.tokens_per_second:.1f} tokens/秒、首字 {result.ttft:.1f} 秒；"
         f"生成 {ctx.options.long_seconds:g} 秒需約 {result.max_tokens} tokens"
         + (f"（共量測 {len(others)} 個模型，取最慢者）" if len(others) > 1 else ""),
@@ -346,6 +413,10 @@ async def check_calibrate(ctx: HealthContext) -> Outcome:
         tokens_per_second=round(result.tokens_per_second, 2),
         max_tokens=result.max_tokens,
     )
+    warnings = ctx.shared.get("calibration_warnings")
+    if warnings:
+        outcome.warnings = list(warnings)
+    return outcome
 
 
 # ── 長生成 ──────────────────────────────────────────────────
@@ -356,8 +427,10 @@ async def _long_request(
     prompt: str = LONG_PROMPT,
     max_tokens: int | None = None,
     model: str | None = None,
+    enforce_cap: bool = True,
 ) -> TimedResponse | Outcome:
-    calibration = await calibrate(ctx)
+    # enforce_cap=False 時只用校準出的模型名稱（例如長 prompt 自帶 max_tokens）
+    calibration = await calibrate(ctx) if enforce_cap else await _slowest_calibration(ctx)
     if isinstance(calibration, Outcome):
         return calibration
     try:
@@ -388,15 +461,30 @@ async def check_stream(ctx: HealthContext) -> Outcome:
     return judge_stream(result, ctx.options)
 
 
+def _long_prompt_text(prompt_tokens: int) -> str:
+    """「hello 」重複次數：扣掉回覆 token 與聊天範本／隨機前綴的固定餘裕。"""
+    repeats = max(
+        1, prompt_tokens - LONG_PROMPT_REPLY_TOKENS - LONG_PROMPT_MARGIN_TOKENS
+    )
+    return "hello " * repeats
+
+
 # ── 長 prompt ───────────────────────────────────────────────
 async def check_long_prompt(ctx: HealthContext) -> Outcome:
     if ctx.options.prompt_tokens is None:
-        return skipped("沒有給 --prompt-tokens（約 max_model_len 的 prompt token 數）")
-    prompt = "hello " * ctx.options.prompt_tokens
+        return skipped(
+            "沒有給 --prompt-tokens（約 max_model_len 的 prompt token 數；"
+            "會預留回覆與聊天範本的 token）"
+        )
+    prompt = _long_prompt_text(ctx.options.prompt_tokens)
     outcomes: list[Outcome] = []
     for stream in (True, False):
         result = await _long_request(
-            ctx, stream=stream, prompt=prompt, max_tokens=LONG_PROMPT_REPLY_TOKENS
+            ctx,
+            stream=stream,
+            prompt=prompt,
+            max_tokens=LONG_PROMPT_REPLY_TOKENS,
+            enforce_cap=False,
         )
         if isinstance(result, Outcome):
             return result
@@ -409,7 +497,8 @@ async def check_long_prompt(ctx: HealthContext) -> Outcome:
 
 # ── 斷線 ────────────────────────────────────────────────────
 async def check_disconnect(ctx: HealthContext) -> Outcome:
-    calibration = await calibrate(ctx)
+    # 斷線只用校準出的模型名稱與 min(cap, 512)，不需長生成的 token 上限
+    calibration = await _slowest_calibration(ctx)
     if isinstance(calibration, Outcome):
         return calibration
     credential, _ = await _any_clean_key(ctx)

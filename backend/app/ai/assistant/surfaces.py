@@ -7,8 +7,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-
 from app.ai.assistant.catalog import can_access, resolve_user_role
 from app.ai.assistant.screen_files import load_screens
 from app.ai.assistant.specs import ElementSpec, SurfaceSpec
@@ -17,27 +15,11 @@ from app.models import User
 _SURFACES: tuple[SurfaceSpec, ...] = load_screens()
 
 
-def all_surfaces() -> tuple[SurfaceSpec, ...]:
-    return _SURFACES
-
-
 def get_surfaces_for_user(
     user: User, *, enrolled: bool = False
 ) -> tuple[SurfaceSpec, ...]:
     role = resolve_user_role(user)
     return tuple(s for s in _SURFACES if can_access(s.access, role, enrolled=enrolled))
-
-
-def find_surface(
-    surface_id: str, surfaces: Iterable[SurfaceSpec]
-) -> SurfaceSpec | None:
-    target = (surface_id or "").strip()
-    if not target:
-        return None
-    for surface in surfaces:
-        if surface.id == target:
-            return surface
-    return None
 
 
 def find_element(surface: SurfaceSpec, element_id: str) -> ElementSpec | None:

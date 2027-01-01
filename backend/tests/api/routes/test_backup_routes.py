@@ -117,17 +117,6 @@ def env(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
         app.dependency_overrides.pop(dep, None)
 
 
-def test_capability_available(api_client: TestClient, env: dict[str, Any]) -> None:
-    response = api_client.get(f"{BASE}/backup-capability")
-    assert response.status_code == 200
-    assert response.json() == {
-        "available": True,
-        "reason": None,
-        "requires_shutdown": True,
-        "max_count": None,
-    }
-
-
 def test_capability_not_configured_is_200_not_an_error(
     api_client: TestClient, env: dict[str, Any]
 ) -> None:

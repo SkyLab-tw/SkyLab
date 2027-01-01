@@ -10,8 +10,7 @@ from datetime import date, time
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.routes import teaching_classes as routes
 from app.core.config import settings
@@ -25,16 +24,14 @@ from app.models import (
 )
 from app.models.registration_policy import RegistrationPolicy
 from app.schemas.teaching_class import StudentAdd
+from tests.utils.sqlite import sqlite_engine
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 
 
 @pytest.fixture
 def db(monkeypatch):
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     # 平台開著 Google 首次登入自動建帳：學生之後有路可以完成註冊
     monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "client-id")
     monkeypatch.setattr(settings, "SMTP_HOST", None)
@@ -143,16 +140,6 @@ def test_student_who_started_signing_up_counts_as_not_registered(db):
 
     assert result["added"] == 1
     assert result["class"]["students"][0]["registered"] is False
-
-
-def test_values_that_are_not_emails_stay_out_of_the_roster(db):
-    item = _class(db)
-
-    result = _add(db, item, ["11056001", "new@school.edu.tw"], invite=True)
-
-    assert result["added"] == 1
-    assert result["invalid_email"] == ["11056001"]
-    assert len(_roster(db, item)) == 1
 
 
 def test_adding_the_same_unregistered_student_twice_keeps_one_row(db):

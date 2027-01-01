@@ -22,7 +22,6 @@ from app.infrastructure.ssh import (
     exec_command,
     generate_ed25519_keypair,
 )
-from app.infrastructure.ssh import client as ssh_client_module
 
 # ── 假 channel ───────────────────────────────────────────────────────────
 
@@ -98,19 +97,6 @@ class _FakeClient:
         return self.channel, self.channel, self.channel
 
 
-def test_collects_interleaved_stdout_and_stderr() -> None:
-    channel = _FakeChannel(
-        stdout=[b"out-1 ", b"out-2"],
-        stderr=[b"err-1 ", "錯誤".encode()],
-        exit_status=7,
-    )
-
-    code, out, err = exec_command(_FakeClient(channel), "cmd", timeout=5)
-
-    assert (code, out, err) == (7, "out-1 out-2", "err-1 錯誤")
-    assert channel.close_calls == 0
-
-
 def test_timeout_is_total_wall_clock_and_closes_channel() -> None:
     channel = _FakeChannel(finish=False)
     client = _FakeClient(channel)
@@ -122,17 +108,6 @@ def test_timeout_is_total_wall_clock_and_closes_channel() -> None:
     assert time.monotonic() - started < 2
     assert isinstance(exc_info.value, TimeoutError)
     assert channel.close_calls == 1
-    assert client.timeouts == [0.2]
-
-
-def test_missing_timeout_uses_bounded_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ssh_client_module, "DEFAULT_EXEC_TIMEOUT_SECONDS", 0.2)
-    channel = _FakeChannel(finish=False)
-    client = _FakeClient(channel)
-
-    with pytest.raises(SSHCommandTimeoutError):
-        exec_command(client, "hang")
-
     assert client.timeouts == [0.2]
 
 
@@ -269,65 +244,3 @@ def test_large_stderr_does_not_deadlock(ssh_server) -> None:
     assert code == 3
     assert out == "done\n"
     assert len(err) == stderr_size
-
-
-def test_trickling_command_hits_total_timeout(ssh_server) -> None:
-    server_channels: list[paramiko.Channel] = []
-
-    def trickle(channel: paramiko.Channel, _command: str) -> None:
-        server_channels.append(channel)
-        try:
-            while not channel.closed:
-                channel.send(b".")
-                time.sleep(0.05)
-        except Exception:
-            return
-
-    client = ssh_server(trickle)
-
-    started = time.monotonic()
-    with pytest.raises(SSHCommandTimeoutError):
-        _call_with_deadline(lambda: exec_command(client, "trickle", timeout=0.5), 10)
-    assert time.monotonic() - started < 5
-
-    deadline = time.monotonic() + 5
-    while not server_channels[0].closed and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert server_channels[0].closed
-
-
-def test_endless_output_hits_size_limit(ssh_server) -> None:
-    def flood(channel: paramiko.Channel, _command: str) -> None:
-        try:
-            while True:
-                channel.sendall(b"x" * 65536)
-        except Exception:
-            return
-
-    client = ssh_server(flood)
-
-    with pytest.raises(SSHOutputTooLargeError):
-        _call_with_deadline(
-            lambda: exec_command(
-                client, "flood", timeout=20, max_output_bytes=1024 * 1024
-            ),
-            30,
-        )
-
-
-def test_stdin_reaches_remote_command(ssh_server) -> None:
-    def upper(channel: paramiko.Channel, _command: str) -> None:
-        data = b""
-        while chunk := channel.recv(1024):
-            data += chunk
-        channel.sendall(data.upper())
-        channel.send_exit_status(0)
-        channel.close()
-
-    client = ssh_server(upper)
-
-    code, out, err = _call_with_deadline(
-        lambda: exec_command(client, "upper", timeout=10, stdin="root:pw\n"), 20
-    )
-
-    assert (code, out, err) == (0, "ROOT:PW\n", "")

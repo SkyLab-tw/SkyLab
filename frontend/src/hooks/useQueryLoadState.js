@@ -43,22 +43,26 @@ export function useLoadError(query) {
 
 /**
  * 每次「新的」讀取失敗呼叫一次 onError(error)（toast、請上層重查可用性）。
- * 以 errorUpdateCount 判斷：掛載時快取裡留著的舊錯誤不算，之後每失敗一次（含操作後重抓、背景重抓）
- * 通知一次，與原本 load() 的 catch 每次失敗都 toast 的行為一致。
+ * 以最後一次失敗的時間加次數判斷新失敗，基準只前進不倒退：掛載時快取裡留著的舊錯誤不算，
+ * 換到另一個 query key 時不要把基準降下來，否則切回曾經失敗過的 key 時舊錯誤會被當成新失敗再通知一次。
+ * 之後每失敗一次（含操作後重抓、背景重抓）通知一次，與原本 load() 的 catch 每次失敗都 toast 的行為一致。
+ * 同一毫秒才比次數，與 useLoadError 的判斷一致。
  */
 export function useQueryErrorEffect(query, onError) {
-  const { errorUpdateCount, error } = query;
-  const seenRef = useRef(errorUpdateCount);
+  const { errorUpdatedAt, errorUpdateCount, error } = query;
+  const seenRef = useRef({ at: errorUpdatedAt, count: errorUpdateCount });
   const onErrorRef = useRef(onError);
   useEffect(() => {
     onErrorRef.current = onError;
   }, [onError]);
   useEffect(() => {
-    if (errorUpdateCount === seenRef.current) return;
-    const isNew = errorUpdateCount > seenRef.current;
-    seenRef.current = errorUpdateCount;
-    if (isNew && error) onErrorRef.current?.(error);
-  }, [errorUpdateCount, error]);
+    const seen = seenRef.current;
+    const isNew = errorUpdatedAt > seen.at
+      || (errorUpdatedAt === seen.at && errorUpdateCount > seen.count);
+    if (!isNew) return;
+    seenRef.current = { at: errorUpdatedAt, count: errorUpdateCount };
+    if (error) onErrorRef.current?.(error);
+  }, [errorUpdatedAt, errorUpdateCount, error]);
 }
 
 /**

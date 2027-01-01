@@ -24,12 +24,7 @@ import {
   toCertificatePayload,
   validateCertificateForm,
 } from "./certificateForm";
-
-function formatDate(value) {
-  if (!value) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date.toLocaleDateString();
-}
+import { formatDate } from "../../../utils/formatDate";
 
 /* ── Gateway 上的憑證檢查結果 ───────────────────────── */
 function CertificateStatusCard({ status, error, loading, onRefresh }) {
@@ -50,7 +45,7 @@ function CertificateStatusCard({ status, error, loading, onRefresh }) {
     else if (days === 0) warnings.push(t("GatewayPage.certWarnLessThanDay"));
     else if (days !== null && days < CERT_WARN_DAYS) warnings.push(t("GatewayPage.certWarnExpiring", { days }));
 
-    const date = formatDate(status.expires_at);
+    const date = formatDate(status.expires_at, null);
     const expiresValue = !date ? "—"
       : days !== null && days < 0 ? t("GatewayPage.certStatusExpiredValue", { date })
       : days === 0 ? t("GatewayPage.certStatusLessThanDay", { date })

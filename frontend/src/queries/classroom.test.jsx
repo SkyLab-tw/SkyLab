@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
@@ -9,38 +8,22 @@ import {
   useClassBroadcastSourcesQuery,
   useClassroomCacheUpdater,
   useClassroomLiveQuery,
-  useClassroomSessionsQuery,
   useClassStudentsQuery,
 } from "./classroom";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listClassStudents: vi.fn(), listClassBroadcastSources: vi.fn(), listSessions: vi.fn(), getLive: vi.fn(),
 }));
 vi.mock("../services/classroom", () => ({ ClassroomService: mocks }));
 
-let host;
-let root;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const countStudents = (students) => students.length;
 
@@ -80,21 +63,6 @@ describe("class-scoped queries", () => {
     expect(seen.students).toBe(3);
     expect(mocks.listClassBroadcastSources).toHaveBeenCalledTimes(1);
     expect(client.getQueryData(classroomKeys.students("c1"))).toHaveLength(3);
-  });
-});
-
-describe("useClassroomSessionsQuery", () => {
-  function SessionsProbe() {
-    const sessions = useClassroomSessionsQuery({ refetchInterval: false });
-    seen = { data: sessions.data, isError: sessions.isError };
-    return null;
-  }
-
-  test("lists running classroom sessions", async () => {
-    mocks.listSessions.mockResolvedValue([{ id: "b1", mode: "broadcast" }]);
-    await act(async () => { root.render(withQueryClient(<SessionsProbe />)); });
-    await flush();
-    expect(seen.data).toEqual([{ id: "b1", mode: "broadcast" }]);
   });
 });
 

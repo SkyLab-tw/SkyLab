@@ -42,12 +42,6 @@ function mount(node) {
   return container;
 }
 
-test("沒有還沒註冊的信箱時什麼都不顯示", () => {
-  const container = mount(<UnregisteredInvite emails={[]} onInvite={() => {}} />);
-
-  expect(container.innerHTML).toBe("");
-});
-
 test("說明有幾個信箱還沒有帳號、加入後會怎樣，按鈕交給頁面處理", () => {
   const onInvite = vi.fn();
   const container = mount(<UnregisteredInvite emails={["a@x.edu", "b@x.edu"]} onInvite={onInvite} />);

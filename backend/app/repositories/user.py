@@ -7,6 +7,7 @@ from app.core.i18n import t
 from app.core.security import get_password_hash, verify_password
 from app.exceptions import NotFoundError
 from app.models import User, UserRole
+from app.repositories import push as push_repo
 from app.schemas import UserCreate, UserUpdate
 
 _NON_NULLABLE_UPDATE_FIELDS = ("email", "password", "is_active", "role", "totp_required")
@@ -65,6 +66,9 @@ def update_user(*, session: Session, db_user: User, user_in: UserUpdate) -> Any:
     db_user.sqlmodel_update(user_data, update=extra_data)
     session.add(db_user)
     session.flush()
+    if "token_version" in extra_data:
+        # 登入已作廢，推播訂閱一併刪掉（不 commit，隨呼叫端交易）。
+        push_repo.delete_subscriptions_for_user(session=session, user_id=db_user.id)
     return db_user
 
 

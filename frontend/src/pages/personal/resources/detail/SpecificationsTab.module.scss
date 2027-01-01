@@ -115,7 +115,8 @@
     white-space: nowrap;
 
     &:first-child { transform: translateX(0); }
-    &:last-child  { transform: translateX(-100%); }
+    /* 只剩一個刻度時它同時是第一個與最後一個：不排除的話標籤會被推到左緣外 */
+    &:last-child:not(:first-child) { transform: translateX(-100%); }
   }
 }
 

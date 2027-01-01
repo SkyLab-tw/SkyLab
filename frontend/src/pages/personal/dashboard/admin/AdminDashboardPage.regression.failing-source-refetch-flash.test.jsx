@@ -10,12 +10,12 @@
  * 直到那支請求再次失敗。
  */
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { miningIncidentKeys } from "../../../../queries/miningIncidents";
+import { flush, host, root, setupRoot } from "../../../../testUtils";
 
 const listAllRequests = vi.fn();
 const listMining = vi.fn();
@@ -40,22 +40,10 @@ vi.mock("../../../../services/vmRequests", () => ({ VmRequestsService: { listAll
 
 const { default: AdminDashboardPage } = await import("./AdminDashboardPage");
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.resetAllMocks();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
+setupRoot();
 
 function rowCount(titleKey) {
   const row = [...host.querySelectorAll("button")].find((button) => button.textContent.includes(titleKey));

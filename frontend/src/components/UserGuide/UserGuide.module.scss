@@ -23,128 +23,6 @@
   }
 }
 
-.emptySimulation {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  z-index: 3099;
-  width: min(760px, calc(100vw - 48px));
-  transform: translate(-50%, -50%);
-  pointer-events: none;
-}
-
-.emptySimulationNotice {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: $spacing-8;
-  padding: 5px 10px;
-  border: 1px solid color-mix(in srgb, var(--color-primary) 42%, var(--color-border));
-  border-radius: $radius-pill;
-  background: var(--color-surface);
-  color: var(--color-primary-on-surface);
-  font-size: $font-size-12;
-  font-weight: $font-weight-700;
-  box-shadow: var(--shadow-sm);
-}
-
-.emptySimulationWindow {
-  overflow: hidden;
-  border: 1px solid var(--color-border);
-  border-radius: $radius-16;
-  background: var(--color-surface);
-  box-shadow: var(--shadow-lg);
-}
-
-.emptySimulationBar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 40px;
-  padding: 0 $spacing-16;
-  border-bottom: 1px solid var(--color-border);
-  background: var(--color-hover);
-
-  i { width: 8px; height: 8px; border-radius: 50%; background: var(--color-border); }
-  strong { flex: 1; text-align: center; color: var(--color-text-secondary); font-size: $font-size-12; }
-}
-
-.emptySimulationBody {
-  display: grid;
-  grid-template-columns: minmax(210px, 0.8fr) minmax(320px, 1.2fr);
-  min-height: 300px;
-}
-
-.emptySimulationList {
-  display: flex;
-  flex-direction: column;
-  gap: $spacing-8;
-  padding: $spacing-16;
-  border-right: 1px solid var(--color-border);
-
-  > span { height: 54px; border-radius: $radius-8; background: var(--color-hover); opacity: 0.55; }
-}
-
-.emptySimulationRow {
-  display: flex;
-  align-items: center;
-  gap: $spacing-8;
-  width: 100%;
-  padding: 12px;
-  border: 2px solid var(--color-primary);
-  border-radius: $radius-8;
-  background: color-mix(in srgb, var(--color-primary) 7%, var(--color-surface));
-  color: var(--color-primary-on-surface);
-  text-align: left;
-  animation: emptySimulationClick 2.4s ease 0.4s 1 both;
-
-  > span { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 2px; }
-  strong { overflow: hidden; color: var(--color-text-primary); font-size: $font-size-14; text-overflow: ellipsis; white-space: nowrap; }
-  small { color: var(--color-text-muted); font-size: $font-size-12; }
-}
-
-.emptySimulationDetail {
-  padding: $spacing-16;
-  opacity: 0;
-  transform: translateX(12px);
-  animation: emptySimulationOpen 0.45s ease 1.45s 1 forwards;
-
-  h3 { margin: $spacing-24 0 $spacing-8; color: var(--color-text-primary); font-size: $font-size-18; }
-  p { margin: 0; color: var(--color-text-secondary); font-size: $font-size-14; }
-  > button { margin-top: $spacing-24; padding: 8px $spacing-16; border-radius: $radius-8; background: var(--color-primary); color: var(--color-text-on-primary); }
-}
-
-.emptySimulationTabs {
-  display: flex;
-  gap: $spacing-16;
-  border-bottom: 1px solid var(--color-border);
-  color: var(--color-text-muted);
-  font-size: $font-size-12;
-
-  > * { padding-bottom: $spacing-8; }
-  b { border-bottom: 2px solid var(--color-primary); color: var(--color-primary-on-surface); }
-}
-
-.emptySimulationFields {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: $spacing-8;
-  margin-top: $spacing-24;
-
-  i { height: 44px; border: 1px solid var(--color-border); border-radius: $radius-8; background: var(--color-hover); }
-  i:last-child { grid-column: 1 / -1; }
-}
-
-@keyframes emptySimulationClick {
-  0%, 45% { transform: scale(1); box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-primary) 30%, transparent); }
-  58% { transform: scale(0.97); box-shadow: 0 0 0 7px color-mix(in srgb, var(--color-primary) 0%, transparent); }
-  72%, 100% { transform: scale(1); }
-}
-
-@keyframes emptySimulationOpen {
-  to { opacity: 1; transform: translateX(0); }
-}
-
 .layer {
   position: fixed;
   inset: 0;
@@ -452,8 +330,6 @@
   }
 
 
-  .emptySimulationBody { grid-template-columns: 1fr; }
-  .emptySimulationList { display: none; }
 }
 
 @keyframes guideDrawConnection {
@@ -492,9 +368,6 @@
   .gestureCursor {
     animation: none;
   }
-
-  .emptySimulationRow,
-  .emptySimulationDetail { animation: none; opacity: 1; transform: none; }
 
   .gestureLine {
     stroke-dashoffset: 0;

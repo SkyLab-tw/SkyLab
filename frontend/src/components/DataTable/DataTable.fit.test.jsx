@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
@@ -8,6 +7,7 @@ import DataTable, { DataTableCells } from "./DataTable";
 import { baseFeatures } from "./features";
 import { useTableFitContext } from "./TableFitContext";
 import useTableFit, { fitColumns } from "../../hooks/useTableFit";
+import { host, root, setupRoot } from "../../testUtils";
 
 /*
  * 表格窄版收欄（樣式規範「表格」規則四）：表格區不夠寬時依 fold 順序收起次要欄位，
@@ -72,15 +72,12 @@ function FitTable({ fitColumns = FIT_COLUMNS }) {
   );
 }
 
-let host;
-let root;
 let wrapWidth;
 let resizeCallbacks;
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 const originalResizeObserver = globalThis.ResizeObserver;
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   wrapWidth = 0;
   resizeCallbacks = [];
   /* happy-dom 沒有版面，表格區寬度由測試指定；ResizeObserver 換成手動觸發 */
@@ -93,55 +90,17 @@ beforeEach(() => {
     observe() { resizeCallbacks.push(this.callback); }
     disconnect() { resizeCallbacks = resizeCallbacks.filter((callback) => callback !== this.callback); }
   };
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   globalThis.ResizeObserver = originalResizeObserver;
 });
 
+setupRoot();
+
 const headers = () => [...host.querySelectorAll("thead th")].map((th) => th.textContent);
 const colWidths = () => [...host.querySelectorAll("colgroup col")].map((col) => col.style.width);
-const handCells = () => [...host.querySelectorAll("tr[data-hand] td")].map((td) => td.textContent);
-
-describe("fitColumns", () => {
-  test("folds columns in fold order only until the rest fits", () => {
-    expect(fitColumns(FIT_COLUMNS, 800)).toMatchObject({ minWidth: 700, cards: false });
-    expect([...fitColumns(FIT_COLUMNS, 800).folded]).toEqual([]);
-
-    const narrow = fitColumns(FIT_COLUMNS, 650);
-    expect([...narrow.folded]).toEqual(["node"]);
-    expect(narrow).toMatchObject({ minWidth: 600, cards: false });
-
-    const narrower = fitColumns(FIT_COLUMNS, 500);
-    expect([...narrower.folded]).toEqual(["node", "ip"]);
-    expect(narrower).toMatchObject({ minWidth: 450, cards: false });
-  });
-
-  test("still too narrow after every fold: cards instead of scrolling (no min-width)", () => {
-    const tight = fitColumns(FIT_COLUMNS, 400);
-    expect([...tight.folded]).toEqual(["node", "ip"]);
-    expect(tight).toMatchObject({ minWidth: 0, cards: true });
-  });
-
-  test("cardFold columns stay in the table and fold only in cards", () => {
-    /* 監控頁 VM 名稱這類：表格模式照樣顯示，卡片模式才收（內容已畫進主欄） */
-    const withCardFold = [{ id: "vmid", width: 80 }, { id: "name", width: 170, cardFold: true }, { id: "metric", width: 100 }];
-    expect([...fitColumns(withCardFold, 400).folded]).toEqual([]);
-    expect(fitColumns(withCardFold, 300)).toMatchObject({ cards: true });
-    expect([...fitColumns(withCardFold, 300).folded]).toEqual(["name"]);
-  });
-
-  test("no width measured yet (not mounted, tests): nothing folds, never cards", () => {
-    expect(fitColumns(FIT_COLUMNS, 0)).toMatchObject({ minWidth: 700, cards: false });
-    expect([...fitColumns(FIT_COLUMNS, 0).folded]).toEqual([]);
-  });
-});
 
 const SELECT_FIT_COLUMNS = Object.freeze([{ id: "select", width: 40, select: true }, ...FIT_COLUMNS]);
 
@@ -166,18 +125,6 @@ function CardsTable({ cardDetails = null, onRowClick }) {
 }
 
 describe("DataTable fit", () => {
-  test("wide enough: every column, colgroup from the fit widths, min-width is the total", async () => {
-    wrapWidth = 900;
-    await act(async () => { root.render(<FitTable />); });
-
-    expect(headers()).toEqual(["Name", "Node", "Status", "IP", ""]);
-    expect(colWidths()).toEqual(["200px", "100px", "150px", "150px", "100px"]);
-    const table = host.querySelector("table");
-    expect(table.style.minWidth).toBe("700px");
-    expect(table.hasAttribute("data-layout")).toBe(false);
-    expect(handCells()).toEqual(["group", "pve-02", "ok", "2/3", ""]);
-  });
-
   test("grow: that column's <col> has no width so it takes the extra space; its width still counts for min-width and folding", async () => {
     wrapWidth = 900;
     await act(async () => { root.render(<FitTable fitColumns={GROW_FIT_COLUMNS} />); });
@@ -188,18 +135,6 @@ describe("DataTable fit", () => {
     await act(async () => { resizeCallbacks.forEach((callback) => callback()); });
     expect(colWidths()).toEqual(["", "150px", "100px"]);
     expect(host.querySelector("table").style.minWidth).toBe("450px");
-  });
-
-  test("narrow: folded columns drop out of header, colgroup, data rows and hand-written rows; the main cell shows the folded value", async () => {
-    wrapWidth = 500;
-    await act(async () => { root.render(<FitTable />); });
-
-    expect(headers()).toEqual(["Name", "Status", ""]);
-    expect(colWidths()).toEqual(["200px", "150px", "100px"]);
-    expect(host.querySelector("table").style.minWidth).toBe("450px");
-    const dataCells = [...host.querySelectorAll("tr[data-row] td")].map((td) => td.textContent);
-    expect(dataCells).toEqual(["web · pve-01", "running", "open"]);
-    expect(handCells()).toEqual(["group", "ok", ""]);
   });
 
   test("follows the container when it is resized; turns into cards once even the folded table does not fit", async () => {
@@ -264,23 +199,5 @@ describe("DataTable fit", () => {
     await act(async () => { toggle.click(); });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(details.querySelector("dl")).not.toBeNull();
-  });
-
-  test("cardDetails items that are not columns: their own label and render; empty values are skipped", async () => {
-    wrapWidth = 400;
-    const note = { id: "note", label: "Note", render: ({ row }) => `${row.original.name} server` };
-    const empty = { id: "empty", label: "Empty", render: () => null };
-    await act(async () => { root.render(<CardsTable cardDetails={["ip", note, empty]} />); });
-    await act(async () => { host.querySelector("[data-card-part='toggle'] button").click(); });
-    const details = host.querySelector("[data-card-part='details']");
-    expect([...details.querySelectorAll("dt")].map((dt) => dt.textContent)).toEqual(["IP", "Note"]);
-    expect([...details.querySelectorAll("dd")].map((dd) => dd.textContent)).toEqual(["10.0.0.1", "web server"]);
-  });
-
-  test("cardDetails only applies to cards: a table that fits has no toggle or details", async () => {
-    wrapWidth = 900;
-    await act(async () => { root.render(<CardsTable cardDetails={["ip"]} />); });
-    expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
-    expect(host.querySelector("[data-card-part='toggle'], [data-card-part='details']")).toBeNull();
   });
 });

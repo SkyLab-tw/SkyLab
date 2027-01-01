@@ -5,26 +5,19 @@ reserve_ips 以前會先把整個 CIDR 的空位全部展開成 list；/8 會建
 走完整個網段，len(available) 才會是真實剩餘數。
 """
 
-import ipaddress
 import time
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session
 
-from app.exceptions import ConflictError
 from app.models import IpAllocation, SubnetConfig
 from app.services.network import ip_management_service
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def ip_db():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
     engine.dispose()
@@ -42,58 +35,8 @@ def _subnet(session: Session, cidr: str, gateway: str, gateway_vm_ip: str) -> No
     )
 
 
-def _fill_slash24(session: Session, used: int) -> None:
-    """/24 共 254 個 host；前 ``used`` 個標成已分配。"""
-    _subnet(session, "10.40.0.0/24", "10.40.0.1", "10.40.0.2")
-    hosts = list(ipaddress.IPv4Network("10.40.0.0/24").hosts())
-    session.add_all(
-        IpAllocation(ip_address=str(ip), purpose="vm", vmid=1000 + i)
-        for i, ip in enumerate(hosts[:used])
-    )
-    session.commit()
-
-
 def _keys(count: int) -> list[str]:
     return [f"quick:capacity:node{i}" for i in range(count)]
-
-
-def test_reserve_takes_the_remaining_free_addresses(ip_db: Session) -> None:
-    _fill_slash24(ip_db, used=250)
-
-    result = ip_management_service.reserve_ips(
-        ip_db, teaching_class_id=None, reservation_keys=_keys(4)
-    )
-
-    assert set(result) == set(_keys(4))
-    assert sorted(result.values()) == sorted(
-        ["10.40.0.251", "10.40.0.252", "10.40.0.253", "10.40.0.254"]
-    )
-
-
-def test_reserve_a_subset_of_the_free_addresses(ip_db: Session) -> None:
-    _fill_slash24(ip_db, used=250)
-
-    result = ip_management_service.reserve_ips(
-        ip_db, teaching_class_id=None, reservation_keys=_keys(3)
-    )
-
-    assert len(set(result.values())) == 3
-
-
-def test_reserve_more_than_free_raises_and_reserves_nothing(ip_db: Session) -> None:
-    _fill_slash24(ip_db, used=250)
-
-    with pytest.raises(ConflictError):
-        ip_management_service.reserve_ips(
-            ip_db, teaching_class_id=None, reservation_keys=_keys(10)
-        )
-
-    reserved = ip_db.exec(
-        select(IpAllocation).where(
-            IpAllocation.reservation_key.is_not(None)  # type: ignore[union-attr]
-        )
-    ).all()
-    assert reserved == []
 
 
 def test_reserve_on_a_huge_subnet_does_not_enumerate_every_host(

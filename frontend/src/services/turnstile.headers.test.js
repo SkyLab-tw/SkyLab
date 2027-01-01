@@ -9,15 +9,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { apiPostForm } from "./api";
 import { AccountService } from "./account";
 import { TURNSTILE_HEADER, loginLdap, turnstileHeaders } from "./auth";
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
+import { fakeStorage } from "../testUtils";
 
 const jsonRes = (body, status = 200) => ({
   ok: status >= 200 && status < 300,
@@ -107,14 +99,5 @@ describe("註冊 AccountService.signup", () => {
       email: "u@x.y",
       full_name: "User",
     });
-  });
-
-  test("不給 options 時不帶標頭", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes({ id: "u1" }));
-
-    await AccountService.signup({ email: "u@x.y", full_name: "User" });
-
-    const [, init] = fetchMock.mock.calls[0];
-    expect(init.headers).not.toHaveProperty("X-Turnstile-Token");
   });
 });

@@ -11,8 +11,11 @@ from fastapi.concurrency import run_in_threadpool
 
 from app.api.deps import AdminUser, InstructorUser, SessionDep
 from app.api.deps.auth import get_current_active_superuser
+from app.core.i18n import t
+from app.exceptions import BadRequestError
 from app.schemas import Message
 from app.schemas.user_group import (
+    MAX_MEMBERS_PER_REQUEST,
     UserGroupIn,
     UserGroupMembersAdd,
     UserGroupMembersPublic,
@@ -112,6 +115,13 @@ async def import_user_group_members(
 ) -> UserGroupMembersResult:
     # 檔案串流留在 event loop；查帳號、寫入的同步 DB 工作丟到 worker thread
     emails = await roster_csv.read_roster_upload(file, session)
+    # 檔案大小上限放得下上萬筆，但請求模型只收 MAX_MEMBERS_PER_REQUEST 筆；
+    # 在這裡先擋，否則建立模型時拋出的是 pydantic.ValidationError，
+    # 會落到通用處理回 500，而不是可理解的筆數錯誤
+    if len(emails) > MAX_MEMBERS_PER_REQUEST:
+        raise BadRequestError(
+            t("userGroup.tooManyMembers", limit=MAX_MEMBERS_PER_REQUEST)
+        )
     return await run_in_threadpool(
         add_user_group_members,
         group_id,

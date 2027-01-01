@@ -111,6 +111,11 @@ async def test_double_click_deploy_provisions_once(
         "get_governance_config",
         lambda **_kw: SimpleNamespace(provision_max_concurrency=2),
     )
+    # 名額 2 小於 runner 上限 8：被擋住的任務會拋 Retry 並呼叫
+    # _mark_requeued 退回 queued 等重排。計數下來證明重排路徑
+    # 真的被走過（fixture 預設 stub 成 no-op，這裡換成計數版）。
+    requeued: list[uuid.UUID] = []
+    monkeypatch.setattr(registry, "_mark_requeued", lambda tid: requeued.append(tid))
     done: list[uuid.UUID] = []
     lock = threading.Lock()
     release = threading.Event()
@@ -140,3 +145,5 @@ async def test_double_click_deploy_provisions_once(
     await asyncio.sleep(0.2)  # 若有重複任務，會在這段時間完成並被抓到
 
     assert sorted(done, key=str) == sorted(ids, key=str)
+    # 名額 2 下 20 個任務不可能一次全進：至少要有人被 Retry 重排過
+    assert len(requeued) > 0

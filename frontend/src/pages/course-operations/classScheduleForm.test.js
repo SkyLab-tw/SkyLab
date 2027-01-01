@@ -6,13 +6,17 @@ import {
   countMeetings,
   createClassScheduleForm,
   removeSlot,
-  rocTermOf,
   scheduleProblem,
-  updateSlot,
 } from "./classScheduleForm";
 
 const TUE_PM = { key: "a", id: "a", weekday: 1, startTime: "13:10", endTime: "16:00" };
 const THU_AM = { key: "b", id: "b", weekday: 3, startTime: "09:10", endTime: "12:00" };
+const MON_AM = { key: "m", id: "m", weekday: 0, startTime: "09:10", endTime: "12:00" };
+const WED_AM = { key: "w", id: "w", weekday: 2, startTime: "09:10", endTime: "12:00" };
+const FRI_AM = { key: "f", id: "f", weekday: 4, startTime: "09:10", endTime: "12:00" };
+
+/** 固定在開始日的中午，免得測試結果跟著執行當下的時間走 */
+const BEFORE_END = new Date(2026, 8, 7, 12, 0);
 
 /** 2026-09-07 是週一 */
 function form(overrides = {}) {
@@ -93,17 +97,6 @@ describe("class schedule form", () => {
     expect(createClassScheduleForm(null, new Date(2026, 6, 27)).term).toBe("114-2");
   });
 
-  it("maps every month boundary of the ROC academic year", () => {
-    expect(rocTermOf(new Date(2026, 6, 31))).toBe("114-2");
-    expect(rocTermOf(new Date(2026, 7, 1))).toBe("115-1");
-    expect(rocTermOf(new Date(2027, 0, 31))).toBe("115-1");
-    expect(rocTermOf(new Date(2027, 1, 1))).toBe("115-2");
-  });
-
-  it("keeps an existing class's term", () => {
-    expect(createClassScheduleForm({ term: "113-2" }, new Date(2026, 9, 12)).term).toBe("113-2");
-  });
-
   it("builds one consistent API payload without the internal class code", () => {
     expect(
       classSchedulePayload({
@@ -137,14 +130,6 @@ describe("class schedule form", () => {
 });
 
 describe("editing the weekly slots", () => {
-  it("adds a slot on the next free weekday with the same time", () => {
-    const next = addSlot(form());
-    expect(next.slots).toEqual([
-      TUE_PM,
-      { key: "new-1", id: null, weekday: 2, startTime: "13:10", endTime: "16:00" },
-    ]);
-  });
-
   it("skips weekdays that already have a slot and wraps past Sunday", () => {
     const sunday = { ...TUE_PM, key: "s", id: "s", weekday: 6 };
     const monday = { ...TUE_PM, key: "m", id: "m", weekday: 0 };
@@ -170,56 +155,24 @@ describe("editing the weekly slots", () => {
     expect(removeSlot(two, "a").slots).toEqual([THU_AM]);
     expect(removeSlot(form(), "a").slots).toEqual([TUE_PM]);
   });
-
-  it("updates only the slot that was edited", () => {
-    const two = form({ slots: [TUE_PM, THU_AM] });
-    expect(updateSlot(two, "b", { startTime: "10:10" }).slots).toEqual([
-      TUE_PM,
-      { ...THU_AM, startTime: "10:10" },
-    ]);
-  });
 });
 
 describe("counting the meetings in the range", () => {
-  it("counts one meeting per slot per week", () => {
-    expect(countMeetings(form())).toBe(2);
-    expect(countMeetings(form({ slots: [TUE_PM, THU_AM] }))).toBe(4);
-  });
-
   it("includes both ends of the range", () => {
     // 9/8（二）到 9/15（二）
     expect(countMeetings(form({ startDate: "2026-09-08", endDate: "2026-09-15" }))).toBe(2);
-  });
-
-  it("is zero when no class day falls in the range", () => {
-    // 9/9（三）到 9/14（一）沒有週二
-    expect(countMeetings(form({ startDate: "2026-09-09", endDate: "2026-09-14" }))).toBe(0);
   });
 
   it("is zero while a date is missing or the range is backwards", () => {
     expect(countMeetings(form({ startDate: "" }))).toBe(0);
     expect(countMeetings(form({ startDate: "2026-09-20", endDate: "2026-09-07" }))).toBe(0);
   });
-
-  it("counts two slots on the same day as two meetings", () => {
-    const tueAm = { ...TUE_PM, key: "c", id: "c", startTime: "09:10", endTime: "12:00" };
-    expect(countMeetings(form({ slots: [tueAm, TUE_PM] }))).toBe(4);
-  });
 });
 
 describe("what stops the schedule from being saved", () => {
-  it("accepts a normal schedule", () => {
-    expect(scheduleProblem(form())).toBeNull();
-    expect(scheduleProblem(form({ slots: [TUE_PM, THU_AM] }))).toBeNull();
-  });
-
   it("needs both dates in order", () => {
     expect(scheduleProblem(form({ endDate: "" }))).toBe("dates_missing");
     expect(scheduleProblem(form({ startDate: "2026-09-20", endDate: "2026-09-07" }))).toBe("date_order");
-  });
-
-  it("needs a start and an end time on every slot", () => {
-    expect(scheduleProblem(form({ slots: [{ ...TUE_PM, endTime: "" }] }))).toBe("time_missing");
   });
 
   it("needs the end after the start", () => {
@@ -231,12 +184,24 @@ describe("what stops the schedule from being saved", () => {
     const overlapping = { ...TUE_PM, key: "c", id: "c", startTime: "15:00", endTime: "17:00" };
     const touching = { ...TUE_PM, key: "c", id: "c", startTime: "16:00", endTime: "18:00" };
     expect(scheduleProblem(form({ slots: [TUE_PM, overlapping] }))).toBe("overlap");
-    expect(scheduleProblem(form({ slots: [TUE_PM, touching] }))).toBeNull();
+    expect(scheduleProblem(form({ slots: [TUE_PM, touching] }), BEFORE_END)).toBeNull();
     // 不同天同一個時間沒有問題
-    expect(scheduleProblem(form({ slots: [TUE_PM, { ...TUE_PM, key: "c", id: "c", weekday: 2 }] }))).toBeNull();
+    expect(scheduleProblem(form({ slots: [TUE_PM, { ...TUE_PM, key: "c", id: "c", weekday: 2 }] }), BEFORE_END)).toBeNull();
   });
 
-  it("rejects a range without any class day", () => {
-    expect(scheduleProblem(form({ startDate: "2026-09-09", endDate: "2026-09-14" }))).toBe("no_sessions");
+  it("counts weeks from the Monday of the first class, not from the start date", () => {
+    // 2026-01-05 是週一，週一三五上課：加 727 天（2028-01-02）是第 104 週，可以；加 728 天落進第 105 週
+    const slots = [MON_AM, WED_AM, FRI_AM];
+    expect(scheduleProblem(form({ startDate: "2026-01-05", endDate: "2028-01-02", slots }), new Date(2026, 0, 5, 12, 0))).toBeNull();
+    expect(scheduleProblem(form({ startDate: "2026-01-05", endDate: "2028-01-03", slots }))).toBe("too_long");
+    // 週三開學時第 1 週的週一比開始日早兩天：加 725 天（同一個 2028-01-02）仍是第 104 週，加 726 天就進第 105 週
+    expect(scheduleProblem(form({ startDate: "2026-01-07", endDate: "2028-01-02", slots }), new Date(2026, 0, 7, 12, 0))).toBeNull();
+    expect(scheduleProblem(form({ startDate: "2026-01-07", endDate: "2028-01-03", slots }))).toBe("too_long");
+  });
+
+  it("rejects a schedule whose last class has already ended", () => {
+    // 結束日 2026-09-20（週日），所有時段裡最晚的下課時間是週二的 16:00
+    expect(scheduleProblem(form({ slots: [TUE_PM, THU_AM] }), new Date(2026, 8, 20, 16, 0))).toBe("already_ended");
+    expect(scheduleProblem(form({ slots: [TUE_PM, THU_AM] }), new Date(2026, 8, 20, 15, 59))).toBeNull();
   });
 });

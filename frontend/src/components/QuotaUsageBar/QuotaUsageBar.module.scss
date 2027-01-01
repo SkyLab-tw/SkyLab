@@ -36,16 +36,6 @@
   margin: 0;
   font-size: $font-size-12;
   color: var(--color-text-secondary);
-
-  a {
-    margin-left: 4px;
-    color: var(--color-primary);
-    text-decoration: none;
-
-    &:hover {
-      text-decoration: underline;
-    }
-  }
 }
 
 .meterGrid {

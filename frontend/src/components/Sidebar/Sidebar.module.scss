@@ -35,6 +35,16 @@
      不支援 backdrop-filter 的瀏覽器只剩半透明底、字會清楚透上來，退回接近不透明。
      白底／黑底本來就不透明不必動；桌機並排時背後只有背景，維持清透 */
   @media (max-width: $breakpoint-sidebar - 0.02px) {
+    /* 關著的抽屜只移到畫面外時鍵盤仍會走進去：visibility hidden 把它移出 Tab 順序與無障礙樹，
+       關閉延遲到滑出動畫結束才隱藏、打開立即顯示 */
+    visibility: hidden;
+    transition: transform 0.3s ease, width 0.25s ease, background-color 0.3s ease, visibility 0s linear 0.3s;
+
+    &.mobileOpen {
+      visibility: visible;
+      transition: transform 0.3s ease, width 0.25s ease, background-color 0.3s ease, visibility 0s;
+    }
+
     :global(body:not([data-style="white"]):not([data-style="black"])) & {
       background: color-mix(in srgb, var(--color-surface) 60%, transparent);
       backdrop-filter: blur(24px) saturate(1.6);
@@ -72,6 +82,8 @@
   align-items: center;
   gap: $spacing-8;
   padding: $spacing-16 $spacing-24;
+  width: 100%;
+  text-align: left;
   cursor: pointer;
   user-select: none;
 

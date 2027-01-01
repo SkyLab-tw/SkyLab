@@ -23,7 +23,8 @@ async def siteverify(*, secret: str, token: str) -> dict[str, Any]:
     不一定是瀏覽器的 IP，帶錯反而會讓合法的 token 被拒。
 
     Raises:
-        TurnstileNetworkError: 網路錯誤或 Cloudflare 回非 200。
+        TurnstileNetworkError: 網路錯誤、Cloudflare 回非 200，或 200 的
+            內容不是 JSON 物件。
     """
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
@@ -34,5 +35,12 @@ async def siteverify(*, secret: str, token: str) -> dict[str, Any]:
         raise TurnstileNetworkError(str(exc)) from exc
     if r.status_code != 200:
         raise TurnstileNetworkError(f"siteverify returned HTTP {r.status_code}")
-    data: dict[str, Any] = r.json()
+    try:
+        data: dict[str, Any] = r.json()
+    except ValueError as exc:
+        # 代理或上網認證頁攔截時可能以 200 回一頁 HTML；當成連不到
+        # Cloudflare，呼叫端才會回 503 而不是未處理的 500。
+        raise TurnstileNetworkError("siteverify returned a non-JSON response") from exc
+    if not isinstance(data, dict):
+        raise TurnstileNetworkError("siteverify returned a non-object JSON response")
     return data

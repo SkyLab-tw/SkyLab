@@ -14,7 +14,7 @@
 import { FLIP, STRETCH_LIFT } from "./octoSprites";
 
 /* 畫布的邏輯格數與章魚原點：上方留空間給 Zzz、對話泡泡，左右留給飄出來的 0/1 */
-export const LAYOUT = { CW: 26, CH: 26, OX: 3, OY: 10 };
+export const LAYOUT = { CW: 26, CH: 27, OX: 3, OY: 11 };
 
 export const READ_AFTER_MS = 8000;
 export const SLEEP_AFTER_MS = 30000;
@@ -220,7 +220,18 @@ export function stepBrain(b, dt, now, { activity = "idle", reduced = false, poin
   if (b.state === "pet") {
     const due = [0, 0.5, 1.0];
     while (b.hearts < due.length && b.t >= due[b.hearts]) { spawnHeart(b); b.hearts++; }
-    if (b.t > 1.7) setState(b, "idle");
+    if (b.t > 1.7) {
+      // 未讀的回覆還沒被看過，摸完頭要回到冒泡泡的狀態，不能直接回到待機
+      if (b.activity === "done" || b.activity === "error") {
+        setState(b, "cheer");
+        // 回來只是重新冒出泡泡，不用再大跳一次
+        b.vy = 0;
+        b.jy = 0;
+        b.bigHop = false;
+      } else {
+        setState(b, "idle");
+      }
+    }
   } else if (b.state === "ink") {
     // 出錯的回覆還沒被看：噴完墨接著冒泡泡提醒
     if (b.t > 1.8) setState(b, b.activity === "error" ? "cheer" : "idle");

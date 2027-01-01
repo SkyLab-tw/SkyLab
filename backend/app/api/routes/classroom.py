@@ -11,6 +11,7 @@ from fastapi.concurrency import run_in_threadpool
 from app.api.deps import CurrentUser, InstructorUser, SessionDep
 from app.core.authorizers import require_classroom_monitor
 from app.core.i18n import t
+from app.exceptions import ProxmoxError
 from app.models import User
 from app.schemas.classroom import (
     ClassroomControlRequest,
@@ -53,15 +54,33 @@ def _to_public(session: ClassroomSession) -> ClassroomSessionPublic:
     )
 
 
-async def _safe_cluster_listing() -> list[dict[str, Any]]:
-    """叢集資源快照（經 services 層的 proxmox_service）；拿不到就當成空清單。
+async def _cluster_listing() -> list[dict[str, Any]]:
+    """叢集資源快照（經 services 層的 proxmox_service）；讀不到就回 502。
+
+    直播來源拿不到清單時若回空陣列，老師會以為沒有機器在執行中。部分
+    連線失敗時底層會略過、只回成功的連線，這裡只在全部連線都讀不到時
+    才拋例外。
 
     classroom_service 的 list_* 以 ``cluster_resources`` 參數接收，測試可直接注入。
     """
     try:
         return await asyncio.to_thread(proxmox_service.list_all_resources)
     except Exception:
-        logger.warning("Classroom: failed to list cluster resources", exc_info=True)
+        logger.exception("Classroom: failed to list cluster resources")
+        raise ProxmoxError(t("classroom.cluster_unavailable")) from None
+
+
+async def _safe_cluster_listing() -> list[dict[str, Any]]:
+    """學生清單用的叢集資源快照；讀不到就當成空清單。
+
+    只給學生清單用：班級名單本身還是要回，電源狀態留 None（前端顯示
+    unknown），不退回資料庫紀錄（classroom_service.list_class_students）。
+    直播來源不要用這個，讀不到要回 502（見 _cluster_listing）。
+    """
+    try:
+        return await asyncio.to_thread(proxmox_service.list_all_resources)
+    except Exception:
+        logger.error("Classroom: failed to list cluster resources", exc_info=True)
         return []
 
 
@@ -90,7 +109,7 @@ async def list_teaching_class_broadcast_sources(
     session: SessionDep,
     current_user: InstructorUser,
 ) -> list[ClassroomVm]:
-    cluster_resources = await _safe_cluster_listing()
+    cluster_resources = await _cluster_listing()
     # 只查 DB（不碰 session manager 的記憶體狀態），整段丟到 worker thread
     return await run_in_threadpool(
         classroom_service.list_class_broadcast_sources,

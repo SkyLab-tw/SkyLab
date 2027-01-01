@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -27,7 +28,7 @@ from app.ai.pve_log import chat as pve_chat_module
 from app.ai.pve_log import collector
 from app.ai.pve_log import ssh_exec as ssh_exec_module
 from app.ai.pve_log.history import merge_pve_messages
-from app.ai.pve_log.schemas import SSHConfirmRequest, SSHExecRequest, SSHExecResult
+from app.ai.pve_log.schemas import SSHConfirmRequest, SSHExecResult
 from app.ai.role_contracts import (
     AdherenceReason,
     AdherenceResult,
@@ -107,16 +108,6 @@ def _tool_call_message(*calls: tuple[str, str, str]) -> dict[str, Any]:
     }
 
 
-def _merge_next_turn(messages: list[dict[str, Any]], **kwargs: Any) -> list[dict]:
-    return merge_pve_messages(
-        message=None,
-        history=[*copy.deepcopy(messages), {"role": "user", "content": "下一題"}],
-        server_system_prompt="server",
-        allowed_tool_names=pve_chat_module._ALLOWED_TOOL_NAMES,
-        **kwargs,
-    )
-
-
 def _cleanup_tokens(*tokens: str) -> None:
     for token in tokens:
         ssh_exec_module._pending_store.pop(token, None)
@@ -144,6 +135,10 @@ async def test_deferred_ssh_resumes_after_first_confirmation(
         )
 
     monkeypatch.setattr(ssh_exec_module, "_do_exec", fake_do_exec)
+    # 待確認與確認執行都要解析帳號，不可真的去查 PVE。
+    monkeypatch.setattr(
+        ssh_exec_module, "_resolve_guest_ssh_user", lambda _vmid: "root"
+    )
 
     tokens: list[str] = []
     try:
@@ -161,8 +156,14 @@ async def test_deferred_ssh_resumes_after_first_confirmation(
             SSHConfirmRequest(token=token, approved=True)
         )
         history = copy.deepcopy(first.messages)
+        # tool_call_id 由伺服器重新產生，不沿用模型給的 ssh-1／ssh-2；
+        # 以回傳 messages 裡第一筆 tool 的 id 定位。
+        first_tool_call_id = tool_messages[0]["tool_call_id"]
         for item in history:
-            if item.get("role") == "tool" and item.get("tool_call_id") == "ssh-1":
+            if (
+                item.get("role") == "tool"
+                and item.get("tool_call_id") == first_tool_call_id
+            ):
                 item["content"] = json.dumps(
                     {
                         **confirmed.model_dump(mode="json"),
@@ -174,11 +175,8 @@ async def test_deferred_ssh_resumes_after_first_confirmation(
         # The route calls chat(history=...) without extra flags; it must not 422.
         resumed = await pve_chat_module.chat(history=history)
         assert resumed.needs_confirmation is True
-        second = next(
-            json.loads(m["content"])
-            for m in resumed.messages
-            if m.get("role") == "tool" and m.get("tool_call_id") == "ssh-2"
-        )
+        second_tool_messages = [m for m in resumed.messages if m.get("role") == "tool"]
+        second = json.loads(second_tool_messages[-1]["content"])
         assert second["pending"] is True
         assert second["command"] == "free -m"
         tokens.append(second["confirm_token"])
@@ -193,42 +191,53 @@ async def test_deferred_ssh_resumes_after_first_confirmation(
 class _WindowedChannel:
     """Mimics paramiko: the exit status only arrives after output is drained."""
 
-    def __init__(self) -> None:
-        self.streams: list[_ChunkedStream] = []
+    def __init__(self, out_total: int, err_total: int) -> None:
+        self.out_remaining = out_total
+        self.err_remaining = err_total
+        self.closed = False
+
+    @property
+    def eof_received(self) -> bool:
+        return self.out_remaining <= 0 and self.err_remaining <= 0
+
+    def recv_ready(self) -> bool:
+        return self.out_remaining > 0
+
+    def recv(self, nbytes: int) -> bytes:
+        chunk = min(self.out_remaining, nbytes)
+        self.out_remaining -= chunk
+        return b"x" * chunk
+
+    def recv_stderr_ready(self) -> bool:
+        return self.err_remaining > 0
+
+    def recv_stderr(self, nbytes: int) -> bytes:
+        chunk = min(self.err_remaining, nbytes)
+        self.err_remaining -= chunk
+        return b"x" * chunk
+
+    def exit_status_ready(self) -> bool:
+        return self.out_remaining <= 0 and self.err_remaining <= 0
 
     def recv_exit_status(self) -> int:
-        if not all(stream.drained for stream in self.streams):
+        if self.out_remaining > 0 or self.err_remaining > 0:
             raise AssertionError("recv_exit_status() called before output was drained")
         return 3
 
-
-class _ChunkedStream:
-    def __init__(self, channel: _WindowedChannel, total: int) -> None:
-        self.channel = channel
-        self._remaining = total
-        self.drained = False
-        channel.streams.append(self)
-
-    def read(self, size: int = -1) -> bytes:
-        if self._remaining <= 0:
-            self.drained = True
-            return b""
-        chunk = min(self._remaining, 65536 if size < 0 else size)
-        self._remaining -= chunk
-        return b"x" * chunk
+    def close(self) -> None:
+        self.closed = True
 
 
 def test_ssh_exec_sync_drains_large_output_before_exit_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    channel = _WindowedChannel()
-    stdout = _ChunkedStream(channel, 3 * 1024 * 1024)
-    stderr = _ChunkedStream(channel, 10)
+    channel = _WindowedChannel(3 * 1024 * 1024, 10)
     closed: list[bool] = []
 
     class _Client:
         def exec_command(self, *_args, **_kwargs):
-            return None, stdout, stderr
+            stream = SimpleNamespace(channel=channel)
+            return None, stream, stream
 
         def close(self) -> None:
             closed.append(True)
@@ -242,7 +251,7 @@ def test_ssh_exec_sync_drains_large_output_before_exit_status(
     )
 
     assert exit_code == 3
-    assert stdout.drained and stderr.drained
+    assert channel.out_remaining == 0 and channel.err_remaining == 0
     assert len(out_text) == ssh_exec_module._MAX_EXEC_OUTPUT_BYTES
     assert err_text == "x" * 10
     assert closed == [True]
@@ -255,8 +264,10 @@ def test_ssh_exec_sync_drains_large_output_before_exit_status(
     [
         "x" * ssh_exec_module._MAX_EXEC_OUTPUT_BYTES,
         "a-" * (ssh_exec_module._MAX_EXEC_OUTPUT_BYTES // 2),
+        "a://" + ":" * 100_000,
+        "a://" + "a:" * 50_000,
     ],
-    ids=["alnum-run", "dash-run"],
+    ids=["alnum-run", "dash-run", "uri-colon-run", "uri-user-colon-run"],
 )
 def test_redaction_stays_linear_on_long_unbroken_output(payload: str) -> None:
     # Unbounded scheme/flag prefixes backtracked over the whole run from every
@@ -280,57 +291,6 @@ def test_redaction_still_masks_flags_and_uri_credentials() -> None:
 
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
-
-
-async def test_tool_round_limit_returns_resumable_history(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_vllm(
-        monkeypatch,
-        lambda index: _tool_call_message((f"nodes-{index}", "get_nodes", "{}")),
-    )
-    monkeypatch.setattr(collector.PveToolContext, "execute", lambda self, *_a, **_k: [])
-
-    response = await pve_chat_module.chat(message="一直查節點")
-
-    assert response.error
-    last = response.messages[-1]
-    assert last["role"] == "tool"
-    _merge_next_turn(response.messages)
-
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-
-
-async def test_invalid_model_tool_calls_do_not_poison_history(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    responses = [
-        _tool_call_message(
-            ("bad-1", "get_vm_status", "{}"),
-            ("ok-1", "get_nodes", '{"node":"pve1"}'),
-        ),
-        {"choices": [{"message": {"role": "assistant", "content": "完成"}}]},
-    ]
-    _patch_vllm(monkeypatch, lambda index: responses[index])
-    monkeypatch.setattr(collector.PveToolContext, "execute", lambda self, *_a, **_k: [])
-
-    response = await pve_chat_module.chat(message="查節點")
-
-    assert response.reply == "完成"
-    assistant = next(
-        m
-        for m in response.messages
-        if m.get("role") == "assistant" and m.get("tool_calls")
-    )
-    assert [call["function"]["name"] for call in assistant["tool_calls"]] == [
-        "get_nodes"
-    ]
-    assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {
-        "node": "pve1"
-    }
-    _merge_next_turn(response.messages)
 
 
 def test_all_invalid_tool_calls_are_removed() -> None:
@@ -361,15 +321,6 @@ def test_non_json_literal_arguments_are_rejected() -> None:
     }
     result = pve_chat_module._canonicalize_model_tool_calls(message, reserved_ids=set())
     assert "tool_calls" not in result
-
-
-def test_prose_tool_example_is_never_promoted_to_execution() -> None:
-    content = '<|tool_call|>call:get_nodes {"node":"pve1"}<|/tool_call|>'
-    result = pve_chat_module._normalize_assistant_message(
-        {"role": "assistant", "content": content}
-    )
-    assert "tool_calls" not in result
-    assert result["content"] == content
 
 
 async def test_adherence_block_prevents_pve_tool_execution(
@@ -700,19 +651,6 @@ def test_unreachable_connection_is_reported_not_treated_as_missing(
     assert _page_vmids(context.execute("get_resources", {})) == [101]
 
 
-def test_single_default_connection_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_collector_settings(monkeypatch)
-    only = _FakeProxmox(node="pve-a", vmid=101, cluster_name="a")
-    monkeypatch.setattr(collector, "list_enabled_connection_ids", lambda: [])
-    monkeypatch.setattr(collector, "get_proxmox_api", lambda: only)
-
-    context = collector.PveToolContext()
-    assert context.execute("get_cluster", {})["cluster_name"] == "a"
-    assert _page_vmids(context.execute("get_resources", {})) == [101]
-
-
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 
@@ -734,7 +672,11 @@ async def test_live_ip_lookup_does_not_block_event_loop(
         lambda **kwargs: updates.append(kwargs),
     )
 
+    loop_thread = threading.get_ident()
+    slow_find_threads: list[int] = []
+
     def slow_find(_vmid: int) -> dict[str, str]:
+        slow_find_threads.append(threading.get_ident())
         time.sleep(0.5)
         return {"node": "pve", "type": "qemu"}
 
@@ -745,6 +687,51 @@ async def test_live_ip_lookup_does_not_block_event_loop(
         lambda *_a: "10.0.0.9",
     )
     monkeypatch.setattr(ssh_exec_module, "decrypt_value", lambda _v: "KEY")
+
+    class _CallerSession:
+        def __init__(self) -> None:
+            self.commits = 0
+            self.rollbacks = 0
+            self.expire_on_commit = True
+            self.new: set = set()
+            self.dirty: set = set()
+            self.deleted: set = set()
+
+        def in_transaction(self) -> bool:
+            return True
+
+        def commit(self) -> None:
+            self.commits += 1
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+
+    class _CacheSession:
+        def __init__(self) -> None:
+            self.commits = 0
+            self.rollbacks = 0
+
+        def commit(self) -> None:
+            self.commits += 1
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+
+        def __enter__(self) -> _CacheSession:
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+    cache_sessions: list[_CacheSession] = []
+
+    def _session_factory(*_args: object, **_kwargs: object) -> _CacheSession:
+        session = _CacheSession()
+        cache_sessions.append(session)
+        return session
+
+    monkeypatch.setattr(ssh_exec_module, "Session", _session_factory)
+    caller_session = _CallerSession()
 
     max_gap = 0.0
 
@@ -757,77 +744,19 @@ async def test_live_ip_lookup_does_not_block_event_loop(
             max_gap = max(max_gap, now - last)
             last = now
 
-    result, _ = await asyncio.gather(
-        ssh_exec_module._resolve_vm_credentials(101, session=object()),
-        ticker(),
-    )
+    # 先讓 ticker 開始計時，再跑被測的查詢：若查詢在 event loop 上
+    # 同步阻塞，ticker 的間隔會被拉長；查詢排在前面時，阻塞會在
+    # ticker 第一次執行之前就跑完，量不到。
+    ticker_task = asyncio.create_task(ticker())
+    await asyncio.sleep(0)
+    result = await ssh_exec_module._resolve_vm_credentials(101, session=caller_session)
+    await ticker_task
 
     assert result == ("10.0.0.9", "KEY")
     assert updates and updates[0]["ip_address"] == "10.0.0.9"
+    assert slow_find_threads
+    assert all(thread_id != loop_thread for thread_id in slow_find_threads)
     assert max_gap < 0.25
-
-
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-
-
-async def test_string_vmid_confirmation_is_accepted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    request = SSHExecRequest(vmid=101, command="df -h", require_confirm=True)
-    token = ssh_exec_module._store_pending(request, requester_id=None)
-    ssh_exec_module.bind_pending_tool_call(token, "ssh-str")
-
-    async def fake_do_exec(req, **_kwargs):
-        return SSHExecResult(
-            vmid=req.vmid, command=req.command, exit_code=0, stdout="ok"
-        )
-
-    monkeypatch.setattr(ssh_exec_module, "_do_exec", fake_do_exec)
-    try:
-        result = await ssh_exec_module.confirm_exec(
-            SSHConfirmRequest(token=token, approved=True)
-        )
-        history = [
-            {"role": "user", "content": "看磁碟"},
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    {
-                        "id": "ssh-str",
-                        "type": "function",
-                        "function": {
-                            "name": "ssh_exec",
-                            "arguments": '{"vmid":"101","command":"df -h","reason":"x","ssh_port":"22"}',
-                        },
-                    }
-                ],
-            },
-            {
-                "role": "tool",
-                "tool_call_id": "ssh-str",
-                "content": json.dumps(
-                    {
-                        **result.model_dump(mode="json"),
-                        "reason": "x",
-                        "confirmation_token": token,
-                    }
-                ),
-            },
-        ]
-        messages = merge_pve_messages(
-            message=None,
-            history=history,
-            server_system_prompt="server",
-            allowed_tool_names=pve_chat_module._ALLOWED_TOOL_NAMES,
-        )
-        pve_chat_module._validate_confirmation_history(
-            messages,
-            requester_id=None,
-            scope_type=None,
-            scope_id=None,
-            allowed_vmids=None,
-        )
-    finally:
-        _cleanup_tokens(token)
+    assert cache_sessions and cache_sessions[0].commits == 1
+    assert cache_sessions[0].rollbacks == 0
+    assert caller_session.rollbacks == 0

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useQueryClient } from "@tanstack/react-query";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import styles from "./IpManagementPage.module.scss";
 import MIcon from "../../../components/MIcon";
@@ -7,11 +8,13 @@ import DataTable from "../../../components/DataTable/DataTable";
 import { useTableFitContext } from "../../../components/DataTable/TableFitContext";
 import { baseFeatures } from "../../../components/DataTable/features";
 import LoadingState from "../../../components/LoadingState/LoadingState";
+import ErrorState from "../../../components/ErrorState/ErrorState";
 import SubnetConfigForm from "./SubnetConfigForm";
 import { useAuth } from "../../../contexts/AuthContext";
 import SharedEmptyState from "../../../components/EmptyState/EmptyState";
 import { IpManagementService } from "../../../services/ipManagement";
 import {
+  ipManagementKeys,
   useIpAllocationsQuery,
   useIpManagementCacheUpdater,
   useIpStatusQuery,
@@ -68,10 +71,13 @@ function PurposeBadge({ purpose }) {
     reserved: t("IpManagementPage.purposeReserved"),
     class_reserved: t("IpManagementPage.purposeClassReserved"),
     quick_practice_reserved: t("IpManagementPage.purposeQuickPracticeReserved"),
+    released: t("IpManagementPage.purposeReleased"),
   };
   const label = PURPOSE_LABELS[purpose] ?? purpose ?? "—";
+  /* 只有「已釋放」光看標籤不夠：為什麼機器刪了 IP 還佔著，寫在 title */
+  const hint = purpose === "released" ? t("IpManagementPage.purposeReleasedHint") : undefined;
   return (
-    <span className={`${styles.badge} ${styles[`badge_${purpose}`] ?? styles.badge_unknown}`}>
+    <span className={`${styles.badge} ${styles[`badge_${purpose}`] ?? styles.badge_unknown}`} title={hint}>
       {label}
     </span>
   );
@@ -208,12 +214,13 @@ export default function IpManagementPage() {
   const [deleting, setDeleting] = useState(false);
 
   /* 三份資料走 TanStack Query，背景 30 秒刷新、分頁隱藏時暫停；
-     表單已改 Modal 且開窗時快照 config，背景刷新不會影響輸入。
-     子網設定與狀態取不到時靜默當成沒有（與原本相同），配發清單失敗才提示 */
+     表單開窗時快照 config，背景刷新不會影響輸入。
+     讀取失敗（還沒資料）時內容區顯示錯誤與重試，不顯示成未設定／沒有資料 */
   const allocationsQuery = useIpAllocationsQuery();
   const subnetQuery = useSubnetQuery({ refetchInterval: LIST_REFRESH_INTERVAL });
   const statusQuery = useIpStatusQuery();
   const ipCache = useIpManagementCacheUpdater();
+  const queryClient = useQueryClient();
   const allocations = allocationsQuery.data?.allocations ?? EMPTY;
   const subnet = subnetQuery.data ?? null;
   const status = statusQuery.data ?? null;
@@ -225,6 +232,25 @@ export default function IpManagementPage() {
   const subnetView = useQueryView(subnetQuery);
   const statusView = useQueryView(statusQuery);
   const loading = allocationsView.loading || subnetView.loading || statusView.loading;
+
+  /* 三支查詢首載失敗（還沒資料）時，不能把「讀不到」顯示成「尚未設定／沒有資料」：
+     後端暫時連不上跟真的沒有設定長得一樣，會讓管理員以為設定不見了而重建、蓋掉原設定。
+     配發清單失敗就顯示錯誤；子網與狀態都還沒拿到資料，且至少一支失敗時也顯示錯誤。
+     子網查詢非管理員一律 403，不算失敗（非管理員靠 status 判斷是否已設定）。
+     是否已知要用「有沒有資料」判斷，不能看 isSuccess：背景重抓失敗時 status 會變成 error、
+     isSuccess 變 false，但手上仍有上次抓到的資料（子網未設定時 data 是 null，也算已知） */
+  const configKnown = subnetQuery.data !== undefined || statusQuery.data !== undefined;
+  const loadFailed = Boolean(
+    allocationsView.error
+    || (!configKnown && (statusView.error || (isAdmin && subnetView.error))),
+  );
+  async function retryLoad() {
+    await Promise.all([
+      allocationsView.retry(),
+      statusView.retry(),
+      ...(isAdmin ? [subnetView.retry()] : []),
+    ]);
+  }
 
   /* 背景刷新失敗維持靜默、沿用舊清單；只有手上沒資料時才提示。
      依賴用布林＋訊息字串，沒資料時的背景重試回同樣的錯誤不會每 30 秒再跳一次 */
@@ -246,11 +272,16 @@ export default function IpManagementPage() {
   );
 
   const stats = useMemo(() => {
+    /* 子網與狀態都還沒有任何來源、且載入失敗時不能把統計顯示成 0：那會被看成總 IP 為 0。
+       查詢成功且確定未設定（status 回 configured: false、數字是 0）時 loadFailed 為 false，照舊顯示 0 */
+    if (loadFailed && subnet == null && status == null) {
+      return { total: null, used: null, free: null };
+    }
     const total = subnet?.total_ips ?? status?.total_ips ?? 0;
     const used  = subnet?.used_ips  ?? status?.used_ips  ?? allocations.length;
     const free  = subnet?.available_ips ?? status?.available_ips ?? Math.max(0, total - used);
     return { total, used, free };
-  }, [allocations, subnet, status]);
+  }, [allocations, loadFailed, subnet, status]);
 
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -293,26 +324,62 @@ export default function IpManagementPage() {
       const saved = await IpManagementService.upsertSubnet(payload);
       /* 封鎖網段是存檔後才逐台套用到防火牆；有機器套用失敗要讓管理員看到，
          否則會以為校內網段已封鎖、實際沒有 */
-      const syncErrors = saved?.block_sync?.errors ?? [];
-      if (syncErrors.length > 0) {
-        const vmids = syncErrors
-          .map((e) => e.vmid)
-          .filter((v) => v != null)
-          .slice(0, 10)
-          .join(", ");
-        toast.error(
-          t("IpManagementPage.toastBlockSyncPartial", {
-            count: syncErrors.length,
-            vmids: vmids || "—",
+      /* Gateway UFW 放行範圍同步失敗時設定已存檔，但新範圍的轉發連不進來：
+         用警告提示並說明怎麼處理（重新安裝 Gateway 或修好連線後再存一次，
+         每次存檔都會重新嘗試同步）。not_configured 代表 Gateway 尚未設定，
+         不算錯誤，照常顯示儲存成功 */
+      const forwardSyncFailed = saved?.forward_ufw_sync === "failed";
+      if (forwardSyncFailed) {
+        toast.warning(
+          t("IpManagementPage.toastForwardUfwSyncFailed", {
+            start: saved.forward_port_start,
+            end: saved.forward_port_end,
           }),
         );
-      } else {
+      }
+      const syncErrors = saved?.block_sync?.errors ?? [];
+      if (syncErrors.length > 0) {
+        /* block_sync.errors 是逐筆錯誤，不是逐台：同一台機器每個封鎖網段失敗各一筆，
+           機器清單拿不到時則是一筆 vmid 為 null 的錯誤。先去重再算台數 */
+        const unlisted = syncErrors.find((e) => e.vmid == null);
+        if (unlisted) {
+          /* 整批同步沒有執行（例如機器清單拿不到），不能說成只有幾台機器失敗 */
+          toast.error(
+            t("IpManagementPage.toastBlockSyncFailed", {
+              error: unlisted.error || t("Error.generic", { ns: "common" }),
+            }),
+          );
+        } else {
+          const distinctVmids = [...new Set(syncErrors.map((e) => e.vmid))];
+          toast.error(
+            t("IpManagementPage.toastBlockSyncPartial", {
+              count: distinctVmids.length,
+              vmids: distinctVmids.slice(0, 10).join(", "),
+            }),
+          );
+        }
+      } else if (!forwardSyncFailed) {
         toast.success(t("IpManagementPage.toastSubnetSaved"));
+      }
+      /* 存檔回應就是最新的子網設定：先寫進快取再關窗，免得重抓完成前（或重抓失敗時）
+         再按編輯拿到舊值、存檔把剛存的蓋回去。block_sync 與 forward_ufw_sync
+         是這次同步的結果，不屬於子網設定 */
+      if (saved) {
+        const { block_sync: _blockSync, forward_ufw_sync: _forwardUfwSync, ...subnetConfig } = saved;
+        await queryClient.cancelQueries({ queryKey: ipManagementKeys.subnet });
+        queryClient.setQueryData(ipManagementKeys.subnet, subnetConfig);
       }
       setEditing(null);
       await ipCache.invalidate();
     } catch (e) {
-      toast.error(e?.message ?? t("IpManagementPage.toastSaveSubnetFailed"));
+      if (e?.timeout || e?.status === 408) {
+        /* 逾時時後端可能已存入設定、仍在逐台同步到各機器：重抓清單與設定，
+           並提示可能已儲存，不要當成確定失敗 */
+        toast.error(t("IpManagementPage.toastSaveTimeout"));
+        await ipCache.invalidate();
+      } else {
+        toast.error(e?.message ?? t("IpManagementPage.toastSaveSubnetFailed"));
+      }
     } finally {
       setSaving(false);
     }
@@ -344,8 +411,9 @@ export default function IpManagementPage() {
   return (
     <div className={styles.page}>
       <PageHeader title={t("IpManagementPage.pageTitle")}>
-        {/* 還沒設定子網路時，下方空狀態的「建立子網路設定」就是入口；頁首只在設定好後放「編輯」 */}
-        {isAdmin && configured && (
+        {/* 還沒設定子網路時，下方空狀態的「建立子網路設定」就是入口；頁首只在真的拿到子網設定後放「編輯」，
+            讀取失敗或還在路上時不開窗：config 是 null 會開出空白的新建表單，存檔就把既有設定蓋掉 */}
+        {isAdmin && subnet && (
           <div className={styles.pageActions}>
             <button
               type="button"
@@ -367,7 +435,7 @@ export default function IpManagementPage() {
           </div>
           <div className={styles.statInfo}>
             <span className={styles.statLabel}>{t("IpManagementPage.statTotal")}</span>
-            <span className={styles.statValue}>{stats.total}</span>
+            <span className={styles.statValue}>{stats.total ?? "—"}</span>
           </div>
         </div>
         <div className={styles.statCard}>
@@ -376,7 +444,7 @@ export default function IpManagementPage() {
           </div>
           <div className={styles.statInfo}>
             <span className={styles.statLabel}>{t("IpManagementPage.statAvailable")}</span>
-            <span className={styles.statValue}>{stats.free}</span>
+            <span className={styles.statValue}>{stats.free ?? "—"}</span>
           </div>
         </div>
         <div className={styles.statCard}>
@@ -385,7 +453,7 @@ export default function IpManagementPage() {
           </div>
           <div className={styles.statInfo}>
             <span className={styles.statLabel}>{t("IpManagementPage.statAllocated")}</span>
-            <span className={styles.statValue}>{stats.used}</span>
+            <span className={styles.statValue}>{stats.used ?? "—"}</span>
           </div>
         </div>
       </div>
@@ -425,7 +493,10 @@ export default function IpManagementPage() {
       </div>
 
       <div className={styles.content}>
-        {loading ? (
+        {loadFailed ? (
+          /* 讀取失敗不能顯示成未設定／沒有資料：後端恢復後畫面會自己更正，或按重試 */
+          <ErrorState onRetry={retryLoad} />
+        ) : loading ? (
           <LoadingState fullPage text={t("IpManagementPage.loading")} />
         ) : visible.length === 0 ? (
           <EmptyState

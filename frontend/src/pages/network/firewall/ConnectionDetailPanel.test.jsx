@@ -117,3 +117,54 @@ describe("ConnectionDetailPanel search indexing switch", () => {
     expect(html).toMatch(/role="switch"[^>]*disabled=""/);
   });
 });
+
+describe("ConnectionDetailPanel edit service", () => {
+  const inbound = (ports, props = {}) => renderToStaticMarkup(
+    <ConnectionDetailPanel
+      edge={{ source_vmid: null, target_vmid: 150, direction: "one_way", ports, ...props }}
+      resolveName={(vmid) => (vmid === null ? "internet" : `vm-${vmid}`)}
+      onClose={() => {}}
+      onEditService={() => {}}
+    />,
+  );
+
+  it("hides the edit button for portless protocols, managed edges, and non-inbound edges", () => {
+    expect(inbound([{ port: 0, protocol: "icmp" }])).not.toContain("ConnectionPanel.editService");
+    expect(inbound([{ port: 80, protocol: "tcp" }], { topology_managed: true }))
+      .not.toContain("ConnectionPanel.editService");
+    const peer = renderToStaticMarkup(
+      <ConnectionDetailPanel
+        edge={{ source_vmid: 101, target_vmid: 102, direction: "one_way", ports: [{ port: 22, protocol: "tcp" }] }}
+        resolveName={(vmid) => `vm-${vmid}`}
+        onClose={() => {}}
+        onEditService={() => {}}
+      />,
+    );
+    expect(peer).not.toContain("ConnectionPanel.editService");
+  });
+});
+
+describe("ConnectionDetailPanel open URL scheme", () => {
+  const inbound = (ports) =>
+    renderToStaticMarkup(
+      <ConnectionDetailPanel
+        edge={{ source_vmid: null, target_vmid: 150, direction: "one_way", ports }}
+        resolveName={(vmid) => (vmid === null ? "internet" : `vm-${vmid}`)}
+        onClose={() => {}}
+      />,
+    );
+
+  it("opens http URLs for services published without HTTPS", () => {
+    const html = inbound([{ port: 80, protocol: "tcp", domain: "plain.example.com", enable_https: false }]);
+
+    expect(html).toContain('href="http://plain.example.com"');
+    expect(html).not.toContain('href="https://plain.example.com"');
+  });
+
+  it("keeps https URLs when HTTPS is enabled or not specified", () => {
+    expect(inbound([{ port: 80, protocol: "tcp", domain: "secure.example.com", enable_https: true }]))
+      .toContain('href="https://secure.example.com"');
+    expect(inbound([{ port: 80, protocol: "tcp", domain: "default.example.com" }]))
+      .toContain('href="https://default.example.com"');
+  });
+});

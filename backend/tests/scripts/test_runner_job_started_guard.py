@@ -7,11 +7,12 @@ GITHUB_* 一律移除，否則會被當成 job 的值）。
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from tests.utils.shell import find_bash
 
 GUARD = Path(__file__).resolve().parents[3] / "scripts/runner/job-started-guard.sh"
 REPO = "SkyLab-tw/SkyLab"
@@ -19,26 +20,11 @@ DEPLOY = f"{REPO}/.github/workflows/deploy-pve-test.yml@refs/heads/main"
 PROVISION = f"{REPO}/.github/workflows/provision-class-event.yml@refs/heads/main"
 
 
-def _bash() -> str:
-    if os.name == "nt":
-        candidate = (
-            Path(os.environ.get("ProgramFiles", "C:/Program Files"))
-            / "Git/bin/bash.exe"
-        )
-        if candidate.exists():
-            return str(candidate)
-        pytest.skip("Git Bash required on Windows")
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash required")
-    return bash
-
-
 def _run(**github: str) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
     env.update(github)
     return subprocess.run(
-        [_bash(), "-e", str(GUARD)],
+        [find_bash(), "-e", str(GUARD)],
         env=env,
         capture_output=True,
         text=True,

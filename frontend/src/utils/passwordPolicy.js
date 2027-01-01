@@ -18,9 +18,17 @@ const SYMBOL = new RegExp(`[^A-Za-z0-9${PYTHON_WHITESPACE_CLASS}]`, "u");
 export const PASSWORD_RULES = [
   {
     key: "length",
+    params: { min: PASSWORD_MIN_LENGTH },
     test: (password) => {
       const length = codePointLength(password);
       return length >= PASSWORD_MIN_LENGTH && length <= PASSWORD_MAX_LENGTH;
+    },
+    /* 超過上限時只說「至少 {{min}}」會誤導，改提示上限；其餘情況維持下限提示 */
+    describe: (password) => {
+      if (codePointLength(password) > PASSWORD_MAX_LENGTH) {
+        return { key: "lengthMax", params: { max: PASSWORD_MAX_LENGTH } };
+      }
+      return { key: "length", params: { min: PASSWORD_MIN_LENGTH } };
     },
   },
   { key: "uppercase", test: (password) => /[A-Z]/.test(password) },

@@ -4,7 +4,10 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import RecycleBinPage from "./RecycleBinPage";
+import RecycleBinPage, { ADMIN_FIT_COLUMNS, FIT_COLUMNS } from "./RecycleBinPage";
+import zhTW from "../../../locales/zh-TW/personal.json";
+import en from "../../../locales/en/personal.json";
+import ja from "../../../locales/ja/personal.json";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -28,6 +31,8 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => ({ t: mocks.t }),
 }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
+/* 帶顯示時間的警告直接走 sonner（見 useRestoreNoticeToast）；跟其他通知記在同一組替身，順序才比得出來 */
+vi.mock("sonner", () => ({ toast: mocks.toast }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => mocks.confirm }));
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 
@@ -184,6 +189,68 @@ describe("RecycleBinPage", () => {
     expect(rowFor("web-lab-01")).toBeUndefined();
   });
 
+  test("restoring an expired machine shows the server's notice as a long warning instead of plain success", async () => {
+    const notice = "已還原，但這台機器已於 2026-12-10 到期，最快 7 天後會被永久刪除。要繼續使用，請儘快申請延期。";
+    mocks.restore.mockResolvedValue({ message: "已還原", notice });
+    await renderPage();
+
+    await act(async () => { buttonIn(rowFor("web-lab-01"), "RecycleBinPage.restore").click(); });
+    await act(settle);
+
+    const [[message, options]] = mocks.toast.warning.mock.calls;
+    expect(message).toBe(notice);
+    /* 比一般通知（4 秒）久，也不可以把關閉鈕關掉 */
+    expect(options.duration).toBeGreaterThanOrEqual(10000);
+    expect(options.closeButton).not.toBe(false);
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+  });
+
+  test("batch restore also names the machines that need an extension, underneath the result", async () => {
+    const machines = Array.from({ length: 7 }, (_, i) => entry("resource", String(200 + i), `lab-${i}`));
+    mocks.list.mockResolvedValue(bin([...machines, entry("template", "t-1", "ubuntu-24")]));
+    /* lab-0 沒事，其他六台已到期或快到期 */
+    mocks.restore.mockImplementation(async (kind, id) => (
+      { message: "ok", notice: kind === "resource" && id !== "200" ? "要申請延期" : null }
+    ));
+    await renderPage();
+
+    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
+    await act(async () => { batchButton("RecycleBinPage.restore").click(); });
+    await act(settle);
+
+    expect(mocks.toast.success).toHaveBeenCalledWith('RecycleBinPage.batchRestoredToast {"count":8}');
+    expect(mocks.toast.warning).toHaveBeenCalledTimes(1);
+    const [message, options] = mocks.toast.warning.mock.calls[0];
+    expect(message).toContain('TrashToast.needsExtension {"count":6');
+    /* 最多列五台，其餘寫台數；沒事的那台與範本不列 */
+    expect(message).toContain('lab-1、lab-2、lab-3、lab-4、lab-5 TrashToast.needsExtensionMore');
+    expect(message).not.toContain("lab-6");
+    expect(message).not.toContain("lab-0");
+    expect(message).not.toContain("ubuntu-24");
+    expect(options.duration).toBeGreaterThanOrEqual(10000);
+    /* 後跳的疊在上面：結果 4 秒後收起，警告還留著 */
+    expect(mocks.toast.warning.mock.invocationCallOrder[0]).toBeLessThan(mocks.toast.success.mock.invocationCallOrder[0]);
+  });
+
+  test("a partly failed batch restore still warns about the machines that did come back", async () => {
+    mocks.restore.mockImplementation(async (kind) => {
+      if (kind === "template") throw { status: 409, message: "名稱已被使用" };
+      return { message: "ok", notice: kind === "resource" ? "要申請延期" : null };
+    });
+    await renderPage();
+
+    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
+    await act(async () => { batchButton("RecycleBinPage.restore").click(); });
+    await act(settle);
+
+    expect(mocks.toast.warning.mock.calls[0][0]).toContain('TrashToast.needsExtension {"count":1,"names":"web-lab-01"}');
+    expect(mocks.toast.error).toHaveBeenCalledWith(
+      'RecycleBinPage.batchRestorePartialToast {"succeeded":2,"failed":1,"reason":"名稱已被使用"}',
+    );
+    expect(mocks.toast.warning.mock.invocationCallOrder[0]).toBeLessThan(mocks.toast.error.mock.invocationCallOrder[0]);
+  });
+
   test("a refused restore shows the server's message", async () => {
     mocks.restore.mockRejectedValue({ status: 409, message: "名稱已被新的範本使用" });
     await renderPage();
@@ -246,6 +313,7 @@ describe("RecycleBinPage", () => {
     expect(mocks.restore.mock.calls).toEqual([["resource", "132"], ["template", "t-1"], ["user_group", "g-1"]]);
     expect(maxInFlight).toBe(1);
     expect(mocks.toast.success).toHaveBeenCalledWith('RecycleBinPage.batchRestoredToast {"count":3}');
+    expect(mocks.toast.warning).not.toHaveBeenCalled();
     expect(host.querySelector('[role="region"]')).toBeNull();
     expect(mocks.list).toHaveBeenCalledTimes(2);
   });
@@ -276,6 +344,74 @@ describe("RecycleBinPage", () => {
     );
     expect(host.querySelector('[role="region"]')).toBeNull();
     expect(mocks.list).toHaveBeenCalledTimes(2);
+  });
+
+  test("batch purge counts only cascade-purged children (404) as done; a 404 for other kinds is a failure", async () => {
+    mocks.list.mockResolvedValue(bin([
+      entry("backup", "132", "備份檔"),
+      entry("course_environment_file", "file-1", "講義.pdf"),
+    ]));
+    /* 兩筆都回 404：附屬文件是被上層連帶刪除（算成功），備份的 404 可能是
+       PVE 連線斷線、備份仍留在回收桶（算失敗） */
+    mocks.purge.mockRejectedValue({ status: 404, message: "Resource 132 not found" });
+    await renderPage();
+
+    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
+    await act(async () => { batchButton("RecycleBinPage.purge").click(); });
+    await act(settle);
+
+    expect(mocks.purge.mock.calls).toEqual([
+      ["backup", "132"],
+      ["course_environment_file", "file-1"],
+    ]);
+    expect(mocks.toast.error).toHaveBeenCalledWith(
+      'RecycleBinPage.batchPurgePartialToast {"succeeded":1,"failed":1,"reason":"Resource 132 not found"}',
+    );
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+  });
+
+  test("while a batch purge is running, the progress stays, selection and paging are locked, and the batch keeps going", async () => {
+    mocks.list.mockResolvedValue(bin(
+      Array.from({ length: 120 }, (_, index) => entry("resource", String(7000 + index), `lab-vm-${index}`)),
+      { can_see_all: true },
+    ));
+    /* 第一筆卡住，讓批量停在進行中；其餘放行 */
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let first = true;
+    mocks.purge.mockImplementation(async () => {
+      if (first) {
+        first = false;
+        await gate;
+      }
+      return { message: "ok" };
+    });
+    await renderPage();
+
+    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
+    await act(async () => { batchButton("RecycleBinPage.purge").click(); });
+    await act(settle);
+
+    /* 進度列還在（不是換回篩選與搜尋），分頁列拿掉，勾選框停用 */
+    expect(host.textContent).toContain('RecycleBinPage.batchPurging {"action":"purge","done":0,"total":50}');
+    expect(host.querySelector('nav[aria-label="Pagination.navLabel"]')).toBeNull();
+    expect(host.querySelector('thead input[type="checkbox"]').disabled).toBe(true);
+    expect([...host.querySelectorAll('tbody input[type="checkbox"]')].every((checkbox) => checkbox.disabled)).toBe(true);
+    /* 點整列也不能取消勾選 */
+    await act(async () => { rows()[0].click(); });
+    await act(settle);
+    expect(host.querySelector('tbody input[type="checkbox"]').checked).toBe(true);
+    expect(rows()).toHaveLength(50);
+    expect(rows()[0].textContent).toContain("lab-vm-0");
+
+    await act(async () => { release(); });
+    await act(settle);
+
+    expect(mocks.purge).toHaveBeenCalledTimes(50);
+    expect(mocks.toast.success).toHaveBeenCalledWith('RecycleBinPage.batchPurgedToast {"count":50}');
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+    expect(host.querySelector('[role="region"]')).toBeNull();
+    expect(host.querySelector('nav[aria-label="Pagination.navLabel"]')).not.toBeNull();
   });
 
   test("the header says how long deleted items are kept (server's retention); an empty bin only says it is empty", async () => {
@@ -352,5 +488,44 @@ describe("RecycleBinPage", () => {
     await act(async () => { selectAll.click(); });
     await act(settle);
     expect(host.textContent).toContain('RecycleBinPage.selectedCount {"count":50}');
+  });
+});
+
+describe("RecycleBinPage source column width", () => {
+  /* 不量 DOM：依徽章的實際樣式估算來源文字需要的欄寬。徽章字級約 13px，
+     CJK 字（含平假名、片假名）一字約 13px，拉丁大寫 8px、小寫與數字 7px、空白 4px；
+     徽章左右內距各 10px，再加儲存格左內距 16px。 */
+  function estimatedKindWidth(text) {
+    let textWidth = 0;
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      /* 平假名、片假名（含長音符 ー）與漢字、韓文一律按全形寬算 */
+      const isCjk = (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x31f0 && cp <= 0x31ff)
+        || (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7a3)
+        || (cp >= 0xf900 && cp <= 0xfaff) || cp >= 0xff00;
+      if (isCjk) {
+        textWidth += 13;
+      } else if (ch === " ") {
+        textWidth += 4;
+      } else if (ch >= "A" && ch <= "Z") {
+        textWidth += 8;
+      } else {
+        textWidth += 7;
+      }
+    }
+    return textWidth + 20 + 16;
+  }
+
+  test("the kind column fits the longest source label in every locale", () => {
+    const labels = [zhTW, en, ja].flatMap((locale) => Object.entries(locale)
+      .filter(([key]) => key.startsWith("RecycleBinPage.kind."))
+      .map(([, value]) => value));
+    expect(labels.length).toBeGreaterThan(0);
+    const widest = Math.max(...labels.map(estimatedKindWidth));
+    /* 舊的 140px 放不下最長的來源文字，徽章會蓋到右邊的刪除者 */
+    expect(widest).toBeGreaterThan(140);
+    for (const columns of [FIT_COLUMNS, ADMIN_FIT_COLUMNS]) {
+      expect(columns.find((column) => column.id === "kind").width).toBeGreaterThanOrEqual(widest);
+    }
   });
 });

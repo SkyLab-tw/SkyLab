@@ -95,7 +95,7 @@ def reset_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         login_password_pending_hash=None,
         ssh_public_key=None,
     )
-    config: dict = {"ostype": "win11"}
+    config: dict = {"ostype": "win11", "ide2": "local:vm-101-cloudinit"}
     update_config = Mock()
     monkeypatch.setattr(
         credentials_service, "_get_db_resource", lambda _session, _vmid: db_resource
@@ -150,6 +150,7 @@ def test_credentials_report_windows(reset_env) -> None:
         resource_info={"node": "pve1", "type": "qemu", "status": "stopped"},
     )
     assert info.is_windows is True
+    assert info.supports_password_reset is True
 
 
 # ---------------------------------------------------------------------------

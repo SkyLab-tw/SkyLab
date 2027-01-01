@@ -1,6 +1,6 @@
 // Manual page: manual/gateway.md
 import { D, MIN, ago, later } from "../lib/mock.mjs";
-import { GATEWAY_PUBLIC_IP, SUBNET } from "../mocks/network.mjs";
+import { GATEWAY_PUBLIC_IP, SUBNET, ZONES } from "../mocks/network.mjs";
 
 const PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK7pV3f0Qm2xYd8sRz4LwHq9cNbT1eJ5uGv6FhXo2Ak3 skylab@platform";
 
@@ -116,6 +116,11 @@ function gatewayMocks(m) {
     ["GET", /^\/api\/v1\/gateway\/install$/, () => installStatus(st.install)],
     ["POST", /^\/api\/v1\/gateway\/install$/, () => { st.install = "running"; return installStatus("running"); }],
     ["POST", /^\/api\/v1\/reverse-proxy\/rules\/sync$/, () => ({ message: m.L("Synced 4 domain rules and 6 port forwards to the Gateway", "已同步 4 條網域規則與 6 條 Port 轉發到 Gateway") })],
+    ["GET", /^\/api\/v1\/reverse-proxy\/setup-context$/, () => ({
+      enabled: true, gateway_ready: true, cloudflare_ready: true, reasons: [],
+      zones: ZONES.filter((z) => z.status === "active").map(({ id, name }) => ({ id, name })),
+      default_dns_target_type: "A", default_dns_target_value: GATEWAY_PUBLIC_IP,
+    })],
     ["GET", /^\/api\/v1\/gateway\/certificate$/, () => certPublic()],
     ["PUT", /^\/api\/v1\/gateway\/certificate$/, ({ body }) => { st.cert = { ...body }; return certPublic(); }],
     ["GET", /^\/api\/v1\/gateway\/certificate\/status$/, () => st.cert.ssl_certificate_path
@@ -195,7 +200,7 @@ export default {
       // Down to the end of the public key card, so the outlined key box is not cut off.
       const keyTop = await topTo(s, card(s, "SSH Public Key", "SSH 公鑰"));
       await s.shot(1, tab(s, "connection"), keyTop);
-      await s.shot(2, [field(s, "Host / IP", "Host / IP"), field(s, "SSH Port", "SSH Port"), field(s, "SSH User", "SSH 使用者"), btn(s, "Save Settings", "儲存設定")], keyTop);
+      await s.shot(2, [field(s, "Host / IP", "主機位址"), field(s, "SSH Port", "SSH 連接埠"), field(s, "SSH User", "SSH 使用者"), btn(s, "Save Settings", "儲存設定")], keyTop);
       await s.shot(3, [btn(s, "Regenerate Keypair", "重新產生 Keypair"), s.page.locator("pre").first()], keyTop);
       await s.shot(4, btn(s, "Copy", "複製", true), keyTop);
       await toastBelow(s, card(s, "SSH Connection Settings", "SSH 連線設定"));

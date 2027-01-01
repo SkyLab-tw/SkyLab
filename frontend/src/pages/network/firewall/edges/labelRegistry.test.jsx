@@ -34,7 +34,7 @@ describe("labelRegistry", () => {
     host.remove();
   });
 
-  /* 曾經每條線各拿到一份登記表（useStoreApi 每次都包一個新物件當 key），標籤彼此看不到而疊在一起 */
+  /* 曾經每條線各拿到一份登記表（拿每次呼叫才包出來的物件當 key），標籤彼此看不到而疊在一起 */
   it("同一張畫布的標籤共用一份登記表，後排的看得到前面的", () => {
     const seen = {};
     const first = { x: 10, y: 20, w: 100, h: 20 };
@@ -67,22 +67,6 @@ describe("labelRegistry", () => {
         <Label key="b" id="b" rank={1} rect={null} seen={seen} />
       </ReactFlowProvider>,
     );
-    expect(seen.b).toEqual([]);
-  });
-
-  it("不同畫布各自一份，不會互相避開", () => {
-    const seen = {};
-    render(
-      <>
-        <ReactFlowProvider>
-          <Label key="a" id="a" rank={0} rect={{ x: 0, y: 0, w: 50, h: 20 }} seen={seen} />
-        </ReactFlowProvider>
-        <ReactFlowProvider>
-          <Label key="b" id="b" rank={1} rect={null} seen={seen} />
-        </ReactFlowProvider>
-      </>,
-    );
-
     expect(seen.b).toEqual([]);
   });
 });

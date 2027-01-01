@@ -12,7 +12,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from time import perf_counter
 from typing import Any, Literal, TypeVar, cast
 
@@ -34,7 +34,10 @@ from app.ai.teacher_judge.script_policy import (
     normalize_managed_script_checks,
     validate_managed_script_output,
 )
-from app.ai.teacher_judge.target_ip_resolver import resolve_target_ip_address
+from app.ai.teacher_judge.target_ip_resolver import (
+    TargetIpLookupError,
+    resolve_target_ip_address,
+)
 from app.ai.teacher_judge.target_os import is_windows_target, resource_os_context
 from app.core.db import engine
 from app.core.i18n import t
@@ -75,6 +78,12 @@ _ssh_executor_lock = Lock()
 STDOUT_LIMIT = 16 * 1024
 STDERR_LIMIT = 16 * 1024
 SSH_TIMEOUT_SECONDS = 60
+# SFTP 傳輸的總時限（不是 channel 的閒置逾時）：目標機是學生有 root 的機器，
+# 可以讓 sftp-server 每次閒置逾時內只送一點資料，單次讀寫的閒置逾時擋不住。
+# 上傳兩份檔案共用一個 deadline，下載兩個結果檔也共用一個，逾時就關掉
+# channel 讓卡住的傳輸失敗；加上各階段既有的 exec_command 總時限與
+# run_timeout，這就給每個目標一個總執行上限。
+SFTP_TRANSFER_TIMEOUT_SECONDS = 120
 # 目標機是學生自己有 root 的機器：shell 啟動檔等可以吐出任意多的輸出。執行器的
 # 指令本身幾乎沒有輸出（腳本結果都寫進檔案），超過就判這台失敗。
 SSH_OUTPUT_LIMIT_BYTES = 1024 * 1024
@@ -89,6 +98,11 @@ MAX_RUN_TIMEOUT_SECONDS = 900
 # GNU timeout 逾時的結束碼
 TIMEOUT_EXIT_CODE = 124
 TIMEOUT_UNAVAILABLE_EXIT_CODE = 125
+# SSH 協定的 exit-status 是 32 位元無號整數，但 shell 的結束碼只有
+# 0–255（paramiko 沒有回報結束碼時會給 -1）；超出這個範圍的只能是目標機
+# （學生有 root）故意回報的假值，存進 PostgreSQL int4 前必須擋掉。
+EXIT_CODE_MIN = -1
+EXIT_CODE_MAX = 255
 _ACTIVE_RUN_STATUSES = (
     TeacherJudgeScriptRunStatus.pending,
     TeacherJudgeScriptRunStatus.running,
@@ -109,6 +123,66 @@ def _get_ssh_executor() -> ThreadPoolExecutor:
         return _ssh_executor
 
 
+def _sanitize_exit_code(value: Any) -> int | None:
+    """只接受 shell 可能回報的結束碼；其他值一律視為無效（回傳 None）。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if EXIT_CODE_MIN <= value <= EXIT_CODE_MAX else None
+
+
+def _is_invalid_exit_code(value: Any) -> bool:
+    return value is not None and _sanitize_exit_code(value) is None
+
+
+def _result_with_safe_exit_code(result: dict[str, Any]) -> dict[str, Any]:
+    if "exit_code" not in result or not _is_invalid_exit_code(result.get("exit_code")):
+        return result
+    return {**result, "exit_code": None}
+
+
+def _raise_if_stopped(stop_event: Event | None) -> None:
+    if stop_event is not None and stop_event.is_set():
+        raise TargetExecutionError("執行流程已中斷。", "executor_cancelled")
+
+
+# 進行中的 SSH client（依 run_id 分組，用 id(client) 當鍵，client
+# 本身不保證可雜湊）：取消時從協調者執行緒關掉這批 client，卡在
+# recv_exit_status／SFTP 的工作執行緒才會以例外結束，不必等到
+# run_timeout（最長 900 秒）才回來。
+_ACTIVE_SSH_CLIENTS: dict[str, dict[int, Any]] = {}
+_ACTIVE_SSH_CLIENTS_LOCK = Lock()
+
+
+def _register_active_ssh_client(run_id: str, client: Any) -> None:
+    with _ACTIVE_SSH_CLIENTS_LOCK:
+        _ACTIVE_SSH_CLIENTS.setdefault(run_id, {})[id(client)] = client
+
+
+def _unregister_active_ssh_client(run_id: str, client: Any) -> None:
+    with _ACTIVE_SSH_CLIENTS_LOCK:
+        clients = _ACTIVE_SSH_CLIENTS.get(run_id)
+        if clients is not None:
+            clients.pop(id(client), None)
+            if not clients:
+                _ACTIVE_SSH_CLIENTS.pop(run_id, None)
+
+
+def _close_active_ssh_clients(run_id: str | None = None) -> None:
+    with _ACTIVE_SSH_CLIENTS_LOCK:
+        if run_id is None:
+            clients = [client for group in _ACTIVE_SSH_CLIENTS.values() for client in group.values()]
+        else:
+            clients = list(_ACTIVE_SSH_CLIENTS.get(run_id, {}).values())
+    for client in clients:
+        try:
+            client.close()
+        except Exception:
+            logger.warning(
+                "Teacher Judge closing active SSH client failed run=%s",
+                run_id, exc_info=True,
+            )
+
+
 def shutdown_script_executor() -> None:
     """Drain SSH workers after the background runner has stopped accepting work."""
     global _ssh_executor
@@ -116,6 +190,8 @@ def shutdown_script_executor() -> None:
         if _ssh_executor is not None:
             _ssh_executor.shutdown(wait=True)
             _ssh_executor = None
+    with _ACTIVE_SSH_CLIENTS_LOCK:
+        _ACTIVE_SSH_CLIENTS.clear()
 
 
 @dataclass(frozen=True)
@@ -305,7 +381,17 @@ def _save_run_progress(
         for result in results or []:
             result_row = records.get(target_key(result))
             if result_row is not None and result_row.status not in TERMINAL_TARGET_STATUSES:
-                store_target_result(result_row, result)
+                # 逐台隔離：單台寫入失敗（例如壞的結束碼）不該讓整輪
+                # 進度寫入中止，其他目標仍要存得進去。
+                try:
+                    store_target_result(
+                        result_row, _result_with_safe_exit_code(result),
+                    )
+                except Exception:
+                    logger.exception(
+                        "Unable to store Teacher Judge target result run=%s vmid=%s",
+                        run_id, result.get("vmid"),
+                    )
         for target in targets:
             row = records[target_key(target)]
             update = (target_updates or {}).get(_target_vmid(target), {})
@@ -382,6 +468,35 @@ def check_current_target_power(target: dict[str, Any]) -> None:
     _require_running_power_state(_target_vmid(target), status)
 
 
+def _live_entry_for_vmid(
+    vmid: int, live_by_vmid: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    """取這台機器的即時狀態；清單抓不到時用 strict 查詢再確認一次。
+
+    ``list_all_resources_by_vmid`` 單一連線失敗時只略過那條連線，所以
+    不在清單裡可能是該連線這次列不出來，而不是機器真的不在／未執行。
+    strict 查詢只在每個連線都確認沒有這台機器時才說不存在；連線查不到
+    時改報 ``vm_status_unavailable``，不誤導成機器未執行中。
+    """
+    live = live_by_vmid.get(vmid)
+    if live is not None:
+        return live
+    try:
+        return proxmox_ops.find_resource(vmid, strict=True)
+    except proxmox_ops.ProxmoxConnectionUnavailableError as exc:
+        raise TargetExecutionError(
+            t("run.status_lookup_failed"), "vm_status_unavailable",
+        ) from exc
+    except proxmox_ops.NotFoundError:
+        raise TargetExecutionError(
+            t("run.vmid_not_running", vmid=vmid), "not_running",
+        )
+    except Exception as exc:
+        raise TargetExecutionError(
+            t("run.status_lookup_failed"), "vm_status_unavailable",
+        ) from exc
+
+
 def _resolve_runtime_target(
     *,
     session: Session,
@@ -402,9 +517,7 @@ def _resolve_runtime_target(
             f"VMID {vmid} 目前資源擁有者與 run target snapshot 不一致。",
             "owner_mismatch",
         )
-    live = live_by_vmid.get(vmid)
-    if live is None:
-        raise TargetExecutionError(t("run.vmid_not_running", vmid=vmid), "not_running")
+    live = _live_entry_for_vmid(vmid, live_by_vmid)
     if live.get("status") == "stopped":
         check_current_target_power({**live, "vmid": vmid})
         live = {**live, "status": "running"}
@@ -423,11 +536,16 @@ def _resolve_runtime_target(
     )
     _ensure_linux_executor_capability(resource, vmid)
 
-    host = resolve_target_ip_address(
-        session=session,
-        vmid=vmid,
-        live_resource=live,
-    )
+    try:
+        host = resolve_target_ip_address(
+            session=session,
+            vmid=vmid,
+            live_resource=live,
+        )
+    except TargetIpLookupError as exc:
+        raise TargetExecutionError(
+            t("run.ip_lookup_failed", vmid=vmid), "ip_lookup_failed"
+        ) from exc
     if not host:
         raise TargetExecutionError(f"VMID {vmid} 沒有可用 IP。", "missing_ip")
     if not resource.ssh_private_key_encrypted:
@@ -458,6 +576,9 @@ def _execute_target_script(
     target: dict[str, Any],
     script_content: str,
 ) -> RemoteScriptResult:
+    # 停止旗標走 target 的內部鍵（與 _on_phase 同樣做法），呼叫端
+    # _execute_scheduled_target 在送進來前塞好；直接呼叫時沒有就視為不取消。
+    stop_event = target.get("_stop_event")
     started = perf_counter()
     timing: dict[str, Any] = {}
     _target_phase(target, "preparing")
@@ -486,6 +607,7 @@ def _execute_target_script(
             str(target["private_key_pem"]),
             timeout=SSH_TIMEOUT_SECONDS,
         )
+        _register_active_ssh_client(str(target.get("run_id") or ""), client)
         failure_stage = "preparing"
         exit_code, stdout, stderr = exec_command(
             client,
@@ -493,6 +615,18 @@ def _execute_target_script(
             timeout=SSH_TIMEOUT_SECONDS,
             max_output_bytes=SSH_OUTPUT_LIMIT_BYTES,
         )
+        if _is_invalid_exit_code(exit_code):
+            logger.warning(
+                "Teacher Judge invalid SSH exit code run=%s vmid=%s exit_code=%s",
+                target.get("run_id"), vmid, exit_code,
+            )
+            timing["prepare_seconds"] = round(perf_counter() - started, 3)
+            timing["failure_stage"] = "preparing"
+            return RemoteScriptResult(
+                exit_code=None, result_json_text="", stderr_text=stderr,
+                timing=timing,
+                stdout_text=stdout, reason_code="invalid_exit_code",
+            )
         if exit_code != 0:
             timing["prepare_seconds"] = round(perf_counter() - started, 3)
             timing["failure_stage"] = "preparing"
@@ -502,32 +636,45 @@ def _execute_target_script(
                 stdout_text=stdout, reason_code="preparation_failed",
             )
 
+        _raise_if_stopped(stop_event)
         failure_stage = "uploading"
-        sftp = client.open_sftp()
-        # 目標機是學生自己有 root 的機器：SFTP 讀寫卡住時不能讓執行緒永遠等下去
+        # 目標機是學生自己有 root 的機器：開啟 SFTP 與讀寫卡住時都不能讓
+        # 執行緒永遠等下去。settimeout 只是單次收發的閒置逾時，開啟 SFTP
+        # 與兩份上傳共用一個總 deadline：開啟逾時時還沒有 sftp 物件，
+        # 要關的是 client；寫入逾時時關 channel 讓寫入失敗（見
+        # _write_remote_file）。
+        upload_deadline = perf_counter() + SFTP_TRANSFER_TIMEOUT_SECONDS
+        sftp = _run_transfer_with_deadline(
+            client.open_sftp,
+            on_timeout=client.close,
+            deadline=upload_deadline,
+        )
         sftp.get_channel().settimeout(SSH_TIMEOUT_SECONDS)
-        with sftp.file(f"{remote_dir}/script.py", "wb") as remote_file:
-            remote_file.write(script_content.encode())
-        with sftp.file(
-            f"{remote_dir}/runtime_context.json", "wb"
-        ) as remote_context:
-            remote_context.write(
-                json.dumps(
-                    target.get("runtime_context")
-                    or {
-                        "schema_version": "teacher_judge_runtime_context.v1",
-                        "executor": {"node_key": target.get("node_key")},
-                        "peers": {},
-                    },
-                    ensure_ascii=False,
-                ).encode()
-            )
+        _write_remote_file(
+            sftp, f"{remote_dir}/script.py", script_content.encode(),
+            deadline=upload_deadline,
+        )
+        _write_remote_file(
+            sftp,
+            f"{remote_dir}/runtime_context.json",
+            json.dumps(
+                target.get("runtime_context")
+                or {
+                    "schema_version": "teacher_judge_runtime_context.v1",
+                    "executor": {"node_key": target.get("node_key")},
+                    "peers": {},
+                },
+                ensure_ascii=False,
+            ).encode(),
+            deadline=upload_deadline,
+        )
 
         run_timeout = int(
             target.get("run_timeout_seconds") or SSH_TIMEOUT_SECONDS
         )
         # timeout(1) 真的停掉逾時的腳本（不然刪掉檔案後 python 仍在背景跑）；
         # 缺少遠端 deadline 時不執行，避免 channel 逾時後腳本仍在背景跑。
+        _raise_if_stopped(stop_event)
         script_started = perf_counter()
         _target_phase(target, "executing")
         timing["prepare_seconds"] = round(script_started - started, 3)
@@ -546,13 +693,24 @@ def _execute_target_script(
                 timeout=run_timeout + 15,
                 max_output_bytes=SSH_OUTPUT_LIMIT_BYTES,
             )
+            if _is_invalid_exit_code(exit_code):
+                logger.warning(
+                    "Teacher Judge invalid SSH exit code run=%s vmid=%s exit_code=%s",
+                    target.get("run_id"), vmid, exit_code,
+                )
+                exit_code = None
+                reason_code = "invalid_exit_code"
             timing["script_finished_at"] = _now().isoformat()
         except Exception as exc:
             # A channel error does not imply that the remote result files are
             # unreadable. Collect both, while retaining the original failure.
             exit_code = None
-            reason_code = _target_exception_reason(exc)
-            stderr_text = str(exc)
+            reason_code = (
+                "executor_cancelled"
+                if stop_event is not None and stop_event.is_set()
+                else _target_exception_reason(exc)
+            )
+            stderr_text = str(exc) or type(exc).__name__
             timing["failure_stage"] = failure_stage
         download_started = perf_counter()
         _target_phase(target, "downloading")
@@ -562,9 +720,14 @@ def _execute_target_script(
         result_json_text = ""
         result_too_large = False
         downloads_complete = True
+        # 兩個結果檔共用一個總 deadline：慢速滴送不能讓下載永遠卡在
+        # channel 的閒置逾時之間，逾時就關掉 channel（見 _read_remote_text）。
+        download_deadline = download_started + SFTP_TRANSFER_TIMEOUT_SECONDS
         for filename, limit in (("result.json", RAW_RESULT_LIMIT), ("stderr.log", STDERR_LIMIT)):
             try:
-                content, too_large = _read_remote_text(sftp, f"{remote_dir}/{filename}", limit)
+                content, too_large = _read_remote_text(
+                    sftp, f"{remote_dir}/{filename}", limit, deadline=download_deadline,
+                )
                 if filename == "result.json":
                     result_json_text, result_too_large = content, too_large
                 else:
@@ -592,12 +755,14 @@ def _execute_target_script(
         timing[phase] = round(perf_counter() - phase_started, 3)
         timing["failure_stage"] = failure_stage
         reason = _target_exception_reason(exc)
-        if reason == "executor_error":
+        if stop_event is not None and stop_event.is_set():
+            reason = "executor_cancelled"
+        elif reason == "executor_error":
             reason = {"connecting": "ssh_connection_failed", "uploading": "upload_failed"}.get(failure_stage, reason)
         elif reason == "execution_timeout" and failure_stage == "connecting":
             reason = "ssh_connection_timeout"
         raise TargetExecutionError(
-            str(exc),
+            str(exc) or type(exc).__name__,
             reason,
             timing=timing,
         ) from exc
@@ -615,9 +780,14 @@ def _execute_target_script(
         # Retain remote evidence if either transfer failed. A retry uses its own
         # run directory and must not erase files that were never collected.
         output_files = f" {quoted_dir}/result.json {quoted_dir}/stderr.log" if downloads_complete else ""
+        # <vmid> 刪掉後順手刪上一層 <run_id>：只在前一層真的刪掉時才試，
+        # 還留著證據（或別台機器的目錄）時 rmdir 會失敗，不影響保留的檔案。
+        parent_dir = remote_dir.rsplit("/", 1)[0]
+        quoted_parent = shlex.quote(parent_dir)
         cleanup_command = (
             f"rm -f -- {quoted_dir}/script.py {quoted_dir}/runtime_context.json"
-            f"{output_files} && rmdir -- {quoted_dir} 2>/dev/null || true"
+            f"{output_files} && rmdir -- {quoted_dir} 2>/dev/null"
+            f" && rmdir -- {quoted_parent} 2>/dev/null || true"
         )
         try:
             if client is not None:
@@ -643,6 +813,8 @@ def _execute_target_script(
                 target["run_id"], vmid, exc_info=True,
             )
         finally:
+            if client is not None:
+                _unregister_active_ssh_client(str(target.get("run_id") or ""), client)
             timing["cleanup_seconds"] = round(perf_counter() - cleanup_started, 3)
 
 
@@ -666,7 +838,10 @@ def _execute_scheduled_target(
         return result
     on_start()
     try:
-        remote = _execute_target_script(target=target, script_content=script_content)
+        remote = _execute_target_script(
+            target={**target, "_stop_event": stop_event},
+            script_content=script_content,
+        )
         timing.update(remote.timing)
         _target_phase(target, "validating")
         validation_started = perf_counter()
@@ -680,8 +855,10 @@ def _execute_scheduled_target(
         if isinstance(exc, TargetExecutionError):
             timing.update(exc.timing)
         result = _target_failure(
-            target, str(exc),
-            _target_exception_reason(exc),
+            target, str(exc) or type(exc).__name__,
+            "executor_cancelled"
+            if stop_event is not None and stop_event.is_set()
+            else _target_exception_reason(exc),
         )
     timing["total_seconds"] = round(perf_counter() - started, 3)
     timing["finished_at"] = _now().isoformat()
@@ -700,22 +877,108 @@ def _execute_scheduled_target(
     return result
 
 
-def _read_remote_text(sftp: Any, path: str, limit: int) -> tuple[str, bool]:
+def _close_sftp_channel(sftp: Any) -> None:
+    """Close the SFTP channel so a blocked transfer unblocks with an error."""
+    try:
+        channel = sftp.get_channel()
+    except Exception:
+        logger.warning(
+            "Teacher Judge SFTP channel lookup failed while enforcing transfer deadline",
+            exc_info=True,
+        )
+        return
+    try:
+        channel.close()
+    except Exception:
+        logger.warning(
+            "Teacher Judge SFTP channel close failed while enforcing transfer deadline",
+            exc_info=True,
+        )
+
+
+def _run_transfer_with_deadline(
+    operation: Callable[[], Any], *, on_timeout: Callable[[], None], deadline: float,
+) -> Any:
+    """Run one SFTP transfer, giving up at ``deadline`` (perf_counter clock).
+
+    paramiko 的 ``read``／``write`` 會在內部一直等到資料收滿或 EOF，每次
+    ``recv`` 只受 channel 的閒置逾時限制；對方每隔幾十秒送一個位元組時
+    就永遠不會結束。把傳輸丟到 daemon 執行緒、逾時就呼叫 ``on_timeout``
+    （讀寫時關 channel、開啟 SFTP 時關 client），卡住的傳輸會以例外結束
+    而不是佔住這個目標的執行緒。
+    """
+    box: dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            box["value"] = operation()
+        except BaseException as exc:  # 帶回呼叫端執行緒再拋出
+            box["error"] = exc
+
+    thread = Thread(target=_run, daemon=True)
+    thread.start()
+    thread.join(timeout=max(0.0, deadline - perf_counter()))
+    if thread.is_alive():
+        try:
+            on_timeout()
+        except Exception:
+            logger.warning(
+                "Teacher Judge SFTP deadline cleanup failed",
+                exc_info=True,
+            )
+        raise TimeoutError("SFTP transfer exceeded its total deadline")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _read_remote_text(
+    sftp: Any, path: str, limit: int, *, deadline: float | None = None,
+) -> tuple[str, bool]:
     """Read at most ``limit`` bytes; the flag says the file was larger.
 
     The file lives on a student-controlled machine (it can be huge or a link
-    to /dev/zero), so never read to EOF.
+    to /dev/zero), so never read to EOF. ``deadline`` 有值時整段讀取受總
+    時限限制，逾時拋 ``TimeoutError``。
     """
 
-    try:
-        with sftp.file(path, "rb") as remote_file:
-            data = remote_file.read(limit + 1)
-    except FileNotFoundError:
-        return "", False
-    if not isinstance(data, bytes):
-        data = str(data).encode(errors="replace")
-    too_large = len(data) > limit
-    return data[:limit].decode(errors="replace"), too_large
+    def _read_once() -> tuple[str, bool]:
+        try:
+            with sftp.file(path, "rb") as remote_file:
+                data = remote_file.read(limit + 1)
+        except FileNotFoundError:
+            return "", False
+        if not isinstance(data, bytes):
+            data = str(data).encode(errors="replace")
+        too_large = len(data) > limit
+        return data[:limit].decode(errors="replace"), too_large
+
+    if deadline is None:
+        return _read_once()
+    return _run_transfer_with_deadline(
+        _read_once,
+        on_timeout=lambda: _close_sftp_channel(sftp),
+        deadline=deadline,
+    )
+
+
+def _write_remote_file(
+    sftp: Any, path: str, data: bytes, *, deadline: float | None = None,
+) -> None:
+    """Write one file over SFTP, optionally bounded by a total ``deadline``."""
+
+    def _write_once() -> None:
+        with sftp.file(path, "wb") as remote_file:
+            remote_file.write(data)
+
+    if deadline is None:
+        _write_once()
+        return
+    _run_transfer_with_deadline(
+        _write_once,
+        on_timeout=lambda: _close_sftp_channel(sftp),
+        deadline=deadline,
+    )
 
 
 def _target_failure(
@@ -747,6 +1010,15 @@ def _target_result(
     raw_result = remote_result.result_json_text
     stdout_excerpt = _truncate("\n".join(filter(None, [remote_result.stdout_text, raw_result])), STDOUT_LIMIT)
     stderr_excerpt = _truncate(remote_result.stderr_text, STDERR_LIMIT)
+    # 防線放在這裡（不只 _execute_target_script）：任何路徑造出的
+    # RemoteScriptResult，結束碼超出 shell 範圍就存 None 並判失敗。
+    exit_code = _sanitize_exit_code(remote_result.exit_code)
+    invalid_exit_code = _is_invalid_exit_code(remote_result.exit_code)
+    if invalid_exit_code:
+        logger.warning(
+            "Teacher Judge invalid SSH exit code run=%s vmid=%s exit_code=%s",
+            target.get("run_id"), _target_vmid(target), remote_result.exit_code,
+        )
 
     validation: dict[str, Any]
     if remote_result.result_too_large or len(raw_result) > RAW_RESULT_LIMIT:
@@ -758,8 +1030,12 @@ def _target_result(
         return {
             **_target_metadata(target),
             "status": "failed",
-            "reason_code": remote_result.reason_code or "result_too_large",
-            "exit_code": remote_result.exit_code,
+            "reason_code": (
+                "invalid_exit_code"
+                if invalid_exit_code
+                else remote_result.reason_code or "result_too_large"
+            ),
+            "exit_code": exit_code,
             "validation": validation,
             "stdout_excerpt": stdout_excerpt,
             "stderr_excerpt": stderr_excerpt,
@@ -798,21 +1074,23 @@ def _target_result(
 
     status = (
         "completed"
-        if remote_result.exit_code == 0 and validation.get("valid") is True and remote_result.reason_code is None
+        if exit_code == 0 and validation.get("valid") is True and remote_result.reason_code is None
         else "failed"
     )
     reason_code = "success"
     if status == "failed":
         stderr_lower = remote_result.stderr_text.lower()
-        if remote_result.reason_code:
+        if invalid_exit_code:
+            reason_code = "invalid_exit_code"
+        elif remote_result.reason_code:
             reason_code = remote_result.reason_code
-        elif remote_result.exit_code == 127 or "python3: not found" in stderr_lower:
+        elif exit_code == 127 or "python3: not found" in stderr_lower:
             reason_code = "python_missing"
-        elif remote_result.exit_code == TIMEOUT_EXIT_CODE:
+        elif exit_code == TIMEOUT_EXIT_CODE:
             reason_code = "execution_timeout"
-        elif remote_result.exit_code == TIMEOUT_UNAVAILABLE_EXIT_CODE:
+        elif exit_code == TIMEOUT_UNAVAILABLE_EXIT_CODE:
             reason_code = "timeout_unavailable"
-        elif remote_result.exit_code != 0:
+        elif exit_code != 0:
             reason_code = "execution_nonzero"
         else:
             reason_code = contract_reason
@@ -821,7 +1099,7 @@ def _target_result(
         **_target_metadata(target),
         "status": status,
         "reason_code": reason_code,
-        "exit_code": remote_result.exit_code,
+        "exit_code": exit_code,
         "validation": validation,
         "stdout_excerpt": stdout_excerpt,
         "stderr_excerpt": stderr_excerpt,
@@ -852,16 +1130,30 @@ STALE_RUN_HOURS = 2.0
 STALE_RUN_MESSAGE = "Executor lost: run reaped after {hours:g}h without progress"
 
 
-def reap_stale_script_runs(session: Session, *, now: datetime | None = None) -> int:
+# 啟動時回收上一個行程留下的 run 用較短的門檻：一支 run 最長
+# MAX_RUN_TIMEOUT_SECONDS（900 秒）加傳輸與連線時間，30 分鐘沒有任何
+# 進度更新就只可能是行程被硬殺；排程的 2 小時門檻要等太久。
+STARTUP_STALE_RUN_HOURS = 0.5
+
+
+def reap_stale_script_runs(
+    session: Session,
+    *,
+    now: datetime | None = None,
+    stale_hours: float = STALE_RUN_HOURS,
+    updated_before: datetime | None = None,
+) -> int:
     """把長時間沒有進度的 pending／running run 標成 failed；回傳處理數。
 
     正常路徑（完成、cancel、例外）都會收尾，只有行程被硬殺才會留下殭屍；
     回收只看 ``updated_at``，執行中有進度回報就不會被誤殺。批次裡的子 run 是
     一個接一個跑，排隊中的子 run 自己不會有進度，改看整個批次最近的進度：
-    同批次還有 run 在更新就不回收。
+    同批次還有 run 在更新就不回收。``updated_before`` 有值時只處理
+    ``updated_at`` 早於它的 run，啟動後延遲補跑時用行程啟動時間當界線，
+    不誤收這個行程自己排隊或執行中的 run。
     """
     current = now or _now()
-    cutoff = current - timedelta(hours=STALE_RUN_HOURS)
+    cutoff = current - timedelta(hours=stale_hours)
     active_batch_ids = (
         select(TeacherJudgeScriptRun.run_batch_id)
         .where(
@@ -874,17 +1166,20 @@ def reap_stale_script_runs(session: Session, *, now: datetime | None = None) -> 
         )
         .correlate(None)
     )
+    stale_conditions: list[Any] = [
+        col(TeacherJudgeScriptRun.status).in_(_ACTIVE_RUN_STATUSES),
+        TeacherJudgeScriptRun.updated_at <= cutoff,
+        or_(
+            col(TeacherJudgeScriptRun.run_batch_id).is_(None),
+            col(TeacherJudgeScriptRun.run_batch_id).not_in(active_batch_ids),
+        ),
+    ]
+    if updated_before is not None:
+        stale_conditions.append(TeacherJudgeScriptRun.updated_at < updated_before)
     stale_ids = list(
         session.exec(
             select(TeacherJudgeScriptRun.id)
-            .where(
-                col(TeacherJudgeScriptRun.status).in_(_ACTIVE_RUN_STATUSES),
-                TeacherJudgeScriptRun.updated_at <= cutoff,
-                or_(
-                    col(TeacherJudgeScriptRun.run_batch_id).is_(None),
-                    col(TeacherJudgeScriptRun.run_batch_id).not_in(active_batch_ids),
-                ),
-            )
+            .where(*stale_conditions)
             .limit(20)
         ).all()
     )
@@ -892,16 +1187,30 @@ def reap_stale_script_runs(session: Session, *, now: datetime | None = None) -> 
         logger.warning("Reaping stale Teacher Judge script run %s", run_id)
         mark_run_executor_failed(
             run_id,
-            STALE_RUN_MESSAGE.format(hours=STALE_RUN_HOURS),
-            stale_before=cutoff,
+            STALE_RUN_MESSAGE.format(hours=stale_hours),
+            # 選出之後才有新進度、或已是這個行程接手的 run 不可收掉：
+            # stale_before 取較早的一邊，updated_at 超過行程啟動時間
+            # 的 run 在標失敗時會被擋下。
+            stale_before=(
+                min(cutoff, updated_before)
+                if updated_before is not None
+                else cutoff
+            ),
         )
     # A process can die after accepting a batch but before committing any child
     # runs. Such attempts must not remain pending forever.
-    orphan_batches = session.exec(select(TeacherJudgeRunBatch).where(
+    orphan_batch_conditions: list[Any] = [
         TeacherJudgeRunBatch.status == "pending",
         col(TeacherJudgeRunBatch.prepared_at).is_(None),
         col(TeacherJudgeRunBatch.requested_at).is_not(None),
         TeacherJudgeRunBatch.updated_at <= cutoff,
+    ]
+    if updated_before is not None:
+        orphan_batch_conditions.append(
+            TeacherJudgeRunBatch.updated_at < updated_before
+        )
+    orphan_batches = session.exec(select(TeacherJudgeRunBatch).where(
+        *orphan_batch_conditions,
         ~exists(select(TeacherJudgeScriptRun.id).where(
             col(TeacherJudgeScriptRun.run_batch_id) == col(TeacherJudgeRunBatch.id),
         )),
@@ -910,11 +1219,41 @@ def reap_stale_script_runs(session: Session, *, now: datetime | None = None) -> 
         batch.status = "failed"
         batch.finished_at = current
         batch.updated_at = current
-        batch.error_message = STALE_RUN_MESSAGE.format(hours=STALE_RUN_HOURS)
+        batch.error_message = STALE_RUN_MESSAGE.format(hours=stale_hours)
         session.add(batch)
     if orphan_batches:
         session.commit()
     return len(stale_ids) + len(orphan_batches)
+
+
+def reap_orphaned_script_runs_on_startup(
+    *,
+    now: datetime | None = None,
+    process_started_at: datetime | None = None,
+) -> int:
+    """啟動時回收上一個行程留下的 pending／running run；回傳處理數。
+
+    這個行程剛啟動、還沒有接手任何背景任務，資料庫裡超過
+    ``STARTUP_STALE_RUN_HOURS`` 沒有進度的 run 只能是上一個行程被
+    SIGKILL 之後留下的；等排程的 2 小時門檻會讓老師長時間拿到
+    ``teacher_judge_batch_active``。批次保護與排程回收相同：同批次
+    還有 run 在更新就不回收。
+
+    行程被強制終止後幾十秒就重啟時，剛被打斷的 run 還不到
+    ``STARTUP_STALE_RUN_HOURS``，第一次回收收不到。啟動後過了門檻
+    再補跑一次，傳入 ``process_started_at`` 只處理 ``updated_at``
+    早於行程啟動時間的 run，避免誤收這個行程自己排隊或執行中的 run。
+    """
+    with Session(engine) as session:
+        reaped = reap_stale_script_runs(
+            session,
+            now=now,
+            stale_hours=STARTUP_STALE_RUN_HOURS,
+            updated_before=process_started_at,
+        )
+    if reaped:
+        logger.warning("Reaped %d orphaned Teacher Judge script run(s) on startup", reaped)
+    return reaped
 
 
 def mark_run_executor_failed(
@@ -1108,12 +1447,20 @@ def _execute_targets(
                 )
             except Exception as exc:
                 statuses[vmid] = "failed"
-                reason_code = (
-                    exc.reason_code
-                    if isinstance(exc, TargetExecutionError)
-                    else "executor_error"
+                if isinstance(exc, TargetExecutionError):
+                    reason_code = exc.reason_code
+                else:
+                    # 非預期的例外（DB、解密等）原本完全不寫 log，連例外
+                    # 類別都遺失；str() 為空的例外（如 InvalidToken）還會
+                    # 讓老師端看到空白訊息。
+                    logger.error(
+                        "Teacher Judge target resolution failed run=%s vmid=%s",
+                        run_id, vmid, exc_info=True,
+                    )
+                    reason_code = "executor_error"
+                failure = _target_failure(
+                    target, str(exc) or type(exc).__name__, reason_code,
                 )
-                failure = _target_failure(target, str(exc), reason_code)
                 failure["failure_stage"] = "resolving_target"
                 failure["timing"] = {"finished_at": _now().isoformat()}
                 early_results.append(failure)
@@ -1182,6 +1529,10 @@ def _execute_targets(
                     break
             while pending:
                 if stop_event is not None and stop_event.is_set():
+                    # 排隊中的 future 可以取消，執行中的 SSH 指令不行；
+                    # 關掉這批 run 的 client 讓它們以例外結束，而不是
+                    # 等到 run_timeout 才回來。
+                    _close_active_ssh_clients(str(run_id))
                     for future in list(pending):
                         if future.cancel():
                             pending.pop(future)
@@ -1224,6 +1575,8 @@ def _execute_targets(
         finally:
             # On coordinator failure, stop queued work and drain running SSH
             # before the caller marks failure; no progress may arrive afterward.
+            if stop_event is not None and stop_event.is_set():
+                _close_active_ssh_clients(str(run_id))
             running = [future for future in pending if not future.cancel()]
             wait(running)
             # A cancelled coordinator still saves successfully drained targets.
@@ -1293,7 +1646,14 @@ def _save_results(run_id: uuid.UUID, results: list[dict[str, Any]]) -> None:
                 )
             row = records.get(target_key(result))
             if row is not None and row.status != "cancelled":
-                store_target_result(row, result)
+                try:
+                    store_target_result(row, _result_with_safe_exit_code(result))
+                except Exception:
+                    logger.exception(
+                        "Unable to store Teacher Judge target result run=%s vmid=%s",
+                        run_id, result.get("vmid"),
+                    )
+                    continue
                 row.timing_json = {**row.timing_json, "run_wait_seconds": seconds_between(row.finished_at, finished_at)}
         # results arrive already sorted by vmid from _execute_targets
         run.result_summary_json = {
@@ -1331,16 +1691,40 @@ def _run_execution_summary(
     }
 
 
+async def _run_cancel_hook(on_cancel: Callable[[], None]) -> None:
+    """Run a synchronous cancellation hook, surviving further cancels."""
+    hook = asyncio.create_task(asyncio.to_thread(on_cancel))
+    while not hook.done():
+        try:
+            await asyncio.shield(hook)
+        except asyncio.CancelledError:
+            continue
+        except Exception:
+            break
+    if not hook.cancelled() and hook.exception() is not None:
+        exc = hook.exception()
+        logger.error(
+            "Teacher Judge cancellation hook failed: %s",
+            exc, exc_info=(type(exc), exc, exc.__traceback__),
+        )
+
+
 async def _await_worker(
     worker: asyncio.Task[_WorkerResult], *, stop_event: Event | None = None,
+    on_interrupt: Callable[[], None] | None = None,
 ) -> _WorkerResult:
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
         if stop_event is not None:
             stop_event.set()
+        if on_interrupt is not None:
+            # 只關連線讓卡住的 SSH 儘早以例外結束；記失敗要等排空完，
+            # 否則工作執行緒還在寫進度時就先把 run 標成 failed，兩邊
+            # 會同時寫同一筆。記失敗由呼叫端在排空後處理。
+            await _run_cancel_hook(on_interrupt)
         # Cancelling the coroutine cannot stop an SSH thread. Drain the worker
-        # before recording failure so it cannot write progress after termination.
+        # before returning so it cannot write progress after termination.
         while not worker.done():
             try:
                 await asyncio.shield(worker)
@@ -1355,16 +1739,24 @@ async def _await_worker(
 
 async def _execute_script_run(run_id: uuid.UUID) -> None:
     stop_event = Event()
+
+    def _interrupt_run() -> None:
+        # 取消時先關連線、讓工作執行緒儘早結束；記失敗由
+        # execute_script_run 在 _await_worker 排空後統一處理。
+        _close_active_ssh_clients(str(run_id))
+
     collected = await _await_worker(
         asyncio.create_task(
             asyncio.to_thread(_execute_targets, run_id, stop_event=stop_event)
         ),
         stop_event=stop_event,
+        on_interrupt=_interrupt_run,
     )
     if collected is None:
         return
     await _await_worker(
-        asyncio.create_task(asyncio.to_thread(_save_results, run_id, collected.results))
+        asyncio.create_task(asyncio.to_thread(_save_results, run_id, collected.results)),
+        on_interrupt=_interrupt_run,
     )
 
 
@@ -1441,28 +1833,87 @@ def _prepare_script_run_batch(run_batch_id: uuid.UUID, *, stop_event: Event) -> 
         prepare_script_run_batch(session, run_batch_id, stop_event=stop_event)
 
 
+def _batch_child_run_ids(run_batch_id: uuid.UUID) -> list[uuid.UUID]:
+    """Fallback lookup by batch id only, without the ordering join."""
+    with Session(engine) as session:
+        return list(
+            session.exec(
+                select(TeacherJudgeScriptRun.id).where(
+                    TeacherJudgeScriptRun.run_batch_id == run_batch_id
+                )
+            ).all()
+        )
+
+
+def _mark_run_batch_failed(run_batch_id: uuid.UUID, message: str) -> None:
+    """Mark a batch that has no child runs to fail (no-op if already settled)."""
+    with Session(engine) as session:
+        batch = session.get(TeacherJudgeRunBatch, run_batch_id, with_for_update=True)
+        if batch is None or batch.status not in {"pending", "running"}:
+            return
+        batch.status = "failed"  # type: ignore[assignment]
+        batch.finished_at = _now()
+        batch.updated_at = batch.finished_at
+        batch.error_message = message[:4000]
+        session.add(batch)
+        session.commit()
+
+
+async def _fail_batch_runs(
+    run_batch_id: uuid.UUID,
+    run_ids: list[uuid.UUID],
+    message: str,
+    *,
+    reason_code: str,
+) -> None:
+    """Mark every child run failed; if ``run_ids`` is unknown, re-query by batch.
+
+    Used from cancellation／exception handlers, so a failure of the first
+    ``_batch_run_ids`` query must not leave children stuck in pending.
+    """
+    target_ids = list(run_ids)
+    if not target_ids:
+        try:
+            target_ids = await _await_worker(asyncio.create_task(
+                asyncio.to_thread(_batch_child_run_ids, run_batch_id)
+            ))
+        except Exception:
+            logger.exception(
+                "Teacher Judge batch child lookup failed batch=%s", run_batch_id,
+            )
+    for run_id in target_ids:
+        await _await_worker(asyncio.create_task(asyncio.to_thread(
+            mark_run_executor_failed, run_id, message, reason_code=reason_code,
+        )))
+    if not target_ids:
+        # 沒有子 run 的批次（例如子 run 還沒建好就出錯）也要收尾，
+        # 否則會一直停在 pending 等回收。
+        await _await_worker(asyncio.create_task(asyncio.to_thread(
+            _mark_run_batch_failed, run_batch_id, message,
+        )))
+
+
 async def execute_script_run_batch(run_batch_id: uuid.UUID) -> None:
     """Execute child runs sequentially so total SSH concurrency stays bounded."""
 
-    run_ids = await asyncio.to_thread(_batch_run_ids, run_batch_id)
+    run_ids: list[uuid.UUID] = []
     stop_event = Event()
     try:
+        run_ids = await asyncio.to_thread(_batch_run_ids, run_batch_id)
         await _await_worker(asyncio.create_task(asyncio.to_thread(
             _prepare_script_run_batch, run_batch_id, stop_event=stop_event,
         )), stop_event=stop_event)
         for run_id in run_ids:
             await execute_script_run(run_id)
     except asyncio.CancelledError:
-        for run_id in run_ids:
-            await _await_worker(asyncio.create_task(asyncio.to_thread(
-                mark_run_executor_failed, run_id,
-                "整批執行流程已中斷。", reason_code="executor_cancelled",
-            )))
+        await _fail_batch_runs(
+            run_batch_id, run_ids,
+            "整批執行流程已中斷。", reason_code="executor_cancelled",
+        )
         raise
     except Exception:
         logger.exception("Teacher Judge batch preparation failed batch=%s", run_batch_id)
-        for run_id in run_ids:
-            await _await_worker(asyncio.create_task(asyncio.to_thread(
-                mark_run_executor_failed, run_id,
-                "批次前置處理失敗，請稍後重試。", reason_code="preparation_failed",
-            )))
+        await _fail_batch_runs(
+            run_batch_id, run_ids,
+            "批次前置處理失敗，請稍後重試。", reason_code="preparation_failed",
+        )

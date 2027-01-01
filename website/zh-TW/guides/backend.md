@@ -85,7 +85,7 @@ backend/
 
 | 領域 | 模組 | 說明 |
 | --- | --- | --- |
-| 認證與使用者 | `login`、`users`、`setup`、`ldap_config`、`private`、`utils` | 密碼／Google／LDAP 登入、TOTP 挑戰、refresh、首次安裝精靈、健康檢查 |
+| 認證與使用者 | `login`、`users`、`setup`、`ldap_config`、`utils` | 密碼／Google／LDAP 登入、TOTP 挑戰、refresh、首次安裝精靈、健康檢查 |
 | 資源 | `resources`、`resource_details`、`resource_settings`、`vm`、`lxc`、`templates`、`gpu`、`quotas`、`jobs`、`policies` | 清單、規格、RRD、快照、備份、建立（回 202，clone 在 worker 執行）、GPU 對應、配額用量、任務紀錄、登入帳號命名政策 |
 | 申請 | `vm_requests`、`spec_change_requests`、`batch_provision` | 申請流程、可用性與放置建議、規格變更審核、整班建置 |
 | 教學 | `teaching_classes`、`classroom`、`courses`、`course_environments`、`quick_practice`、`rubric`、`teacher_judge_*` | 班級、課表、名單、教室監看與廣播、課程路徑、教學環境、快速練習、AI導師檢查 |
@@ -97,7 +97,7 @@ WebSocket 端點（VNC、LXC 終端機、jobs、classroom、課程進度）直�
 
 ## 執行期
 
-- **Lifespan** 初始化 Redis 並啟動三個背景迴圈：VM 申請排程器、Web Push 推播、WireGuard reconciler。每個迴圈各持一把 PostgreSQL 交易層級的 advisory lock，多副本時同一迴圈只有一個行程在跑。
+- **Lifespan** 初始化 Redis 並啟動三個背景迴圈：VM 申請排程器、Web Push 推播、WireGuard reconciler。每個迴圈各持一把 PostgreSQL 交易層級的 advisory lock，多副本時同一迴圈只有一個行程在跑。啟用 Redis 時，Web Push 推播迴圈還另外持有一把有期限的 Redis 租約，遮住每輪之間的睡眠間隔。
 - **排程任務**（60 秒一輪）包含申請開始／結束、auto-stop、刪除佇列、資源告警、TTL 生命週期、閒置偵測、挖礦偵測與系統健康告警。行為由 `GovernanceConfig` singleton（`GET/PUT /governance/config`）控制。
 - **arq worker**：範本轉換與克隆、VM 申請建置、一鍵重置、班級批次建置、備份與還原、資源刪除都以任務紀錄入列。建置以 job id `vm_request:<id>` 去重，並受 `provision_max_concurrency` 限制。
 - **健康檢查**：`GET /api/v1/utils/health-check/`（liveness）、`GET /api/v1/utils/health-check/ready`（DB + Redis，失敗回 503）、`GET /api/v1/monitoring/system-health`（管理員）、`GET /metrics`（只在內網）。見[監控](/zh-TW/guides/monitoring)。
@@ -125,9 +125,9 @@ Proxmox 連線**不在** `.env`：在初始化精靈或「PVE 管理」頁填入
 uv run bash ./scripts/test.sh        # pytest 含覆蓋率 → htmlcov/
 ```
 
-測試在主機上跑（映像裡沒有 `tests/`）。`tests/conftest.py` 的 `db` fixture 會拒絕對名稱不像測試庫的資料庫執行；設 `PYTEST_ALLOW_NON_TEST_DB=1` 可覆蓋、`PYTEST_ENABLE_DB_CLEANUP=1` 可啟用清理。測試一律停用 Sentry。純函式層（`domain/`、`services/*/*policy.py` 這些模組、`tests/performance/` 層 2）不需任何外部依賴。
+測試在主機上跑（映像裡沒有 `tests/`）。`tests/conftest.py` 的 `db` fixture 會拒絕對名稱不像測試庫的資料庫執行；設 `PYTEST_ALLOW_NON_TEST_DB=1` 可覆蓋、`PYTEST_ENABLE_DB_CLEANUP=1` 可啟用清理。測試一律停用 Sentry。需要資料表、但不需要 PostgreSQL 特性的測試，用 `session` fixture（全新的記憶體 SQLite）或 `tests/utils/sqlite.py`；多個檔會用到的替身與資料建立函式放 `tests/utils/`。同一個模組的測試寫在 `test_<模組>.py`，不要為了補覆蓋率另開一個檔；新增測試前先看既有的測試是否已經驗過同一個行為，只差資料時用 `pytest.mark.parametrize` 加一組。純函式層（`domain/`、`services/*/*policy.py` 這些模組、`tests/performance/` 層 2）不需任何外部依賴。
 
-CI 以 Python 3.11 跑測試（`.github/workflows/backend-tests.yml`）；正式映像是 `python:3.15-slim`。併發壓力測試（`tests/performance/`，標記 `performance`）另在一個不擋合併的 job 跑：它們的延遲門檻取決於 GitHub 共用 runner 的速度，失敗時 PR 上會出現紅叉，但不會擋合併。
+CI 以 Python 3.15 跑測試（`.github/workflows/backend-tests.yml`），與正式映像（`python:3.15-slim`）同一版。併發壓力測試（`tests/performance/`，標記 `performance`）另在一個不擋合併的 job 跑：它們的延遲門檻取決於 GitHub 共用 runner 的速度，失敗時 PR 上會出現紅叉，但不會擋合併。
 
 ## 程式碼品質
 

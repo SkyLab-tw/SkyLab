@@ -7,7 +7,8 @@ export function isKeyboardLockSupported() {
 
 function detectMac() {
   if (typeof navigator === "undefined") return false;
-  return /Mac|iPhone|iPad|iPod/.test(navigator.userAgentData?.platform ?? navigator.platform ?? "");
+  /* Chromium 的 userAgentData.platform 在 macOS 回報 "macOS"（小寫 m），比對要不分大小寫 */
+  return /mac|iphone|ipad|ipod/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? "");
 }
 
 /**

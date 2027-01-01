@@ -82,13 +82,14 @@ def _student_classes(user_id: uuid.UUID) -> SelectOfScalar[TeachingClass]:
 
 
 def list_student_classes(
-    session: Session, *, user_id: uuid.UUID
+    session: Session, *, user_id: uuid.UUID, now: datetime | None = None
 ) -> list[CourseClassStudent]:
     """學生修的課程清單，新建立的班級排前面。"""
+    current = now or datetime.now(UTC)
     classes = session.exec(
         _student_classes(user_id).order_by(col(TeachingClass.created_at).desc())
     ).all()
-    return [CourseClassStudent(id=item.id, title=item.name) for item in classes]
+    return [_student_class_view(item, now=current) for item in classes]
 
 
 def has_student_classes(session: Session, *, user_id: uuid.UUID) -> bool:
@@ -118,10 +119,14 @@ def get_student_class_or_404(
 
 
 def get_student_class_detail(
-    session: Session, *, user_id: uuid.UUID, class_id: uuid.UUID
+    session: Session,
+    *,
+    user_id: uuid.UUID,
+    class_id: uuid.UUID,
+    now: datetime | None = None,
 ) -> CourseClassStudent:
     item = get_student_class_or_404(session, user_id=user_id, class_id=class_id)
-    return CourseClassStudent(id=item.id, title=item.name)
+    return _student_class_view(item, now=now or datetime.now(UTC))
 
 
 def _class_timezone(item: TeachingClass) -> ZoneInfo:
@@ -129,6 +134,24 @@ def _class_timezone(item: TeachingClass) -> ZoneInfo:
         return ZoneInfo(item.timezone)
     except ZoneInfoNotFoundError:
         return ZoneInfo("Asia/Taipei")
+
+
+def _class_ended(item: TeachingClass, now: datetime) -> bool:
+    """班級是否已經結束：已封存，或班級時區的今天已超過結束日。
+
+    結束日當天還算沒結束（那天還可能有課），所以用「今天 > 結束日」而不是
+    拿結束日的下課時間精算；到期後排程會自動封存，這裡只是封存前的空窗
+    也能正確標示，不必等狀態追上日期。
+    """
+    if item.status == TeachingClassStatus.archived:
+        return True
+    return now.astimezone(_class_timezone(item)).date() > item.end_date
+
+
+def _student_class_view(item: TeachingClass, *, now: datetime) -> CourseClassStudent:
+    return CourseClassStudent(
+        id=item.id, title=item.name, ended=_class_ended(item, now)
+    )
 
 
 def list_student_schedule(
@@ -199,6 +222,7 @@ def list_student_schedule(
                 location=teaching_class.location,
                 state=state,
                 label=label,
+                timezone=teaching_class.timezone,
             )
         )
     state_order = {"now": 0, "later": 1, "available": 2, "ended": 3}

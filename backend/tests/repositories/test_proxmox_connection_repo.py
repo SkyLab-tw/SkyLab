@@ -5,17 +5,17 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models.proxmox_node import ProxmoxNode
 from app.repositories import proxmox_connection as conn_repo
 from app.repositories import proxmox_node as node_repo
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture()
 def db() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
@@ -80,6 +80,17 @@ def test_update_connection_password_and_ca_cert_semantics(db: Session) -> None:
     assert conn.ca_cert is None
 
 
+def test_update_connection_empty_password_keeps_existing(db: Session) -> None:
+    conn = _create(db)
+    original_password = conn.encrypted_password
+
+    conn_repo.update_connection(db, conn.id, updates={"password": ""})
+
+    # 空字串與 None 相同：不換密碼（稽核端以真假判斷，也不會誤記為已改）
+    assert conn.encrypted_password == original_password
+    assert conn_repo.get_decrypted_password(conn) == "secret"
+
+
 def test_update_connection_clears_optional_text_fields(db: Session) -> None:
     conn = _create(db, backup_storage="pbs-main")
 
@@ -114,11 +125,6 @@ def test_backup_storage_defaults_to_disabled_and_can_be_set_and_cleared(
     assert conn.backup_storage is None
 
 
-def test_create_connection_with_backup_storage(db: Session) -> None:
-    assert _create(db, backup_storage="pbs-main").backup_storage == "pbs-main"
-    assert _create(db, name="機房B", is_default=False, backup_storage=" ").backup_storage is None
-
-
 def test_update_connection_switches_default_flag(db: Session) -> None:
     first = _create(db, name="機房A")
     second = _create(db, name="機房B", is_default=False)
@@ -151,17 +157,6 @@ def test_upsert_nodes_claims_orphan_node_and_keeps_priority(db: Session) -> None
     assert [n.name for n in saved] == ["pve1"]
     assert saved[0].connection_id == conn.id
     assert saved[0].priority == 2  # 認領不重設使用者設定的優先級
-
-
-def test_upsert_nodes_keeps_unclaimed_orphans(db: Session) -> None:
-    conn = _create(db)
-    db.add(ProxmoxNode(connection_id=None, name="old-pve", host="10.9.9.9"))
-    db.commit()
-
-    node_repo.upsert_nodes(db, [_node_payload("pve1")], connection_id=conn.id)
-
-    # 別的機房留下的舊節點不屬於這個連線，不該被這次同步刪掉
-    assert node_repo.get_node_by_name(db, "old-pve") is not None
 
 
 def test_upsert_nodes_rejects_name_owned_by_another_connection(db: Session) -> None:

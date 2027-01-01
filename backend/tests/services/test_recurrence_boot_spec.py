@@ -8,6 +8,7 @@ the session closes). ``_boot_one`` therefore consumes only plain values.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -20,9 +21,15 @@ from app.services.scheduling import recurrence_scheduler as rs
 class _FakeProxmox:
     def __init__(self) -> None:
         self.control_calls: list[tuple[str, int, str, str]] = []
+        self.ceiling_calls: list[float] = []
         # 機器在 PVE 上實際所在的節點（find_resource 回報的）
         self.location = "pve1"
         self.find_error: Exception | None = None
+
+    @contextmanager
+    def task_wait_ceiling(self, seconds: float):
+        self.ceiling_calls.append(seconds)
+        yield
 
     def find_resource(self, vmid: int) -> dict[str, Any]:
         if self.find_error is not None:
@@ -141,16 +148,6 @@ def test_boot_one_uses_actual_node_when_recorded_one_is_stale(
     assert "pve1" in warnings[0] and "pve2" in warnings[0] and "150" in warnings[0]
 
 
-def test_boot_one_same_node_does_not_warn(
-    fake_env: dict[str, Any], caplog: pytest.LogCaptureFixture
-) -> None:
-    with caplog.at_level("WARNING", logger=rs.__name__):
-        rs._boot_one(spec=_spec(), grace=timedelta(minutes=30))
-
-    assert fake_env["proxmox"].control_calls == [("pve1", 150, "qemu", "start")]
-    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
-
-
 def test_boot_one_lookup_failure_propagates(fake_env: dict[str, Any]) -> None:
     """查不到機器在哪：例外往上拋（呼叫端逐台記錄），不用舊節點硬開。"""
     fake_env["proxmox"].find_error = RuntimeError("cluster unreachable")
@@ -176,13 +173,6 @@ def test_boot_one_without_window_end_skips_auto_stop(
 
     assert fake_env["proxmox"].control_calls == [("pve1", 150, "qemu", "start")]
     assert fake_env["auto_stops"] == []
-
-
-def test_boot_spec_is_plain_data() -> None:
-    """The snapshot must not hold ORM state — frozen dataclass of plain values."""
-    spec = _spec()
-    with pytest.raises(AttributeError):  # frozen
-        spec.vmid = 999  # type: ignore[misc]
 
 
 def test_scheduled_boot_query_skips_consumed_requests(

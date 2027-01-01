@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import * as fc from "fast-check";
-import { afterEach, describe, expect, it } from "vitest";
-import { backupChatHistory, createConversation, loadChatHistory, saveChatHistory } from "./chatHistory";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { backupChatHistory, clearChatHistoryBackup, createConversation, loadChatHistory, saveChatHistory } from "./chatHistory";
 
 afterEach(() => localStorage.clear());
 
@@ -66,6 +66,27 @@ describe("chatHistory properties", () => {
     );
   });
 
+  it("keeps the answerOnly mark of assistant replies so the answer is not cut again after reload", () => {
+    const user = "answer-only-user";
+    saveChatHistory(user, {
+      conversations: [{
+        id: "chat-1", title: "第一段", model: "NVIDIA-Nemotron-Nano-9B-v2-FP8",
+        messages: [
+          { id: "m1", role: "user", content: "問題", createdAt: "2026-09-26T00:00:00Z" },
+          { id: "m2", role: "assistant", content: "說明：標籤 `</think>` 之後才是答案", model: "NVIDIA-Nemotron-Nano-9B-v2-FP8", createdAt: "2026-09-26T00:01:00Z", answerOnly: true },
+          { id: "m3", role: "assistant", content: "舊推理</think>舊答案", model: "NVIDIA-Nemotron-Nano-9B-v2-FP8", createdAt: "2026-09-26T00:02:00Z" },
+        ],
+      }],
+      activeId: "chat-1",
+    });
+    const loaded = loadChatHistory(user);
+    expect(loaded.conversations[0].messages[1].answerOnly).toBe(true);
+    expect(loaded.conversations[0].messages[1].content).toBe("說明：標籤 `</think>` 之後才是答案");
+    // 沒有標記的舊紀錄不應憑空多出 answerOnly
+    expect(loaded.conversations[0].messages[0]).not.toHaveProperty("answerOnly");
+    expect(loaded.conversations[0].messages[2]).not.toHaveProperty("answerOnly");
+  });
+
   it("falls back to the first conversation when the saved active id is unknown", async () => {
     await fc.assert(
       fc.property(userId, history, fc.option(fc.uuid(), { nil: undefined }), (user, saved, stray) => {
@@ -104,6 +125,111 @@ describe("chatHistory properties", () => {
       }),
       { numRuns: 50 },
     );
+  });
+
+  it("removes the backup when saving an empty history, but keeps it for other saves", () => {
+    const user = "backup-user";
+    const backupKey = `campus:api-chat:v1:${user}:backup`;
+    const conversation = {
+      id: "chat-1", title: "第一段", model: "model-a",
+      messages: [{ id: "m1", role: "user", content: "問題", createdAt: "2026-09-26T00:00:00Z" }],
+    };
+    localStorage.setItem(`campus:api-chat:v1:${user}`, "{損壞的紀錄");
+    backupChatHistory(user);
+    expect(localStorage.getItem(backupKey)).toBe("{損壞的紀錄");
+
+    // 損壞紀錄之後存下新對話：備份要留著
+    saveChatHistory(user, { conversations: [conversation], activeId: "chat-1" });
+    expect(localStorage.getItem(backupKey)).toBe("{損壞的紀錄");
+
+    // 把對話全部刪掉（存檔變成空清單）時，備份也要一併移除
+    saveChatHistory(user, { conversations: [], activeId: null });
+    expect(localStorage.getItem(backupKey)).toBeNull();
+    expect(loadChatHistory(user)).toEqual({ conversations: [], activeId: null });
+  });
+
+  it("removes the backup when a save drops a previously stored conversation", () => {
+    const user = "delete-one-user";
+    const backupKey = `campus:api-chat:v1:${user}:backup`;
+    const first = {
+      id: "chat-1", title: "第一段", model: "model-a",
+      messages: [{ id: "m1", role: "user", content: "問題一", createdAt: "2026-09-26T00:00:00Z" }],
+    };
+    const second = {
+      id: "chat-2", title: "第二段", model: "model-a",
+      messages: [{ id: "m2", role: "user", content: "問題二", createdAt: "2026-09-26T00:00:00Z" }],
+    };
+    saveChatHistory(user, { conversations: [first, second], activeId: "chat-1" });
+    localStorage.setItem(backupKey, "{損壞的紀錄");
+
+    // 刪掉一段、還留著另一段時，備份也要清掉
+    saveChatHistory(user, { conversations: [second], activeId: "chat-2" });
+    expect(localStorage.getItem(backupKey)).toBeNull();
+    expect(loadChatHistory(user).conversations.map((item) => item.id)).toEqual(["chat-2"]);
+  });
+
+  it("keeps the backup when a save only adds or changes a conversation", () => {
+    const user = "keep-backup-user";
+    const backupKey = `campus:api-chat:v1:${user}:backup`;
+    const first = {
+      id: "chat-1", title: "第一段", model: "model-a",
+      messages: [{ id: "m1", role: "user", content: "問題", createdAt: "2026-09-26T00:00:00Z" }],
+    };
+    saveChatHistory(user, { conversations: [first], activeId: "chat-1" });
+    localStorage.setItem(backupKey, "{損壞的紀錄");
+
+    saveChatHistory(user, {
+      conversations: [{ ...first, messages: [...first.messages, { id: "m2", role: "assistant", content: "回答", createdAt: "2026-09-26T00:01:00Z" }] }],
+      activeId: "chat-1",
+    });
+    expect(localStorage.getItem(backupKey)).toBe("{損壞的紀錄");
+  });
+
+  it("clearChatHistoryBackup removes only the backup and tolerates missing keys", () => {
+    const user = "clear-backup-user";
+    const mainKey = `campus:api-chat:v1:${user}`;
+    localStorage.setItem(mainKey, "主紀錄");
+    localStorage.setItem(`${mainKey}:backup`, "備份");
+    clearChatHistoryBackup(user);
+    expect(localStorage.getItem(`${mainKey}:backup`)).toBeNull();
+    expect(localStorage.getItem(mainKey)).toBe("主紀錄");
+    expect(() => clearChatHistoryBackup(user)).not.toThrow();
+    expect(() => clearChatHistoryBackup("")).not.toThrow();
+  });
+
+  it("keeps the backup when writing the new history fails", () => {
+    const user = "quota-user";
+    const actualStorage = localStorage;
+    const backupKey = `campus:api-chat:v1:${user}:backup`;
+    localStorage.setItem(`campus:api-chat:v1:${user}`, "{損壞的紀錄");
+    backupChatHistory(user);
+    vi.stubGlobal("localStorage", {
+      getItem: actualStorage.getItem.bind(actualStorage),
+      setItem: () => { throw new DOMException("Full", "QuotaExceededError"); },
+      removeItem: actualStorage.removeItem.bind(actualStorage),
+      clear: actualStorage.clear.bind(actualStorage),
+    });
+    try {
+      expect(() => saveChatHistory(user, { conversations: [], activeId: null })).toThrow();
+      expect(actualStorage.getItem(backupKey)).toBe("{損壞的紀錄");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("creates a valid UUID v4 conversation id when crypto.randomUUID is unavailable over plain http", () => {
+    const realCrypto = globalThis.crypto;
+    vi.stubGlobal("crypto", { getRandomValues: (bytes) => realCrypto.getRandomValues(bytes) });
+    try {
+      const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+      const a = createConversation("model-a");
+      const b = createConversation("model-a");
+      expect(a.id).toMatch(uuidV4);
+      expect(b.id).toMatch(uuidV4);
+      expect(a.id).not.toBe(b.id);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("starts empty without a user or without stored data, and creates distinct new conversations", async () => {

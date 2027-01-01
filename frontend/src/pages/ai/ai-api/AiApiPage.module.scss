@@ -303,11 +303,21 @@
   display: flex;
   align-items: center;
   gap: $spacing-8;
+  min-width: 0;
+
+  /* 送出／取消鈕維持 32px，不被欄寬壓扁；欄位窄時由輸入框吸收 */
+  > button {
+    flex: 0 0 auto;
+  }
 }
 
 .renameInput {
   @include form-control;
-  width: 176px;
+  /* 金鑰欄只有 210px、扣掉左右內距剩 178px：固定 176px 會溢出到右邊的狀態欄。
+     輸入框吃剩餘寬度、最多 176px，窄欄與卡片模式都收在欄內。 */
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 176px;
   font-weight: $font-weight-500;
 }
 

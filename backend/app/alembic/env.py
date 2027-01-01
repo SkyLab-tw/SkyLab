@@ -61,7 +61,17 @@ def run_migrations_offline():
     """
     url = get_url()
     context.configure(
-        url=url, target_metadata=target_metadata, literal_binds=True, compare_type=True
+        url=url,
+        target_metadata=target_metadata,
+        literal_binds=True,
+        compare_type=True,
+        # Commit each migration (with its version stamp) before the next one
+        # runs.  Some migrations use autocommit_block, which commits the
+        # surrounding transaction as soon as it is entered; without this, a
+        # failure in a later migration would roll the version back while
+        # leaving that migration's DDL behind, and re-running would fail
+        # with "already exists".
+        transaction_per_migration=True,
     )
 
     with context.begin_transaction():
@@ -79,7 +89,10 @@ def run_migrations_online():
     supplied_connection = config.attributes.get("connection")
     if supplied_connection is not None:
         context.configure(
-            connection=supplied_connection, target_metadata=target_metadata, compare_type=True
+            connection=supplied_connection,
+            target_metadata=target_metadata,
+            compare_type=True,
+            transaction_per_migration=True,
         )
         with context.begin_transaction():
             _run_migrations()
@@ -96,7 +109,10 @@ def run_migrations_online():
 
     with connectable.connect() as connection:
         context.configure(
-            connection=connection, target_metadata=target_metadata, compare_type=True
+            connection=connection,
+            target_metadata=target_metadata,
+            compare_type=True,
+            transaction_per_migration=True,
         )
 
         with context.begin_transaction():

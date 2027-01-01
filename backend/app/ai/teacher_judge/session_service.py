@@ -9,12 +9,15 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, TypedDict, TypeGuard
 
 import sqlalchemy as sa
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, desc, func, select
 
+from app.ai.monitoring import record_ai_template_call
 from app.ai.teacher_judge.attachment_service import (
     attachment_compact_context,
     attachment_context,
@@ -24,6 +27,7 @@ from app.ai.teacher_judge.attachment_service import (
 from app.ai.teacher_judge.automation_support import (
     AutomationSupportBlocker,
 )
+from app.ai.teacher_judge.config import settings as teacher_judge_settings
 from app.ai.teacher_judge.file_service import (
     FileDeleteStage,
     clone_file_asset,
@@ -51,6 +55,7 @@ from app.models.teacher_judge_attachment import (
     TeacherJudgeSessionAttachment,
 )
 from app.models.teacher_judge_file import TeacherJudgeFile, TeacherJudgeFileStatus
+from app.models.teacher_judge_run_batch import TeacherJudgeRunBatch
 from app.models.teacher_judge_script_artifact import TeacherJudgeScriptArtifact
 from app.models.teacher_judge_script_run import TeacherJudgeScriptRun
 from app.models.teacher_judge_session import (
@@ -77,18 +82,37 @@ WORKFLOW_TEXT_LIMIT = 240
 WORKFLOW_CONTENT_LIMIT = 4000
 _FOCUS_RESOLVED_STATUSES = frozenset({"ready", "teacher_review", "none", "resolved"})
 _WHITESPACE_ENTITIES = re.compile(r"(?:&#x20;|&#32;|&nbsp;)", re.IGNORECASE)
-_SENSITIVE_PATTERNS = (
-    re.compile(
-        r"(?i)\b(password|passwd|token|secret|api[_-]?key|authorization)\b"
-        r"(\s*[:=]\s*)([^\s,;]+)"
-    ),
-    # 有界量詞避免 polynomial ReDoS（CodeQL py/polynomial-redos）：
-    # header 詞彙固定為大寫（RSA/EC/OPENSSH/ENCRYPTED…），本體長度設上限
-    re.compile(
-        r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----"
-        r"[\s\S]{0,16384}?"
-        r"-----END [A-Z ]{0,40}PRIVATE KEY-----"
-    ),
+# 機密遮蔽：關鍵字可帶識別字前綴（POSTGRES_PASSWORD=、OPENAI_API_KEY=），
+# 分隔符允許 JSON 寫法（"password": "x"、{\"password\": \"x\"}），值可被引號包住
+# 且前後引號相同、支援跳脫（"a\"bc"）。分隔符只用一段 \s*，避免在長空白上
+# 二次方回溯；Authorization 的 scheme 只吃同一行的空白，避免跨行吃掉下一行。
+# scheme 前面的跳脫引號、f 字串引號與反引號也屬於值的一部分，整段遮掉；
+# 跳脫引號包住且含空白的值也要整段遮掉，不能只遮到第一個空白。
+# 前綴設上限，避免在長字串上反覆回溯。
+_AUTHORIZATION_SECRET_PATTERN = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"([\w-]{0,64}authorization)"
+    r"((?:\s*\\?[\"'])?\s*[:=]\s*)"
+    r"(?:[A-Za-z][\w-]*[ \t]+)?"
+    r"((?:\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|"
+    r'\\"(?:[^"\\\n])*\\"|'
+    r"(?:[A-Za-z]{0,2}\\?[\"'`])[A-Za-z][\w-]*[ \t]+[^\s,;]+"
+    r"|[^\s,;]+))"
+)
+_SECRET_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"([\w-]{0,64}(?:password|passwd|token|secret(?:[_-]?(?:access[_-]?)?key)?|api[_-]?key))"
+    r"((?:\s*\\?[\"'])?\s*[:=]\s*)"
+    r"((?:\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|"
+    r'\\"(?:[^"\\\n])*\\"|'
+    r"[^\s,;]+))"
+)
+# 有界量詞避免 polynomial ReDoS（CodeQL py/polynomial-redos）：
+# header 詞彙固定為大寫（RSA/EC/OPENSSH/ENCRYPTED…），本體長度設上限
+_PRIVATE_KEY_PATTERN = re.compile(
+    r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----"
+    r"[\s\S]{0,16384}?"
+    r"-----END [A-Z ]{0,40}PRIVATE KEY-----"
 )
 
 
@@ -104,16 +128,24 @@ class _SummaryJobSnapshot:
     analysis_revision: int | None
     messages: tuple[TeacherJudgeRubricChatMessage, ...]
     previous_summary: str
+    user_id: uuid.UUID | None = None
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _redact_secret_match(match: re.Match[str]) -> str:
+    value = match.group(3)
+    if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+        return f"{match.group(1)}{match.group(2)}{value[0]}[REDACTED]{value[0]}"
+    return f"{match.group(1)}{match.group(2)}[REDACTED]"
+
+
 def redact_message_content(value: str) -> str:
-    redacted = value
-    redacted = _SENSITIVE_PATTERNS[0].sub(r"\1\2[REDACTED]", redacted)
-    return _SENSITIVE_PATTERNS[1].sub("[REDACTED PRIVATE KEY]", redacted)
+    redacted = _AUTHORIZATION_SECRET_PATTERN.sub(_redact_secret_match, value)
+    redacted = _SECRET_ASSIGNMENT_PATTERN.sub(_redact_secret_match, redacted)
+    return _PRIVATE_KEY_PATTERN.sub("[REDACTED PRIVATE KEY]", redacted)
 
 
 class WorkflowMessage(TypedDict):
@@ -633,21 +665,8 @@ def workflow_error_message(
         "persistence": "檢查表保存",
     }
     label = stage_labels.get(stage, "系統處理")
-    focus = conversation_focus_from_item_results(
-        [
-            {
-                "item_id": f"workflow-{stage}",
-                "title": label,
-                "status": "analysis_error",
-                "known_information": ["目前檢查表已保留"],
-                "missing_information": [],
-                "reason_code": code,
-            }
-        ],
-        source_file_id=source_file_id,
-        analysis_revision=analysis_revision,
-        turn_kind="follow_up",
-    )
+    # 失敗不是需求缺口：不產生 conversation_focus，否則 bounded_history 會把
+    # 這則系統失敗當成最新快照，蓋掉前一輪真正待老師補的缺口。
     if code == "teacher_judge_workflow_timeout":
         content = (
             "這次 AI 分析已達整輪處理期限，已停止後續分析與提案保存。"
@@ -657,6 +676,11 @@ def workflow_error_message(
         content = (
             "目前檢查表已有較新的保存版本，這次結果沒有覆蓋它。"
             "現有檢查表已保留，未核准的腳本不會開放執行；請重新載入後再試一次。"
+        )
+    elif code == "teacher_judge_output_truncated":
+        content = (
+            "這次需求一次送出太多，模型輸出超過上限，未能完成分析。"
+            "現有檢查表已保留；請把需求分批送出，一次處理較少的項目後再繼續。"
         )
     else:
         content = (
@@ -671,7 +695,6 @@ def workflow_error_message(
             stage=stage,
             source_file_id=source_file_id,
             analysis_revision=analysis_revision,
-            conversation_focus=focus,
             reason_code=code,
             script_ready=False,
         ),
@@ -887,6 +910,19 @@ def purge_session_data(db: Session, item: TeacherJudgeSession) -> None:
         for artifact in artifacts:
             db.delete(artifact)
 
+        # 全班執行批次以複合外鍵（無 ondelete）參照對話，刪對話前先刪完
+        # 並 flush，否則外鍵檢查會擋下刪除、或留下 session_id 為 NULL 的孤兒列。
+        batches = list(
+            db.exec(
+                select(TeacherJudgeRunBatch).where(
+                    TeacherJudgeRunBatch.session_id == item.id
+                )
+            )
+        )
+        for batch in batches:
+            db.delete(batch)
+        db.flush()
+
         db.delete(item)
         db.commit()
     except Exception:
@@ -909,11 +945,18 @@ def finalize_cleared_attachments(
 ) -> None:
     """Remove attachment files after the corresponding DB transaction commits."""
     for attachment in attachments:
+        path: Path | None = None
         try:
-            storage_path(attachment).unlink(missing_ok=True)
+            path = storage_path(attachment)
+            path.unlink(missing_ok=True)
         except OSError:
-            # 附件實體檔刪不掉不影響 DB 狀態，留給清理排程處理
-            pass
+            # 資料列已刪、storage_key 也跟著消失，之後無從得知哪些檔案是
+            # 孤兒，所以至少記下路徑供人工處理；不要靜默吞掉。
+            logger.error(
+                "Failed to remove cleared Teacher Judge attachment file: %s",
+                path if path is not None else attachment,
+                exc_info=True,
+            )
 
 
 def clear_session_messages(
@@ -1175,8 +1218,16 @@ def session_public_many(
     ]
 
 
+_SESSION_TITLE_MAX_LENGTH = 255
+
+
 def _fork_title(db: Session, class_id: uuid.UUID, title: str) -> str:
-    base = f"{title}（副本）"
+    def _candidate(suffix: str) -> str:
+        # title 欄位上限 255 字：先把原標題截到上限扣後綴長度，再組字串，
+        # 否則接近上限的標題加後綴會超過欄位長度。
+        return f"{title[: max(0, _SESSION_TITLE_MAX_LENGTH - len(suffix)) ]}{suffix}"
+
+    base = _candidate("（副本）")
     existing = {
         row.title
         for row in db.exec(
@@ -1188,10 +1239,43 @@ def _fork_title(db: Session, class_id: uuid.UUID, title: str) -> str:
     if base not in existing:
         return base
     for index in range(2, 1000):
-        candidate = f"{title}（副本 {index}）"
+        candidate = _candidate(f"（副本 {index}）")
         if candidate not in existing:
             return candidate
     raise HTTPException(status_code=409, detail=t("session.fork_title_exhausted"))
+
+
+def _is_week_conflict(exc: IntegrityError) -> bool:
+    # 只認唯一鍵衝突：外鍵錯誤（週次已被刪除）訊息裡也有
+    # teaching_class_week_id，舊判斷會把那種情況誤報成週次已被佔用。
+    message = str(exc.orig or exc).lower()
+    if "foreign key" in message:
+        return False
+    return "uq_teacher_judge_sessions_week" in message or (
+        "teaching_class_week_id" in message and "unique" in message
+    )
+
+
+def _is_week_fk_violation(exc: IntegrityError) -> bool:
+    """寫入時週次外鍵不成立：週次在先前檢查後被刪掉，或不屬於這個班級。"""
+    message = str(exc.orig or exc).lower()
+    if "fk_teacher_judge_sessions_week" in message:
+        return True
+    return "foreign key" in message and (
+        "teaching_class_week_id" in message or "teaching_class_weeks" in message
+    )
+
+
+def _week_taken_conflict() -> HTTPException:
+    return HTTPException(
+        status_code=409, detail=t("teacherJudgeSessions.weekTaken")
+    )
+
+
+def _week_not_found() -> HTTPException:
+    return HTTPException(
+        status_code=404, detail=t("teacherJudgeSessions.weekNotFound")
+    )
 
 
 def fork_session_data(
@@ -1231,13 +1315,24 @@ def fork_session_data(
         )
         db.add(clone)
         db.commit()
-        db.refresh(clone)
-        return clone
+        # refresh 在 try 之外：commit 成功後 refresh 失敗時資料列與檔案都已
+        # 落地，不能回滾也不能刪檔，否則新對話會指向不存在的檔案。
+    except IntegrityError as exc:
+        db.rollback()
+        if cloned_file:
+            discard_file_asset(cloned_file)
+        if _is_week_conflict(exc):
+            raise _week_taken_conflict() from exc
+        if _is_week_fk_violation(exc):
+            raise _week_not_found() from exc
+        raise
     except Exception:
         db.rollback()
         if cloned_file:
             discard_file_asset(cloned_file)
         raise
+    db.refresh(clone)
+    return clone
 
 
 def message_attachments_by_message_ids(
@@ -1314,6 +1409,57 @@ def _is_assistant_boundary(
     )
 
 
+def _focus_decision(
+    metadata: Any,
+    *,
+    source_file_id: uuid.UUID | None,
+    analysis_revision: int | None,
+) -> tuple[str, dict[str, Any], list[dict[str, Any]]] | None:
+    """Classify one message's ``conversation_focus`` for history injection.
+
+    Returns ``("inject", focus, unresolved)`` for an unresolved snapshot,
+    ``("resolved", focus, [])`` when the snapshot is authoritative but has no
+    unresolved requirement, and ``None`` when the focus does not apply
+    (wrong source/revision, workflow-error only, or no focus at all) so the
+    caller keeps looking at older messages.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    focus = metadata.get("conversation_focus")
+    if not isinstance(focus, dict):
+        return None
+    focus_source = focus.get("source_file_id")
+    expected_source = str(source_file_id) if source_file_id is not None else None
+    if focus_source is not None:
+        focus_source = str(focus_source)
+    if focus_source != expected_source:
+        return None
+    focus_revision = focus.get("analysis_revision")
+    if (
+        analysis_revision is not None
+        and focus_revision is not None
+        and str(focus_revision) != str(analysis_revision)
+    ):
+        return None
+    unresolved = [
+        requirement
+        for requirement in focus.get("requirements") or []
+        if isinstance(requirement, dict)
+        and requirement.get("status") not in _FOCUS_RESOLVED_STATUSES
+    ]
+    # 舊版失敗訊息存的 workflow-* 焦點不是需求缺口，略過它繼續找
+    # 前一輪真正待補的缺口，不要讓系統失敗取代權威快照。
+    if unresolved and all(
+        str(requirement.get("focus_key") or "").startswith("workflow-")
+        and requirement.get("status") == "analysis_error"
+        for requirement in unresolved
+    ):
+        return None
+    if not unresolved:
+        return ("resolved", focus, [])
+    return ("inject", focus, unresolved)
+
+
 def bounded_history(
     db: Session,
     session_id: uuid.UUID,
@@ -1342,14 +1488,16 @@ def bounded_history(
                 & (TeacherJudgeSessionMessage.id <= boundary.id)
             )
         )
+    summary_boundary: TeacherJudgeSessionMessage | None = None
     if summary_through_message_id is not None:
         # P3: drop messages already covered by the persisted summary so the
         # model does not receive "summary + summarized originals" twice.
         # Invalid/stale boundaries are ignored to keep chat fail-open.
-        summary_boundary = db.get(
+        candidate = db.get(
             TeacherJudgeSessionMessage, summary_through_message_id
         )
-        if _is_assistant_boundary(summary_boundary, session_id):
+        if _is_assistant_boundary(candidate, session_id):
+            summary_boundary = candidate
             statement = statement.where(
                 (TeacherJudgeSessionMessage.created_at > summary_boundary.created_at)
                 | (
@@ -1414,35 +1562,26 @@ def bounded_history(
     # ``kept`` is newest-first.  The first matching focus is the authoritative
     # snapshot for this source; never revive an older unresolved requirement
     # after a newer resolved turn.
+    focus_decision = None
     for row in kept:
-        metadata = row.metadata_json if isinstance(row.metadata_json, dict) else {}
-        focus = metadata.get("conversation_focus")
-        if not isinstance(focus, dict):
-            continue
-        focus_source = focus.get("source_file_id")
-        expected_source = str(source_file_id) if source_file_id is not None else None
-        if focus_source is not None:
-            focus_source = str(focus_source)
-        if focus_source != expected_source:
-            continue
-        focus_revision = focus.get("analysis_revision")
-        if (
-            analysis_revision is not None
-            and focus_revision is not None
-            and str(focus_revision) != str(analysis_revision)
-        ):
-            continue
-        # The snapshot is labelled "unresolved"; ready requirements were already
-        # turned into a proposal and none/empty ones need no action, so
-        # re-injecting them makes the model re-propose the previous turn.
-        unresolved = [
-            requirement
-            for requirement in focus.get("requirements") or []
-            if isinstance(requirement, dict)
-            and requirement.get("status") not in _FOCUS_RESOLVED_STATUSES
-        ]
-        if not unresolved:
+        focus_decision = _focus_decision(
+            row.metadata_json,
+            source_file_id=source_file_id,
+            analysis_revision=analysis_revision,
+        )
+        if focus_decision is not None:
             break
+    if focus_decision is None and summary_boundary is not None:
+        # 摘要界線那則回覆本身也帶焦點，但已被界線濾出 kept；若較新的
+        # 訊息沒有權威焦點，就沿用界線訊息的快照，否則下一輪會遺失
+        # 尚未補齊的需求（例如老師剛回了界線問題的答案）。
+        focus_decision = _focus_decision(
+            summary_boundary.metadata_json,
+            source_file_id=source_file_id,
+            analysis_revision=analysis_revision,
+        )
+    if focus_decision is not None and focus_decision[0] == "inject":
+        _, focus, unresolved = focus_decision
         focus_message = TeacherJudgeRubricChatMessage(
             role="assistant",
             content=(
@@ -1454,7 +1593,6 @@ def bounded_history(
         )
         insert_at = max(0, len(history) - 1)
         history.insert(insert_at, focus_message)
-        break
     summary_text = (summary or "").strip()
     if summary_text:
         summary_text = summary_text[:SUMMARY_CONTEXT_CHARACTER_LIMIT]
@@ -1507,6 +1645,221 @@ def _latest_assistant_message(
     ).first()
 
 
+def _assistant_count_through(
+    db: Session, session_id: uuid.UUID, boundary: TeacherJudgeSessionMessage
+) -> int:
+    return int(
+        db.exec(
+            select(func.count())
+            .select_from(TeacherJudgeSessionMessage)
+            .where(
+                TeacherJudgeSessionMessage.session_id == session_id,
+                TeacherJudgeSessionMessage.role == TeacherJudgeMessageRole.assistant,
+                TeacherJudgeSessionMessage.message_type
+                != TeacherJudgeMessageType.system_notice,
+                (TeacherJudgeSessionMessage.created_at < boundary.created_at)
+                | (
+                    (TeacherJudgeSessionMessage.created_at == boundary.created_at)
+                    & (TeacherJudgeSessionMessage.id <= boundary.id)
+                ),
+            )
+        ).one()
+        or 0
+    )
+
+
+def _summary_history(
+    db: Session,
+    session_id: uuid.UUID,
+    *,
+    boundary_message_id: uuid.UUID,
+    previous_through_message_id: uuid.UUID | None,
+) -> tuple[
+    tuple[TeacherJudgeRubricChatMessage, ...],
+    uuid.UUID,
+    int,
+] | None:
+    """Collect every message after the previous summary boundary.
+
+    Unlike :func:`bounded_history`, this does not drop whole messages when
+    the range exceeds the character budget: each message is truncated to a
+    shared allowance so the summary still sees that it happened.  Only when
+    even a minimal allowance cannot fit every message does the covered
+    boundary stop at the last assistant message actually included, so
+    :func:`_persist_summary_if_current` never advances past uncovered
+    history.
+    """
+    boundary = db.get(TeacherJudgeSessionMessage, boundary_message_id)
+    if not _is_assistant_boundary(boundary, session_id):
+        return None
+    previous_boundary: TeacherJudgeSessionMessage | None = None
+    if previous_through_message_id is not None:
+        candidate = db.get(
+            TeacherJudgeSessionMessage, previous_through_message_id
+        )
+        if _is_assistant_boundary(candidate, session_id):
+            previous_boundary = candidate
+    statement = select(TeacherJudgeSessionMessage).where(
+        TeacherJudgeSessionMessage.session_id == session_id,
+        TeacherJudgeSessionMessage.message_type
+        != TeacherJudgeMessageType.system_notice,
+        (TeacherJudgeSessionMessage.created_at < boundary.created_at)
+        | (
+            (TeacherJudgeSessionMessage.created_at == boundary.created_at)
+            & (TeacherJudgeSessionMessage.id <= boundary.id)
+        ),
+    )
+    if previous_boundary is not None:
+        statement = statement.where(
+            (TeacherJudgeSessionMessage.created_at > previous_boundary.created_at)
+            | (
+                (TeacherJudgeSessionMessage.created_at == previous_boundary.created_at)
+                & (TeacherJudgeSessionMessage.id > previous_boundary.id)
+            )
+        )
+    rows = list(
+        db.exec(
+            statement.order_by(
+                TeacherJudgeSessionMessage.created_at,
+                TeacherJudgeSessionMessage.id,
+            )
+        )
+    )
+    rows = [
+        row
+        for row in rows
+        if not (
+            isinstance(row.metadata_json, dict)
+            and row.metadata_json.get("ui_hidden") is True
+        )
+    ]
+    if not rows:
+        return None
+    attachments_by_message_id = message_attachments_by_message_ids(
+        db, [row.id for row in rows]
+    )
+    contents = [
+        _message_context(
+            row,
+            attachments=attachments_by_message_id.get(row.id, []),
+            compact_attachments=False,
+        )
+        for row in rows
+    ]
+    if sum(len(content) for content in contents) > HISTORY_CHARACTER_LIMIT:
+        allowance = HISTORY_CHARACTER_LIMIT // len(rows)
+        if allowance >= 200:
+            contents = [content[:allowance] for content in contents]
+        else:
+            # Too many messages for even a minimal allowance: keep a prefix
+            # and advance only to its last assistant message.
+            kept_contents: list[str] = []
+            size = 0
+            truncated_tail = False
+            for content in contents:
+                if size + len(content) > HISTORY_CHARACTER_LIMIT:
+                    remaining = HISTORY_CHARACTER_LIMIT - size
+                    if remaining > 0:
+                        kept_contents.append(content[:remaining])
+                        truncated_tail = True
+                    break
+                kept_contents.append(content)
+                size += len(content)
+            kept_rows = rows[: len(kept_contents)]
+            # 被截斷的那一則只納入了部分內容，不算已涵蓋：界線要停在
+            # 前面最後一則完整納入的助理回覆，否則摘要會跳過它剩下的部分。
+            coverable_rows = kept_rows[:-1] if truncated_tail else kept_rows
+            covered = next(
+                (
+                    row
+                    for row in reversed(coverable_rows)
+                    if row.role == TeacherJudgeMessageRole.assistant
+                ),
+                None,
+            )
+            if covered is None and truncated_tail and kept_rows:
+                # 沒有任何一則助理回覆完整納入時（例如第一則助理回覆
+                # 就是被截斷的那一則），退回用被截斷的那一則當界線：
+                # 回 None 會讓每次重算都停在同一個位置，摘要永遠推進不了。
+                # 被截斷的那一則若是老師訊息，仍沒有可用的助理界線。
+                if kept_rows[-1].role == TeacherJudgeMessageRole.assistant:
+                    covered = kept_rows[-1]
+            if covered is None:
+                # 前綴停在第一則助理回覆之前（例如第一則老師訊息就用
+                # 完字元上限），沒有可用的助理界線。改取從頭到第一則
+                # 助理回覆（含），每則平均分 HISTORY_CHARACTER_LIMIT，
+                # 以那則助理回覆當界線：rows 的最後一則是已驗證的
+                # 助理界線，所以一定找得到，摘要才不會永遠推進不了。
+                first_assistant_index = next(
+                    (
+                        index
+                        for index, row in enumerate(rows)
+                        if row.role == TeacherJudgeMessageRole.assistant
+                    ),
+                    None,
+                )
+                if first_assistant_index is None:
+                    return None
+                segment_rows = rows[: first_assistant_index + 1]
+                per_message = max(
+                    1, HISTORY_CHARACTER_LIMIT // len(segment_rows)
+                )
+                return (
+                    tuple(
+                        TeacherJudgeRubricChatMessage(
+                            role=row.role.value,
+                            content=contents[index][:per_message],
+                        )
+                        for index, row in enumerate(segment_rows)
+                    ),
+                    segment_rows[-1].id,
+                    _assistant_count_through(db, session_id, segment_rows[-1]),
+                )
+            messages = tuple(
+                TeacherJudgeRubricChatMessage(
+                    role=row.role.value, content=content
+                )
+                for row, content in zip(kept_rows, kept_contents, strict=True)
+            )
+            return (
+                messages,
+                covered.id,
+                _assistant_count_through(db, session_id, covered),
+            )
+    messages = tuple(
+        TeacherJudgeRubricChatMessage(role=row.role.value, content=content)
+        for row, content in zip(rows, contents, strict=True)
+    )
+    return messages, boundary.id, _assistant_count_through(db, session_id, boundary)
+
+
+def _record_summary_usage(
+    snapshot: _SummaryJobSnapshot,
+    *,
+    metrics: Any,
+    status: str = "success",
+    error_message: str | None = None,
+) -> None:
+    """Record one background summary model call (best-effort, never raises)."""
+    try:
+        with Session(engine) as usage_session:
+            record_ai_template_call(
+                session=usage_session,
+                user_id=snapshot.user_id,
+                call_type="teacher_judge_summary",
+                model_name=teacher_judge_settings.VLLM_MODEL_NAME,
+                metrics=metrics,
+                status=status,
+                error_message=error_message,
+            )
+    except Exception:
+        logger.exception(
+            "Teacher Judge summary usage recording failed for session %s through message %s",
+            snapshot.session_id,
+            snapshot.boundary_message_id,
+        )
+
+
 def _prepare_summary_job(
     db: Session,
     *,
@@ -1523,39 +1876,34 @@ def _prepare_summary_job(
     if (item.summary_through_assistant_count or 0) >= assistant_count:
         return None
 
+    # 摘要的是對話內容，不是檢查表：來源檔換掉才作廢，analysis_revision
+    # 變動（老師套用提案或修改檢查表）不影響這份摘要的正確性。
     if selected_file_id is not None:
         file = db.get(TeacherJudgeFile, selected_file_id)
-        if (
-            not _is_active_class_file(file, item.teaching_class_id)
-            or file.analysis_revision != analysis_revision
-        ):
+        if not _is_active_class_file(file, item.teaching_class_id):
             return None
 
     if _assistant_message_count(db, session_id) < assistant_count:
         return None
-    boundary = db.get(TeacherJudgeSessionMessage, boundary_message_id)
-    if not _is_assistant_boundary(boundary, session_id):
-        return None
-    messages = tuple(
-        bounded_history(
-            db,
-            session_id,
-            through_message_id=boundary_message_id,
-            # Summarization needs the original text, not the P3 compact placeholder.
-            compact_history_attachments=False,
-        )
+    collected = _summary_history(
+        db,
+        session_id,
+        boundary_message_id=boundary_message_id,
+        previous_through_message_id=item.summary_through_message_id,
     )
-    if not messages:
+    if collected is None:
         return None
+    messages, covered_boundary_id, covered_assistant_count = collected
     return _SummaryJobSnapshot(
         session_id=session_id,
         teaching_class_id=item.teaching_class_id,
-        boundary_message_id=boundary_message_id,
-        assistant_count=assistant_count,
+        boundary_message_id=covered_boundary_id,
+        assistant_count=covered_assistant_count,
         selected_file_id=selected_file_id,
         analysis_revision=analysis_revision,
         messages=messages,
         previous_summary=item.summary or "",
+        user_id=item.created_by,
     )
 
 
@@ -1589,13 +1937,14 @@ def _persist_summary_if_current(
         boundary_exists,
     )
     if snapshot.selected_file_id is not None:
+        # 只看來源檔仍是同一份且啟用中；analysis_revision 在摘要期間
+        # 變動（老師套用提案）不應讓整份摘要被丟棄。
         statement = statement.where(
             sa.exists(
                 select(1).select_from(TeacherJudgeFile).where(
                     TeacherJudgeFile.id == snapshot.selected_file_id,
                     TeacherJudgeFile.teaching_class_id == snapshot.teaching_class_id,
                     TeacherJudgeFile.status == TeacherJudgeFileStatus.active,
-                    TeacherJudgeFile.analysis_revision == snapshot.analysis_revision,
                 )
             )
         )
@@ -1616,6 +1965,13 @@ def _persist_summary_if_current(
     )
     if result.rowcount != 1:
         db.rollback()
+        logger.warning(
+            "Teacher Judge summary not persisted for session %s through message %s "
+            "(assistant_count=%s): source or boundary no longer current",
+            snapshot.session_id,
+            snapshot.boundary_message_id,
+            snapshot.assistant_count,
+        )
         return False
     db.commit()
     return True
@@ -1646,16 +2002,25 @@ async def run_summary_job(
         return
 
     try:
-        summary, _ = await summarize_conversation(
+        summary, metrics = await summarize_conversation(
             list(snapshot.messages), snapshot.previous_summary
         )
-    except Exception:
+    except Exception as exc:
+        error_message = str(exc)
+        await run_db_in_threadpool(
+            lambda: _record_summary_usage(
+                snapshot, metrics=None, status="error", error_message=error_message
+            )
+        )
         logger.exception(
             "Teacher Judge summary failed for session %s through message %s",
             session_id,
             boundary_message_id,
         )
         return
+    await run_db_in_threadpool(
+        lambda: _record_summary_usage(snapshot, metrics=metrics)
+    )
 
     def persist() -> None:
         with Session(engine) as db:
@@ -1683,9 +2048,13 @@ def schedule_summary(
         return ""
     db.refresh(current)
     assistant_count = _assistant_message_count(db, current.id)
-    if not assistant_count or assistant_count % SUMMARY_TURN_INTERVAL:
-        return ""
-    if (current.summary_through_assistant_count or 0) >= assistant_count:
+    # 距上次摘要界線滿 10 則回覆就排，不要只在 10 的倍數時排：
+    # 上一次失敗或被跳過時，下一則回覆就能重試，不必再等 10 則。
+    if (
+        not assistant_count
+        or assistant_count - (current.summary_through_assistant_count or 0)
+        < SUMMARY_TURN_INTERVAL
+    ):
         return ""
     boundary = (
         db.get(TeacherJudgeSessionMessage, boundary_message_id)

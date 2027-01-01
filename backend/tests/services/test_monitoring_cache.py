@@ -1,6 +1,7 @@
 """監控 overview 快取與併發去重測試。"""
 
 import asyncio
+import logging
 import time
 
 import pytest
@@ -119,6 +120,26 @@ async def test_pve_failure_returns_stale_redis_overview(
     assert result.data_status == "stale"
     assert result.overall_status == "warning"
     assert result.cache_age_seconds >= 0
+
+
+async def test_pve_failure_returns_stale_redis_overview_logs_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    redis = FakeRedis()
+    redis.data[monitoring_service._OVERVIEW_STALE_KEY] = _overview().model_dump_json()
+
+    def unavailable(*, session: object):
+        raise RuntimeError("PVE unavailable")
+
+    monkeypatch.setattr(monitoring_service, "get_overview", unavailable)
+
+    with caplog.at_level(logging.ERROR, logger=monitoring_service.__name__):
+        result = await monitoring_service.get_overview_cached(redis=redis)
+
+    assert result.data_status == "stale"
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and errors[-1].exc_info is not None
+    assert "stale Redis cache" in errors[-1].getMessage()
 
 
 async def test_pve_failure_without_stale_is_not_retried_in_same_request(

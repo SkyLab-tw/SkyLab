@@ -91,8 +91,9 @@ Long operations (template conversion, cloning, batch provisioning, one-click res
 | Users, requests, resources, classes, courses, firewall rules, audit log, settings | PostgreSQL |
 | PVE, LDAP and gateway credentials, TOTP secrets, system-generated machine passwords | PostgreSQL, encrypted with a key derived from `SECRET_KEY` |
 | User-chosen machine passwords | Only as a SHA-512 crypt hash; they cannot be shown again, only reset. For Windows the password is held encrypted until the machine is built, then cleared |
+| Uploaded files (template attachments, avatars, class materials and others) | Docker volumes `app-upload-data` and `app-course-file-data`; PostgreSQL holds only their names and sizes |
 | Rate limits, revoked tokens, queue, heartbeats | Redis |
 | Machine disks, snapshots, backups | Proxmox VE storage |
 | Metrics and logs (optional) | Prometheus, Loki and InfluxDB in the monitoring profile |
 
-Back up the PostgreSQL volume and keep `SECRET_KEY` with it; one without the other is useless.
+Back up the PostgreSQL volume and keep `SECRET_KEY` with it; one without the other is useless. Back up the two volumes with the uploaded files as well: a database backup does not contain them. See [Backup and restore](/operations/backup).

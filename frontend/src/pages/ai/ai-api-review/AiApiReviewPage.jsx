@@ -22,6 +22,7 @@ import DataToolbar from "../../../components/DataToolbar/DataToolbar";
 import BatchBar, { BatchAction, BatchDivider } from "../../../components/DataToolbar/BatchBar";
 import SelectCheckbox from "../../../components/DataToolbar/SelectCheckbox";
 import BatchReviewDialog from "../../../components/BatchReviewDialog/BatchReviewDialog";
+import Pagination from "../../../components/Pagination/Pagination";
 import useRowSelection from "../../../hooks/useRowSelection";
 import { runBatch } from "../../../utils/runBatch";
 import { formatDate, formatDateTime } from "../../../utils/formatDate";
@@ -29,6 +30,56 @@ import { formatDate, formatDateTime } from "../../../utils/formatDate";
 function EmptyState() {
   const { t } = useTranslation("ai");
   return <SharedEmptyState icon="assignment_turned_in" title={t("AiApiReviewPage.emptyTitle")} />;
+}
+
+/* 申請的金鑰有效期限（後端回傳的 duration 值）對應的顯示文字 */
+const DURATION_LABEL_KEYS = {
+  "1d": "AiApiPage.durationOption1d",
+  "7d": "AiApiPage.durationOption7d",
+  "30d": "AiApiPage.durationOption30d",
+  "90d": "AiApiPage.durationOption90d",
+  never: "AiApiPage.durationOptionNever",
+};
+
+function durationLabel(t, duration) {
+  const key = DURATION_LABEL_KEYS[duration];
+  return key ? t(key) : (duration ?? "—");
+}
+
+/* 批量審核失敗後一次取完所有待審的 id：失敗筆不在其中才算已被其他管理員審完。
+   任一頁查詢失敗就回傳 null，全部當成仍待審，不把網路錯誤誤判成「已被審核」 */
+async function fetchPendingIds() {
+  try {
+    const ids = new Set();
+    let skip = 0;
+    for (;;) {
+      const res = await AiApiService.listAllRequests({ status: "pending", skip, limit: 100 });
+      const rows = res?.data ?? [];
+      rows.forEach((row) => ids.add(row.id));
+      if (!rows.length || skip + rows.length >= (res.count ?? 0)) return ids;
+      skip += rows.length;
+    }
+  } catch {
+    return null;
+  }
+}
+
+/* 這筆申請是否已被其他管理員審核完：只認清單裡查到非待審的狀態。
+   查不到（清單取不到或這筆不在其中）或查詢本身失敗時回傳 false，保留原本的處理，
+   不把網路錯誤誤判成「已被審核」 */
+async function wasReviewedElsewhere(requestId) {
+  try {
+    let skip = 0;
+    for (;;) {
+      const res = await AiApiService.listAllRequests({ skip, limit: 100 });
+      const found = (res?.data ?? []).find((r) => r.id === requestId);
+      if (found) return found.status !== "pending";
+      if (!res?.data?.length || skip + res.data.length >= (res.count ?? 0)) return false;
+      skip += res.data.length;
+    }
+  } catch {
+    return false;
+  }
 }
 
 /* ── Review Dialog ── */
@@ -54,9 +105,16 @@ function ReviewDialog({ open, onClose, request, action, onDone }) {
       toast.success(isApprove ? t("AiApiReviewPage.approveSuccess") : t("AiApiReviewPage.rejectSuccess"));
       setComment("");
       onClose();
-      onDone();
+      onDone(request.id);
     } catch (e) {
       toast.error(e?.message ?? t("AiApiReviewPage.actionError"));
+      /* 失敗可能是另一位管理員剛審完這筆：確認後關閉對話框並重抓清單，
+         否則留著對話框重按只會得到同一個錯誤；仍待審的保留對話框，可以重試 */
+      if (await wasReviewedElsewhere(request.id)) {
+        setComment("");
+        onClose();
+        onDone(request.id);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -89,7 +147,11 @@ function ReviewDialog({ open, onClose, request, action, onDone }) {
       <div className={styles.dialogBody}>
         <div className={styles.dialogInfo}>
           <div>{t("AiApiReviewPage.dialogApplicant", { value: request.user_full_name || request.user_email })}</div>
+          {request.applicant_deleted && (
+            <div className={styles.rowError}>{t("AiApiReviewPage.applicantDeleted")}</div>
+          )}
           <div>{t("AiApiReviewPage.dialogKeyName", { value: request.api_key_name })}</div>
+          <div>{t("AiApiReviewPage.dialogDuration", { value: durationLabel(t, request.duration) })}</div>
           {/* 申請時間取不到時用預設的「—」；「尚未審核」是審核時間欄的說法，放在這裡意思不對 */}
           <div>{t("AiApiReviewPage.dialogAppliedAt", { value: formatDateTime(request.created_at) })}</div>
           <div className={styles.dialogPurpose}>{t("AiApiReviewPage.dialogPurpose", { value: request.purpose })}</div>
@@ -132,6 +194,8 @@ function ReviewActions({ item, onDone }) {
           className={`${styles.actionBtn} ${styles.actionBtnOk}`}
           title={t("AiApiReviewPage.actionApprove")}
           onClick={() => setApproveOpen(true)}
+          /* 申請人帳號已刪除時後端不會核准，只能駁回：不要讓審核者點了才看到錯誤 */
+          disabled={item.applicant_deleted}
         >
           <MIcon name="check" size={16} />
           {t("AiApiReviewPage.actionApprove")}
@@ -229,6 +293,12 @@ function purposePreview(purpose) {
   return (purpose ?? "").length > 60 ? `${purpose.slice(0, 60)}…` : purpose;
 }
 
+/* 申請人帳號已刪除：待審申請仍會列出，但只能駁回，標示出來不要讓人誤以為還能通過 */
+function ApplicantDeletedNote() {
+  const { t } = useTranslation("ai");
+  return <span className={styles.rowError}>{t("AiApiReviewPage.applicantDeleted")}</span>;
+}
+
 function ApplicantCell({ row }) {
   const r = row.original;
   return (
@@ -237,6 +307,7 @@ function ApplicantCell({ row }) {
       {r.user_full_name && r.user_email && (
         <span className={styles.userEmail}>{r.user_email}</span>
       )}
+      {r.applicant_deleted && <ApplicantDeletedNote />}
     </div>
   );
 }
@@ -260,18 +331,22 @@ function KeyNameCell({ row, table }) {
             {t("AiApiReviewPage.colAppliedAt")} {formatDate(r.created_at)}
           </span>
         </div>
-        <BatchErrorLine error={table.options.meta.batchErrors[r.id]} />
+        <div className={styles.foldedLine}>{t("AiApiReviewPage.colDuration", { value: durationLabel(t, r.duration) })}</div>
+        {r.applicant_deleted && <ApplicantDeletedNote />}
+        <BatchErrorLine error={r.status === "pending" ? table.options.meta.batchErrors[r.id] : undefined} />
       </>
     );
   }
   return (
     <>
       <div className={styles.keyName}>{r.api_key_name}</div>
+      <div className={styles.foldedLine}>{t("AiApiReviewPage.colDuration", { value: durationLabel(t, r.duration) })}</div>
       {fit.isFolded("applicant") && (
         <div className={`${styles.foldedLine} ${styles.foldedTruncate}`} title={applicantLine(r)}>
           {applicantLine(r)}
         </div>
       )}
+      {fit.isFolded("applicant") && r.applicant_deleted && <ApplicantDeletedNote />}
       {fit.isFolded("purpose") && r.purpose && (
         <div className={`${styles.foldedLine} ${styles.foldedTruncate}`} title={r.purpose} data-guide="ai-review-purpose">
           {purposePreview(r.purpose)}
@@ -333,7 +408,7 @@ function StatusCell({ item, error }) {
   return (
     <>
       {badge}
-      <BatchErrorLine error={error} />
+      <BatchErrorLine error={status === "pending" ? error : undefined} />
       {timesFolded && <FoldedTimeLine labelKey="AiApiReviewPage.colAppliedAt" value={item.created_at} />}
       {timesFolded && fit.isFolded("reviewed_at") && item.reviewed_at && (
         <FoldedTimeLine labelKey="AiApiReviewPage.colReviewedAt" value={item.reviewed_at} />
@@ -367,7 +442,7 @@ function ActionsCell({ row, table }) {
   const item = row.original;
   if (fit.cards && item.status !== "pending") return null;
   /* 審核完成時才讀 meta，拿到的是頁面當下的重抓函式 */
-  return <ReviewActions item={item} onDone={() => table.options.meta.onReviewed()} />;
+  return <ReviewActions item={item} onDone={(id) => table.options.meta.onReviewed(id)} />;
 }
 
 function SelectAllHeader({ checked, indeterminate, onToggle }) {
@@ -449,12 +524,11 @@ const REQUEST_LIST_LIMIT = 100;
 const EMPTY = Object.freeze([]);
 
 /* 狀態篩選交給後端：清單上限 100 筆且新到舊，前端自己篩會讓比最新 100 筆還舊的待審申請看不到。
-   非目前分頁只取 1 筆，拿 count 給角標。 */
-function tabParams(key, activeTab) {
-  return {
-    status: key === "all" ? undefined : key,
-    limit: key === activeTab ? REQUEST_LIST_LIMIT : 1,
-  };
+   目前分頁依頁碼帶 skip、每頁 REQUEST_LIST_LIMIT 筆；非目前分頁只取 1 筆，拿 count 給角標。 */
+function tabParams(key, activeTab, page) {
+  return key === activeTab
+    ? { status: key === "all" ? undefined : key, skip: page * REQUEST_LIST_LIMIT, limit: REQUEST_LIST_LIMIT }
+    : { status: key === "all" ? undefined : key, limit: 1 };
 }
 
 function tabCount(query) {
@@ -465,6 +539,8 @@ export default function AiApiReviewPage() {
   const { t } = useTranslation("ai");
   const toast = useToast();
   const [activeTab, setActiveTab] = useState("pending");
+  /* 目前分頁的頁碼（0 起算）；換分頁回到第一頁 */
+  const [page, setPage] = useState(0);
 
   const TABS = [
     { key: "pending",  label: t("AiApiReviewPage.tabPending") },
@@ -476,10 +552,10 @@ export default function AiApiReviewPage() {
   /* 四個分頁各一份查詢（hook 固定四次、不在迴圈裡呼叫），以「狀態＋筆數上限」為 key：
      切換分頁時較晚回來的舊分頁回應只會進舊 key，不會蓋掉目前分頁，也不會提早收掉載入畫面。
      背景 30 秒刷新、分頁隱藏時暫停；角標在換分頁時沿用上一份筆數（keepPreviousData）。 */
-  const pendingQuery = useAllAiRequestsQuery(tabParams("pending", activeTab));
-  const approvedQuery = useAllAiRequestsQuery(tabParams("approved", activeTab));
-  const rejectedQuery = useAllAiRequestsQuery(tabParams("rejected", activeTab));
-  const allQuery = useAllAiRequestsQuery(tabParams("all", activeTab));
+  const pendingQuery = useAllAiRequestsQuery(tabParams("pending", activeTab, page));
+  const approvedQuery = useAllAiRequestsQuery(tabParams("approved", activeTab, page));
+  const rejectedQuery = useAllAiRequestsQuery(tabParams("rejected", activeTab, page));
+  const allQuery = useAllAiRequestsQuery(tabParams("all", activeTab, page));
   const aiCache = useAiApiCacheUpdater();
   const tabQueries = { pending: pendingQuery, approved: approvedQuery, rejected: rejectedQuery, all: allQuery };
   const activeQuery = tabQueries[activeTab];
@@ -524,6 +600,16 @@ export default function AiApiReviewPage() {
       .catch((e) => toast.error(e?.message ?? t("AiApiReviewPage.loadError")));
   }
 
+  /* 目前分頁的總數與頁數；總數少於一頁時不顯示分頁列 */
+  const activeTotal = counts[activeTab] ?? 0;
+  const totalPages = Math.max(1, Math.ceil(activeTotal / REQUEST_LIST_LIMIT));
+  /* 審核後總數縮小、目前頁碼超出範圍時回到最後一頁；
+     讀取失敗時 totalPages 會退回 1（沒有資料），此時不能把人推回第一頁，否則錯誤畫面不會出現 */
+  useEffect(() => {
+    if (!rowsReady) return;
+    if (page >= totalPages) setPage(totalPages - 1);
+  }, [page, totalPages, rowsReady]);
+
   const filtered = useMemo(() => {
     if (activeTab === "all") return requests;
     return requests.filter((r) => r.status === activeTab);
@@ -541,9 +627,29 @@ export default function AiApiReviewPage() {
   /* 上一次批量沒成功的那幾筆：原因標在各自的列上（id → { action, reason }），下一次批量或換分頁時清掉 */
   const [batchErrors, setBatchErrors] = useState({});
 
+  /* 單筆審核完成：清掉這筆殘留的批量失敗原因，再重抓清單 */
+  function handleReviewed(id) {
+    if (id != null) {
+      setBatchErrors((prev) => {
+        if (!prev[id]) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+    refreshAfterReview();
+  }
+
   function changeTab(tab) {
     setActiveTab(tab);
+    setPage(0);
     setBatchErrors({});
+  }
+
+  function goToPage(nextPage) {
+    setPage(nextPage);
+    setBatchErrors({});
+    selection.clear();
   }
 
   function openBatchDialog(action) {
@@ -566,18 +672,33 @@ export default function AiApiReviewPage() {
       onProgress: ({ done, total }) => setBatchProgress({ action, done, total }),
     });
     const failed = res.results.filter((r) => !r.ok);
+    /* 失敗裡被其他管理員審完的那幾筆，重抓後會從待審清單消失、勾選也會被取消，
+       原因標在列上也看不到：先確認還待審的才保留勾選與原因，並在提示裡說明 */
+    const keptFailures = [];
+    let alreadyReviewedCount = 0;
+    /* 只查一次待審清單就判定所有失敗筆（逐筆從頭翻清單時，失敗越多越慢）；
+       查詢失敗時 pendingIds 是 null，全部當成仍待審 */
+    const pendingIds = failed.length ? await fetchPendingIds() : null;
+    for (const failure of failed) {
+      if (pendingIds === null || pendingIds.has(failure.item.id)) keptFailures.push(failure);
+      else alreadyReviewedCount += 1;
+    }
     if (failed.length === 0) {
       toast.success(t(approving ? "AiApiReviewPage.batchApprovedToast" : "AiApiReviewPage.batchRejectedToast", { count: res.succeeded }));
+    } else if (alreadyReviewedCount > 0 && keptFailures.length > 0) {
+      toast.error(t(approving ? "AiApiReviewPage.batchApproveFailedReviewedKeptToast" : "AiApiReviewPage.batchRejectFailedReviewedKeptToast", { succeeded: res.succeeded, failed: res.failed, alreadyReviewed: alreadyReviewedCount, kept: keptFailures.length }));
+    } else if (alreadyReviewedCount > 0) {
+      toast.error(t(approving ? "AiApiReviewPage.batchApproveFailedReviewedToast" : "AiApiReviewPage.batchRejectFailedReviewedToast", { succeeded: res.succeeded, failed: res.failed, alreadyReviewed: alreadyReviewedCount }));
     } else {
       toast.error(t(approving ? "AiApiReviewPage.batchApproveFailedKeptToast" : "AiApiReviewPage.batchRejectFailedKeptToast", { succeeded: res.succeeded, failed: res.failed }));
     }
     /* 失敗的原因標在各自的列上，不用一筆筆點開猜 */
-    setBatchErrors(Object.fromEntries(failed.map((r) => [
+    setBatchErrors(Object.fromEntries(keptFailures.map((r) => [
       r.item.id,
       { action, reason: r.error?.message ?? t("AiApiReviewPage.actionError") },
     ])));
-    /* 成功的取消勾選，失敗的留著可以直接再試；靜默刷新，清單不閃載入畫面 */
-    selection.replace(failed.map((r) => r.item.id));
+    /* 成功的取消勾選，仍待審的失敗留著可以直接再試；靜默刷新，清單不閃載入畫面 */
+    selection.replace(keptFailures.map((r) => r.item.id));
     setBatchProgress(null);
     refreshAfterReview();
   }
@@ -589,7 +710,7 @@ export default function AiApiReviewPage() {
     data: filtered,
     getRowId: (r) => String(r.id),
     meta: {
-      onReviewed: refreshAfterReview,
+      onReviewed: handleReviewed,
       selectAll: {
         checked: selection.allSelected,
         indeterminate: selection.someSelected,
@@ -657,16 +778,26 @@ export default function AiApiReviewPage() {
         ) : filtered.length === 0 ? (
           <EmptyState />
         ) : (
-          <div ref={fit.ref} className={styles.tableWrap} data-guide="ai-review-table">
-            <DataTable
-              table={table}
-              fit={fit}
-              cardDetails={requestCardDetails(t)}
-              className={styles.table}
-              rowClassName={requestRowClassName}
-              rowProps={requestRowProps}
-            />
-          </div>
+          <>
+            <div ref={fit.ref} className={styles.tableWrap} data-guide="ai-review-table">
+              <DataTable
+                table={table}
+                fit={fit}
+                cardDetails={requestCardDetails(t)}
+                className={styles.table}
+                rowClassName={requestRowClassName}
+                rowProps={requestRowProps}
+              />
+            </div>
+            {totalPages > 1 && (
+              <Pagination
+                page={page}
+                totalPages={totalPages}
+                info={t("AiApiReviewPage.paginationInfo", { total: activeTotal })}
+                onChange={goToPage}
+              />
+            )}
+          </>
         )}
       </div>
 
@@ -675,7 +806,7 @@ export default function AiApiReviewPage() {
           tone={batchAction === "approved" ? "approve" : "reject"}
           title={t(batchAction === "approved" ? "AiApiReviewPage.batchApproveTitle" : "AiApiReviewPage.batchRejectTitle", { count: selectedRequests.length })}
           description={t(batchAction === "approved" ? "AiApiReviewPage.batchApproveDesc" : "AiApiReviewPage.batchRejectDesc")}
-          items={selectedRequests.map((r) => ({ id: r.id, icon: "key", name: r.api_key_name, sub: r.user_full_name || r.user_email }))}
+          items={selectedRequests.map((r) => ({ id: r.id, icon: "key", name: r.api_key_name, sub: `${r.user_full_name || r.user_email} · ${durationLabel(t, r.duration)}` }))}
           moreLabel={(count) => t("AiApiReviewPage.batchNamesMore", { count })}
           commentLabel={t("AiApiReviewPage.batchCommentLabel")}
           commentPlaceholder={t("AiApiReviewPage.batchCommentPlaceholder")}

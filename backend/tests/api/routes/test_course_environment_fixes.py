@@ -4,7 +4,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.routes import course_environments as routes
 from app.exceptions import BadRequestError
@@ -24,6 +24,7 @@ from app.services.course_environment import environment_service
 from app.services.course_environment.environment_service import (
     validate_configuration,
 )
+from tests.utils.sqlite import sqlite_engine
 
 TEACHER_A = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 TEACHER_B = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
@@ -32,16 +33,14 @@ ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="admin")
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             VMTemplate.__table__,  # type: ignore[arg-type]
             CourseEnvironment.__table__,  # type: ignore[arg-type]
             CourseEnvironmentVersion.__table__,  # type: ignore[arg-type]
             CourseEnvironmentFile.__table__,  # type: ignore[arg-type]
             AuditLog.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session

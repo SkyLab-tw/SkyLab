@@ -222,9 +222,10 @@ export default {
         const direct = spec(s, "llm-finetune-11156012", 10412);
         await open(s, direct);
         await frame(s);
+        // The "changed directly by an administrator" line is on the list row and in
+        // the reason box (the detail header's last line is the applicant's email).
         await s.shot(5, [
           rowWrap(s, direct).locator('[class*="_rowMeta_"]'),
-          detail(s).locator('[class*="_detailHeader_"] p').last(),
           box(s, "Reason / Notes", "申請原因 / 備註"),
         ], CS);
       },

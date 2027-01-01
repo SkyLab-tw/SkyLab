@@ -70,11 +70,12 @@ def test_schedule_policy_fields_stay_in_range_and_keep_zero(
     warning: int | None,
     expiry: int | None,
 ) -> None:
-    """排程設定讀出來一律落在合法範圍；寬限期與批次間隔的 0 不會變回預設。
+    """排程設定讀出來一律落在合法範圍；寬限期、批次間隔與提前開機的 0 不會變回預設。
 
     批次大小至少 1：``process_scheduled_boot`` 以它當除數算「最後一批之後不睡」。
 
-    Regression: bda91456 寬限 0 分鐘實際仍多跑 30 分鐘。
+    Regression: bda91456 寬限 0 分鐘實際仍多跑 30 分鐘；提前開機（分）設成 0
+    也曾被 ``value or 5`` 換回 5 分鐘。
     """
     config = SimpleNamespace(
         scheduled_boot_batch_size=batch_size,
@@ -104,6 +105,10 @@ def test_schedule_policy_fields_stay_in_range_and_keep_zero(
         assert policy.window_grace_minutes == 30
     if interval is None:
         assert policy.boot_batch_interval_seconds == 10
+    if lead is not None and lead >= 0:
+        assert policy.boot_lead_time_minutes == lead
+    if lead is None:
+        assert policy.boot_lead_time_minutes == 5
 
 
 # ── RRULE 下一個時段 ──────────────────────────────────────────────────────

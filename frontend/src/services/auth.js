@@ -9,9 +9,13 @@
  * auth:unauthorized 強制登出事件——但仍用 fetchWithTimeout 保住逾時保護。
  */
 
+import i18n from "../i18n";
+import { randomUuid } from "../utils/randomUuid";
 import {
   LOGIN_REQUEST_TIMEOUT_MS,
   fetchWithTimeout,
+  readJsonBody,
+  requestTimeoutError,
 } from "./fetchWithTimeout";
 import { readResponseMessage } from "./responseMessage";
 
@@ -23,6 +27,11 @@ export function turnstileHeaders(token) {
   return token ? { [TURNSTILE_HEADER]: token } : {};
 }
 
+/** 讓後端依目前介面語言回傳對應語系的錯誤訊息（登入前無 token，瀏覽器預設會送自己的偏好語言） */
+function acceptLanguageHeaders() {
+  return { "Accept-Language": i18n.language ?? "zh-TW" };
+}
+
 /** 舊版儲存鍵；首次讀取時會無縫遷移到 session-scoped record。 */
 const ACCESS_TOKEN_KEY  = "access_token";
 const REFRESH_TOKEN_KEY = "refresh_token";
@@ -30,14 +39,6 @@ const SESSION_ID_KEY = "auth_session_id";
 const SESSION_VERSION_PREFIX = "auth_session_version:";
 const SESSION_REVOKED_PREFIX = "auth_session_revoked:";
 const SESSION_RECORD_PREFIX = "auth_session_tokens:";
-
-function createSessionId() {
-  const cryptoObj = globalThis.crypto;
-  if (cryptoObj?.randomUUID) return cryptoObj.randomUUID();
-  // randomUUID 需要 secure context；getRandomValues 沒有這個限制
-  const bytes = cryptoObj.getRandomValues(new Uint8Array(16));
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
 
 function sessionVersionKey(sessionId) {
   return `${SESSION_VERSION_PREFIX}${sessionId}`;
@@ -76,8 +77,8 @@ function migrateLegacyTokens() {
   const refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY);
   if (!accessToken && !refreshToken) return null;
 
-  const sessionId = createSessionId();
-  const recordId = createSessionId();
+  const sessionId = randomUuid();
+  const recordId = randomUuid();
   localStorage.setItem(
     sessionRecordKey(sessionId, recordId),
     serializeTokenRecord({ access_token: accessToken, refresh_token: refreshToken }),
@@ -186,8 +187,8 @@ export const AuthStorage = {
     const previousRecordId = previousSessionId
       ? localStorage.getItem(sessionVersionKey(previousSessionId))
       : null;
-    const sessionId = createSessionId();
-    const recordId = createSessionId();
+    const sessionId = randomUuid();
+    const recordId = randomUuid();
     localStorage.setItem(
       sessionRecordKey(sessionId, recordId),
       serializeTokenRecord({ access_token, refresh_token }),
@@ -209,7 +210,7 @@ export const AuthStorage = {
   setTokensIfCurrent(snapshot, tokens) {
     if (!snapshot?.sessionId || !snapshot.recordId) return false;
     if (!snapshotsMatch(readTokenSnapshot(), snapshot)) return false;
-    const recordId = createSessionId();
+    const recordId = randomUuid();
     const key = sessionRecordKey(snapshot.sessionId, recordId);
     const serialized = serializeTokenRecord(tokens);
     localStorage.setItem(key, serialized);
@@ -264,9 +265,25 @@ export const AuthStorage = {
   },
 };
 
+/* fetchWithTimeout 只管到收到回應標頭為止；讀 body 還要剩下時間，
+   否則標頭回來後網路無聲中斷，res.json() 會一直等下去。
+   剩下的時間從請求開始算，逾時就丟 408。 */
+function withBodyTimeout(promise, startedAt, timeoutMs) {
+  if (!(timeoutMs > 0)) return promise;
+  const remaining = timeoutMs - (Date.now() - startedAt);
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(requestTimeoutError()), Math.max(0, remaining));
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 /** 解析錯誤 response 的訊息，統一 throw { status, message } */
-async function throwApiError(res) {
-  throw { status: res.status, message: await readResponseMessage(res) };
+async function throwApiError(res, startedAt, timeoutMs) {
+  throw {
+    status: res.status,
+    message: await withBodyTimeout(readResponseMessage(res), startedAt, timeoutMs),
+  };
 }
 
 /**
@@ -275,13 +292,14 @@ async function throwApiError(res) {
  */
 export async function getLoginMethods() {
   /* 帶逾時：登入頁靠這支決定要不要顯示 LDAP 分頁，後端沒回應時不能卡住整頁 */
+  const startedAt = Date.now();
   const res = await fetchWithTimeout(
     `${BASE_URL}/api/v1/login/methods`,
-    {},
+    { headers: acceptLanguageHeaders() },
     LOGIN_REQUEST_TIMEOUT_MS,
   );
-  if (!res.ok) await throwApiError(res);
-  return res.json();
+  if (!res.ok) await throwApiError(res, startedAt, LOGIN_REQUEST_TIMEOUT_MS);
+  return withBodyTimeout(readJsonBody(res), startedAt, LOGIN_REQUEST_TIMEOUT_MS);
 }
 
 /**
@@ -290,21 +308,23 @@ export async function getLoginMethods() {
  */
 export async function loginLdap(username, password, { turnstileToken } = {}) {
   /* 帶逾時：LDAP 伺服器沒回應時登入按鈕要收得到錯誤，不能一直轉圈 */
+  const startedAt = Date.now();
   const res = await fetchWithTimeout(
     `${BASE_URL}/api/v1/login/ldap`,
     {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        ...acceptLanguageHeaders(),
         ...turnstileHeaders(turnstileToken),
       },
       body: JSON.stringify({ username, password }),
     },
     LOGIN_REQUEST_TIMEOUT_MS,
   );
-  if (!res.ok) await throwApiError(res);
+  if (!res.ok) await throwApiError(res, startedAt, LOGIN_REQUEST_TIMEOUT_MS);
 
-  const tokens = await res.json();
+  const tokens = await withBodyTimeout(readJsonBody(res), startedAt, LOGIN_REQUEST_TIMEOUT_MS);
   if (tokens?.totp_required) return tokens; // 第一階段通過，還要驗證碼
   AuthStorage.setTokens(tokens);
   return tokens;
@@ -315,18 +335,19 @@ export async function loginLdap(username, password, { turnstileToken } = {}) {
  * @throws {{ status, message }} 驗證碼錯誤／挑戰 token 逾時
  */
 export async function loginTotp(totpToken, code) {
+  const startedAt = Date.now();
   const res = await fetchWithTimeout(
     `${BASE_URL}/api/v1/login/totp`,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...acceptLanguageHeaders() },
       body: JSON.stringify({ totp_token: totpToken, code }),
     },
     LOGIN_REQUEST_TIMEOUT_MS,
   );
-  if (!res.ok) await throwApiError(res);
+  if (!res.ok) await throwApiError(res, startedAt, LOGIN_REQUEST_TIMEOUT_MS);
 
-  const tokens = await res.json();
+  const tokens = await withBodyTimeout(readJsonBody(res), startedAt, LOGIN_REQUEST_TIMEOUT_MS);
   AuthStorage.setTokens(tokens);
   return tokens;
 }

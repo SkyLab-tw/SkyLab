@@ -13,6 +13,7 @@ import { ConfirmProvider } from "../../../components/ConfirmDialog/ConfirmProvid
 import { UnsavedChangesProvider } from "../../../contexts/UnsavedChangesContext";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import i18n from "../../../i18n";
+import { deferred } from "../../../testUtils";
 
 const originalScrollIntoView = Element.prototype.scrollIntoView;
 const mounted = new Map();
@@ -22,6 +23,9 @@ beforeEach(() => {
   /* TanStack Query 預設用 setTimeout(0) 通知元件；改成同步通知，讀取結果在同一個 act 裡就上畫面 */
   notifyManager.setScheduler((callback) => callback());
   queryClient = createTestQueryClient();
+  /* 預設讓伺服器還原失敗：保留瀏覽器備援的還原結果，不真的發出請求 */
+  window.localStorage.clear();
+  vi.spyOn(AiJudgeService, "listPendingAttachments").mockRejectedValue(new Error("附件清單讀取失敗"));
 });
 
 afterEach(async () => {
@@ -35,12 +39,6 @@ afterEach(async () => {
   queryClient.clear();
   vi.restoreAllMocks();
 });
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((done) => { resolve = done; });
-  return { promise, resolve };
-}
 
 function fixture({ alreadyTyped = false } = {}) {
   vi.spyOn(AiJudgeService, "getSessionProgress").mockResolvedValue({ items: [], students: [] });
@@ -301,6 +299,42 @@ describe("一鍵製作腳本", () => {
       expect(state.createScript).not.toHaveBeenCalled();
     }
     if (stage === "saving") expect(state.createScript).not.toHaveBeenCalled();
+  });
+
+  test("製作完成前切到導師核查，製作完成後核查分頁會重讀新腳本", async () => {
+    const state = fixture();
+    vi.spyOn(AiJudgeService, "listSessions").mockResolvedValue([{ id: "session-1", title: "測試檢查", selected_file_id: "file-1", status: "active", teaching_class_week_id: "week-1" }]);
+    const listSets = vi.spyOn(AiJudgeService, "listSessionScriptSets")
+      .mockResolvedValueOnce([{ artifact_set_id: "set-old", is_active: true, status: "approved", source_analysis_revision: 1, children: [] }])
+      .mockResolvedValue([{ ...state.artifact, is_active: true }]);
+    vi.spyOn(AiJudgeService, "listSessionRuns").mockResolvedValue([]);
+    const creating = deferred();
+    state.createScript.mockReturnValueOnce(creating.promise);
+    const weeks = [{ id: "week-1", week_number: 1, session_date: "2026-09-01", title: "Linux 權限" }];
+    const { container } = await mount(
+      <MemoryRouter>
+        <ConfirmProvider>
+          <UnsavedChangesProvider>
+            <AiJudgePanel classId="class-1" members={[]} weeks={weeks} />
+          </UnsavedChangesProvider>
+        </ConfirmProvider>
+      </MemoryRouter>,
+    );
+    await clickSave(container);
+    expect(state.createScript).toHaveBeenCalledTimes(1);
+    expect(state.onScriptCreated).not.toHaveBeenCalled();
+    await act(async () => {
+      container.querySelector('[data-guide-tab="ai-judge-tab-review"]').click();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(listSets).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("檢查表第 1 版");
+    await act(async () => {
+      creating.resolve(state.artifact);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expect(listSets).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("檢查表第 4 版");
   });
 
   test("正式工作區一鍵完成後顯示導師核查分頁，並載入新腳本", async () => {

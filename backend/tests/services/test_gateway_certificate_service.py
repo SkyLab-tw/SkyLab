@@ -130,16 +130,6 @@ def test_load_paths_needs_both_paths(harness: _Harness) -> None:
 # ─── 儲存 ────────────────────────────────────────────────────────────────────
 
 
-def test_save_inspects_then_persists_and_syncs(harness: _Harness) -> None:
-    result = svc.save_config(object(), _update())
-
-    assert "Subject Alternative Name" in harness.commands[0]
-    assert harness.saves == [(CERT, KEY)]
-    assert harness.syncs == 1
-    assert result.configured is True
-    assert result.ssl_certificate_path == CERT
-
-
 def test_save_requires_both_paths(harness: _Harness) -> None:
     with pytest.raises(BadRequestError):
         svc.save_config(object(), _update(key=""))

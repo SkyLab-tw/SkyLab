@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, cast
 
@@ -18,6 +20,7 @@ from app.schemas.cloudflare import (
     CloudflareConfigPublic,
     CloudflareConfigUpdate,
     CloudflareConnectionTestResult,
+    CloudflareDnsReapplyResult,
     CloudflareDNSRecordCreate,
     CloudflareDNSRecordPublic,
     CloudflareDNSRecordsPublic,
@@ -27,6 +30,8 @@ from app.schemas.cloudflare import (
     CloudflareZonePublic,
     CloudflareZonesPublic,
 )
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_PAGE = 1
 _DEFAULT_PER_PAGE = 50
@@ -77,6 +82,14 @@ def update_config(
     data: CloudflareConfigUpdate,
 ) -> CloudflareConfigPublic:
     existing = config_repo.get_cloudflare_config(session)
+    previous_target = (
+        (
+            _normalize_record_type(existing.default_dns_target_type),
+            _normalize_optional_text(existing.default_dns_target_value),
+        )
+        if existing is not None
+        else (None, None)
+    )
     api_token = _resolve_api_token(existing=existing, submitted_api_token=data.api_token)
     default_dns_target_type, default_dns_target_value = _resolve_default_dns_target(
         existing=existing,
@@ -89,7 +102,19 @@ def update_config(
         default_dns_target_type=default_dns_target_type,
         default_dns_target_value=default_dns_target_value,
     )
-    return _to_public_config(config)
+    result = _to_public_config(config)
+    # 預設目標改了之後，既有受管紀錄不會自動跟著改：回報仍指向舊目標
+    # 的筆數，讓畫面提示管理員重新套用。確認失敗只記錄 ERROR，設定
+    # 本身已存好，不因此把存檔回報成失敗。
+    if (default_dns_target_type, default_dns_target_value) != previous_target and (
+        default_dns_target_type or default_dns_target_value
+    ):
+        try:
+            result.stale_dns_record_count = count_outdated_managed_dns_records(session)
+        except Exception:
+            logger.exception("確認預設 DNS 目標變更後仍指向舊目標的紀錄失敗")
+            result.stale_dns_record_count = None
+    return result
 
 
 def _verify_token(
@@ -122,6 +147,13 @@ def test_connection(session: Session) -> CloudflareConnectionTestResult:
     client, config = _build_client_from_session(session)
     verification = _verify_token(client, config)
     token_status = str(verification.get("status") or "unknown")
+    if token_status != "active":
+        # 停用、過期或狀態缺漏的 Token 不算驗證成功，也不能更新上次驗證時間
+        return CloudflareConnectionTestResult(
+            success=False,
+            message=t("cloudflare.tokenNotActive", status=token_status),
+            token_status=token_status,
+        )
     config_repo.mark_cloudflare_config_verified(session, config)
     return CloudflareConnectionTestResult(
         success=True,
@@ -185,7 +217,10 @@ def list_dns_records(
     search: str | None = None,
     record_type: str | None = None,
     proxied: bool | None = None,
+    exact_name: str | None = None,
 ) -> CloudflareDNSRecordsPublic:
+    # search 是管理頁的部分搜尋（name.contains）；exact_name 是完整名稱
+    # 查詢（upsert、依名稱找紀錄、衝突檢查），送 name.exact。
     clean_zone_id = _require_identifier(zone_id, "zone_id")
     client, _ = _build_client_from_session(session)
     payload = client.list_dns_records(
@@ -195,6 +230,7 @@ def list_dns_records(
         search=_normalize_optional_text(search),
         record_type=_normalize_record_type(record_type),
         proxied=proxied,
+        exact_name=_normalize_optional_text(exact_name),
     )
     return CloudflareDNSRecordsPublic(
         items=[_to_dns_record_public(clean_zone_id, item) for item in _extract_result_list(payload)],
@@ -249,8 +285,16 @@ def upsert_reverse_proxy_dns_record(
     zone_id: str,
     domain: str,
     vmid: int,
+    managed_record_id: str = "",
+    on_restored: Callable[[dict[str, str]], None] | None = None,
 ) -> CloudflareDNSRecordPublic:
-    """建立網域的反向代理 DNS 紀錄（指向預設 DNS 目標）；同名同型別的紀錄就地更新。"""
+    """建立網域的反向代理 DNS 紀錄（指向預設 DNS 目標）；同名同型別的紀錄就地更新。
+
+    ``managed_record_id`` 是 SkyLab 先前為這個網域建的那筆：預設 DNS 目標換了
+    型別時，先刪掉自己的舊型別紀錄再建新的，否則 Cloudflare 不允許 CNAME
+    與 A 同名並存。建新紀錄失敗時舊紀錄會原樣建回來，建回的舊 id → 新 id
+    會經 ``on_restored`` 交回呼叫端更新追蹤。
+    """
     return _upsert_default_target_record(
         session=session,
         zone_id=zone_id,
@@ -258,6 +302,8 @@ def upsert_reverse_proxy_dns_record(
         proxied=True,
         comment=f"SkyLab reverse proxy vmid={vmid}",
         reject_other_types=False,
+        managed_record_id=managed_record_id,
+        on_restored=on_restored,
     )
 
 
@@ -279,7 +325,23 @@ def upsert_platform_dns_record(
     繼續連到舊位址，所以直接擋下，請管理員自己決定怎麼處理。
     例外是 ``managed_record_id``（SkyLab 先前建的那筆）：預設 DNS 目標換了型別
     （例如 A 改成 CNAME）時，先刪掉自己的舊紀錄再建新的。
+    建新紀錄失敗時舊紀錄會原樣建回來，但建回的是新 id：把受管紀錄的新 id
+    寫回 DB，否則 DB 仍記著已刪除的舊 id，下次儲存會把自己建回來的紀錄
+    誤當成別人的而擋下。
     """
+
+    def _on_restored(restored: dict[str, str]) -> None:
+        new_record_id = restored.get(managed_record_id)
+        if not new_record_id:
+            return
+        from app.repositories import platform_entry as platform_repo
+
+        platform_repo.set_platform_dns_record(
+            session,
+            zone_id=_require_identifier(zone_id, "zone_id"),
+            record_id=new_record_id,
+        )
+
     return _upsert_default_target_record(
         session=session,
         zone_id=zone_id,
@@ -288,6 +350,7 @@ def upsert_platform_dns_record(
         comment="SkyLab platform entry",
         reject_other_types=True,
         managed_record_id=managed_record_id,
+        on_restored=_on_restored if managed_record_id else None,
     )
 
 
@@ -305,7 +368,7 @@ def find_dns_record(
         zone_id=zone_id,
         page=1,
         per_page=100,
-        search=clean_domain,
+        exact_name=clean_domain,
     ).items
     return next((record for record in records if record.id == record_id), None)
 
@@ -316,6 +379,136 @@ def get_default_dns_target(session: Session) -> tuple[str, str]:
     if config is None:
         raise BadRequestError(t("cloudflare.providerNotConfigured"))
     return _get_default_dns_target(config)
+
+
+def _managed_dns_record_refs(session: Session) -> list[tuple[str, str, str]]:
+    """所有 SkyLab 受管的 DNS 紀錄：(zone_id, domain, record_id)。"""
+    from app.repositories import platform_entry as platform_repo
+    from app.repositories import reverse_proxy as rp_repo
+
+    refs: list[tuple[str, str, str]] = []
+    for rule in rp_repo.list_rules(session):
+        if rule.zone_id and rule.cloudflare_record_id and rule.domain:
+            refs.append((rule.zone_id, rule.domain, rule.cloudflare_record_id))
+    platform = platform_repo.get_platform_entry_config(session)
+    if (
+        platform is not None
+        and platform.enabled
+        and platform.domain
+        and platform.dns_zone_id
+        and platform.dns_record_id
+    ):
+        refs.append((platform.dns_zone_id, platform.domain, platform.dns_record_id))
+    return refs
+
+
+def count_outdated_managed_dns_records(session: Session) -> int:
+    """受管紀錄裡仍不指向目前預設 DNS 目標的筆數（被刪掉也算）。"""
+    config = config_repo.get_cloudflare_config(session)
+    if config is None:
+        return 0
+    target_type, target_value = _get_default_dns_target(config)
+    expected_value = target_value.strip().lower().rstrip(".")
+    outdated = 0
+    for zone_id, domain, record_id in _managed_dns_record_refs(session):
+        record = find_dns_record(
+            session=session, zone_id=zone_id, domain=domain, record_id=record_id
+        )
+        if (
+            record is None
+            or record.type.upper() != target_type
+            or record.content.strip().lower().rstrip(".") != expected_value
+        ):
+            outdated += 1
+    return outdated
+
+
+def reapply_default_dns_target(session: Session) -> CloudflareDnsReapplyResult:
+    """把所有受管紀錄重新指向目前的預設 DNS 目標，逐筆彙總成敗。
+
+    單筆失敗只記 ERROR 並計入失敗筆數，不中斷其餘筆；Cloudflare
+    沒設定預設目標時照樣 raise（呼叫端不該在這種狀態下套用）。
+    """
+    get_default_dns_target(session)
+    from app.repositories import platform_entry as platform_repo
+    from app.repositories import reverse_proxy as rp_repo
+
+    updated_count = 0
+    failed_count = 0
+    total_count = 0
+    for rule in rp_repo.list_rules(session):
+        if not (rule.zone_id and rule.cloudflare_record_id and rule.domain):
+            continue
+        total_count += 1
+        previous_record_id = rule.cloudflare_record_id
+
+        def _on_restored(
+            restored: dict[str, str], _rule: object = rule, _previous: str = previous_record_id
+        ) -> None:
+            # 建新紀錄失敗時舊紀錄已原樣建回來，但 id 會變：規則要跟著改成
+            # 建回的那一筆，否則 DB 仍記著已刪除的舊 id。
+            new_record_id = restored.get(_previous)
+            if new_record_id and new_record_id != _rule.cloudflare_record_id:  # type: ignore[attr-defined]
+                _rule.cloudflare_record_id = new_record_id  # type: ignore[attr-defined]
+                rp_repo.update_rule(session, _rule)  # type: ignore[arg-type]
+
+        try:
+            record = upsert_reverse_proxy_dns_record(
+                session=session,
+                zone_id=rule.zone_id,
+                domain=rule.domain,
+                vmid=rule.vmid,
+                managed_record_id=previous_record_id,
+                on_restored=_on_restored,
+            )
+            # 目標換型別時 upsert 內部已先刪掉受管的舊型別紀錄，這裡不用
+            # 再刪；同型別時 upsert 更新的是受管的那一筆，id 也不變。
+            if record.id != rule.cloudflare_record_id:
+                rule.cloudflare_record_id = record.id
+                rp_repo.update_rule(session, rule)
+        except Exception:
+            failed_count += 1
+            logger.exception(
+                "重新套用反向代理 %s（vmid=%s）的 DNS 失敗", rule.domain, rule.vmid
+            )
+            continue
+        updated_count += 1
+
+    platform = platform_repo.get_platform_entry_config(session)
+    if (
+        platform is not None
+        and platform.enabled
+        and platform.domain
+        and platform.dns_zone_id
+        and platform.dns_record_id
+    ):
+        total_count += 1
+        previous_record_id = platform.dns_record_id
+        try:
+            record = upsert_platform_dns_record(
+                session=session,
+                zone_id=platform.dns_zone_id,
+                domain=platform.domain,
+                proxied=platform.dns_proxied,
+                managed_record_id=previous_record_id,
+            )
+            if record.id != previous_record_id:
+                platform_repo.set_platform_dns_record(
+                    session,
+                    zone_id=platform.dns_zone_id,
+                    record_id=record.id,
+                )
+        except Exception:
+            failed_count += 1
+            logger.exception("重新套用平台入口 %s 的 DNS 失敗", platform.domain)
+        else:
+            updated_count += 1
+
+    return CloudflareDnsReapplyResult(
+        total_count=total_count,
+        updated_count=updated_count,
+        failed_count=failed_count,
+    )
 
 
 _ADDRESS_RECORD_TYPES = frozenset({"A", "AAAA", "CNAME"})
@@ -330,6 +523,7 @@ def _upsert_default_target_record(
     comment: str,
     reject_other_types: bool,
     managed_record_id: str = "",
+    on_restored: Callable[[dict[str, str]], None] | None = None,
 ) -> CloudflareDNSRecordPublic:
     clean_zone_id = _require_identifier(zone_id, "zone_id")
     clean_domain = _require_text(domain, "domain").lower()
@@ -345,6 +539,8 @@ def _upsert_default_target_record(
     )
     payload = _build_record_payload(record_payload)
 
+    # 兩種路徑都要看到同名的其他型別紀錄：只查目標型別時，換型別的舊紀錄
+    # 會在建新紀錄時擋住（Cloudflare 不允許 CNAME 與 A 同名並存）
     existing_records = [
         record
         for record in list_dns_records(
@@ -352,18 +548,32 @@ def _upsert_default_target_record(
             zone_id=clean_zone_id,
             page=1,
             per_page=200,
-            search=clean_domain,
-            record_type=None if reject_other_types else target_type,
+            exact_name=clean_domain,
+            record_type=None,
             proxied=None,
         ).items
         if record.name.lower() == clean_domain
     ]
+    same_type_records = [
+        record for record in existing_records if record.type.upper() == target_type
+    ]
+    others = [
+        record
+        for record in existing_records
+        if record.type.upper() in _ADDRESS_RECORD_TYPES and record.type.upper() != target_type
+    ]
+    deleted_stale: list[CloudflareDNSRecordPublic] = []
     if reject_other_types:
-        others = [
-            record
-            for record in existing_records
-            if record.type.upper() in _ADDRESS_RECORD_TYPES and record.type.upper() != target_type
-        ]
+        if len(same_type_records) > 1:
+            # 同名同型別有多筆（例如多筆 A 做輪詢）時只更新一筆，其餘仍指向舊位址；
+            # 和型別衝突一樣請管理員先處理，不要悄悄只改一筆
+            raise BadRequestError(
+                t(
+                    "cloudflare.dnsRecordDuplicate",
+                    domain=clean_domain,
+                    record_type=target_type,
+                )
+            )
         other = next(
             (record for record in others if not managed_record_id or record.id != managed_record_id),
             None,
@@ -378,23 +588,124 @@ def _upsert_default_target_record(
                 )
             )
         # 剩下的都是自己先前建的舊型別紀錄：Cloudflare 不允許 CNAME 與 A 同名並存
-        for stale in others:
-            client.delete_dns_record(zone_id=clean_zone_id, record_id=stale.id)
+        try:
+            for stale in others:
+                client.delete_dns_record(zone_id=clean_zone_id, record_id=stale.id)
+                deleted_stale.append(stale)
+        except Exception:
+            _restore_and_notify(
+                client,
+                zone_id=clean_zone_id,
+                deleted=deleted_stale,
+                on_restored=on_restored,
+            )
+            raise
+    elif managed_record_id:
+        # 反向代理只刪受管的那一筆舊型別紀錄；別人的同名紀錄不動，建新
+        # 紀錄被擋下時舊紀錄會原樣建回來
+        stale_managed = [record for record in others if record.id == managed_record_id]
+        try:
+            for stale in stale_managed:
+                client.delete_dns_record(zone_id=clean_zone_id, record_id=stale.id)
+                deleted_stale.append(stale)
+        except Exception:
+            _restore_and_notify(
+                client,
+                zone_id=clean_zone_id,
+                deleted=deleted_stale,
+                on_restored=on_restored,
+            )
+            raise
+    # 優先更新受管的那一筆：取第一筆可能改到別人的紀錄，留下受管紀錄指向舊位址
     matched_record = next(
-        (record for record in existing_records if record.type == target_type),
-        None,
+        (
+            record
+            for record in same_type_records
+            if managed_record_id and record.id == managed_record_id
+        ),
+        same_type_records[0] if same_type_records else None,
     )
 
-    if matched_record is not None:
-        record = client.update_dns_record(
+    try:
+        if matched_record is not None:
+            record = client.update_dns_record(
+                zone_id=clean_zone_id,
+                record_id=matched_record.id,
+                record=payload,
+            )
+        else:
+            record = client.create_dns_record(zone_id=clean_zone_id, record=payload)
+    except Exception:
+        # 舊型別紀錄已經刪掉就不能讓網域處於沒有位址紀錄的空窗：
+        # 把刪掉的舊紀錄原樣建回來，再把原錯誤拋給呼叫端
+        _restore_and_notify(
+            client,
             zone_id=clean_zone_id,
-            record_id=matched_record.id,
-            record=payload,
+            deleted=deleted_stale,
+            on_restored=on_restored,
         )
-        return _to_dns_record_public(clean_zone_id, record)
-
-    record = client.create_dns_record(zone_id=clean_zone_id, record=payload)
+        raise
     return _to_dns_record_public(clean_zone_id, record)
+
+
+def _restore_and_notify(
+    client: CloudflareAPIClient,
+    *,
+    zone_id: str,
+    deleted: list[CloudflareDNSRecordPublic],
+    on_restored: Callable[[dict[str, str]], None] | None,
+) -> None:
+    if not deleted:
+        return
+    restored = _restore_deleted_dns_records(client, zone_id=zone_id, deleted=deleted)
+    if restored and on_restored is not None:
+        try:
+            on_restored(restored)
+        except Exception:
+            # 建回後更新追蹤的紀錄識別失敗只記 ERROR，不掩蓋原本的錯誤
+            logger.exception("DNS 紀錄建回後更新追蹤的紀錄識別失敗")
+
+
+def _restore_deleted_dns_records(
+    client: CloudflareAPIClient,
+    *,
+    zone_id: str,
+    deleted: list[CloudflareDNSRecordPublic],
+) -> dict[str, str]:
+    """把剛刪掉的舊紀錄原樣建回來，回傳舊 id → 新 id；建不回來就記 ERROR。
+
+    建回的紀錄在 Cloudflare 是新的 id，呼叫端追蹤的紀錄識別要跟著更新，
+    否則 DB 仍記著已刪除的舊 id。建不回來時不把那一筆放進回傳值，也不掩蓋
+    原本的錯誤。
+    """
+    restored: dict[str, str] = {}
+    for stale in deleted:
+        try:
+            created = client.create_dns_record(
+                zone_id=zone_id,
+                record=_build_record_payload(
+                    CloudflareDNSRecordCreate(
+                        type=stale.type,
+                        name=stale.name,
+                        content=stale.content,
+                        ttl=stale.ttl,
+                        proxied=stale.proxied,
+                        comment=stale.comment,
+                    )
+                ),
+            )
+        except Exception:
+            logger.exception(
+                "DNS 紀錄 %s（%s %s）刪除後建回失敗，網域可能沒有位址紀錄",
+                stale.id,
+                stale.type,
+                stale.name,
+            )
+        else:
+            new_record_id = created.get("id") if isinstance(created, dict) else None
+            if isinstance(new_record_id, str) and new_record_id:
+                restored[stale.id] = new_record_id
+    return restored
 
 
 def delete_reverse_proxy_dns_record(
@@ -456,7 +767,17 @@ def _resolve_default_dns_target(
             raise BadRequestError(t("cloudflare.defaultDnsTargetInvalidIpv4")) from exc
 
     normalized_target_value = target_value.rstrip(".").lower()
-    if not is_valid_hostname(normalized_target_value):
+    # CNAME 的內容要是主機名稱，不能是 IP 字面值（例如把類型選成 CNAME
+    # 卻填 140.131.1.2）：存進去之後所有發布都會失敗
+    try:
+        ipaddress.ip_address(normalized_target_value)
+    except ValueError:
+        pass
+    else:
+        raise BadRequestError(t("cloudflare.defaultDnsTargetInvalidDomain"))
+    if not is_valid_hostname(normalized_target_value) or normalized_target_value.rsplit(
+        ".", 1
+    )[-1].isdigit():
         raise BadRequestError(t("cloudflare.defaultDnsTargetInvalidDomain"))
     return target_type, normalized_target_value
 
@@ -667,5 +988,7 @@ __all__ = [
     "delete_dns_record",
     "upsert_reverse_proxy_dns_record",
     "delete_reverse_proxy_dns_record",
+    "count_outdated_managed_dns_records",
+    "reapply_default_dns_target",
     "is_valid_hostname",
 ]

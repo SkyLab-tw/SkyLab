@@ -15,6 +15,8 @@ from typing import Any
 import pytest
 
 from app.exceptions import ConflictError
+from app.models import User
+from app.services.network import ip_management_service
 from app.services.proxmox import provisioning_service
 from app.services.resource import deletion_service
 from app.services.template import clone_service, template_service
@@ -35,6 +37,9 @@ class _FakeSession:
         return None
 
     def get(self, _model: Any, _key: Any) -> Any:
+        if _model is User:
+            # run_clone_task 執行時會確認擁有者帳號還在、且啟用中
+            return SimpleNamespace(deleted_at=None, is_active=True)
         return self._template
 
     def commit(self) -> None:
@@ -83,6 +88,8 @@ def test_template_clone_skips_vmid_reserved_in_db(
     )
     monkeypatch.setattr(clone_service, "Session", lambda _engine: _FakeSession(template))
     monkeypatch.setattr(clone_service, "report_progress", lambda *_a, **_k: None)
+    # 建機前配額複查不屬本測試範圍；_FakeSession 沒有 exec，stub 掉
+    monkeypatch.setattr(clone_service.quota_service, "check_quota", lambda *a, **kw: None)
     allocated: list[int] = []
     monkeypatch.setattr(
         clone_service.ip_management_service,
@@ -130,6 +137,25 @@ def test_template_update_clone_skips_vmid_reserved_in_db(
         lambda node: SimpleNamespace(pool_name="pool"),
     )
     monkeypatch.setattr(template_service, "_set_template_error", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        ip_management_service, "get_network_config_for_vm", lambda session: {}
+    )
+    allocated: list[int] = []
+    monkeypatch.setattr(
+        ip_management_service,
+        "allocate_ip",
+        lambda session, vmid, purpose, **_: allocated.append(vmid) or "10.0.0.9",
+    )
+    released: list[int] = []
+    monkeypatch.setattr(
+        ip_management_service,
+        "release_ip",
+        lambda session, vmid, **_: released.append(vmid),
+    )
+    # clone 沒成功，PVE 上沒有留下機器
+    monkeypatch.setattr(
+        template_service, "_has_leftover_update_clone", lambda *_a: False
+    )
     cloned: list[int] = []
 
     def fake_clone_lxc(node: str, vmid: int, *, newid: int, **_: Any) -> None:
@@ -150,6 +176,8 @@ def test_template_update_clone_skips_vmid_reserved_in_db(
         )
 
     assert cloned == [501]
+    assert allocated == [501]
+    assert released == [501]
 
 
 # ---------------------------------------------------------------------------

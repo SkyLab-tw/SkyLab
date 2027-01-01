@@ -266,12 +266,14 @@ export default {
       const open = rows.nth(2).locator("xpath=..");
       await open.evaluate((el) => el.scrollIntoView({ block: "center" }));
       await s.shot(4, open, { crop: await between(s, s.page.getByText(s.t("Call Details", "細項紀錄"), { exact: true }), rows.nth(4).locator("xpath=.."), -16, 0), scroll: false });
-      // The shared pagination bar under the list (50 records per page).
+      // The shared pagination bar under the list (10 records per page).
       const pager = s.page.locator('[data-guide="ai-usage-records"] nav').first();
       await pager.scrollIntoViewIfNeeded();
       // The floating AI assistant button would sit in the corner of this crop.
       await s.page.addStyleTag({ content: '[class*="_fab_"]{visibility:hidden !important}' });
-      const last = rows.nth(47).locator("xpath=..");
+      // The last row on the page, whatever the page size is: hard-coding an index
+      // (the old 50-per-page page had a 48th row) waits on a row that is not there.
+      const last = rows.last().locator("xpath=..");
       await s.shot(5, pager, { crop: await between(s, last, pager.locator("xpath=../../.."), -1, 20), scroll: false });
     },
     // s11 See the available models

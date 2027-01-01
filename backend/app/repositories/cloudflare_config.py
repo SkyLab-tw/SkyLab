@@ -42,6 +42,17 @@ def upsert_cloudflare_config(
         )
         session.add(config)
     else:
+        # 換了 Token 或帳號後，舊的驗證時間不再代表新憑證已驗證過；
+        # 只改預設 DNS 目標時保留。舊 Token 解不開時也視為已換掉。
+        try:
+            previous_token = decrypt_value(config.encrypted_api_token)
+        except InvalidToken:
+            previous_token = None
+        if (
+            previous_token != api_token
+            or (config.account_id or "") != normalized_account_id
+        ):
+            config.last_verified_at = None
         config.account_id = normalized_account_id
         config.encrypted_api_token = encrypt_value(api_token)
         config.default_dns_target_type = normalized_default_dns_target_type

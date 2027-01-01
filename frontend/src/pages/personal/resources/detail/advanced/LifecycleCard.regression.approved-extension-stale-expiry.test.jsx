@@ -11,8 +11,8 @@
  * 看起來像申請被吃掉；要切回視窗或換分頁才會更新。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
+import { flush, host, root, setupRoot } from "../../../../../testUtils";
 
 const { resources, specs, i18n } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -37,22 +37,10 @@ const { createTestQueryClient, withQueryClient } = await import("../../../../../
 const { specChangeRequestKeys } = await import("../../../../../queries/specChangeRequests");
 const { formatDate } = await import("../lifecycleFormat");
 
-let host, root;
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 const machine = (expiry) => ({
   vmid: 105, name: "lab-01", type: "lxc", status: "stopped", access_role: "owner", can_manage: true,

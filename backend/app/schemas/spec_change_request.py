@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.core.i18n import t
 from app.models.spec_change_request import SpecChangeRequestStatus, SpecChangeType
 from app.schemas.common import require_known_timezone
 
@@ -63,25 +64,47 @@ class SpecChangeRequestCreate(BaseModel):
         max_length=MAX_GPUS_PER_MACHINE,
         description="change_type=gpu：調整後要掛的顯卡（空清單＝不要顯卡）",
     )
+    timezone: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="申請人瀏覽器的時區：延期申請的日期以他當地那一天計，不帶以 UTC 計",
+    )
+
+    check_timezone = field_validator("timezone")(require_known_timezone)
 
     @model_validator(mode="after")
     def _no_expiry_stands_alone(self) -> "SpecChangeRequestCreate":
         if not self.requested_no_expiry:
             return self
         if self.change_type != SpecChangeType.expiry:
-            raise ValueError("只有延期申請（change_type=expiry）可以申請改成無期限")
+            raise ValueError(t("spec_change.no_expiry_only_expiry"))
         if self.requested_expiry_date is not None:
-            raise ValueError("改成無期限時不能同時指定到期日")
+            raise ValueError(t("spec_change.no_expiry_with_expiry_date"))
+        return self
+
+    @model_validator(mode="after")
+    def _expiry_stands_alone(self) -> "SpecChangeRequestCreate":
+        if self.change_type == SpecChangeType.expiry:
+            if (
+                self.requested_cpu is not None
+                or self.requested_memory is not None
+                or self.requested_disk is not None
+            ):
+                raise ValueError(t("spec_change.expiry_with_spec_fields"))
+            return self
+        if self.requested_expiry_date is not None or self.requested_no_expiry:
+            raise ValueError(t("spec_change.expiry_fields_only_expiry"))
         return self
 
     @model_validator(mode="after")
     def _gpus_stand_alone(self) -> "SpecChangeRequestCreate":
         if self.change_type != SpecChangeType.gpu:
             if self.requested_gpus is not None:
-                raise ValueError("只有顯卡調整申請（change_type=gpu）可以指定顯卡")
+                raise ValueError(t("spec_change.gpus_only_gpu"))
             return self
         if self.requested_gpus is None:
-            raise ValueError("顯卡調整申請必須帶顯卡清單（不要顯卡時傳空清單）")
+            raise ValueError(t("spec_change.gpu_list_required"))
         if (
             self.requested_cpu is not None
             or self.requested_memory is not None
@@ -89,7 +112,7 @@ class SpecChangeRequestCreate(BaseModel):
             or self.requested_expiry_date is not None
             or self.requested_no_expiry
         ):
-            raise ValueError("顯卡調整申請不能同時調整 CPU、記憶體、磁碟或到期日")
+            raise ValueError(t("spec_change.gpu_with_other_fields"))
         return self
 
 
@@ -115,7 +138,7 @@ class SpecChangeRequestReview(BaseModel):
             SpecChangeRequestStatus.approved,
             SpecChangeRequestStatus.rejected,
         ):
-            raise ValueError("審核結果只能是 approved 或 rejected")
+            raise ValueError(t("spec_change.decision_only"))
         return value
 
 

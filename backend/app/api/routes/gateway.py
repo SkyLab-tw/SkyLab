@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from app.api.deps import AdminUser, SessionDep
 from app.core.i18n import t
 from app.core.request_context import get_request_context
-from app.exceptions import BadRequestError
+from app.exceptions import AppError, BadRequestError
 from app.models import AuditAction, GatewayConfig
 from app.repositories import gateway_config as gw_repo
 from app.schemas.common import Message
@@ -21,7 +21,6 @@ from app.schemas.gateway import (
     GatewayConnectionTestResult,
     GatewayInstallOptions,
     GatewayInstallStatus,
-    GatewayServiceVersionsResult,
     GatewayWireGuardOverview,
     PlatformEntryPublic,
     PlatformEntryStatus,
@@ -286,8 +285,14 @@ def read_config(service: str, session: SessionDep, _: AdminUser):
     try:
         content = gateway_service.read_service_config(session=session, service=service)
         return ServiceConfigRead(service=service, content=content)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except AppError:
+        raise
+    except Exception:
+        logger.exception("讀取 %s 服務設定檔失敗", service)
+        raise HTTPException(
+            status_code=502,
+            detail=t("gateway.service_config_read_failed", service=service),
+        )
 
 
 @router.put("/services/{service}/config", response_model=Message)
@@ -310,8 +315,14 @@ def write_config(
             details=f"Wrote {service} config to Gateway VM ({len(body.content)} bytes)",
         )
         return Message(message=t("gateway.service_config_saved", service=service))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except AppError:
+        raise
+    except Exception:
+        logger.exception("寫入 %s 服務設定檔失敗", service)
+        raise HTTPException(
+            status_code=502,
+            detail=t("gateway.service_config_write_failed", service=service),
+        )
 
 
 # ─── 服務控制 ──────────────────────────────────────────────────────────────────
@@ -328,17 +339,14 @@ def service_status(service: str, session: SessionDep, _: AdminUser):
         return ServiceStatusResult(
             service=service, active=active, status_text=status_text
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/services/versions", response_model=GatewayServiceVersionsResult)
-def get_service_versions(session: SessionDep, _: AdminUser):
-    """取得 Gateway VM 上受管理服務的版本資訊與更新建議"""
-    try:
-        return gateway_service.get_service_versions(session=session)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except AppError:
+        raise
+    except Exception:
+        logger.exception("取得 %s 服務狀態失敗", service)
+        raise HTTPException(
+            status_code=502,
+            detail=t("gateway.service_status_failed", service=service),
+        )
 
 
 @router.get("/wireguard/overview", response_model=GatewayWireGuardOverview)
@@ -346,6 +354,8 @@ def get_wireguard_overview(session: SessionDep, _: AdminUser):
     """取得不含私鑰與 peer 公鑰的 WireGuard 運行摘要。"""
     try:
         return gateway_service.get_wireguard_overview(session=session)
+    except AppError:
+        raise
     except Exception:
         logger.exception("讀取 Gateway WireGuard 摘要失敗")
         raise HTTPException(status_code=502, detail=t("gateway.wireguard_overview_failed"))
@@ -397,5 +407,11 @@ def control_service(
         return ServiceActionResult(
             service=service, action=action, success=success, output=output
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except AppError:
+        raise
+    except Exception:
+        logger.exception("控制 %s 服務失敗", service)
+        raise HTTPException(
+            status_code=502,
+            detail=t("gateway.service_control_failed", service=service),
+        )

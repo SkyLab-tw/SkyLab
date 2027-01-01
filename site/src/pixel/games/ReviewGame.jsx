@@ -20,22 +20,19 @@ const SEGMENTS = 20;
  * 第 4 關：你是管理員（申請審核只有管理員能做）。核准 → 時間到自動建好、開機。
  * 容量在學生送出申請時就先算：這個時段放不下的申請送不出去，月曆推薦還有空的時段讓學生改選
  * （不會自動改排）。待審核的申請也算在容量裡。
- * 看過「自動開機」與「改選推薦時段」兩種結果就過關。
- * preview：示意畫面，第一筆已核准開機、還有兩筆待審核。
  */
-export default function ReviewGame({ onWin, onEvent, preview = false }) {
+export default function ReviewGame({ onEvent }) {
   const emit = useEmit(onEvent);
   const { t } = useTranslation("pixel");
   const students = t("review.students", { returnObjects: true });
   const courses = t("review.courses", { returnObjects: true });
   const base = STATS.capacity?.usedPercent ?? 62;
-  const [used, setUsed] = useState(preview ? base + POOL[0].load : base);
-  const [nextNo, setNextNo] = useState(preview ? 3 : 2);
-  const [queue, setQueue] = useState(() => (preview ? [1, 2] : [0, 1]).map((i) => makeRequest(i)));
+  const [used, setUsed] = useState(base);
+  const [nextNo, setNextNo] = useState(2);
+  const [queue, setQueue] = useState(() => [0, 1].map((i) => makeRequest(i)));
   const [blocked, setBlocked] = useState(null); // 送不出去的那筆申請（時段放不下）
-  const [done, setDone] = useState(() => (preview ? [{ ...makeRequest(0), status: "booted" }] : [])); // { ...req, status }
+  const [done, setDone] = useState(() => []); // { ...req, status }
   const [note, setNote] = useState("");
-  const won = useRef(false);
   const timers = useRef([]);
 
   function makeRequest(i) {
@@ -48,16 +45,6 @@ export default function ReviewGame({ onWin, onEvent, preview = false }) {
   }
 
   useEffect(() => () => timers.current.forEach(window.clearTimeout), []);
-
-  useEffect(() => {
-    if (won.current) return;
-    const booted = done.some((r) => r.status === "booted");
-    const moved = done.some((r) => r.slot) || queue.some((r) => r.slot);
-    if (booted && moved) {
-      won.current = true;
-      onWin?.();
-    }
-  }, [done, queue, onWin]);
 
   const setStatus = (id, status) =>
     setDone((prev) => prev.map((r) => (r.id === id ? { ...r, status } : r)));
@@ -97,10 +84,12 @@ export default function ReviewGame({ onWin, onEvent, preview = false }) {
       setBlocked(req);
       return;
     }
-    setQueue((prev) => [...prev, req].slice(-4));
+    // 不截斷：超過四筆也要保留，否則最舊的申請會在沒核准、沒拒絕的情況下消失，
+    // 待審核數與佔用容量也會無聲少掉。欄位放不下時就讓它長高。
+    setQueue((prev) => [...prev, req]);
   };
   const takeAlt = () => {
-    setQueue((prev) => [...prev, { ...blocked, slot: t("review.altSlot") }].slice(-4));
+    setQueue((prev) => [...prev, { ...blocked, slot: t("review.altSlot") }]);
     setBlocked(null);
     emit("moved");
   };

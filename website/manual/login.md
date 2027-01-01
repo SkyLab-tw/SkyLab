@@ -97,7 +97,7 @@ When you change your email in [Account Settings](/manual/account), SkyLab sends 
 
 1. Open the email at the new address and click the link.
 2. The **Verify email** page shows whether the change worked.
-3. Click **Continue** to return to Account Settings (or to the sign-in page if you are signed out).
+3. Click **Continue** to return to Account Settings (or to the sign-in page if you are signed out). Confirming the change invalidates all existing sign-ins, so sign in again with the new email address.
 
 ![Confirm a new email address (numbers match the steps above)](/manual-shots/en/login/s07.webp)
 

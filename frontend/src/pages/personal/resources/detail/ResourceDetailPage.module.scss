@@ -349,15 +349,15 @@
 
 .statGrid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  /* 欄數跟內容欄的實際寬度走（auto-fit），不用視窗寬度斷點：1440 寬開著 AI 助手時
+     內容欄只有約 552px，固定四欄會撐進助手面板底下。min(180px, 100%) 讓窄螢幕單欄也能縮到內容寬 */
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
   gap: $spacing-16;
-
-  @include respond-to(lg) {
-    grid-template-columns: repeat(4, 1fr);
-  }
 }
 
 .statCard {
+  /* 欄寬不夠時讓卡片自己縮，不要被內容的最小寬度撐破欄 */
+  min-width: 0;
   @include flex-column;
   gap: $spacing-8;
   padding: $spacing-16;
@@ -570,6 +570,41 @@
 
 .detailCell {
   @include text-truncate;
+}
+
+/* 防火牆備註欄（固定 150px）：換行顯示全文，不截斷；長字串沒有空白時也能斷開，不蓋到隔壁欄 */
+.noteCell {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.noteText {
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+/* 備註欄裡的受管提示：跟 .hintLine 同款，但文字可換行，鎖頭維持在第一行文字旁 */
+.noteHint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+
+  > span[aria-hidden="true"] {
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+}
+
+.noteHintText {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 /* 名稱太長就折行（欄寬固定，不折會蓋到隔壁欄）；徽章自己不斷行，放不下時整顆換到下一行 */

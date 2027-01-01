@@ -7,9 +7,9 @@
  * loadingZones = data === undefined && (isPending || isFetching) → `!isConfigured && !loadingZones` 不成立。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -38,18 +38,7 @@ const { default: DomainPage } = await import("./DomainPage");
 const { withQueryClient } = await import("../../../queries/testing");
 const { createQueryClient } = await import("../../../queries/queryClient");
 
-let root;
-let host;
 let client;
-
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
 
 function notConfigured() {
   return Object.assign(new Error("Cloudflare not configured"), { status: 400 });
@@ -57,21 +46,17 @@ function notConfigured() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.getConfig.mockResolvedValue({ is_configured: false, has_api_token: false });
   /* 與正式環境相同保留 refetchOnWindowFocus；staleTime 0 省掉等 5 秒 */
   client = createQueryClient({ queries: { retry: false, staleTime: 0, gcTime: 0 } });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   focusManager.setFocused(undefined);
 });
+
+setupRoot();
 
 test("returning to the window keeps the not-connected empty state instead of flashing the zone workbench", async () => {
   let rejectRetry;

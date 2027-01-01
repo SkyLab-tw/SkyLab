@@ -61,7 +61,7 @@ The entry point is nginx on host port `NGINX_HOST_PORT` (default 8082). `/api` a
 
 ## 3. Run the setup wizard
 
-Open `http://<host>:8082`. On a fresh database you are redirected to `/setup`, a wizard that needs no login and is disabled for good once completed. Its steps:
+Open `http://<host>:8082`. On a fresh database you are redirected to `/setup`, a wizard whose first step needs no login; after the administrator is created, the remaining steps require signing in as that administrator, and it is disabled for good once completed. Its steps:
 
 1. **Administrator.** Create the system administrator, or enter the `.env` administrator's e-mail to take that account over. Passwords must satisfy the complexity policy (8 to 128 characters with upper case, lower case, digits and symbols). The wizard refuses to promote an existing non-administrator account.
 2. **Proxmox connection.** Host, port, credentials and, for a private CA, the CA certificate. The connection is tested before it is saved; node names must be unique across all connections. The pool, storages and default node used for new machines are set per connection.

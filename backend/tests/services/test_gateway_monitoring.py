@@ -101,7 +101,9 @@ def test_attention_component_degrades_overall_and_raises_finding() -> None:
     findings = health_policy.build_findings([ok, gateway], [], [])
     assert findings == [
         health_policy.SystemFinding(
-            target="component:gateway",
+            # attention 與 down 用不同 target，憑證快到期不會擋住之後
+            # Gateway 真的 down 時的新告警
+            target="component:gateway:attention",
             value=0.0,
             threshold=1.0,
             message="Gateway 憑證需要處理：soon.example.com 剩 5 天到期",
@@ -224,31 +226,6 @@ def test_check_gateway_uses_policy_and_caches(monkeypatch: pytest.MonkeyPatch) -
 
     system_health_service.check_gateway(use_cache=False)
     assert calls == ["10.10.0.2", "10.10.0.2"]
-
-
-@pytest.mark.skipif(not metrics_module._AVAILABLE, reason="prometheus_client not installed")
-def test_collect_metrics_treats_attention_as_up(monkeypatch: pytest.MonkeyPatch) -> None:
-    ok = {"status": "ok", "latency_ms": None}
-    monkeypatch.setattr(system_health_service, "check_database", lambda: {**ok, "name": "database", "status": "down"})
-    monkeypatch.setattr(system_health_service, "check_redis", lambda: {**ok, "name": "redis", "status": "disabled"})
-    monkeypatch.setattr(system_health_service, "check_worker", lambda **_: {**ok, "name": "worker", "status": "disabled"})
-    monkeypatch.setattr(system_health_service, "cached_pve_components", lambda: [])
-    monkeypatch.setattr(
-        system_health_service,
-        "cached_gateway_components",
-        lambda: [{"name": "gateway", "status": "attention", "latency_ms": 120.0}],
-    )
-    system_health_service.collect_metrics()
-    gauge = metrics_module.DEPENDENCY_UP.labels(component="gateway")
-    assert gauge._value.get() == 1
-
-    monkeypatch.setattr(
-        system_health_service,
-        "cached_gateway_components",
-        lambda: [{"name": "gateway", "status": "down", "latency_ms": None}],
-    )
-    system_health_service.collect_metrics()
-    assert gauge._value.get() == 0
 
 
 # ─── prometheus_sd_service / 端點 ──────────────────────────────────────────

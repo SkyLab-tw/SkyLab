@@ -5,11 +5,18 @@ from __future__ import annotations
 import ast
 import ipaddress
 import json
+import math
 import re
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 from app.ai.teacher_judge.ast_utils import call_name as resolve_call_name
 from app.ai.teacher_judge.ast_utils import literal_str
@@ -19,6 +26,15 @@ if TYPE_CHECKING:
 
 ALLOWED_RESULT_STATUSES = {"pass", "fail", "warning", "unknown", "collected", "skipped"}
 RAW_RESULT_LIMIT = 256 * 1024
+# 平台編譯的腳本只有三層；上限留給 evidence／raw 是物件的舊腳本
+MAX_RESULT_JSON_DEPTH = 100
+# result.json 的筆數與單筆長度上限：避免學生可控的輸出讓驗證錯誤
+# 放大成數十 MB 的字串存進資料庫與日誌。
+MAX_MANAGED_CHECKS = 1000
+MAX_MANAGED_ERRORS = 100
+MAX_MANAGED_ERROR_LENGTH = 2000
+MAX_VALIDATION_ERROR_CHARS = 4096
+MAX_VALIDATION_ERROR_DETAILS = 5
 # Reserved argv element for a declared peer's runtime IP. Defined in this
 # dependency-free policy module so the compiler and machine_context share it.
 PEER_IP_TOKEN = "{{peer.ip}}"
@@ -73,15 +89,17 @@ class ManagedScriptResult(BaseModel):
     schema_version: Literal["teacher_judge_result.v1"]
     metadata: ManagedScriptMetadata
     summary: str = Field(default="", max_length=2000)
-    checks: list[ManagedScriptCheck] = Field(default_factory=list)
-    errors: list[str] = Field(default_factory=list)
+    checks: list[ManagedScriptCheck] = Field(default_factory=list, max_length=MAX_MANAGED_CHECKS)
+    errors: list[Annotated[str, StringConstraints(max_length=MAX_MANAGED_ERROR_LENGTH)]] = Field(
+        default_factory=list, max_length=MAX_MANAGED_ERRORS
+    )
 
 
 DENY_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"\brm\s+-rf\b", "禁止使用 rm -rf 刪除檔案"),
     (r"\bdel\s+/s\b", "禁止使用 del /s 刪除檔案"),
-    (r"\bremove-item\b.*\b-recurse\b", "禁止使用 Remove-Item -Recurse"),
-    (r"\bfind\b.*\b-delete\b", "禁止使用 find -delete"),
+    (r"\bremove-item\b.*(?<!\S)-recurse\b", "禁止使用 Remove-Item -Recurse"),
+    (r"\bfind\b.*(?<!\S)-delete\b", "禁止使用 find -delete"),
     (r"\bdrop\s+database\b", "禁止刪除資料庫"),
     (r"\btruncate\s+table\b", "禁止清空資料表"),
     (r"\bdelete\s+from\b(?![^;\n]+\bwhere\b)", "禁止無條件 delete from"),
@@ -101,6 +119,45 @@ _COMPILED_DENY_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
     (re.compile(pattern, re.IGNORECASE | re.DOTALL), pattern, message)
     for pattern, message in DENY_PATTERNS
 )
+
+# 這些單字樣式在 dangerous_command_issue 裡只比對指令本身與子命令位置，
+# 不比對檔名或搜尋字串（例如 cat reset.sh、grep fix、systemctl status
+# cleanup.timer）；check_script_policy 的全文掃描仍保留這些樣式。
+_COMMAND_POSITION_ONLY_PATTERNS = frozenset(
+    {
+        r"\bshutdown\b",
+        r"\breboot\b",
+        r"\breset\b|\bcleanup\b|\bclean\s+up\b|\bfix\b|\brepair\b",
+    }
+)
+_COMMAND_POSITION_DANGEROUS_WORDS = {
+    "shutdown": "禁止關機",
+    "reboot": "禁止重啟",
+    "reset": "禁止產生修復、清理或重設類反向操作",
+    "cleanup": "禁止產生修復、清理或重設類反向操作",
+    "fix": "禁止產生修復、清理或重設類反向操作",
+    "repair": "禁止產生修復、清理或重設類反向操作",
+}
+# 有子命令的工具：第一個非旗標參數是子命令，其餘工具的參數視為資料。
+_SUBCOMMAND_COMMANDS = {
+    "apt",
+    "apt-get",
+    "dnf",
+    "docker",
+    "git",
+    "ip",
+    "iptables",
+    "nft",
+    "npm",
+    "pip",
+    "pip3",
+    "podman",
+    "resolvectl",
+    "snap",
+    "systemctl",
+    "ufw",
+    "yum",
+}
 
 _WHITESPACE_SPLIT = re.compile(r"\s+")
 
@@ -173,6 +230,10 @@ DENY_AST_CALLS: dict[str, str] = {
     "httpx.AsyncClient": "禁止使用可重用網路 client",
     "subprocess.call": "請使用 subprocess.run 並設定 timeout",
     "subprocess.Popen": "禁止直接使用 subprocess.Popen",
+    "subprocess.check_output": "請使用 subprocess.run 並設定 timeout",
+    "subprocess.check_call": "請使用 subprocess.run 並設定 timeout",
+    "subprocess.getoutput": "禁止使用 subprocess.getoutput 執行 shell 指令",
+    "subprocess.getstatusoutput": "禁止使用 subprocess.getstatusoutput 執行 shell 指令",
 }
 
 
@@ -213,9 +274,14 @@ def _import_aliases(tree: ast.AST) -> dict[str, str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                local_name = alias.asname or alias.name.split(".", 1)[0]
                 if alias.name in tracked_modules or alias.name.startswith(tracked_prefixes):
-                    aliases[local_name] = alias.name
+                    if alias.asname:
+                        aliases[alias.asname] = alias.name
+                    else:
+                        # 沒有 asname 時綁定的本地名稱是最上層套件
+                        # （import urllib.request 綁定 urllib），不是完整模組名。
+                        top_level = alias.name.split(".", 1)[0]
+                        aliases[top_level] = top_level
         elif isinstance(node, ast.ImportFrom) and node.module:
             module = node.module
             if module in tracked_modules or module.startswith(tracked_prefixes):
@@ -276,7 +342,54 @@ def _is_local_url(url: str) -> bool:
     return host in {"localhost", "127.0.0.1", "::1"}
 
 
-def _network_method_and_url(call_name: str, node: ast.Call) -> tuple[str, str | None]:
+def _request_call_url_and_method(node: ast.Call) -> tuple[str | None, str | None]:
+    """從 urllib.request.Request(...) 呼叫取出字面 URL 與 method。"""
+    url = literal_str(node.args[0]) if node.args else None
+    method: str | None = None
+    for keyword in node.keywords:
+        if keyword.arg == "url":
+            url = literal_str(keyword.value)
+        elif keyword.arg == "method":
+            method = (literal_str(keyword.value) or "").upper() or None
+    return url, method
+
+
+def _request_variable_urls(
+    tree: ast.AST, aliases: dict[str, str]
+) -> dict[str, tuple[str | None, str | None] | None]:
+    """把 ``name = urllib.request.Request(url, method=...)`` 的字面值記下來。
+
+    同一個名稱被賦予不同的 Request 時記為 None（無法靜態確認），
+    呼叫端會把它當成非 literal URL 擋下。
+    """
+    found: dict[str, tuple[str | None, str | None] | None] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        value = node.value
+        if not isinstance(value, ast.Call):
+            continue
+        if resolve_call_name(value.func, aliases) != "urllib.request.Request":
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                continue
+            resolved = _request_call_url_and_method(value)
+            if target.id in found and found[target.id] != resolved:
+                found[target.id] = None
+            else:
+                found.setdefault(target.id, resolved)
+    return found
+
+
+def _network_method_and_url(
+    call_name: str,
+    node: ast.Call,
+    *,
+    aliases: dict[str, str] | None = None,
+    request_vars: dict[str, tuple[str | None, str | None] | None] | None = None,
+) -> tuple[str, str | None]:
     method = "GET"
     url_arg_index = 0
     if call_name.endswith(".head"):
@@ -294,6 +407,22 @@ def _network_method_and_url(call_name: str, node: ast.Call) -> tuple[str, str | 
         url_arg_index = 1
 
     url = literal_str(node.args[url_arg_index]) if len(node.args) > url_arg_index else None
+    # urlopen(request, ...)：URL 與 method 在 Request 物件裡。
+    if call_name == "urllib.request.urlopen" and node.args:
+        first = node.args[0]
+        if isinstance(first, ast.Name) and request_vars and first.id in request_vars:
+            resolved = request_vars[first.id]
+            if resolved is None:
+                return "GET", None
+            url, request_method = resolved
+            if request_method:
+                method = request_method
+        elif isinstance(first, ast.Call) and aliases is not None and (
+            resolve_call_name(first.func, aliases) == "urllib.request.Request"
+        ):
+            url, request_method = _request_call_url_and_method(first)
+            if request_method:
+                method = request_method
     for keyword in node.keywords:
         if keyword.arg == "method":
             method = (literal_str(keyword.value) or "").upper()
@@ -302,9 +431,17 @@ def _network_method_and_url(call_name: str, node: ast.Call) -> tuple[str, str | 
     return method, url
 
 
-def _network_issues(call_name: str, node: ast.Call) -> list[str]:
+def _network_issues(
+    call_name: str,
+    node: ast.Call,
+    *,
+    aliases: dict[str, str] | None = None,
+    request_vars: dict[str, tuple[str | None, str | None] | None] | None = None,
+) -> list[str]:
     issues: list[str] = []
-    method, url = _network_method_and_url(call_name, node)
+    method, url = _network_method_and_url(
+        call_name, node, aliases=aliases, request_vars=request_vars
+    )
 
     if call_name.endswith(".request") and method not in {"GET", "HEAD"}:
         issues.append("通用網路請求只允許 GET/HEAD")
@@ -329,7 +466,9 @@ def dangerous_command_issue(
     """
 
     normalized = command_text.lower()
-    for compiled, _pattern, message in _COMPILED_DENY_PATTERNS:
+    for compiled, pattern, message in _COMPILED_DENY_PATTERNS:
+        if pattern in _COMMAND_POSITION_ONLY_PATTERNS:
+            continue
         if compiled.search(normalized):
             return message
     tokens = _WHITESPACE_SPLIT.split(normalized.strip())
@@ -349,8 +488,28 @@ def dangerous_command_issue(
         return "禁止使用 rm 遞迴刪除檔案"
     if command == "find" and "-delete" in tokens:
         return "禁止使用 find -delete"
-    if command in {"shutdown", "reboot"}:  # pragma: no cover - DENY_PATTERNS 已先命中
-        return "禁止關機或重啟"
+    # 單字危險詞只看指令本身（sudo／doas 後的實際指令）與有子命令工具的
+    # 子命令位置；檔名、搜尋字串與單位名稱不算。
+    def _basename(token: str) -> str:
+        name = token.replace("\\", "/").rsplit("/", 1)[-1]
+        return name[:-4] if name.endswith(".exe") else name
+
+    effective = tokens[1:] if _basename(command) in {"sudo", "doas"} and len(tokens) > 1 else tokens
+    if _basename(effective[0]) in _COMMAND_POSITION_DANGEROUS_WORDS:
+        return _COMMAND_POSITION_DANGEROUS_WORDS[_basename(effective[0])]
+    if (
+        _basename(effective[0]) == "clean"
+        and len(effective) > 1
+        and effective[1] == "up"
+    ):
+        return _COMMAND_POSITION_DANGEROUS_WORDS["cleanup"]
+    if _basename(effective[0]) in _SUBCOMMAND_COMMANDS:
+        for arg in effective[1:]:
+            if arg.startswith("-"):
+                continue
+            if _basename(arg) in _COMMAND_POSITION_DANGEROUS_WORDS:
+                return _COMMAND_POSITION_DANGEROUS_WORDS[_basename(arg)]
+            break
     if command in {"apt", "apt-get", "pip", "pip3", "npm"} and "install" in tokens:
         return "禁止安裝套件"
     return None
@@ -362,6 +521,65 @@ def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"result.json 含非標準 JSON 常數：{value}")
 
 
+def _ensure_storable_json(data: Any) -> None:
+    """拒絕能解析、但之後無法寫進 PostgreSQL json 欄位的內容（任何欄位、任何深度）。
+
+    ``1e999`` 這類溢位的數字會被 json.loads 解析成 inf，不經過 parse_constant，
+    寫入時變成 ``Infinity``。巢狀過深的結果則可能解析成功、寫入時編碼才
+    RecursionError。兩者都會讓同一筆交易裡其他學生的結果一起存不進去。
+    """
+    pending: list[tuple[Any, int]] = [(data, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("result.json 含無法編碼成 UTF-8 的字元") from None
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"result.json 含超出範圍的數值（解析後為 {value}）")
+        if isinstance(value, dict):
+            children = list(value.values())
+            for key in value:
+                if isinstance(key, str):
+                    try:
+                        key.encode("utf-8")
+                    except UnicodeEncodeError:
+                        raise ValueError("result.json 含無法編碼成 UTF-8 的字元") from None
+        elif isinstance(value, (list, tuple)):
+            children = list(value)
+        else:
+            continue
+        if depth > MAX_RESULT_JSON_DEPTH:
+            raise ValueError(f"result.json 巢狀超過 {MAX_RESULT_JSON_DEPTH} 層")
+        pending.extend((child, depth + 1) for child in children)
+
+
+def _bounded_validation_error(exc: Exception) -> str:
+    """把驗證錯誤收斂成有長度上限的摘要。
+
+    ``str(ValidationError)`` 會把每個錯誤的說明與網址都列出來，
+    學生可控的輸入可以讓它放大成數十 MB。只取前幾筆的
+    位置與說明（不含輸入值與網址），組好後再截斷。
+    """
+    if isinstance(exc, ValidationError):
+        all_errors = exc.errors(include_url=False, include_input=False)
+        details = all_errors[:MAX_VALIDATION_ERROR_DETAILS]
+        parts = [
+            f"{'.'.join(str(part) for part in detail.get('loc', ()))}: {detail.get('msg', '')}"
+            for detail in details
+        ]
+        if len(all_errors) > len(details):
+            parts.append(f"共 {len(all_errors)} 個錯誤，已省略其餘")
+        summary = "; ".join(part for part in parts if part) or "result.json 格式不符合規定"
+        message = f"{exc.title}: {summary}" if getattr(exc, "title", None) else summary
+    else:
+        message = str(exc)
+    if len(message) > MAX_VALIDATION_ERROR_CHARS:
+        message = message[:MAX_VALIDATION_ERROR_CHARS]
+    return message
+
+
 def validate_managed_script_output(payload: str | dict[str, Any]) -> ScriptValidationResult:
     """Validate managed script JSON output contract."""
     try:
@@ -370,11 +588,19 @@ def validate_managed_script_output(payload: str | dict[str, Any]) -> ScriptValid
             if isinstance(payload, str)
             else payload
         )
+        _ensure_storable_json(data)
         result = ManagedScriptResult.model_validate(data)
+    except RecursionError:
+        # 深到連 json.loads 都放棄；和超過巢狀上限是同一種不合格輸出
+        return {
+            "valid": False,
+            "error": f"result.json 巢狀超過 {MAX_RESULT_JSON_DEPTH} 層",
+            "schema_version": "teacher_judge_result.v1",
+        }
     except (json.JSONDecodeError, ValidationError, TypeError, ValueError) as exc:
         return {
             "valid": False,
-            "error": str(exc),
+            "error": _bounded_validation_error(exc),
             "schema_version": "teacher_judge_result.v1",
         }
 
@@ -387,30 +613,61 @@ def validate_managed_script_output(payload: str | dict[str, Any]) -> ScriptValid
 
 
 def normalize_managed_script_checks(data: dict[str, Any]) -> dict[str, Any]:
-    """回傳 evidence／raw 已轉成字串的結果副本，其餘欄位原樣保留。
+    """回傳只含 ManagedScriptResult 定義欄位、evidence／raw 已轉成字串的結果副本。
 
-    驗證時的型別放寬只作用在 pydantic model 上；存進 parsed_result 的是原始 JSON，
-    不先正規化的話，學生頁會拿到 dict 並被 str() 成 Python repr。
+    驗證時的型別放寬只作用在 pydantic model 上；存進 parsed_result 的若仍是原始
+    JSON，學生頁會拿到 dict 並被 str() 成 Python repr，且未驗證的額外欄位
+    （例如含孤立代理字元的字串）會在之後序列化時讓整個批次回應失敗。
+    因此改存 model_dump() 的結果：額外欄位一律捨棄，只留下可編碼的定義欄位。
+    驗證失敗的資料（呼叫端只在驗證通過後呼叫）退回舊的 evidence／raw 轉字串行為，
+    以免呼叫端直接呼叫時行為突然變成拋例外。
     """
     checks = data.get("checks")
     if not isinstance(checks, list):
         return data
-    return {
-        **data,
-        "checks": [
-            {
-                **check,
-                **{
-                    key: coerce_check_text(check[key])
-                    for key in ("evidence", "raw")
-                    if key in check
-                },
-            }
-            if isinstance(check, dict)
-            else check
-            for check in checks
-        ],
-    }
+    try:
+        normalized = ManagedScriptResult.model_validate(data).model_dump()
+    except (ValidationError, TypeError, ValueError):
+        return {
+            **data,
+            "checks": [
+                {
+                    **check,
+                    **{
+                        key: coerce_check_text(check[key])
+                        for key in ("evidence", "raw")
+                        if key in check
+                    },
+                }
+                if isinstance(check, dict)
+                else check
+                for check in checks
+            ],
+        }
+    return normalized
+
+
+_URL_PATTERN = re.compile(r"https?://[^\s'\"<>\)\]]+")
+
+
+def _scrub_url_paths(text: str) -> str:
+    """把 URL 只留 scheme 與主機（連同 port），路徑、查詢與片段拿掉。
+
+    全文 deny 掃描只該看程式碼本身；網址路徑裡的 reset／fix／shutdown
+    等字是 GET 檢查的目標，不是危險操作，網址的合法性交給
+    _network_issues 檢查主機與方法。
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        try:
+            parsed = urlparse(match.group(0))
+        except ValueError:
+            return "http://localhost/"
+        if not parsed.scheme or not parsed.netloc:
+            return "http://localhost/"
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    return _URL_PATTERN.sub(replace, text)
 
 
 def check_script_policy(script_content: str) -> CheckResult:
@@ -420,7 +677,7 @@ def check_script_policy(script_content: str) -> CheckResult:
     normalized = script_content.lower()
 
     for compiled, pattern, message in _COMPILED_DENY_PATTERNS:
-        if compiled.search(normalized):
+        if compiled.search(_scrub_url_paths(normalized)):
             issues.append(message)
             fix_hints.append({"type": "remove_dangerous_pattern", "description": message, "pattern": pattern})
 
@@ -457,6 +714,7 @@ def check_script_policy(script_content: str) -> CheckResult:
             "fix_hints": [{"type": "fix_syntax_error", "description": f"Python 語法錯誤：{exc.msg}"}],
         }
     aliases = _import_aliases(tree)
+    request_vars = _request_variable_urls(tree, aliases)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -471,9 +729,9 @@ def check_script_policy(script_content: str) -> CheckResult:
                 if _is_write_mode(mode):
                     issues.append("禁止以寫入模式開啟檔案")
                     fix_hints.append({"type": "remove_write_mode", "function": call_name, "mode": mode})
-            if call_name == "subprocess.run" and _keyword_is_true(node, "shell"):
+            if call_name.startswith("subprocess.") and _keyword_is_true(node, "shell"):
                 issues.append("禁止使用 shell=True 執行指令")
-                fix_hints.append({"type": "remove_keyword_param", "function": "subprocess.run", "param": "shell", "description": "禁止使用 shell=True 執行指令"})
+                fix_hints.append({"type": "remove_keyword_param", "function": call_name, "param": "shell", "description": "禁止使用 shell=True 執行指令"})
             if call_name == "subprocess.run" and node.args:
                 command_text = _literal_command_text(node.args[0])
                 if command_text:
@@ -482,7 +740,9 @@ def check_script_policy(script_content: str) -> CheckResult:
                         issues.append(dangerous_issue)
                         fix_hints.append({"type": "remove_dangerous_command", "command": command_text, "description": dangerous_issue})
             if call_name in NETWORK_CALLS:
-                net_issues = _network_issues(call_name, node)
+                net_issues = _network_issues(
+                    call_name, node, aliases=aliases, request_vars=request_vars
+                )
                 issues.extend(net_issues)
                 for issue in net_issues:
                     fix_hints.append({"type": "fix_network_call", "call": call_name, "description": issue})
@@ -599,12 +859,34 @@ def check_peer_runtime_policy(
             issues.append("peer runtime 必須處理 resolution_status=unavailable")
 
         aliases = _import_aliases(tree)
+        # 汙染傳播必須逐函式作用域計算：編譯器每個步驟產生獨立的
+        # ``_collect_N()``，但 peer_ping 與一般 command 都用 ``argv`` 這個
+        # 名稱；若用全域變數名追蹤，peer_ping 裡的 argv 會把一般 command
+        # 的 argv 也汙染，讓無關的指令被判成流向 peer IP。模組層級的程式碼
+        # 視為一個作用域，巢狀函式各算一個。
+        scope_assignments: list[list[ast.Assign | ast.AnnAssign]] = [[]]
+        scope_calls: list[list[ast.Call]] = [[]]
+
+        def _visit_scope(node: ast.AST, scope_index: int) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                scope_assignments.append([])
+                scope_calls.append([])
+                for child in ast.iter_child_nodes(node):
+                    _visit_scope(child, len(scope_assignments) - 1)
+                return
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                scope_assignments[scope_index].append(node)
+            elif isinstance(node, ast.Call):
+                scope_calls[scope_index].append(node)
+            for child in ast.iter_child_nodes(node):
+                _visit_scope(child, scope_index)
+
+        _visit_scope(tree, 0)
         peer_context_names: set[str] = set()
-        peer_names: set[str] = set()
         assignments = [
             node
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.Assign, ast.AnnAssign))
+            for scope in scope_assignments
+            for node in scope
         ]
 
         def targets(node: ast.Assign | ast.AnnAssign) -> list[str]:
@@ -674,56 +956,76 @@ def check_peer_runtime_policy(
             if not changed:
                 break
 
-        for assignment in assignments:
-            value = assignment.value
-            if value is None:
-                continue
-            values = {
-                child.value
-                for child in ast.walk(value)
-                if isinstance(child, ast.Constant) and isinstance(child.value, str)
-            }
-            names = {
-                child.id
-                for child in ast.walk(value)
-                if isinstance(child, ast.Name)
-            }
-            if "ip_address" in values and names & peer_context_names:
-                peer_names.update(targets(assignment))
-
-        # Propagate simple list/alias assignments so ``argv = ["ping", peer_ip]``
-        # and ``run_command(argv, ...)`` can be checked without interpreting code.
-        for _ in range(len(assignments) + 1):
-            changed = False
-            for assignment in assignments:
+        # 逐作用域找出 peer IP 的來源並傳播汙染；不同函式之間不共用
+        # 變數名稱，所以 peer_ping 函式裡的 ``argv`` 不會汙染其他函式的
+        # ``argv``。``peer_names`` 保留為所有作用域的聯集，只供最後的
+        # 「找不到 dataflow」檢查使用。
+        peer_names_by_scope: dict[int, set[str]] = {}
+        for scope_index, scope in enumerate(scope_assignments):
+            # 模組層級的 peer IP 是全域變數，函式內讀到它仍算汙染；
+            # 但函式內的局部變數（例如 argv）不跨函式共用，見下面傳播。
+            scope_peer_names: set[str] = (
+                set(peer_names_by_scope.get(0, set())) if scope_index else set()
+            )
+            for assignment in scope:
                 value = assignment.value
                 if value is None:
                     continue
-                # The result of a command is not the peer IP itself.  Keep
-                # the taint on the argv flowing into ``run_command`` or
-                # ``subprocess.run`` only; otherwise the command output is
-                # incorrectly treated as peer data and later ``judge`` /
-                # ``record_check`` calls are rejected.
-                if isinstance(value, ast.Call):
-                    call_name = resolve_call_name(value.func, aliases)
-                    if call_name in {"run_command", "subprocess.run"}:
-                        continue
+                values = {
+                    child.value
+                    for child in ast.walk(value)
+                    if isinstance(child, ast.Constant) and isinstance(child.value, str)
+                }
                 names = {
                     child.id
                     for child in ast.walk(value)
                     if isinstance(child, ast.Name)
                 }
-                if names & peer_names:
-                    for target in targets(assignment):
-                        if target not in peer_names:
-                            peer_names.add(target)
-                            changed = True
-            if not changed:
-                break
+                if "ip_address" in values and names & peer_context_names:
+                    scope_peer_names.update(targets(assignment))
 
-        def contains_peer_name(node: ast.AST) -> bool:
+            # Propagate simple list/alias assignments so ``argv = ["ping", peer_ip]``
+            # and ``run_command(argv, ...)`` can be checked without interpreting code.
+            for _ in range(len(scope) + 1):
+                changed = False
+                for assignment in scope:
+                    value = assignment.value
+                    if value is None:
+                        continue
+                    # The result of a command is not the peer IP itself.  Keep
+                    # the taint on the argv flowing into ``run_command`` or
+                    # ``subprocess.run`` only; otherwise the command output is
+                    # incorrectly treated as peer data and later ``judge`` /
+                    # ``record_check`` calls are rejected.
+                    if isinstance(value, ast.Call):
+                        call_name = resolve_call_name(value.func, aliases)
+                        if call_name in {"run_command", "subprocess.run"}:
+                            continue
+                    names = {
+                        child.id
+                        for child in ast.walk(value)
+                        if isinstance(child, ast.Name)
+                    }
+                    if names & scope_peer_names:
+                        for target in targets(assignment):
+                            if target not in scope_peer_names:
+                                scope_peer_names.add(target)
+                                changed = True
+                if not changed:
+                    break
+            peer_names_by_scope[scope_index] = scope_peer_names
+        peer_names: set[str] = set()
+        for scope_peer_names in peer_names_by_scope.values():
+            peer_names.update(scope_peer_names)
+
+        def contains_peer_name(node: ast.AST, scope_index: int | None = None) -> bool:
+            names = (
+                peer_names_by_scope.get(scope_index, set())
+                if scope_index is not None
+                else peer_names
+            )
             return any(
-                isinstance(child, ast.Name) and child.id in peer_names
+                isinstance(child, ast.Name) and child.id in names
                 for child in ast.walk(node)
             )
 
@@ -780,76 +1082,165 @@ def check_peer_runtime_policy(
                 return False
             return True
 
-        argv_command_by_name: dict[str, str] = {}
-        for assignment in assignments:
-            value = assignment.value
-            if not isinstance(value, (ast.List, ast.Tuple)) or not value.elts:
-                continue
-            if contains_peer_name(value):
-                for literal in value.elts[1:]:
+        # 以 (作用域, 變數名) 為鍵登記 argv 的第一個元素：同名變數在不同
+        # 函式是不同的 argv，不能互相登記。除了 List／Tuple 字面值，也要認得
+        # ``json.loads('["ping", ...]')`` 與把 ``{{peer.ip}}`` 換成
+        # ``ip_address`` 的 ListComp（僅限
+        # ``ip_address if value == "{{peer.ip}}" else value`` 這個形狀，
+        # 沿用來源 argv 的命令），以及簡單別名；
+        # 這是舊版編譯器產生的 ping argv 形狀，命令仍是靜態可確認的第一元素。
+        argv_command_by_name: dict[tuple[int, str], str] = {}
+        for scope_index, scope in enumerate(scope_assignments):
+            if scope_index:
+                # 模組層級的 argv 也是全域變數；函式內自己的賦值會覆寫它。
+                for (source_scope, name), command in list(argv_command_by_name.items()):
+                    if source_scope == 0:
+                        argv_command_by_name[(scope_index, name)] = command
+            for assignment in scope:
+                value = assignment.value
+                if value is None:
+                    continue
+                if isinstance(value, (ast.List, ast.Tuple)) and value.elts:
+                    if contains_peer_name(value, scope_index):
+                        for literal in value.elts[1:]:
+                            if (
+                                isinstance(literal, ast.Constant)
+                                and isinstance(literal.value, str)
+                                and looks_like_ip_or_cidr(literal.value)
+                            ):
+                                issues.append("peer ping 不得寫死其他 IP 或 CIDR")
+                    first = value.elts[0]
+                    if not isinstance(first, ast.Constant) or not isinstance(first.value, str):
+                        continue
+                    for target in targets(assignment):
+                        argv_command_by_name[(scope_index, target)] = first.value.strip().lower()
+                    continue
+                if (
+                    isinstance(value, ast.Call)
+                    and resolve_call_name(value.func, aliases) == "json.loads"
+                    and value.args
+                    and isinstance(value.args[0], ast.Constant)
+                    and isinstance(value.args[0].value, str)
+                ):
+                    try:
+                        parsed_argv = json.loads(value.args[0].value)
+                    except ValueError:
+                        parsed_argv = None
                     if (
-                        isinstance(literal, ast.Constant)
-                        and isinstance(literal.value, str)
-                        and looks_like_ip_or_cidr(literal.value)
+                        isinstance(parsed_argv, list)
+                        and parsed_argv
+                        and all(isinstance(part, str) for part in parsed_argv)
                     ):
-                        issues.append("peer ping 不得寫死其他 IP 或 CIDR")
-            first = value.elts[0]
-            if not isinstance(first, ast.Constant) or not isinstance(first.value, str):
-                continue
-            for target in targets(assignment):
-                argv_command_by_name[target] = first.value.strip().lower()
+                        for target in targets(assignment):
+                            argv_command_by_name[(scope_index, target)] = parsed_argv[0].strip().lower()
+                    continue
+                if isinstance(value, ast.ListComp):
+                    # 只認把 {{peer.ip}} 換成 peer IP 的 ListComp：
+                    # ``ip_address if value == "{{peer.ip}}" else value``。
+                    # 其他元素運算式可能改掉第一個元素（例如把 ping 換成
+                    # curl），不能沿用來源 argv 的命令登記；不符形狀時
+                    # 還要清掉目標先前賦值留下的登記。
+                    if (
+                        len(value.generators) == 1
+                        and not value.generators[0].ifs
+                        and isinstance(value.generators[0].target, ast.Name)
+                        and isinstance(value.generators[0].iter, ast.Name)
+                        and isinstance(value.elt, ast.IfExp)
+                        and isinstance(value.elt.body, ast.Name)
+                        and value.elt.body.id == "ip_address"
+                        and "ip_address" in peer_names_by_scope.get(scope_index, set())
+                        and isinstance(value.elt.orelse, ast.Name)
+                        and value.elt.orelse.id == value.generators[0].target.id
+                        and isinstance(value.elt.test, ast.Compare)
+                        and len(value.elt.test.ops) == 1
+                        and isinstance(value.elt.test.ops[0], ast.Eq)
+                        and len(value.elt.test.comparators) == 1
+                        and isinstance(value.elt.test.left, ast.Name)
+                        and value.elt.test.left.id == value.generators[0].target.id
+                        and isinstance(value.elt.test.comparators[0], ast.Constant)
+                        and value.elt.test.comparators[0].value == PEER_IP_TOKEN
+                        and (scope_index, value.generators[0].iter.id) in argv_command_by_name
+                    ):
+                        source = value.generators[0].iter
+                        for target in targets(assignment):
+                            argv_command_by_name[(scope_index, target)] = argv_command_by_name[
+                                (scope_index, source.id)
+                            ]
+                    else:
+                        for target in targets(assignment):
+                            argv_command_by_name.pop((scope_index, target), None)
+                    continue
+                if isinstance(value, ast.Name) and (scope_index, value.id) in argv_command_by_name:
+                    for target in targets(assignment):
+                        argv_command_by_name[(scope_index, target)] = argv_command_by_name[
+                            (scope_index, value.id)
+                        ]
 
         peer_command_calls = 0
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            call_name = resolve_call_name(node.func, aliases)
-            if call_name not in {"run_command", "subprocess.run"}:
-                continue
-            if not any(contains_peer_name(argument) for argument in node.args):
-                continue
-            peer_command_calls += 1
-            first_argument = node.args[0] if node.args else None
-            if isinstance(first_argument, ast.Name):
-                if argv_command_by_name.get(first_argument.id) != "ping":
-                    issues.append("peer IP 只能流入 ping argv，不得流向其他命令")
-            elif not isinstance(first_argument, (ast.List, ast.Tuple)):
-                issues.append("peer IP 必須流入可靜態確認的 ping argv list")
-                continue
-            else:
-                first_argv_element = (
-                    first_argument.elts[0] if first_argument.elts else None
-                )
-                valid_ping_argv = (
-                    isinstance(first_argv_element, ast.Constant)
-                    and str(first_argv_element.value).lower() == "ping"
-                )
-                if not valid_ping_argv:
-                    issues.append("peer IP 只能流入 ping argv，不得流向其他命令")
-                for literal in first_argument.elts[1:]:
-                    if (
-                        isinstance(literal, ast.Constant)
-                        and isinstance(literal.value, str)
-                        and looks_like_ip_or_cidr(literal.value)
-                    ):
-                        issues.append("peer ping 不得寫死其他 IP 或 CIDR")
-            if any(contains_peer_name(keyword.value) for keyword in node.keywords):
-                issues.append("peer IP 只能出現在 ping 的第一個 argv 參數")
+        for scope_index, calls in enumerate(scope_calls):
+            for node in calls:
+                call_name = resolve_call_name(node.func, aliases)
+                if call_name not in {"run_command", "subprocess.run"}:
+                    continue
+                if not any(contains_peer_name(argument, scope_index) for argument in node.args):
+                    continue
+                peer_command_calls += 1
+                first_argument = node.args[0] if node.args else None
+                if isinstance(first_argument, ast.Name):
+                    if argv_command_by_name.get((scope_index, first_argument.id)) != "ping":
+                        issues.append("peer IP 只能流入 ping argv，不得流向其他命令")
+                elif not isinstance(first_argument, (ast.List, ast.Tuple)):
+                    issues.append("peer IP 必須流入可靜態確認的 ping argv list")
+                    continue
+                else:
+                    first_argv_element = (
+                        first_argument.elts[0] if first_argument.elts else None
+                    )
+                    valid_ping_argv = (
+                        isinstance(first_argv_element, ast.Constant)
+                        and str(first_argv_element.value).lower() == "ping"
+                    )
+                    if not valid_ping_argv:
+                        issues.append("peer IP 只能流入 ping argv，不得流向其他命令")
+                    for literal in first_argument.elts[1:]:
+                        if (
+                            isinstance(literal, ast.Constant)
+                            and isinstance(literal.value, str)
+                            and looks_like_ip_or_cidr(literal.value)
+                        ):
+                            issues.append("peer ping 不得寫死其他 IP 或 CIDR")
+                if any(contains_peer_name(keyword.value, scope_index) for keyword in node.keywords):
+                    issues.append("peer IP 只能出現在 ping 的第一個 argv 參數")
 
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not contains_peer_name(node):
-                continue
-            call_name = resolve_call_name(node.func, aliases)
-            if call_name in {"run_command", "subprocess.run"}:
-                argument_nodes = list(node.args) + [
-                    keyword.value for keyword in node.keywords
-                ]
-                if any(
-                    contains_peer_name(argument) for argument in argument_nodes[1:]
+        for scope_index, calls in enumerate(scope_calls):
+            for node in calls:
+                if not contains_peer_name(node, scope_index):
+                    continue
+                call_name = resolve_call_name(node.func, aliases)
+                if call_name in {"run_command", "subprocess.run"}:
+                    argument_nodes = list(node.args) + [
+                        keyword.value for keyword in node.keywords
+                    ]
+                    if any(
+                        contains_peer_name(argument, scope_index)
+                        for argument in argument_nodes[1:]
+                    ):
+                        issues.append("peer IP 只能流入 ping argv，不得流向其他參數")
+                    continue
+                # 確認 ping argv 的第一個元素是查該命令是否存在，不是把
+                # peer IP 送給其他 API；舊版編譯器就是這樣寫的。
+                if (
+                    call_name == "command_available"
+                    and node.args
+                    and isinstance(node.args[0], ast.Subscript)
+                    and isinstance(node.args[0].value, ast.Name)
+                    and argv_command_by_name.get(
+                        (scope_index, node.args[0].value.id)
+                    )
+                    == "ping"
                 ):
-                    issues.append("peer IP 只能流入 ping argv，不得流向其他參數")
-                continue
-            issues.append("peer IP 不得流向 ping 以外的 API、檔案或輸出")
+                    continue
+                issues.append("peer IP 不得流向 ping 以外的 API、檔案或輸出")
 
         if not peer_names or peer_command_calls == 0:
             issues.append("找不到從 runtime context 到 ping argv 的 peer IP dataflow")

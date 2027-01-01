@@ -94,7 +94,7 @@ main.py           ← FastAPI app, lifespan (Redis init + scheduler / push / Wir
 
 - Server data is read through TanStack Query hooks in `frontend/src/queries/<domain>.js`; render loading and error states with `useQueryView` / `useLoadError` from `hooks/useQueryLoadState`. Writes call the service, then update or invalidate the cache.
 - The React Compiler is on: do not add `useMemo` / `useCallback` by hand, and do not use expressions or arrow functions as default values of hook parameters.
-- Tables use `components/DataTable` (TanStack Table v9, pinned to 9.3.1); define column definitions at module level.
+- Tables use `components/DataTable` (TanStack Table v9, pinned to 9.3.8); define column definitions at module level.
 - Dialogs use the shared `components/Modal`; VNC screens use `components/NoVncScreen`.
 
 ## Provisioning flow (key points)

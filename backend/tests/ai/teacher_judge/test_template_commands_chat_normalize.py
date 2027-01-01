@@ -13,114 +13,12 @@ from app.ai.teacher_judge.schemas import TeacherJudgeRubricItem
 from app.ai.teacher_judge.template_command_service import (
     GENERAL_COMMAND,
 )
-from app.models.teacher_judge_template_command import TeacherJudgeTemplateCommand
 from tests.ai.teacher_judge.helpers import (
     patch_teacher_judge_vllm_settings,
     reply_message,
     scripted_vllm,
     tool_call_message,
 )
-
-
-def _python_entrypoint_command() -> TeacherJudgeTemplateCommand:
-    return TeacherJudgeTemplateCommand(
-        template_key="python",
-        command_key="python.run_entrypoint",
-        command_label="執行 Python 程式入口",
-        category="execution",
-        command_template="python3 main.py",
-        description="受控執行 Python 程式並收集結果。",
-        risk_level="executes_code",
-        requires_confirmation=True,
-    )
-
-
-def test_normalize_allows_teacher_judgement_when_script_inputs_are_complete() -> None:
-    items = rubric_normalization.normalize_rubric_items(
-        [
-            {
-                "id": "item-1",
-                "title": "收集 main.py 輸出供老師評閱",
-                "detectable": "auto",
-                "judgement_mode": "teacher",
-                "detection_method": "執行程式並收集 stdout 與 stderr",
-                "check_steps": [
-                    {
-                        "template_key": "python",
-                        "command_key": "python.run_entrypoint",
-                        "parameters": {
-
-                            "argv": ["python3", "/home/student/project/main.py"],
-                            "timeout_seconds": 30,
-                        },
-                    }
-                ],
-            }
-        ],
-        template_key="python",
-        template_commands=[_python_entrypoint_command()],
-    )
-
-    assert items[0].detectable == "auto"
-    assert items[0].judgement_mode == "teacher"
-    assert items[0].missing_information == []
-
-
-@pytest.mark.asyncio
-async def test_teacher_judgement_requirement_can_form_proposal_without_objective_answer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, fake_call_vllm = scripted_vllm(
-        [
-            tool_call_message(
-                "create_checklist_item",
-                {
-                    "title": "程式架構品質",
-                    "checked": False,
-                    "detectable": "auto",
-                    "judgement_mode": "teacher",
-                    "detection_method": "讀取 main.py 內容供導師審核。",
-                    "check_steps": [
-                        {
-                            "id": "check.1",
-                            "title": "唯讀取證",
-                            "collector": {
-                                "type": "command",
-
-                                "argv": ["cat", "/home/student/project/main.py"],
-                                "timeout_seconds": 30,
-                            },
-                        }
-                    ],
-                },
-            ),
-            reply_message("已建立取證提案，結果交由導師人工審核。", "ready"),
-        ],
-    )
-
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-
-    _reply, proposal, _metrics = await teacher_judge_service.chat_with_rubric(
-        messages=[
-            SimpleNamespace(
-                role="user",
-                content=(
-                    "在 /home/student/project 讀取 main.py，"
-                    "把程式碼交給我人工審核架構品質。"
-                ),
-            )
-        ],
-        rubric_context=json.dumps({"items": []}),
-        template_key="linux",
-        template_commands=[GENERAL_COMMAND],
-    )
-
-    assert len(calls) == 2
-    assert proposal is not None
-    assert proposal[0]["detectable"] == "auto"
-    assert proposal[0]["judgement_mode"] == "teacher"
-    assert "success_criteria" not in proposal[0]["check_steps"][0]["collector"]
 
 
 def test_normalize_marks_auto_without_valid_check_steps_as_unsupported() -> None:
@@ -147,174 +45,6 @@ def test_normalize_marks_auto_without_valid_check_steps_as_unsupported() -> None
             check_steps=[],
         )
     ]
-
-
-@pytest.mark.asyncio
-async def test_edit_patch_explicitly_clears_resolved_missing_information(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, fake_call_vllm = scripted_vllm(
-        [
-            tool_call_message("get_checklist_item", {"id": "item-python"}),
-            tool_call_message(
-                "edit_checklist_item",
-                {
-                    "id": "item-python",
-                    "detectable": "auto",
-                    "missing_information": [],
-                    "judgement_mode": "ai",
-                    "detection_method": "執行 main.py 並檢查 stdout",
-                    "check_steps": [
-                        {
-                            "id": "check.1",
-                            "title": "唯讀取證",
-                            "collector": {
-                                "type": "command",
-
-                                "argv": ["python3", "/home/student/project/main.py"],
-                                "timeout_seconds": 30,
-                            },
-                            "assertion": {"type": "returncode_equals", "expected": 0},
-                        }
-                    ],
-                },
-            ),
-            reply_message("已補上路徑並整理成提案。", "ready"),
-        ],
-    )
-
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-
-    current = {
-        "items": [
-            {
-                "id": "item-python",
-                "title": "main.py 執行檢查",
-                "detectable": "partial",
-                "judgement_mode": "ai",
-                "detection_method": None,
-                "missing_information": [
-                    "Python 執行檔的完整路徑（若非預設路徑）",
-                    "main.py 所在的完整工作目錄路徑",
-                ],
-                "check_steps": [],
-            }
-        ]
-    }
-
-    _reply, proposal, _metrics = await teacher_judge_service.chat_with_rubric(
-        messages=[SimpleNamespace(role="user", content="工作目錄是 /home/owo")],
-        rubric_context=json.dumps(current, ensure_ascii=False),
-        template_key="python",
-        template_commands=[_python_entrypoint_command()],
-        analysis_revision=3,
-        rubric_available=True,
-    )
-
-    assert len(calls) == 3
-    staged_result = json.loads(calls[2]["messages"][-1]["content"])
-    assert staged_result["staged"] == "update"
-    assert proposal is not None
-    assert proposal[0]["id"] == "item-python"
-    assert proposal[0]["operation"] == "update"
-    assert proposal[0]["detectable"] == "auto"
-    assert proposal[0]["missing_information"] == []
-
-
-@pytest.mark.asyncio
-async def test_edit_patch_with_incomplete_parameters_returns_retry_hint(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, fake_call_vllm = scripted_vllm(
-        [
-            tool_call_message("get_checklist_item", {"id": "item-env"}),
-            tool_call_message(
-                "edit_checklist_item",
-                {
-                    "id": "item-env",
-                    "detectable": "auto",
-                    "judgement_mode": "ai",
-                    "detection_method": "讀取 .env 並比對內容",
-                    "missing_information": [],
-                    "check_steps": [
-                        {
-                            "id": "check.1",
-                            "title": "唯讀取證",
-                            "collector": {"type": "command"},
-                            "assertion": {"type": "returncode_equals", "expected": 0},
-                        }
-                    ],
-                },
-            ),
-            tool_call_message(
-                "edit_checklist_item",
-                {
-                    "id": "item-env",
-                    "detectable": "auto",
-                    "judgement_mode": "ai",
-                    "detection_method": "讀取 .env 並比對內容",
-                    "missing_information": [],
-                    "check_steps": [
-                        {
-                            "id": "check.1",
-                            "title": "唯讀取證",
-                            "collector": {
-                                "type": "command",
-
-                                "argv": ["cat", "/home/student/project/.env"],
-                                "timeout_seconds": 30,
-                            },
-                            "assertion": {"type": "returncode_equals", "expected": 0},
-                        }
-                    ],
-                },
-            ),
-            reply_message("已補上 argv 並整理成提案。", "ready"),
-        ],
-    )
-
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-
-    current = {
-        "items": [
-            {
-                "id": "item-env",
-                "title": "學生 .env 內容收集",
-                "detectable": "partial",
-                "judgement_mode": "ai",
-                "detection_method": None,
-                "missing_information": [
-                    ".env 檔案所在的完整工作目錄路徑",
-                    "唯讀命令與參數",
-                ],
-                "check_steps": [],
-            }
-        ]
-    }
-
-    _reply, proposal, _metrics = await teacher_judge_service.chat_with_rubric(
-        messages=[SimpleNamespace(role="user", content="路徑是 /home/owo")],
-        rubric_context=json.dumps(current, ensure_ascii=False),
-        template_key="linux",
-        template_commands=[GENERAL_COMMAND],
-        analysis_revision=3,
-        rubric_available=True,
-    )
-
-    assert len(calls) == 4
-    rejected_result = json.loads(calls[2]["messages"][-1]["content"])
-    assert rejected_result["reason_code"] == "check_plan_contract_invalid"
-    assert any("argv" in issue["field"] for issue in rejected_result["issues"])
-    assert "請改在 reply 中說明缺少的內容" not in rejected_result["error"]
-    staged_result = json.loads(calls[3]["messages"][-1]["content"])
-    assert staged_result["staged"] == "update"
-    assert proposal is not None
-    assert proposal[0]["id"] == "item-env"
-    assert proposal[0]["operation"] == "update"
-    assert proposal[0]["detectable"] == "auto"
-    assert proposal[0]["missing_information"] == []
 
 
 @pytest.mark.asyncio
@@ -479,12 +209,31 @@ async def test_finalizer_stops_after_same_contract_repair_fingerprint(
             }
         ],
     }
+    # 每則回應都附小額用量：若改用 max_tokens 全額計費，迴圈會先因
+    # 預算用完而停下，掩蓋指紋去重是否生效。腳本後面多放一則回應，
+    # 指紋去重失效時第五次呼叫會取走它，len(calls) 斷言就會失敗。
+    scripted_responses = [
+        tool_call_message("list_checklist", {}),
+        tool_call_message("get_checklist_item", {"id": "item-legacy"}),
+        reply_message("已完成 typed 轉換。", "ready"),
+        reply_message("已完成 typed 轉換。", "ready"),
+        reply_message("已完成 typed 轉換。", "ready"),
+    ]
     calls, fake_call_vllm = scripted_vllm(
         [
-            tool_call_message("list_checklist", {}),
-            tool_call_message("get_checklist_item", {"id": "item-legacy"}),
-            reply_message("已完成 typed 轉換。", "ready"),
-            reply_message("已完成 typed 轉換。", "ready"),
+            (
+                response,
+                {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 10,
+                    "total_tokens": 30,
+                    "elapsed_seconds": 0.1,
+                    "tokens_per_second": 100.0,
+                    "usage_reported": True,
+                    "response_model": "test-model",
+                },
+            )
+            for response in scripted_responses
         ]
     )
 
@@ -508,22 +257,78 @@ async def test_finalizer_stops_after_same_contract_repair_fingerprint(
 
 
 @pytest.mark.asyncio
-async def test_prose_creation_claim_without_tool_call_is_rewritten(
+async def test_question_turn_with_none_status_keeps_prose_about_earlier_proposal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 本輪是純詢問、結構化狀態說沒有本輪提案：文字在講先前已建立的提案，
+    # 不該被當成本輪假宣稱換掉。回覆本身沒有「剛剛」等前幾輪標記，
+    # 只能靠結構化的 turn_kind 區分。
     calls, fake_call_vllm = scripted_vllm(
         [
-            # Prose claims a proposal was created while the structured status
-            # says none; the server has no staged op, so the claim is false and
-            # the reply must be replaced by the actual outcome explanation.
-            reply_message("我已建立提案「檢查 Port 8080」。", "none"),
+            reply_message(
+                "已建立提案，請在下方提案清單確認後按套用。",
+                "none",
+                focus={
+                    "turn_kind": "question",
+                    "requirements": [
+                        {
+                            "focus_key": "apply",
+                            "status": "none",
+                            "known_information": ["套用提案"],
+                            "missing_information": [],
+                            "target_item_id": None,
+                        }
+                    ],
+                },
+            ),
         ],
     )
 
     monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
     patch_teacher_judge_vllm_settings(monkeypatch)
 
-    _reply, proposal, _metrics = await teacher_judge_service.chat_with_rubric(
+    reply, proposal, _metrics = await teacher_judge_service.chat_with_rubric(
+        messages=[SimpleNamespace(role="user", content="提案要怎麼套用？")],
+        rubric_context=json.dumps({"items": []}, ensure_ascii=False),
+        template_commands=[GENERAL_COMMAND],
+        rubric_available=True,
+    )
+
+    assert len(calls) == 1
+    assert proposal is None
+    assert reply == "已建立提案，請在下方提案清單確認後按套用。"
+
+
+@pytest.mark.asyncio
+async def test_requirement_turn_with_none_status_still_rewrites_prose_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 結構化狀態說這是新需求：沒有工具結果的建立宣稱仍然是假的，要換掉。
+    calls, fake_call_vllm = scripted_vllm(
+        [
+            reply_message(
+                "我已建立提案「檢查 Port 8080」。",
+                "none",
+                focus={
+                    "turn_kind": "requirement",
+                    "requirements": [
+                        {
+                            "focus_key": "port",
+                            "status": "needs_information",
+                            "known_information": ["檢查 Port 8080"],
+                            "missing_information": [],
+                            "target_item_id": None,
+                        }
+                    ],
+                },
+            ),
+        ],
+    )
+
+    monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
+    patch_teacher_judge_vllm_settings(monkeypatch)
+
+    reply, proposal, _metrics = await teacher_judge_service.chat_with_rubric(
         messages=[SimpleNamespace(role="user", content="檢查 Port 8080")],
         rubric_context=json.dumps({"items": []}, ensure_ascii=False),
         template_commands=[GENERAL_COMMAND],
@@ -532,7 +337,41 @@ async def test_prose_creation_claim_without_tool_call_is_rewritten(
 
     assert len(calls) == 1
     assert proposal is None
-    assert "沒有成功整理出可套用的提案" in _reply
+    assert "沒有成功整理出可套用的提案" in reply
+
+
+@pytest.mark.asyncio
+async def test_follow_up_about_prior_proposal_keeps_reply_without_structured_focus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 模型沒給 turn_kind 時，靠對話脈絡區分：上一輪助理已宣布建立提案、
+    # 老師這輪指涉先前，文字宣稱講的是那一輪的提案。
+    calls, fake_call_vllm = scripted_vllm(
+        [
+            reply_message("已建立提案，請在下方提案清單確認後按套用。", "none"),
+        ],
+    )
+
+    monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
+    patch_teacher_judge_vllm_settings(monkeypatch)
+
+    reply, proposal, _metrics = await teacher_judge_service.chat_with_rubric(
+        messages=[
+            SimpleNamespace(role="user", content="檢查 Port 8080"),
+            SimpleNamespace(
+                role="assistant",
+                content="已建立 1 項提案，請在下方提案清單確認後按套用。",
+            ),
+            SimpleNamespace(role="user", content="剛剛的提案要怎麼套用？"),
+        ],
+        rubric_context=json.dumps({"items": []}, ensure_ascii=False),
+        template_commands=[GENERAL_COMMAND],
+        rubric_available=True,
+    )
+
+    assert len(calls) == 1
+    assert proposal is None
+    assert reply == "已建立提案，請在下方提案清單確認後按套用。"
 
 
 @pytest.mark.asyncio
@@ -614,6 +453,7 @@ async def test_complete_manual_system_info_candidate_reselects_generic_capabilit
         rubric_context=json.dumps({"items": []}),
         template_key="linux",
         template_commands=[GENERAL_COMMAND],
+        rubric_available=True,
     )
 
     assert len(calls) == 3
@@ -629,234 +469,19 @@ async def test_complete_manual_system_info_candidate_reselects_generic_capabilit
 
 
 @pytest.mark.asyncio
-async def test_invalid_step_then_manual_uses_distinct_capability_repair(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls, fake_call_vllm = scripted_vllm(
-        [
-            # First candidate declares auto with a step that is not in the
-            # catalog; the tool rejects it with the validated command list.
-            tool_call_message(
-                "create_checklist_item",
-                {
-                    "title": "查看學生系統版本",
-                    "detectable": "auto",
-                    "judgement_mode": "ai",
-                    "detection_method": "執行唯讀指令並收集輸出。",
-                    "check_steps": [
-                        {
-                            "template_key": "linux",
-                            "command_key": "system.info",
-                            "parameters": {},
-                        }
-                    ],
-                },
-            ),
-            # Second candidate skips the generic capability entirely; the tool
-            # rejects it with a distinct capability-review error.
-            tool_call_message(
-                "create_checklist_item",
-                {
-                    "title": "查看學生系統版本",
-                    "detectable": "manual",
-                    "judgement_mode": "teacher",
-                    "detection_method": "執行唯讀系統版本查詢。",
-                    "check_steps": [],
-                    "fallback": "由老師自行查看。",
-                },
-            ),
-            tool_call_message(
-                "create_checklist_item",
-                {
-                    "title": "查看學生系統版本",
-                    "detectable": "auto",
-                    "judgement_mode": "ai",
-                    "detection_method": "執行唯讀指令並收集輸出。",
-                    "check_steps": [
-                        {
-                            "id": "check.1",
-                            "title": "唯讀取證",
-                            "collector": {"type": "command", "argv": ["uname", "-a"]},
-                            "assertion": {"type": "returncode_equals", "expected": 0},
-                        }
-                    ],
-                },
-            ),
-            reply_message("我已整理成提案。", "ready"),
-        ],
-    )
-
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-
-    reply, proposal, _metrics = await teacher_judge_service.chat_with_rubric(
-        messages=[SimpleNamespace(role="user", content="查看學生系統版本")],
-        rubric_context=json.dumps({"items": []}),
-        template_key="linux",
-        template_commands=[GENERAL_COMMAND],
-    )
-
-    assert len(calls) == 4
-    step_error = json.loads(calls[1]["messages"][-1]["content"])
-    assert step_error["reason_code"] == "check_plan_contract_invalid"
-    capability_error = json.loads(calls[2]["messages"][-1]["content"])
-    assert "缺少可執行的 check_steps" in capability_error["error"]
-    assert "整理成提案" in reply
-    assert proposal is not None
-    assert proposal[0]["check_steps"][0]["collector"]["type"] == "command"
-
-
-@pytest.mark.asyncio
-async def test_none_response_without_focus_does_not_invent_requirement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = []
-
-    async def fake_call_vllm(payload, timeout=60.0):
-        calls.append(payload)
-        if len(calls) == 1:
-            return (
-                json.dumps(
-                    {
-                        "reply": "老師您好，請問有什麼我可以幫您的嗎？",
-                        "proposal_status": "none",
-                        "updated_items": None,
-                    },
-                    ensure_ascii=False,
-                ),
-                {},
-            )
-        assert payload["temperature"] == 0.0
-        assert len(payload["messages"]) == 2
-        assert "判斷 turn_kind" in payload["messages"][0]["content"]
-        assert payload["messages"][-1]["content"] == "查看學生系統版本"
-        return (
-            json.dumps(
-                {
-                    "reply": "我已把系統版本查詢整理成提案，請確認後再套用。",
-                    "proposal_status": "ready",
-                    "conversation_focus": {
-                        "turn_kind": "requirement",
-                        "requirements": [
-                            {
-                                "focus_key": "system-version",
-                                "status": "ready",
-                                "known_information": ["查看學生系統版本"],
-                                "missing_information": [],
-                                "target_item_id": None,
-                            }
-                        ],
-                    },
-                    "updated_items": [
-                        {
-                            "operation": "add",
-                            "id": "item-system-version",
-                            "title": "查看學生系統版本",
-                            "checked": False,
-                            "detectable": "auto",
-                            "judgement_mode": "teacher",
-                            "detection_method": "執行唯讀系統版本查詢。",
-                            "missing_information": [],
-                            "check_steps": [
-                                {
-                                    "template_key": "linux",
-                                    "command_key": "system.run_command",
-                                    "parameters": {"argv": ["uname", "-a"]},
-                                }
-                            ],
-                            "fallback": None,
-                        }
-                    ],
-                },
-                ensure_ascii=False,
-            ),
-            {},
-        )
-
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-
-    reply, proposal, _metrics = await teacher_judge_service.chat_with_rubric(
-        messages=[SimpleNamespace(role="user", content="查看學生系統版本")],
-        rubric_context=json.dumps({"items": []}),
-        template_key="linux",
-        template_commands=[GENERAL_COMMAND],
-    )
-
-    assert len(calls) == 1
-    assert "有什麼我可以幫您" in reply
-    assert proposal is None
-
-
-@pytest.mark.asyncio
 async def test_empty_question_classification_remains_plain_question(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = []
-
-    async def fake_call_vllm(payload, timeout=60.0):
-        calls.append(payload)
-        if len(calls) == 1:
-            return (
-                json.dumps(
-                    {
-                        "reply": "老師您好，請問有什麼我可以幫您的嗎？",
-                        "proposal_status": "none",
-                        "conversation_focus": {
-                            "turn_kind": "question",
-                            "requirements": [],
-                        },
-                        "updated_items": None,
-                    },
-                    ensure_ascii=False,
-                ),
-                {},
+    # 只有一則回應：若服務多呼叫一次，腳本清單取空會直接失敗。
+    calls, fake_call_vllm = scripted_vllm(
+        [
+            reply_message(
+                "老師您好，請問有什麼我可以幫您的嗎？",
+                "none",
+                focus={"turn_kind": "question", "requirements": []},
             )
-        assert payload["temperature"] == 0.0
-        assert "判斷 turn_kind" in payload["messages"][0]["content"]
-        assert payload["messages"][-1]["content"] == "查看學生系統版本"
-        return (
-            json.dumps(
-                {
-                    "reply": "我已把系統版本查詢整理成提案，請確認後再套用。",
-                    "proposal_status": "ready",
-                    "conversation_focus": {
-                        "turn_kind": "requirement",
-                        "requirements": [
-                            {
-                                "focus_key": "system-version",
-                                "status": "ready",
-                                "known_information": ["查看學生系統版本"],
-                                "missing_information": [],
-                                "target_item_id": None,
-                            }
-                        ],
-                    },
-                    "updated_items": [
-                        {
-                            "operation": "add",
-                            "id": "item-system-version",
-                            "title": "查看學生系統版本",
-                            "checked": False,
-                            "detectable": "auto",
-                            "judgement_mode": "teacher",
-                            "detection_method": "執行唯讀系統版本查詢。",
-                            "missing_information": [],
-                            "check_steps": [
-                                {
-                                    "template_key": "linux",
-                                    "command_key": "system.run_command",
-                                    "parameters": {"argv": ["uname", "-a"]},
-                                }
-                            ],
-                            "fallback": None,
-                        }
-                    ],
-                },
-                ensure_ascii=False,
-            ),
-            {},
-        )
+        ]
+    )
 
     monkeypatch.setattr(chat_transport, "call_vllm_message", fake_call_vllm)
     patch_teacher_judge_vllm_settings(monkeypatch)

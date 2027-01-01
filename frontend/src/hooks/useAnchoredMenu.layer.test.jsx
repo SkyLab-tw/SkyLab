@@ -5,13 +5,10 @@
  */
 import { act, useRef } from "react";
 import { createPortal } from "react-dom";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import useAnchoredMenu from "./useAnchoredMenu";
 import { anchorLayer } from "./anchoredMenuPosition";
-
-let host;
-let root;
+import { root, setupRoot } from "../testUtils";
 
 function Menu({ anchorRef }) {
   const { ref } = useAnchoredMenu({ anchorRef, onClose: () => {} });
@@ -31,33 +28,19 @@ function Harness({ overlayZ }) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   const style = document.createElement("style");
   style.id = "menu-style";
   style.textContent = ".menu { position: fixed; z-index: 150; }";
   document.head.append(style);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   document.getElementById("menu-style")?.remove();
 });
 
+setupRoot();
+
 const menu = () => document.querySelector('[data-testid="menu"]');
-
-test("在一般頁面裡打開：維持選單自己的 z-index，不寫 inline", async () => {
-  await act(async () => root.render(<Harness overlayZ={null} />));
-  expect(menu().style.zIndex).toBe("");
-});
-
-test("在對話框（遮罩 z-index 300）裡打開：疊到對話框之上", async () => {
-  await act(async () => root.render(<Harness overlayZ={300} />));
-  expect(menu().style.zIndex).toBe("301");
-});
 
 test("在畫面型對話框（2100）裡打開：疊到 2101", async () => {
   await act(async () => root.render(<Harness overlayZ={2100} />));

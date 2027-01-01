@@ -326,6 +326,7 @@ function world(m, opts = {}) {
     ["DELETE", re(`${J}/sessions/chk-wk(\\d+)/messages$`), ({ mt }) => { check(Number(mt[1])).msgs = []; return sessionObj(Number(mt[1])); }],
     ["DELETE", re(`${J}/sessions/[^/]+/messages/[^/]+/proposal$`), () => ({ message: "ok" })],
     ["POST", re(`${J}/sessions/chk-wk(\\d+)/messages$`), (ctx) => (S.chat ? S.chat(Number(ctx.mt[1]), ctx) : { __status: 500, __body: { detail: "no chat" } })],
+    ["GET", re(`${J}/sessions/[^/]+/attachments$`), () => []],
     ["POST", re(`${J}/sessions/[^/]+/attachments$`), () => ({ __delay: 200, __body: { attachment: S.attachQueue.shift() } })],
     ["DELETE", re(`${J}/sessions/[^/]+/attachments/[^/]+$`), () => ({ message: "ok" })],
 
@@ -730,7 +731,7 @@ export default {
         await s.click(grace2.locator("button").first(), { wait: 400 });
         await s.click(grace2.locator('[class*="reviewDecision"] button').first(), { wait: 200 });
         s.m.state.liveDone = true;
-        const discard = s.page.getByRole("button", { name: s.t("Discard unsaved reviews and load", "放棄未存的核查並載入") });
+        const discard = s.page.getByRole("button", { name: s.t("Discard unsaved reviews or replies and load", "放棄未存的核查或回覆並載入") });
         await discard.waitFor({ timeout: 10000 });
         await waitToasts(s);
         await s.page.evaluate(() => window.scrollTo(0, 0));

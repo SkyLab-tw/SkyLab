@@ -25,6 +25,15 @@ const EMPTY = Object.freeze([]);
  * 2026-10 把原本獨立的「節點管理」頁併進來（/nodes 也導向這裡），同步完節點清單直接在下面刷新。
  */
 
+/* api 層逾時會丟 { status: 408, timeout: true }；前端中止不等於後端沒做，
+   同步或刪除逾時後仍可能已寫入或刪完，所以呼叫端要重抓列表。
+   504 是 nginx 代理的 proxy_read_timeout（130 秒）先中止所回的，後端仍會跑完，
+   後端 proxmox-config 的刪除與同步不會自己回 504 表示確定失敗，所以同樣當逾時；
+   503 不算逾時，那是後端連不上 PVE 的確定結果，刪除時才提供強制刪除。 */
+export function isPveOperationTimeout(err) {
+  return err?.timeout === true || err?.status === 408 || err?.status === 504;
+}
+
 /* ── PVE 多連線管理 ─────────────────────────────────── */
 const EMPTY_CONNECTION_FORM = {
   name: "",
@@ -66,10 +75,31 @@ function connectionToForm(conn) {
   };
 }
 
-function ConnectionForm({ initial, isEdit, saving, closing = false, onSubmit, onCancel }) {
+function ConnectionForm({ initial, isEdit, saving, closing = false, hasCaCert = false, onSubmit, onCancel }) {
   const { t } = useTranslation("system");
   const [form, setForm] = useState(initial);
+  /* 編輯時明確點「移除 CA」才清掉已存的憑證；留空欄位仍是「不變更」 */
+  const [removeCa, setRemoveCa] = useState(false);
   const set = (name, value) => setForm((prev) => ({ ...prev, [name]: value }));
+  /* 只在這次把驗證從勾選改成不勾選時才會清除已存 CA；原本就沒勾選的連線，
+     留著的 CA 只有按「移除 CA 憑證」才清，否則送出會誤清 */
+  const verifySslTurnedOff = Boolean(initial.verify_ssl) && !form.verify_ssl;
+  const caWillBeCleared = isEdit && hasCaCert && (verifySslTurnedOff || removeCa);
+  /* 取消驗證、或清除已存 CA 時後端都會要求重新輸入密碼，先在密碼欄說明，
+     不要等送出失敗才讓管理員知道 */
+  const passwordMustBeReentered =
+    isEdit && (verifySslTurnedOff || (removeCa && hasCaCert));
+
+  function handleCaCertChange(value) {
+    set("ca_cert", value);
+    /* 貼上新的 CA 就取代移除：送出時用新貼的內容 */
+    if (value.trim()) setRemoveCa(false);
+  }
+
+  function handleRemoveCa() {
+    setRemoveCa(true);
+    set("ca_cert", "");
+  }
 
   function handleSubmit(e) {
     e.preventDefault();
@@ -92,10 +122,19 @@ function ConnectionForm({ initial, isEdit, saving, closing = false, onSubmit, on
     };
     if (isEdit) {
       payload.password = form.password ? form.password : null;
-      payload.ca_cert = form.ca_cert?.trim() ? form.ca_cert.trim() : null;
+      if (verifySslTurnedOff || removeCa) {
+        /* 取消驗證或明確移除時送空字串：後端只有空字串才會清除已存 CA，
+           null 是「不變更」；欄位被收起時裡面的內容也絕不能送出 */
+        payload.ca_cert = "";
+      } else if (form.ca_cert?.trim()) {
+        payload.ca_cert = form.ca_cert.trim();
+      } else {
+        payload.ca_cert = null;
+      }
     } else {
       payload.password = form.password;
-      if (form.ca_cert?.trim()) payload.ca_cert = form.ca_cert.trim();
+      /* 沒勾選驗證時不送使用者看不到的 CA 輸入 */
+      if (form.verify_ssl && form.ca_cert?.trim()) payload.ca_cert = form.ca_cert.trim();
     }
     onSubmit(payload);
   }
@@ -114,7 +153,7 @@ function ConnectionForm({ initial, isEdit, saving, closing = false, onSubmit, on
       title={isEdit ? t("SettingsPage.editConnection") : t("SettingsPage.addConnection")}
       actions={
         <>
-          <button type="button" className={styles.btnSecondary} onClick={onCancel}>{t("SettingsPage.cancel")}</button>
+          <button type="button" className={styles.btnSecondary} onClick={onCancel} disabled={saving}>{t("SettingsPage.cancel")}</button>
           <button type="submit" className={styles.btnPrimary} disabled={saving}>
             {saving ? t("SettingsPage.saving") : t("SettingsPage.saveConnection")}
           </button>
@@ -140,7 +179,14 @@ function ConnectionForm({ initial, isEdit, saving, closing = false, onSubmit, on
           <input value={form.user} onChange={(e) => set("user", e.target.value)} placeholder="root@pam" required />
         </label>
         <label className={styles.field}>
-          <span>{t("SettingsPage.password")}{isEdit ? t("SettingsPage.leaveBlankUnchanged") : " *"}</span>
+          <span>
+            {t("SettingsPage.password")}
+            {isEdit
+              ? passwordMustBeReentered
+                ? t("SettingsPage.passwordReentryRequired")
+                : t("SettingsPage.leaveBlankUnchanged")
+              : " *"}
+          </span>
           <input
             type="password"
             value={form.password}
@@ -158,13 +204,25 @@ function ConnectionForm({ initial, isEdit, saving, closing = false, onSubmit, on
         <input type="checkbox" checked={Boolean(form.verify_ssl)} onChange={(e) => set("verify_ssl", e.target.checked)} />
         <span>{t("SettingsPage.verifySslCert")}</span>
       </label>
+      {isEdit && hasCaCert && (
+        <div className={styles.checkRow}>
+          <span>{t("SettingsPage.caCertConfigured")}</span>
+          {caWillBeCleared ? (
+            <span>{t("SettingsPage.caCertWillBeRemoved")}</span>
+          ) : (
+            <button type="button" className={styles.btnSecondary} onClick={handleRemoveCa} disabled={saving}>
+              {t("SettingsPage.removeCaCert")}
+            </button>
+          )}
+        </div>
+      )}
       {form.verify_ssl && (
         <label className={styles.field}>
           <span>{t("SettingsPage.caCertPem")}{isEdit ? t("SettingsPage.leaveBlankUnchanged") : ""}</span>
           <textarea
             rows={5}
             value={form.ca_cert}
-            onChange={(e) => set("ca_cert", e.target.value)}
+            onChange={(e) => handleCaCertChange(e.target.value)}
             placeholder="-----BEGIN CERTIFICATE-----"
             spellCheck={false}
           />
@@ -231,20 +289,35 @@ function ConnectionsSection({ connections, loading, onRefresh }) {
   const [editing, setEditing] = useState(null); // null | "new" | connection 物件
   const editPresence = useDialogPresence(editing);
   const [saving, setSaving] = useState(false);
-  /* { id, action }：記下哪一列在跑哪個動作，執行中的按鈕才能顯示「測試中…／同步中…」 */
-  const [busy, setBusy] = useState(null);
+  /* 以連線 id 為鍵的 { [id]: action }：各列動作互不干擾，完成時只清自己那一筆 */
+  const [busy, setBusy] = useState({});
+
+  function startRowBusy(id, action) {
+    setBusy((prev) => ({ ...prev, [id]: action }));
+  }
+
+  function finishRowBusy(id) {
+    setBusy((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }
 
   async function handleSubmit(payload) {
+    const target = editing;
     setSaving(true);
     try {
-      if (editing === "new") {
+      if (target === "new") {
         await ProxmoxConfigService.createConnection(payload);
         toast.success(t("SettingsPage.toastConnectionAdded"));
       } else {
-        await ProxmoxConfigService.updateConnection(editing.id, payload);
+        await ProxmoxConfigService.updateConnection(target.id, payload);
         toast.success(t("SettingsPage.toastConnectionUpdated"));
       }
-      setEditing(null);
+      /* 只關送出的那一筆；儲存期間若已換成別的表單，不要把它連同輸入一起關掉 */
+      setEditing((prev) => (prev === target ? null : prev));
       onRefresh();
     } catch (err) {
       toast.error(err?.message ?? t("SettingsPage.toastSaveConnectionFailed"));
@@ -261,9 +334,9 @@ function ConnectionsSection({ connections, loading, onRefresh }) {
       danger: true,
     });
     if (!ok) return;
-    setBusy({ id: conn.id, action: "delete" });
+    startRowBusy(conn.id, "delete");
     try {
-      await ProxmoxConfigService.deleteConnection(conn.id);
+      await ProxmoxConfigService.deleteConnection(conn.id, { api_timeout: conn.api_timeout });
       toast.success(t("SettingsPage.toastConnectionDeleted"));
       onRefresh();
     } catch (err) {
@@ -271,11 +344,15 @@ function ConnectionsSection({ connections, loading, onRefresh }) {
       // 400（確認到仍有機器）不走這條，照舊顯示錯誤。
       if (err?.status === 503) {
         await confirmForceDelete(conn, err);
+      } else if (isPveOperationTimeout(err)) {
+        /* 逾時不等於後端沒刪：可能已刪完或仍在刪除，重抓列表並提示稍後再確認 */
+        onRefresh();
+        toast.error(t("SettingsPage.toastDeleteConnectionTimeout"));
       } else {
         toast.error(err?.message ?? t("SettingsPage.toastDeleteConnectionFailed"));
       }
     } finally {
-      setBusy(null);
+      finishRowBusy(conn.id);
     }
   }
 
@@ -291,41 +368,66 @@ function ConnectionsSection({ connections, loading, onRefresh }) {
     });
     if (!forceOk) return;
     try {
-      await ProxmoxConfigService.deleteConnection(conn.id, { force: true });
+      await ProxmoxConfigService.deleteConnection(conn.id, { force: true, api_timeout: conn.api_timeout });
       toast.success(t("SettingsPage.toastConnectionDeleted"));
       onRefresh();
     } catch (err) {
-      toast.error(err?.message ?? t("SettingsPage.toastDeleteConnectionFailed"));
+      if (isPveOperationTimeout(err)) {
+        onRefresh();
+        toast.error(t("SettingsPage.toastDeleteConnectionTimeout"));
+      } else {
+        toast.error(err?.message ?? t("SettingsPage.toastDeleteConnectionFailed"));
+      }
     }
   }
 
   async function handleTest(conn) {
-    setBusy({ id: conn.id, action: "test" });
+    startRowBusy(conn.id, "test");
     try {
-      const res = await ProxmoxConfigService.testConnectionById(conn.id);
+      const res = await ProxmoxConfigService.testConnectionById(conn.id, { api_timeout: conn.api_timeout });
       if (res.success) toast.success(res.message || t("SettingsPage.toastConnectSuccess"));
       else toast.error(res.message || t("SettingsPage.toastConnectFailed"));
     } catch (err) {
       toast.error(err?.message ?? t("SettingsPage.toastConnectTestFailed"));
     } finally {
-      setBusy(null);
+      finishRowBusy(conn.id);
     }
   }
 
   async function handleSync(conn) {
-    setBusy({ id: conn.id, action: "sync" });
+    startRowBusy(conn.id, "sync");
     try {
-      const res = await ProxmoxConfigService.syncConnection(conn.id);
+      const res = await ProxmoxConfigService.syncConnection(conn.id, {
+        api_timeout: conn.api_timeout,
+        node_count: conn.node_count,
+      });
       if (res.success) {
-        toast.success(t("SettingsPage.toastSyncComplete", { nodes: res.nodes?.length ?? 0, storage: res.storage_count ?? 0 }));
+        if (res.warnings?.length) {
+          /* 主同步成功但有節點讀不到 Storage：用警告提示哪些節點還沒同步到，
+             不要只顯示「同步完成」讓管理員誤以為全部節點都有 Storage 紀錄 */
+          toast.warning(t("SettingsPage.toastSyncPartial", {
+            nodes: res.nodes?.length ?? 0,
+            storage: res.storage_count ?? 0,
+            warnings: res.warnings.join("\n"),
+          }));
+        } else {
+          toast.success(t("SettingsPage.toastSyncComplete", { nodes: res.nodes?.length ?? 0, storage: res.storage_count ?? 0 }));
+        }
         onRefresh();
       } else {
         toast.error(res.error || t("SettingsPage.toastSyncFailed"));
       }
     } catch (err) {
-      toast.error(err?.message ?? t("SettingsPage.toastSyncFailed"));
+      if (isPveOperationTimeout(err)) {
+        /* 前端逾時不等於後端沒同步：後端可能稍後寫入節點與 Storage，
+           重抓列表才不會讓畫面停在同步前的舊資料 */
+        onRefresh();
+        toast.error(t("SettingsPage.toastSyncTimeout"));
+      } else {
+        toast.error(err?.message ?? t("SettingsPage.toastSyncFailed"));
+      }
     } finally {
-      setBusy(null);
+      finishRowBusy(conn.id);
     }
   }
 
@@ -353,7 +455,7 @@ function ConnectionsSection({ connections, loading, onRefresh }) {
           /* 清單形式同使用者管理：每列一張玻璃列卡，寬螢幕攤成一行（狀態、節點數各一欄） */
           <div className={styles.list}>
             {connections.map((conn) => {
-              const rowBusy = busy?.id === conn.id ? busy.action : null;
+              const rowBusy = busy[conn.id] ?? null;
               return (
                 <div key={conn.id} className={styles.listRow} data-guide="pve-connection-row">
                   <span className={styles.listAvatar} aria-hidden="true">
@@ -416,6 +518,7 @@ function ConnectionsSection({ connections, loading, onRefresh }) {
           isEdit={editPresence.item !== "new"}
           saving={saving}
           closing={editPresence.closing}
+          hasCaCert={editPresence.item !== "new" && Boolean(editPresence.item.has_ca_cert)}
           initial={
             editPresence.item === "new" ? EMPTY_CONNECTION_FORM : connectionToForm(editPresence.item)
           }
@@ -441,11 +544,13 @@ export function parseNodePriority(value) {
 /* ── 節點：編輯 Modal（改用彈窗，列本身不再變形，#22） ── */
 function NodeEditDialog({ node, saving, closing = false, onClose, onSave }) {
   const { t } = useTranslation("system");
-  const [form, setForm] = useState({ host: node.host, port: node.port, priority: node.priority });
+  /* 位址與連接埠由同步從 PVE 寫入（後端也只接受同步寫入的值），這裡只讀；
+     編輯視窗唯一可改的是優先度，送出時只送 priority（後端部分更新） */
+  const [priority, setPriority] = useState(node.priority);
 
   function submit(e) {
     e.preventDefault();
-    onSave(node, form);
+    onSave(node, { priority });
   }
 
   /* 外框（遮罩、標題列、Esc、焦點、捲動鎖）交給共用 Modal；儲存中 Esc／點遮罩／× 都不關 */
@@ -472,22 +577,12 @@ function NodeEditDialog({ node, saving, closing = false, onClose, onSave }) {
     >
       <label className={styles.field}>
         <span>{t("SettingsPage.nodeHost")}</span>
-        <input
-          value={form.host}
-          onChange={(e) => setForm((p) => ({ ...p, host: e.target.value }))}
-          required
-        />
+        <input value={node.host} readOnly />
+        <em className={styles.fieldHint}>{t("SettingsPage.nodeHostHint")}</em>
       </label>
       <label className={styles.field}>
         <span>{t("SettingsPage.port")}</span>
-        <input
-          type="number"
-          min={1}
-          max={65535}
-          value={form.port}
-          onChange={(e) => setForm((p) => ({ ...p, port: e.target.value }))}
-        />
-        <em className={styles.fieldHint}>{t("SettingsPage.nodeHostHint")}</em>
+        <input type="number" min={1} max={65535} value={node.port} readOnly />
       </label>
       <label className={styles.field}>
         <span>{t("SettingsPage.nodePriorityLabel")}</span>
@@ -497,8 +592,8 @@ function NodeEditDialog({ node, saving, closing = false, onClose, onSave }) {
           max={10}
           step={1}
           required
-          value={form.priority}
-          onChange={(e) => setForm((p) => ({ ...p, priority: e.target.value }))}
+          value={priority}
+          onChange={(e) => setPriority(e.target.value)}
         />
         <em className={styles.fieldHint}>{t("SettingsPage.nodePriorityHint")}</em>
       </label>
@@ -510,10 +605,14 @@ function NodeEditDialog({ node, saving, closing = false, onClose, onSave }) {
 function NodesSection({ nodes, loading, onNodeUpdated }) {
   const { t } = useTranslation("system");
   const toast = useToast();
+  const confirm = useConfirm();
   const [editTarget, setEditTarget] = useState(null); // node 物件
   const editPresence = useDialogPresence(editTarget);
   const [saving, setSaving] = useState(false);
 
+  /* 只送要改的欄位：後端部分更新，沒帶的欄位維持現值。開窗／開關當下的
+     快照可能已經過時（別位管理員剛停用、或前一個請求還沒回來），整份送回
+     會把對方的變更蓋掉，所以不用重抓補齊整份再送 */
   async function saveEdit(node, form) {
     const priority = parseNodePriority(form.priority);
     if (priority === null) {
@@ -522,12 +621,7 @@ function NodesSection({ nodes, loading, onNodeUpdated }) {
     }
     setSaving(true);
     try {
-      const updated = await ProxmoxConfigService.updateNode(node.id, {
-        host: form.host.trim(),
-        port: Number(form.port) || 8006,
-        priority,
-        enabled: node.enabled ?? true,
-      });
+      const updated = await ProxmoxConfigService.updateNode(node.id, { priority });
       onNodeUpdated(updated);
       toast.success(t("SettingsPage.toastNodeUpdated"));
       setEditTarget(null);
@@ -541,18 +635,34 @@ function NodesSection({ nodes, loading, onNodeUpdated }) {
   async function toggleEnabled(node, enabled) {
     setSaving(true);
     try {
-      const updated = await ProxmoxConfigService.updateNode(node.id, {
-        host: node.host,
-        port: node.port,
-        priority: node.priority,
-        enabled,
-      });
+      const updated = await ProxmoxConfigService.updateNode(node.id, { enabled });
       onNodeUpdated(updated);
       toast.success(
         enabled ? t("SettingsPage.toastNodeEnabled", { name: node.name }) : t("SettingsPage.toastNodeDisabled", { name: node.name })
       );
     } catch (err) {
       toast.error(err?.message ?? t("SettingsPage.toastUpdateNodeFailed"));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  /* 節點重灌後 host key 會變，TOFU 釘選的舊 key 會讓 pct exec 一直失敗；
+     確認變更為預期後清除，下次連線重新記錄 */
+  async function handleResetHostKey(node) {
+    const ok = await confirm({
+      title: t("SettingsPage.resetNodeHostKeyTitle"),
+      message: t("SettingsPage.resetNodeHostKeyMessage", { name: node.name, host: node.host }),
+      confirmText: t("SettingsPage.resetNodeHostKeyConfirm"),
+      danger: true,
+    });
+    if (!ok) return;
+    setSaving(true);
+    try {
+      await ProxmoxConfigService.resetNodeHostKey(node.id);
+      toast.success(t("SettingsPage.toastNodeHostKeyReset", { name: node.name }));
+    } catch (err) {
+      toast.error(err?.message ?? t("SettingsPage.toastResetNodeHostKeyFailed"));
     } finally {
       setSaving(false);
     }
@@ -604,8 +714,18 @@ function NodesSection({ nodes, loading, onNodeUpdated }) {
                 <button
                   type="button"
                   className={styles.iconBtn}
+                  onClick={() => handleResetHostKey(node)}
+                  disabled={saving || node.id == null}
+                  aria-label={`${t("SettingsPage.resetNodeHostKey")} ${node.name}`}
+                  title={t("SettingsPage.resetNodeHostKey")}
+                >
+                  <MIcon name="key" size={16} />
+                </button>
+                <button
+                  type="button"
+                  className={styles.iconBtn}
                   onClick={() => setEditTarget(node)}
-                  disabled={node.id == null}
+                  disabled={saving || node.id == null}
                   aria-label={`${t("SettingsPage.edit")} ${node.name}`}
                   title={t("SettingsPage.edit")}
                 >

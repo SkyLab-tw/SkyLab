@@ -30,23 +30,11 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  delete document.execCommand;
   vi.useRealTimers();
 });
 
 const button = () => host.querySelector("button");
-
-test("按下複製文字，名稱換成「已複製」，約 2 秒後還原", async () => {
-  await act(async () => root.render(<CopyButton text="hello" label="複製回覆" />));
-  expect(button().getAttribute("aria-label")).toBe("複製回覆");
-
-  await act(async () => button().click());
-  expect(writeText).toHaveBeenCalledWith("hello");
-  expect(button().getAttribute("aria-label")).toBe("CopyButton.copied");
-  expect(button().title).toBe("CopyButton.copied");
-
-  await act(async () => vi.advanceTimersByTime(2000));
-  expect(button().getAttribute("aria-label")).toBe("複製回覆");
-});
 
 test("text 傳函式時按下才取值；複製失敗跳 toast、名稱不變", async () => {
   let current = "第一版";

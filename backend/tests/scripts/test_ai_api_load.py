@@ -1050,13 +1050,23 @@ def test_preflight_failure_sends_no_generation_request(
 def test_postflight_fails_when_in_progress_does_not_return_to_zero(
     monkeypatch, tmp_path
 ) -> None:
+    def status_for(index, sent):
+        # fairness 先送第一把 key 的 FAIRNESS_FIRST_KEY 個、等
+        # in_progress 達到該數才送其餘的：送出前回 0，前導送出
+        # 後、全部送完前回 FAIRNESS_FIRST_KEY，全部送完後回 1
+        # （這就是要驗的「沒有回到 0」）。
+        if index != 1 or sent == 0:
+            in_progress = 0
+        elif sent < 5:
+            in_progress = ai_api_load.FAIRNESS_FIRST_KEY
+        else:
+            in_progress = 1
+        return 200, {**OK_STATUS, "in_progress": in_progress}
+
     args, generated, report_file = _run_closed_loop(
         monkeypatch,
         tmp_path,
-        lambda index, sent: (
-            200,
-            {**OK_STATUS, "in_progress": 1 if index == 1 and sent else 0},
-        ),
+        status_for,
         ["--scenario", "fairness"],
     )
     assert asyncio.run(ai_api_load.async_main(args)) == 1
@@ -1072,6 +1082,9 @@ def test_retry_storm_runs_the_account_in_progress_limit_per_key(
 
     async def storm(*args, per_key, **kwargs):
         seen.append(per_key)
+        # 照真正的 run_retry_storm 的介面把結果留在 rows 裡：
+        # 全程沒有成功請求不算通過（cli._retry_scenario_exit_code）。
+        kwargs["rows"].append(result_row(0))
 
     monkeypatch.setattr(ai_api_load, "run_retry_storm", storm)
     args, generated, report_file = _run_closed_loop(

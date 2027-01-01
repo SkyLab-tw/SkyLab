@@ -48,6 +48,8 @@
 .content {
   flex: 1;
   @include flex-column;
+  /* 雙欄與否看內容區實際寬度：AI 助手並排時視窗還是 1440，內容卻只剩約 552px */
+  container: review-layout / inline-size;
 
   @include respond-to(lg) {
     min-height: 0;
@@ -60,10 +62,17 @@
   gap: $spacing-16;
 
   @include respond-to(lg) {
-    grid-template-columns: minmax(320px, 0.9fr) minmax(0, 1.1fr);
-    grid-template-rows: minmax(0, 1fr);
     flex: 1;
     min-height: 0;
+    /* 上下排列時清單與詳情各佔一半高度，各自內部捲動 */
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  /* 內容區夠寬才分兩欄：清單下限 320px，內容區 680px 時詳情欄還有 344px；
+     不夠寬時改上下排列，詳情欄拿到整列寬度，不再被擠到約 220px */
+  @container review-layout (min-width: 680px) {
+    grid-template-columns: minmax(320px, 0.9fr) minmax(0, 1.1fr);
+    grid-template-rows: minmax(0, 1fr);
   }
 }
 
@@ -79,8 +88,13 @@
 
 .detailPane {
   padding: $spacing-16;
+  /* 窄版選取後 scrollIntoView 把詳情捲到視窗頂端時，留出行動版頂欄（56px）的空間，
+     否則 sticky 頂欄會蓋住詳情欄左上角的標題 */
+  scroll-margin-top: 64px;
   @include glass-surface($shadow: var(--shadow-sm));
   border-radius: $radius-12;
+  /* 資訊格欄數看詳情欄實際寬度，而不是視窗寬 */
+  container: detail / inline-size;
 }
 
 /* 詳情內容自成捲動區，審核列固定在外面：兩者永不重疊，
@@ -246,7 +260,8 @@
   grid-template-columns: 1fr;
   gap: $spacing-8;
 
-  @include respond-to(md) {
+  /* 兩欄時扣掉詳情欄內距 32px 與間距 8px，每格至少約 180px 才放得下信箱與規格 */
+  @container detail (min-width: 400px) {
     grid-template-columns: 1fr 1fr;
   }
 }

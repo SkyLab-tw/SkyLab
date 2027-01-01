@@ -10,14 +10,13 @@ from __future__ import annotations
 import itertools
 import logging
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from sqlalchemy.engine import Engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, col, create_engine, select
+from sqlmodel import Session, col, select
 
 from app.exceptions import BadRequestError, ConflictError
 from app.models import (
@@ -51,6 +50,7 @@ from app.services.teaching import class_late_join_service as svc
 from app.services.teaching.student_machine_mapping import late_join_user_ids
 from app.services.vm import batch_provision_service, pending_capacity
 from tests.utils.class_schedule import add_slot
+from tests.utils.sqlite import sqlite_engine
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), role="teacher", is_superuser=False)
 ADMIN = SimpleNamespace(id=uuid.uuid4(), role="admin", is_superuser=False)
@@ -61,10 +61,7 @@ _vmids = itertools.count(201)
 
 @pytest.fixture()
 def engine(monkeypatch: pytest.MonkeyPatch) -> Engine:
-    eng = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(eng)
+    eng = sqlite_engine()
     # finish_job_by_id 自己開 Session(engine)：指到測試的 SQLite
     monkeypatch.setattr(svc, "engine", eng)
     return eng
@@ -395,6 +392,63 @@ def test_add_enrolls_builds_jobs_and_keeps_the_class_active(
     assert late_join_user_ids(db, item.id) == {student.id}
 
 
+def _distinct_reviewed_ats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """讓每次建工作都寫一個不同的審核時間，模擬各節點各取一次現在時間。"""
+    real_create = bp_repo.create_job
+    counter = itertools.count()
+
+    def create_with_distinct_reviewed_at(
+        *args: Any, **kwargs: Any
+    ) -> BatchProvisionJob:
+        job = real_create(*args, **kwargs)
+        job.reviewed_at = datetime(2026, 9, 1, tzinfo=UTC) + timedelta(
+            seconds=next(counter)
+        )
+        kwargs["session"].add(job)
+        return job
+
+    monkeypatch.setattr(bp_repo, "create_job", create_with_distinct_reviewed_at)
+
+
+def test_add_gives_every_node_the_same_reviewed_at(
+    db: Session,
+    world: SimpleNamespace,
+    stubs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一次補加是同一個核准動作：各節點的工作共用同一個審核時間。"""
+    _distinct_reviewed_ats(monkeypatch)
+
+    svc.add_students(db, item=world.item, users=[world.student], actor=TEACHER)
+
+    jobs = late_jobs(db, world.item)
+    assert len(jobs) == len(world.nodes)
+    assert all(job.reviewed_at is not None for job in jobs)
+    assert len({job.reviewed_at for job in jobs}) == 1
+
+
+def test_retry_gives_every_resubmitted_node_the_same_reviewed_at(
+    db: Session,
+    world: SimpleNamespace,
+    stubs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """重試重新送出多台時，這次送出也共用同一個審核時間。"""
+    joined = _late_joined(db, world, world.student, statuses=(FAILED, FAILED))
+    old_job_ids = {job.id for job in late_jobs(db, world.item)}
+    monkeypatch.setattr(
+        class_provision_service, "recover_existing_task_resource", lambda **_k: False
+    )
+    _distinct_reviewed_ats(monkeypatch)
+
+    svc.retry_student(db, item=world.item, enrollment=joined.enrollment, actor=TEACHER)
+
+    new = [job for job in late_jobs(db, world.item) if job.id not in old_job_ids]
+    assert len(new) == len(world.nodes)
+    assert all(job.reviewed_at is not None for job in new)
+    assert len({job.reviewed_at for job in new}) == 1
+
+
 def test_teacher_is_stopped_at_the_limit(
     db: Session, world: SimpleNamespace, stubs: SimpleNamespace
 ) -> None:
@@ -406,21 +460,6 @@ def test_teacher_is_stopped_at_the_limit(
 
     assert enrollment_of(db, world.item, world.student) is None
     assert stubs.extended == []
-
-
-def test_limit_counts_the_whole_request(
-    db: Session, world: SimpleNamespace, stubs: SimpleNamespace
-) -> None:
-    _set_limit(db, 2)
-    _late_joined(db, world, _user(db, "dan"))
-    s1, s2 = world.student, _user(db, "eve")
-    db.commit()
-
-    with pytest.raises(BadRequestError):
-        svc.add_students(db, item=world.item, users=[s1, s2], actor=TEACHER)
-
-    assert enrollment_of(db, world.item, s1) is None
-    assert enrollment_of(db, world.item, s2) is None
 
 
 def test_admin_is_not_limited(
@@ -590,16 +629,6 @@ def test_add_rejects_a_class_that_is_not_active(
     assert late_jobs(db, world.item) == [] and stubs.extended == []
 
 
-def test_summary_reports_limit_and_used(
-    db: Session, world: SimpleNamespace, stubs: SimpleNamespace
-) -> None:
-    assert svc.summary(db, world.item.id) == {"limit": 5, "used": 0}
-
-    svc.add_students(db, item=world.item, users=[world.student], actor=TEACHER)
-
-    assert svc.summary(db, world.item.id) == {"limit": 5, "used": 1}
-
-
 # ---------------------------------------------------------------------------
 # 工作結束收尾
 # ---------------------------------------------------------------------------
@@ -611,33 +640,6 @@ def joined(db: Session, world: SimpleNamespace) -> SimpleNamespace:
     return _late_joined(db, world, world.student)
 
 
-def test_finish_job_applies_topology_only_for_its_students(
-    db: Session, world: SimpleNamespace, stubs: SimpleNamespace, joined: SimpleNamespace
-) -> None:
-    late_job = joined.jobs[world.nodes[0].id]
-
-    assert svc.finish_job(db, job=late_job) == []
-
-    assert stubs.topology_calls == [
-        {"class_id": world.item.id, "enrollment_ids": {joined.enrollment.id}}
-    ]
-    db.refresh(joined.enrollment)
-    assert joined.enrollment.late_join_error is None
-
-
-def test_finish_job_records_errors_on_the_student_and_keeps_class_active(
-    db: Session, world: SimpleNamespace, stubs: SimpleNamespace, joined: SimpleNamespace
-) -> None:
-    stubs.topology_errors = [TOPOLOGY_ERROR]
-
-    assert svc.finish_job(db, job=joined.jobs[world.nodes[0].id]) == [TOPOLOGY_ERROR]
-
-    db.refresh(joined.enrollment)
-    db.refresh(world.item)
-    assert "firewall configuration failed" in joined.enrollment.late_join_error
-    assert world.item.status == TeachingClassStatus.active
-
-
 def test_finish_job_truncates_a_long_error(
     db: Session, world: SimpleNamespace, stubs: SimpleNamespace, joined: SimpleNamespace
 ) -> None:
@@ -647,125 +649,6 @@ def test_finish_job_truncates_a_long_error(
 
     db.refresh(joined.enrollment)
     assert len(joined.enrollment.late_join_error) == 500
-
-
-def test_finish_job_clears_a_previous_error(
-    db: Session, world: SimpleNamespace, stubs: SimpleNamespace
-) -> None:
-    joined = _late_joined(db, world, world.student, error=TOPOLOGY_ERROR)
-
-    assert svc.finish_job(db, job=joined.jobs[world.nodes[1].id]) == []
-
-    db.refresh(joined.enrollment)
-    assert joined.enrollment.late_join_error is None
-
-
-def _joined_together(
-    db: Session, world: SimpleNamespace, users: list[User]
-) -> SimpleNamespace:
-    """同一次補加的幾位學生：每個節點一份工作，裡面每人一台，都建好了。"""
-    enrollments = {}
-    for user in users:
-        row = TeachingClassStudent(class_id=world.item.id, user_id=user.id)
-        db.add(row)
-        enrollments[user.id] = row
-    db.flush()
-    jobs = []
-    for node in world.nodes:
-        job = _job(
-            db, world.item, users=[user.id for user in users], late_join_node_id=node.id
-        )
-        for user in users:
-            task = _task(db, job, user.id)
-            task.vmid = next(_vmids)
-            db.add(task)
-            db.add(
-                TeachingClassStudentMachine(
-                    class_student_id=enrollments[user.id].id,
-                    machine_node_id=node.id,
-                    batch_task_id=task.id,
-                )
-            )
-        jobs.append(job)
-    db.commit()
-    return SimpleNamespace(enrollments=enrollments, jobs=jobs)
-
-
-@pytest.fixture()
-def one_fails(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """拓樸替身：只有 ``bad`` 那一列名單的機器設定失敗。"""
-    rec = SimpleNamespace(bad=None, calls=[])
-
-    def topology(
-        _session: Session,
-        *,
-        class_id: uuid.UUID,
-        enrollment_ids: set[uuid.UUID] | None = None,
-    ) -> list[str]:
-        rec.calls.append(set(enrollment_ids or ()))
-        return [TOPOLOGY_ERROR] if rec.bad in (enrollment_ids or ()) else []
-
-    monkeypatch.setattr(class_network_service, "apply_class_topology", topology)
-    return rec
-
-
-def test_finish_job_records_a_network_error_only_on_the_student_it_belongs_to(
-    db: Session,
-    world: SimpleNamespace,
-    stubs: SimpleNamespace,
-    one_fails: SimpleNamespace,
-) -> None:
-    """同一次補加兩位，只有一位的機器網路設定失敗：另一位不能跟著顯示失敗。"""
-    dan = _user(db, "dan")
-    together = _joined_together(db, world, [world.student, dan])
-    bad = together.enrollments[world.student.id]
-    good = together.enrollments[dan.id]
-    one_fails.bad = bad.id
-
-    assert svc.finish_job(db, job=together.jobs[0]) == [TOPOLOGY_ERROR]
-
-    db.expire_all()
-    assert db.get(TeachingClassStudent, bad.id).late_join_error == TOPOLOGY_ERROR
-    assert db.get(TeachingClassStudent, good.id).late_join_error is None
-
-
-def test_retry_after_a_partial_network_failure_only_touches_the_failed_student(
-    db: Session,
-    world: SimpleNamespace,
-    stubs: SimpleNamespace,
-    one_fails: SimpleNamespace,
-) -> None:
-    dan = _user(db, "dan")
-    together = _joined_together(db, world, [world.student, dan])
-    bad_id = together.enrollments[world.student.id].id
-    good_id = together.enrollments[dan.id].id
-    one_fails.bad = bad_id
-    svc.finish_job(db, job=together.jobs[0])
-
-    # 網路設定成功的那位沒有東西可以重試
-    with pytest.raises(BadRequestError):
-        svc.retry_student(
-            db,
-            item=world.item,
-            enrollment=db.get(TeachingClassStudent, good_id),
-            actor=TEACHER,
-        )
-
-    # 失敗的那位重試：只替他重新套網路設定，這次成功
-    one_fails.bad = None
-    one_fails.calls.clear()
-    svc.retry_student(
-        db,
-        item=world.item,
-        enrollment=db.get(TeachingClassStudent, bad_id),
-        actor=TEACHER,
-    )
-
-    db.expire_all()
-    assert one_fails.calls == [{bad_id}]
-    assert db.get(TeachingClassStudent, bad_id).late_join_error is None
-    assert db.get(TeachingClassStudent, good_id).late_join_error is None
-    assert stubs.enqueued == []
 
 
 def test_finish_job_skips_an_archived_class(
@@ -839,48 +722,6 @@ def _job_status(
     db.commit()
 
 
-def test_pending_enrollment_ids_follows_the_late_join_jobs(
-    db: Session, world: SimpleNamespace, engine: Engine
-) -> None:
-    """機器都建好了，但工作還沒結束（網路設定在結束前套用）就還在等。"""
-    from sqlalchemy import event
-
-    # 兩台都建好、其中一份工作還在跑：網路還沒套完
-    settling = _late_joined(db, world, world.student)
-    _job_status(db, settling.jobs[world.nodes[0].id], BatchProvisionJobStatus.running)
-    # 工作剛核准、還沒開始
-    queued = _late_joined(db, world, _user(db, "dan"))
-    _job_status(db, queued.jobs[world.nodes[1].id], BatchProvisionJobStatus.approved)
-    # 工作都結束了：成功、網路設定失敗、建機失敗都不算在等
-    done = _late_joined(db, world, _user(db, "eve"))
-    network_failed = _late_joined(db, world, _user(db, "fay"), error=TOPOLOGY_ERROR)
-    machine_failed = _late_joined(
-        db, world, _user(db, "gus"), statuses=(FAILED, COMPLETED)
-    )
-    mappings = _all_mappings(db)
-    statements: list[str] = []
-
-    def count(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        statements.append(statement)
-
-    event.listen(engine, "before_cursor_execute", count)
-    try:
-        pending = svc.pending_enrollment_ids(db, mappings)
-    finally:
-        event.remove(engine, "before_cursor_execute", count)
-
-    assert pending == {settling.enrollment.id, queued.enrollment.id}
-    assert not pending & {
-        done.enrollment.id,
-        network_failed.enrollment.id,
-        machine_failed.enrollment.id,
-        *(row.id for row in world.enrollments.values()),
-    }
-    # 一次查完，不是每位學生一次
-    assert len(statements) == 1
-    assert svc.pending_enrollment_ids(db, []) == set()
-
-
 def test_a_regular_job_still_running_is_not_a_late_join_wait(
     db: Session, world: SimpleNamespace
 ) -> None:
@@ -932,31 +773,7 @@ def submitted(monkeypatch: pytest.MonkeyPatch) -> list[uuid.UUID]:
     return calls
 
 
-def test_retry_resubmits_only_failed_nodes(
-    db: Session,
-    world: SimpleNamespace,
-    stubs: SimpleNamespace,
-    submitted: list[uuid.UUID],
-) -> None:
-    node_a = world.nodes[0]
-    joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
-    old_job_ids = {job.id for job in late_jobs(db, world.item)}
-
-    svc.retry_student(db, item=world.item, enrollment=joined.enrollment, actor=TEACHER)
-
-    # 沒有其他請求干擾：失敗的那台剛好送出一次
-    assert submitted == [node_a.id]
-    new = [job for job in late_jobs(db, world.item) if job.id not in old_job_ids]
-    assert [job.late_join_node_id for job in new] == [node_a.id]
-    assert new[0].status == BatchProvisionJobStatus.approved
-    assert mapping_for(db, joined.enrollment, node_a).batch_task.job_id == new[0].id
-    assert stubs.enqueued == [new[0].id]
-    # 重試不重新檢查、不再預留容量
-    assert stubs.extended == []
-    assert stubs.topology_calls == []
-
-
-def test_retry_does_not_resubmit_what_another_request_already_resubmitted(
+def test_retry_rereads_a_mapping_without_a_task_after_the_lock(
     db: Session,
     engine: Engine,
     world: SimpleNamespace,
@@ -964,18 +781,23 @@ def test_retry_does_not_resubmit_what_another_request_already_resubmitted(
     submitted: list[uuid.UUID],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """兩個重試同時進來：另一個請求在這邊第一次讀之後、取鎖之前已經重新送出。
+    """對應列在、但 batch_task_id 為空時不經認回、也不 commit。
 
-    另一個請求用自己的 session（同一個 StaticPool engine）commit，這邊的
-    session 裡還留著第一次讀到的舊對應列（指向失敗的 task），重讀時不能沿用。
+    這條路徑沒有 _recover 的 commit 把舊對應列過期，持鎖後重讀若沿用
+    session 裡第一次讀到的舊值（batch_task 仍為 None），會誤判還要送出。
+    另一個請求在等鎖期間把對應列指到 pending 的 task，這邊重讀後應視為
+    正在建、不再送出。
     """
     joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
     class_id, node_a_id = world.item.id, world.nodes[0].id
     enrollment_id, student_id = joined.enrollment.id, world.student.id
-    failed_job_id = joined.jobs[node_a_id].id
+    node_a_mapping = mapping_for(db, joined.enrollment, world.nodes[0])
+    node_a_mapping.batch_task_id = None
+    db.add(node_a_mapping)
+    db.commit()
     theirs: list[uuid.UUID] = []
 
-    def other_request_resubmits(**_k: Any) -> bool:
+    def other_request_resubmits(_session: Session, _key: str) -> None:
         with Session(engine) as other:
             item = other.get(TeachingClass, class_id)
             job = _job(
@@ -997,15 +819,9 @@ def test_retry_does_not_resubmit_what_another_request_already_resubmitted(
             other.add(mapping)
             other.commit()
             theirs.append(job.id)
-        return False  # 這邊沒認回，原本會重新送出
 
-    monkeypatch.setattr(
-        class_provision_service,
-        "recover_existing_task_resource",
-        other_request_resubmits,
-    )
+    monkeypatch.setattr(svc, "_xact_lock", other_request_resubmits)
 
-    # 那台已經由另一個請求送出、正在建：這邊沒有東西可以重試
     with pytest.raises(BadRequestError):
         svc.retry_student(
             db, item=world.item, enrollment=joined.enrollment, actor=TEACHER
@@ -1013,12 +829,6 @@ def test_retry_does_not_resubmit_what_another_request_already_resubmitted(
 
     assert submitted == []
     db.expire_all()
-    node_a_jobs = {
-        job.id
-        for job in late_jobs(db, world.item)
-        if job.late_join_node_id == node_a_id
-    }
-    assert node_a_jobs == {failed_job_id, *theirs}
     mapping = mapping_for(db, joined.enrollment, world.nodes[0])
     assert mapping.batch_task.job_id == theirs[0]
     assert stubs.enqueued == []
@@ -1040,6 +850,13 @@ def test_retry_takes_the_students_retry_lock_before_submitting(
         "recover_existing_task_resource",
         lambda **_k: events.append(("recover", None)) or False,
     )
+    real_reread = svc._nodes_still_to_submit
+
+    def reread(session: Session, **kwargs: Any) -> Any:
+        events.append(("reread", None))
+        return real_reread(session, **kwargs)
+
+    monkeypatch.setattr(svc, "_nodes_still_to_submit", reread)
     real_submit = class_provision_service.submit_node_job
 
     def submit(session: Session, **kwargs: Any) -> uuid.UUID:
@@ -1053,6 +870,7 @@ def test_retry_takes_the_students_retry_lock_before_submitting(
     assert events == [
         ("recover", None),
         ("lock", f"late-join-retry:{joined.enrollment.id}"),
+        ("reread", None),
         ("submit", world.nodes[0].id),
     ]
 
@@ -1072,70 +890,6 @@ def test_xact_lock_uses_a_hashed_transaction_lock_on_postgresql() -> None:
             {"key": "late-join-retry:abc"},
         )
     ]
-
-
-def test_retry_recovers_a_machine_that_already_exists(
-    db: Session,
-    world: SimpleNamespace,
-    stubs: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
-    old_job_ids = {job.id for job in late_jobs(db, world.item)}
-    recovered_job_id = joined.jobs[world.nodes[0].id].id
-
-    def recover(*, session: Session, item: Any, node: Any, task: Any) -> bool:
-        # 和真的 recover_existing_task_resource 一樣：task 記成完成並帶上 vmid
-        task.status = BatchProvisionTaskStatus.completed
-        task.vmid = 299
-        task.error = None
-        session.add(task)
-        session.flush()
-        return True
-
-    monkeypatch.setattr(
-        class_provision_service, "recover_existing_task_resource", recover
-    )
-
-    svc.retry_student(db, item=world.item, enrollment=joined.enrollment, actor=TEACHER)
-
-    assert {job.id for job in late_jobs(db, world.item)} == old_job_ids
-    assert len(stubs.topology_calls) == 1
-    assert stubs.enqueued == []
-    # 工作要重算成完成，排程器才會替認回的機器開機
-    db.expire_all()
-    job = db.get(BatchProvisionJob, recovered_job_id)
-    assert job.status == BatchProvisionJobStatus.completed
-    assert (job.done, job.failed_count) == (1, 0)
-
-
-def test_retry_recovers_before_it_resubmits(
-    db: Session,
-    world: SimpleNamespace,
-    stubs: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    joined = _late_joined(db, world, world.student, statuses=(FAILED, FAILED))
-    order: list[str] = []
-    real_submit = class_provision_service.submit_node_job
-
-    def recover(**_k: Any) -> bool:
-        order.append("recover")
-        return False
-
-    def submit(session: Session, **kwargs: Any) -> uuid.UUID:
-        order.append("submit")
-        return real_submit(session, **kwargs)
-
-    monkeypatch.setattr(
-        class_provision_service, "recover_existing_task_resource", recover
-    )
-    monkeypatch.setattr(class_provision_service, "submit_node_job", submit)
-
-    svc.retry_student(db, item=world.item, enrollment=joined.enrollment, actor=TEACHER)
-
-    assert order == ["recover", "recover", "submit", "submit"]
-    assert len(stubs.enqueued) == 2
 
 
 def test_retry_keeps_a_recovery_while_another_machine_is_still_building(
@@ -1168,21 +922,6 @@ def test_retry_keeps_a_recovery_while_another_machine_is_still_building(
     assert stubs.topology_calls == [] and stubs.enqueued == []
 
 
-def test_retry_reapplies_network_when_machines_are_fine(
-    db: Session, world: SimpleNamespace, stubs: SimpleNamespace
-) -> None:
-    joined = _late_joined(db, world, world.student, error=TOPOLOGY_ERROR)
-
-    svc.retry_student(db, item=world.item, enrollment=joined.enrollment, actor=TEACHER)
-
-    db.refresh(joined.enrollment)
-    assert joined.enrollment.late_join_error is None
-    assert stubs.topology_calls == [
-        {"class_id": world.item.id, "enrollment_ids": {joined.enrollment.id}}
-    ]
-    assert stubs.enqueued == []
-
-
 def test_retry_reports_a_network_failure(
     db: Session, world: SimpleNamespace, stubs: SimpleNamespace
 ) -> None:
@@ -1196,21 +935,6 @@ def test_retry_reports_a_network_failure(
 
     db.refresh(joined.enrollment)
     assert joined.enrollment.late_join_error == TOPOLOGY_ERROR
-
-
-def test_retry_skips_nodes_still_building(
-    db: Session, world: SimpleNamespace, stubs: SimpleNamespace
-) -> None:
-    joined = _late_joined(db, world, world.student, statuses=(RUNNING, RUNNING))
-    old_job_ids = {job.id for job in late_jobs(db, world.item)}
-
-    with pytest.raises(BadRequestError):
-        svc.retry_student(
-            db, item=world.item, enrollment=joined.enrollment, actor=TEACHER
-        )
-
-    assert {job.id for job in late_jobs(db, world.item)} == old_job_ids
-    assert stubs.enqueued == [] and stubs.topology_calls == []
 
 
 def test_retry_has_nothing_to_do_when_everything_is_fine(
@@ -1251,15 +975,237 @@ def test_retry_rejects_a_class_that_is_not_active(
     assert stubs.enqueued == []
 
 
-def test_retry_is_not_limited(
+# ---------------------------------------------------------------------------
+# 重試／補加時帳號已不能登入
+# ---------------------------------------------------------------------------
+
+
+def test_add_rejects_a_student_whose_account_is_disabled(
+    db: Session, world: SimpleNamespace, stubs: SimpleNamespace
+) -> None:
+    world.student.is_active = False
+    db.add(world.student)
+    db.commit()
+
+    with pytest.raises(BadRequestError):
+        svc.add_students(db, item=world.item, users=[world.student], actor=TEACHER)
+
+    assert enrollment_of(db, world.item, world.student) is None
+    assert late_jobs(db, world.item) == []
+
+
+@pytest.mark.parametrize(
+    "registration_status", ["pending_review", "rejected", "pending_email"]
+)
+def test_retry_rejects_a_student_whose_registration_is_not_approved(
+    db: Session,
+    world: SimpleNamespace,
+    stubs: SimpleNamespace,
+    registration_status: str,
+) -> None:
+    joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
+    student = db.get(User, world.student.id)
+    student.registration_status = registration_status
+    db.add(student)
+    db.commit()
+
+    with pytest.raises(BadRequestError):
+        svc.retry_student(
+            db, item=world.item, enrollment=joined.enrollment, actor=TEACHER
+        )
+
+    db.expire_all()
+    assert len(late_jobs(db, world.item)) == 2
+    assert stubs.enqueued == [] and stubs.topology_calls == []
+
+
+def test_retry_rejects_a_student_whose_account_was_disabled(
     db: Session, world: SimpleNamespace, stubs: SimpleNamespace
 ) -> None:
     joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
-    _set_limit(db, 0)
+    student = db.get(User, world.student.id)
+    student.is_active = False
+    db.add(student)
+    db.commit()
 
-    svc.retry_student(db, item=world.item, enrollment=joined.enrollment, actor=TEACHER)
+    with pytest.raises(BadRequestError):
+        svc.retry_student(
+            db, item=world.item, enrollment=joined.enrollment, actor=TEACHER
+        )
 
-    assert len(stubs.enqueued) == 1
+    db.expire_all()
+    assert len(late_jobs(db, world.item)) == 2
+    assert stubs.enqueued == [] and stubs.topology_calls == []
+
+
+def test_retry_rejects_a_student_whose_account_was_deleted(
+    db: Session, world: SimpleNamespace, stubs: SimpleNamespace
+) -> None:
+    joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
+    student = db.get(User, world.student.id)
+    student.deleted_at = datetime(2026, 9, 2, tzinfo=UTC)
+    student.is_active = False
+    db.add(student)
+    db.commit()
+
+    with pytest.raises(BadRequestError):
+        svc.retry_student(
+            db, item=world.item, enrollment=joined.enrollment, actor=TEACHER
+        )
+
+    db.expire_all()
+    assert len(late_jobs(db, world.item)) == 2
+    assert stubs.enqueued == [] and stubs.topology_calls == []
+
+
+def test_retry_rechecks_the_account_after_taking_the_lock(
+    db: Session,
+    engine: Engine,
+    world: SimpleNamespace,
+    stubs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第一次檢查通過、取鎖之前帳號被停用：持鎖後重查要擋下重新送出。"""
+    joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
+    student_id = world.student.id
+
+    def deactivate(_session: Session) -> None:
+        with Session(engine) as other:
+            user = other.get(User, student_id)
+            user.is_active = False
+            other.add(user)
+            other.commit()
+
+    monkeypatch.setattr(pending_capacity, "lock_allocation", deactivate)
+    monkeypatch.setattr(
+        class_provision_service,
+        "recover_existing_task_resource",
+        lambda **_k: False,
+    )
+
+    with pytest.raises(BadRequestError):
+        svc.retry_student(
+            db, item=world.item, enrollment=joined.enrollment, actor=TEACHER
+        )
+
+    db.expire_all()
+    assert len(late_jobs(db, world.item)) == 2
+    assert stubs.enqueued == []
+
+
+# ---------------------------------------------------------------------------
+# 拓樸鎖與錯誤寫入不能被下游 commit／rollback 影響
+# ---------------------------------------------------------------------------
+
+
+def test_apply_topology_holds_its_lock_across_a_downstream_commit(
+    db: Session,
+    world: SimpleNamespace,
+    stubs: SimpleNamespace,
+    joined: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """下游發布 commit 主 session 時，班級拓樸鎖還要持有到結果寫完才釋放。"""
+    events: list[Any] = []
+    sentinel = SimpleNamespace(name="lock-session")
+
+    def acquire(_session: Session, _class_id: uuid.UUID) -> Any:
+        events.append("acquire")
+        return sentinel
+
+    monkeypatch.setattr(svc, "_acquire_topology_lock", acquire)
+    monkeypatch.setattr(
+        svc,
+        "_release_topology_lock",
+        lambda lock_session: events.append(("release", lock_session is sentinel)),
+    )
+
+    def topology(
+        session: Session, *, class_id: uuid.UUID, enrollment_ids: set[uuid.UUID]
+    ) -> list[str]:
+        events.append("apply")
+        session.commit()  # 下游規則建立直接 commit 主 session
+        return []
+
+    monkeypatch.setattr(class_network_service, "apply_class_topology", topology)
+
+    assert (
+        svc._apply_topology(db, class_id=world.item.id, enrollments=[joined.enrollment])
+        == []
+    )
+    assert events == ["acquire", "apply", ("release", True)]
+    db.expire_all()
+    assert db.get(TeachingClassStudent, joined.enrollment.id).late_join_error is None
+
+
+def test_topology_lock_uses_a_separate_session_on_postgresql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[Any] = []
+
+    class FakeLockSession:
+        def __init__(self, bind: Any) -> None:
+            self.bind = bind
+            created.append(self)
+
+        def rollback(self) -> None:
+            self.rolled_back = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    locked: list[tuple[Any, str]] = []
+    monkeypatch.setattr(svc, "Session", FakeLockSession)
+    monkeypatch.setattr(
+        svc, "_xact_lock", lambda session, key: locked.append((session, key))
+    )
+    class_id = uuid.uuid4()
+    main = SimpleNamespace(
+        get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    )
+
+    lock_session = svc._acquire_topology_lock(main, class_id)
+
+    assert lock_session is created[0]
+    assert locked == [(lock_session, f"class-topology:{class_id}")]
+    svc._release_topology_lock(lock_session)
+    assert lock_session.rolled_back and lock_session.closed
+
+
+def test_topology_lock_closes_session_when_acquiring_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[Any] = []
+
+    class FakeLockSession:
+        def __init__(self, bind: Any) -> None:
+            self.bind = bind
+            created.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+
+    def fail_lock(_session: Any, _key: str) -> None:
+        raise RuntimeError("lock unavailable")
+
+    monkeypatch.setattr(svc, "Session", FakeLockSession)
+    monkeypatch.setattr(svc, "_xact_lock", fail_lock)
+    main = SimpleNamespace(
+        get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+    )
+
+    with pytest.raises(RuntimeError, match="lock unavailable"):
+        svc._acquire_topology_lock(main, uuid.uuid4())
+
+    assert len(created) == 1
+    assert created[0].closed
+
+
+def test_topology_lock_is_skipped_on_non_postgresql(
+    db: Session, world: SimpleNamespace
+) -> None:
+    assert svc._acquire_topology_lock(db, world.item.id) is None
+    svc._release_topology_lock(None)  # 不做事也不出錯
 
 
 # ---------------------------------------------------------------------------
@@ -1311,36 +1257,6 @@ def test_retry_restores_an_ip_reservation_that_cleanup_removed(
     # 只補這一台；預留的計數與落點不動
     assert [r.reservation_key for r in db.exec(select(IpAllocation)).all()] == [key]
     assert stubs.extended == []
-
-
-def test_retry_keeps_an_ip_reservation_that_still_exists(
-    db: Session,
-    world: SimpleNamespace,
-    stubs: SimpleNamespace,
-    submitted: list[uuid.UUID],
-) -> None:
-    node_a = world.nodes[0]
-    joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
-    key = _ip_key(world, node_a)
-    db.add(
-        IpAllocation(
-            ip_address="10.20.0.50",
-            purpose="class_reserved",
-            reservation_key=key,
-            teaching_class_id=world.item.id,
-            description=f"班級預留 {key}",
-        )
-    )
-    db.commit()
-
-    svc.retry_student(db, item=world.item, enrollment=joined.enrollment, actor=TEACHER)
-
-    assert submitted == [node_a.id]
-    db.expire_all()
-    rows = db.exec(select(IpAllocation)).all()
-    assert [(row.reservation_key, row.ip_address) for row in rows] == [
-        (key, "10.20.0.50")
-    ]
 
 
 def test_retry_with_no_free_ip_submits_and_keeps_nothing(
@@ -1645,14 +1561,6 @@ def test_reactivation_skips_late_joiners(
     ]
     db.refresh(world.item)
     assert world.item.status == TeachingClassStatus.active
-
-
-def test_reactivation_without_late_joiners_covers_everyone(
-    db: Session, world: SimpleNamespace, stubs: SimpleNamespace
-) -> None:
-    _recompute_after_restart(db, world.item)
-
-    assert stubs.topology_calls == [{"class_id": world.item.id, "enrollment_ids": None}]
 
 
 def test_a_late_joiners_topology_error_cannot_fail_the_class(

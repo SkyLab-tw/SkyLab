@@ -149,7 +149,11 @@ def downgrade() -> None:
         sa.Column(
             "resource_vmid",
             sa.Integer(),
-            sa.ForeignKey("resources.vmid", ondelete="SET NULL"),
+            sa.ForeignKey(
+                "resources.vmid",
+                ondelete="SET NULL",
+                name="fk_vm_migration_jobs_resource_vmid",
+            ),
         ),
         sa.Column("source_node", sa.String(length=255)),
         sa.Column("target_node", sa.String(length=255), nullable=False),
@@ -165,4 +169,35 @@ def downgrade() -> None:
         sa.Column("started_at", sa.DateTime(timezone=True)),
         sa.Column("finished_at", sa.DateTime(timezone=True)),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+    )
+    # y6z7a8b9c0d1、z7a8b9c0d1e2、ed01 建立的索引：降版到這些版本之前時，
+    # 它們的 downgrade 會依同名刪除索引，少了就整次降版失敗。
+    op.create_index(
+        op.f("ix_vm_migration_jobs_request_id"), "vm_migration_jobs", ["request_id"]
+    )
+    op.create_index(op.f("ix_vm_migration_jobs_vmid"), "vm_migration_jobs", ["vmid"])
+    op.create_index(
+        op.f("ix_vm_migration_jobs_rebalance_epoch"),
+        "vm_migration_jobs",
+        ["rebalance_epoch"],
+    )
+    op.create_index(
+        op.f("ix_vm_migration_jobs_requested_at"),
+        "vm_migration_jobs",
+        ["requested_at"],
+    )
+    op.create_index(
+        op.f("ix_vm_migration_jobs_available_at"),
+        "vm_migration_jobs",
+        ["available_at"],
+    )
+    op.create_index(
+        op.f("ix_vm_migration_jobs_claim_expires_at"),
+        "vm_migration_jobs",
+        ["claim_expires_at"],
+    )
+    op.create_index(
+        op.f("ix_vm_migration_jobs_resource_vmid"),
+        "vm_migration_jobs",
+        ["resource_vmid"],
     )

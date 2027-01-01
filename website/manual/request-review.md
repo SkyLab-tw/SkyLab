@@ -90,7 +90,7 @@ Administrators only. Listing all requests, loading the resource assessment and s
 
 1. Open the **Approved**, **Rejected**, **Expired** or **All** tab and click a request.
 2. **Review Notes** shows your note and when it was reviewed, or **No notes entered**.
-3. For an approved spec change, **Apply Result** shows **Specs applied** (with the time), **Applying (shutdown → reconfigure → start)**, **Waiting for the requester to click Apply**, or the error if applying failed.
+3. For an approved spec change, **Apply Result** shows **Applied** (with the time), **Applying (shutdown → reconfigure → start)**, **Waiting for the requester to click Apply**, or the error if applying failed.
 
 ![Check a past decision (numbers match the steps above)](/manual-shots/en/request-review/s08.webp)
 

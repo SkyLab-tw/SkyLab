@@ -15,13 +15,13 @@ import logging
 import uuid
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
 import pytest
 from sqlalchemy import Engine
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 import app.models  # noqa: F401  (create_all 要看得到全部的表)
 from app.core.config import settings
@@ -57,6 +57,7 @@ from app.services.resource import (
 from app.services.scheduling import recurrence_scheduler
 from app.services.user import audit_service
 from app.services.vm import gpu_change_guard
+from tests.utils.sqlite import sqlite_engine
 
 pytestmark = pytest.mark.real_gpu_change_guard
 
@@ -74,12 +75,7 @@ APPLYING = t("gpu_change.applying")
 
 @pytest.fixture
 def engine() -> Engine:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     return engine
 
 
@@ -216,6 +212,7 @@ def guest(
         "ciuser": "student",
         "ostype": "l26",
         "scsi0": "local-lvm:vm-150-disk-0,size=32G",
+        "ide2": "local-lvm:vm-150-cloudinit,media=cdrom,size=4M",
         "net0": "virtio=BC:24:11:00:00:01,bridge=vmbr0",
         "boot": "order=scsi0;net0",
         "sshkeys": quote(f"{PLATFORM_KEY}\n{USER_KEY}", safe=""),
@@ -1122,7 +1119,15 @@ def test_machine_settings_allowed_when_not_applying(
     admin: User,
     guest: dict[str, Any],
     pve: dict[str, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # update_boot_options 寫完會再讀一次開機選項，讀 ISO 儲存區設定要走替身，
+    # 不能真的去查節點歸屬。
+    monkeypatch.setattr(
+        settings_service,
+        "get_proxmox_settings_for_node",
+        lambda _node: SimpleNamespace(iso_storage="local"),
+    )
     # 已套用完的顯卡調整與別台機器的套用都不擋這台
     _gpu_request(session, applied_at=datetime.now(timezone.utc))
     _gpu_request(session, vmid=VMID + 1)

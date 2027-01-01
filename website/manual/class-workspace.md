@@ -37,7 +37,7 @@ When the window is too narrow for the whole tab bar of an active class, the tabs
    - **Some machines or network settings failed** — see [Recover from a partly failed build](#recover-from-a-partly-failed-build).
    - **Class is ready** — the class is active.
    - **Class has ended** — the class is archived.
-3. The **This week's class** (or **Next class**, **Current week**, **Last week**) card shows the week number (with the day, for a class that meets more than once a week), topic, date and file count. **View all weeks** opens **Weekly Content**.
+3. The **This week's class** (or **Next class**, **Current week**, **Final week**) card shows the week number (with the day, for a class that meets more than once a week), topic, date and file count. **View all weeks** opens **Weekly Content**.
 4. The machine row shows either how many machines will be provisioned (before submission) or how many are ready (after). Click it to open **Teaching Environment**.
 5. Expand **Class info** to see the **Course period**, the **Boot lead time** before class and the **Shutdown after class** grace period.
 
@@ -130,7 +130,7 @@ After you submit for provisioning, the environment is locked (**Settings locked*
 1. Make sure the roster and the teaching environment are set. The status card runs a capacity check and shows the machines, CPU, memory, disk and IP addresses the class needs.
 2. If the check passes, click **Confirm and submit for provisioning**. If it does not pass, the card lists the issues and the button stays disabled.
 3. Confirm **Submit for review**. The roster, course environment and schedule are locked and the request goes to an administrator (see [Class Review](/manual/batch-review)). Once the class is active, students can still be added late (see [Add students](#add-students)).
-4. After approval, the class shows **Building the environment for the whole class** until every machine is built.
+4. After approval, the class shows **Building the environment for the whole class** until this round of building ends, even if some machines have already failed. If any machine failed, the card then changes to **Some machines or network settings failed**; see [Recover from a partly failed build](#recover-from-a-partly-failed-build).
 
 ![Submit for provisioning (numbers match the steps above)](/manual-shots/en/class-workspace/s08.webp)
 
@@ -138,10 +138,14 @@ After you submit for provisioning, the environment is locked (**Settings locked*
 
 When the status card says **Some machines or network settings failed**:
 
-1. Click **Retry failed items** to resubmit only the students whose machines aren't complete. If the retry finishes the class, it becomes active.
+1. Click **Retry failed items** to resubmit only the students whose machines aren't complete. The resubmitted machines go to an administrator for review again and are built once approved. If the retry finishes the class, it becomes active.
 2. If no machine was created at all, you can instead click **Unlock and return to editing** and confirm **Release and return**. Reserved capacity and IP addresses are released and you can change the students, environment or schedule and submit again.
 
 ![Recover from a partly failed build (numbers match the steps above)](/manual-shots/en/class-workspace/s09.webp)
+
+While machines are still being built, the card keeps showing **Building the environment for the whole class** and there is no retry button, even if the failed count on a provisioning job is already above zero. **Retry failed items** appears after every machine in this round has finished. If your page is out of date and you click it while machines are still being built, the retry is refused with "Machines for this class are still being created. Wait for this round to finish, then retry."
+
+If a machine failed partway through (for example, creating it timed out or the connection to PVE dropped), a half-built machine may still be on PVE and hold the student's reserved IP address. The platform removes the leftover and frees the address by itself, usually within 10 to 20 minutes, or longer if PVE is still working on the machine or cannot be reached. If the retry runs before then, that student's machine fails again; wait a while and retry once more. If it still fails, contact an administrator.
 
 ### Edit weekly content
 
@@ -149,7 +153,7 @@ When the status card says **Some machines or network settings failed**:
 2. Type the **Topic / task** for the week. This is the title students see on the course page.
 3. Drag files into **Task files** or click to choose them. Each file is saved to the server as soon as its upload finishes. Click **×** next to a file name to move it to the [Recycle Bin](/manual/recycle-bin) immediately; a message reads **Moved "`<file name>`" to the Recycle Bin; you can restore it within 30 days**, and a restored file returns to its week.
 4. Switch the week between **Draft** and **Publish**. Students only see a published week's topic and files; once you publish and save, students on the roster see it right away, without waiting for the machines to be built and whatever the class date is. If the topic is empty when you click **Publish**, the topic field is highlighted and you are asked to add one first.
-5. Click **Save weekly content**. Topics and publishing status are stored only when you save; leaving without saving loses them (uploaded files are already stored).
+5. Click **Save weekly content**. Topics and publishing status are stored only when you save; if you switch tabs or leave the page with unsaved changes, you are asked to confirm first, and leaving without saving loses them (uploaded files are already stored). A published week with an empty topic cannot be saved.
 
 ![Edit weekly content (numbers match the steps above)](/manual-shots/en/class-workspace/s10.webp)
 
@@ -202,7 +206,7 @@ When the status card says **Some machines or network settings failed**:
 
 1. Click **⋯** → **Archive and reclaim**.
 2. Confirm. Future scheduling stops, unfinished provisioning is cancelled and every machine in the class is reclaimed; reclaimed machines are deleted right away and skip the Recycle Bin. The class and course records are kept.
-3. If some resources could not be submitted for reclamation, the status card shows **Retry reclamation**. Click it to resubmit the remaining resources.
+3. If some resources could not be submitted for reclamation, the status card shows **Retry reclamation**. Click it to resubmit the remaining resources. Machines with an open mining incident are kept until an administrator has reviewed it, then reclaimed automatically; a notice tells you how many.
 
 After archiving, the **⋯** menu disappears and the schedule, roster and machines can no longer be changed; **Weekly Content** stays editable (add topics, upload or delete files, switch publishing), and students see the updates.
 

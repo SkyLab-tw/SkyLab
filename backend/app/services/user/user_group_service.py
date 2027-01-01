@@ -14,6 +14,7 @@ from sqlmodel.sql.expression import Select
 from app.core.i18n import t
 from app.exceptions import ConflictError, NotFoundError
 from app.models import AuditAction, User, UserGroup, UserGroupMember, UserRole
+from app.repositories import user as user_repo
 from app.schemas.user_group import (
     UserGroupIn,
     UserGroupMemberPublic,
@@ -23,7 +24,7 @@ from app.schemas.user_group import (
     UserGroupsPublic,
 )
 from app.services.recycle_bin.core import mark_trashed
-from app.services.user import audit_service
+from app.services.user import audit_service, roster_csv
 
 
 def _live_members_statement(
@@ -224,6 +225,38 @@ def _existing_member_ids(session: Session, group_id: uuid.UUID) -> set[uuid.UUID
     )
 
 
+def _lock_group(session: Session, group_id: uuid.UUID) -> UserGroup:
+    """鎖住群組列並重讀最新狀態；兩個請求同時加入同一群組時，後一個
+    要等前一個 commit 才查得到既有成員。"""
+    group = session.get(
+        UserGroup, group_id, populate_existing=True, with_for_update=True
+    )
+    if group is None:
+        raise NotFoundError(t("userGroup.notFound"))
+    return group
+
+
+def _insert_members(
+    session: Session, group_id: uuid.UUID, user_ids: list[uuid.UUID]
+) -> int:
+    """寫入成員列，回傳實際新增的筆數。
+
+    既有成員檢查與寫入之間仍可能被另一個請求搶先（例如 SQLite 沒有列鎖、
+    或對方繞過鎖寫入）：每筆用儲存點寫入並 flush，撞到 (group_id, user_id)
+    主鍵時只回滾這一筆、跳過已加入的人，不讓整批以 500 失敗。
+    """
+    added = 0
+    for user_id in user_ids:
+        try:
+            with session.begin_nested():
+                session.add(UserGroupMember(group_id=group_id, user_id=user_id))
+                session.flush()
+        except IntegrityError:
+            continue
+        added += 1
+    return added
+
+
 def add_members(
     *,
     session: Session,
@@ -232,7 +265,7 @@ def add_members(
     emails: list[str],
     actor_id: uuid.UUID,
 ) -> UserGroupMembersResult:
-    group = get_group(session=session, group_id=group_id)
+    group = _lock_group(session, group_id)
     targets: dict[uuid.UUID, User] = {}
     not_found: list[str] = []
 
@@ -252,31 +285,40 @@ def add_members(
             else:
                 not_found.append(str(user_id))
 
-    wanted_emails = list(
-        dict.fromkeys(email.strip().lower() for email in emails if email.strip())
-    )
-    if wanted_emails:
-        by_email = {
-            user.email.lower(): user
-            for user in session.exec(
-                select(User).where(
-                    func.lower(User.email).in_(wanted_emails),
-                    col(User.deleted_at).is_(None),
-                )
-            )
-        }
-        for email in wanted_emails:
-            if email in by_email:
-                targets[by_email[email].id] = by_email[email]
+    # 信箱讀法與班級名單共用 roster_csv.normalize_email：通訊錄格式
+    # （「王小明 <s1@school.edu>」）也要找得到人；讀不出信箱的列回原樣。
+    wanted: dict[str, None] = {}
+    for raw in emails:
+        value = raw.strip()
+        if not value:
+            continue
+        email = roster_csv.normalize_email(value)
+        if email is None:
+            if value not in not_found:
+                not_found.append(value)
+        else:
+            wanted.setdefault(email)
+    if wanted:
+        # 同一信箱只差大小寫可能有好幾個未刪除帳號：一個都不加，
+        # 不要像以前用小寫信箱當 key 默默留下最後一筆。
+        accounts = user_repo.users_by_email_ignoring_case(
+            session=session, emails=list(wanted)
+        )
+        for email in wanted:
+            live = [user for user in accounts.get(email, []) if user.deleted_at is None]
+            if len(live) > 1:
+                not_found.append(email)
+            elif live:
+                targets[live[0].id] = live[0]
             else:
                 not_found.append(email)
 
     existing = _existing_member_ids(session, group.id)
-    added = 0
-    for user_id in targets:
-        if user_id not in existing:
-            session.add(UserGroupMember(group_id=group.id, user_id=user_id))
-            added += 1
+    added = _insert_members(
+        session,
+        group.id,
+        [user_id for user_id in targets if user_id not in existing],
+    )
     if added:
         audit_service.log_action(
             session=session,

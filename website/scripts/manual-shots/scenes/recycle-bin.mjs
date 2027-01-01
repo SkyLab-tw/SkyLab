@@ -88,7 +88,9 @@ const tick = (s, name) => row(s, name).locator("td").first().locator("label");
 // The row buttons are named after their item ("Restore “docker-practice”").
 const restoreBtn = (s, name) => row(s, name).getByRole("button", { name: s.t(`Restore “${name}”`, `還原「${name}」`), exact: true });
 const purgeBtn = (s, name) => row(s, name).getByRole("button", { name: s.t(`Delete “${name}” forever`, `永久刪除「${name}」`), exact: true });
-const sourceSelect = (s) => s.page.locator("select").first();
+// The source filter is a SegmentedControl (RecycleBinPage.sourceLabel): expanded it
+// shows every segment at once, collapsed it is one trigger button opening a listbox.
+const sourceGroup = (s) => s.page.getByRole("group", { name: s.t("Source", "來源"), exact: true });
 const confirmBox = (s) => s.page.getByRole("alertdialog");
 const toast = (s) => s.page.locator("[data-sonner-toast]").first();
 
@@ -106,8 +108,8 @@ async function open(s) {
   await s.settle(300);
 }
 
-// Headless Chrome paints neither native title tooltips nor the option list of a <select>:
-// draw a box like the browser's under (or beside) an element.
+// Headless Chrome paints no native title tooltips: draw a box like the browser's
+// under (or beside) an element.
 async function drawBox(s, id, lines, at, extra = "") {
   await s.page.evaluate(({ id, lines, at, extra }) => {
     const d = document.createElement("div");
@@ -164,19 +166,28 @@ export default {
       run: async (s) => {
         await s.page.setViewportSize({ width: 1440, height: 1100 });
         await open(s);
-        const select = sourceSelect(s);
-        const options = await select.locator("option").evaluateAll((os) => os.map((o) => ({ text: o.textContent, selected: o.selected })));
-        const sb = await select.boundingBox();
-        const list = await drawBox(s, "__bin_options", options, { x: sb.x, y: sb.y + sb.height + 2 }, `min-width:${Math.round(sb.width)}px;padding:2px 0`);
-        await s.shot(1, [select, list], { crop: await pageCrop(s), scroll: false });
-        await s.page.evaluate(() => document.getElementById("__bin_options")?.remove());
-        await select.selectOption("resource");
-        await s.settle(400);
+        const group = sourceGroup(s);
+        // Expanded, every segment (with its count) is already on screen; collapsed,
+        // the only control is the trigger, and the options live in its listbox.
+        const trigger = group.locator('button[aria-haspopup="listbox"]');
+        // Anchor on the count badge too: "機器" is a prefix of "機器範本", so a
+        // bare ^機器 matches both segments and Playwright strict mode throws.
+        const machineName = new RegExp(`^${s.t("Machine", "機器")}\\s*\\d+$`);
+        if ((await trigger.count()) > 0) {
+          await s.click(trigger, { wait: 400 });
+          const listbox = s.page.getByRole("listbox", { name: s.t("Source", "來源"), exact: true });
+          await listbox.waitFor();
+          await s.shot(1, [trigger, listbox], { crop: await pageCrop(s), scroll: false });
+          await s.click(listbox.getByRole("option", { name: machineName }), { wait: 400 });
+        } else {
+          await s.shot(1, group, { crop: await pageCrop(s), scroll: false });
+          await s.click(group.getByRole("button", { name: machineName }), { wait: 400 });
+        }
         const badges = [];
         for (const n of ["docker-practice", "go-api-lab", "web-final-project", "redis-cache-old"]) {
           badges.push((await cell(s, n, "kind")).locator("span").first());
         }
-        await s.shot(2, [select, ...badges], { crop: await pageCrop(s), scroll: false, newFrame: true });
+        await s.shot(2, [group, ...badges], { crop: await pageCrop(s), scroll: false, newFrame: true });
       },
     },
     // s03 Restore an item

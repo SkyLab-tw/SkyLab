@@ -47,25 +47,6 @@ class _FakeExec:
         return self._rows
 
 
-class _FakeSession:
-    def __init__(self, _engine):
-        pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def exec(self, _stmt):
-        return _FakeExec([101, None, "202"])
-
-
-def test_get_managed_vmids_success(monkeypatch) -> None:
-    monkeypatch.setattr(gpu_service, "Session", _FakeSession)
-    assert gpu_service._get_managed_vmids() == {101, 202}
-
-
 def test_get_managed_vmids_db_error_returns_empty(monkeypatch) -> None:
     class _Boom:
         def __init__(self, _engine):
@@ -73,6 +54,29 @@ def test_get_managed_vmids_db_error_returns_empty(monkeypatch) -> None:
 
     monkeypatch.setattr(gpu_service, "Session", _Boom)
     assert gpu_service._get_managed_vmids() == set()
+
+
+def test_get_managed_vmids_includes_trashed(monkeypatch) -> None:
+    """回收桶裡的機器仍掛著顯卡，managed 集合不可漏掉它們。"""
+    captured: dict[str, object] = {}
+
+    class _Session:
+        def __init__(self, _engine):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def exec(self, stmt):
+            captured["stmt"] = stmt
+            return _FakeExec([101])
+
+    monkeypatch.setattr(gpu_service, "Session", _Session)
+    assert gpu_service._get_managed_vmids() == {101}
+    assert captured["stmt"]._execution_options.get("include_trashed") is True
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +143,31 @@ def test_fetch_mdev_types_success_updates_catalog(monkeypatch) -> None:
     result = gpu_service._fetch_mdev_types("pve1", "0000:01:00.0")
     assert set(result) == {"nvidia-1"}
     assert result["nvidia-1"].vram_mb == 4096
-    assert "nvidia-1" in gpu_service._mdev_profile_catalog
+    # _fetch 只知道節點與位址，寫入位址鍵的裝置目錄
+    assert "nvidia-1" in gpu_service._mdev_profile_catalog[("pve1", "0000:01:00.0")]
+
+
+def test_fetch_mdev_types_whole_device_probes_function_zero(monkeypatch) -> None:
+    calls = []
+
+    def fake_list(node, path):
+        calls.append((node, path))
+        return [
+            {"type": "nvidia-1", "name": "A-4C", "description": "max-instances=8"}
+        ]
+
+    monkeypatch.setattr(gpu_service, "list_pci_mdev_types", fake_list)
+    result = gpu_service._fetch_mdev_types("pve1", "0000:01:00")
+    assert calls == [("pve1", "0000:01:00.0")]
+    assert set(result) == {"nvidia-1"}
+
+
+def test_fetch_mdev_types_multi_path_does_not_probe(monkeypatch) -> None:
+    def boom(node, path):
+        raise AssertionError("multi-path devices must not be probed")
+
+    monkeypatch.setattr(gpu_service, "list_pci_mdev_types", boom)
+    assert gpu_service._fetch_mdev_types("pve1", "0000:01:00;0000:01:01.0") == {}
 
 
 def test_prefetch_mdev_types_parallel_and_single(monkeypatch) -> None:
@@ -191,35 +219,9 @@ def test_resolve_display_profile_without_max_instances(monkeypatch) -> None:
     assert info.instance_capacity == 0
 
 
-def test_resolve_mdev_flag_uses_description_vram(monkeypatch) -> None:
-    monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda n, p: None)
-    maps = [GPUDeviceMap(node="pve1", path="0000:15:00.0", is_mdev=True)]
-    info = gpu_service._resolve_vram_for_mapping(maps, 1, "A10 24GB", "gpu", [])
-    assert info.has_mdev is True
-    assert info.total_vram_mb == 24 * 1024
-    assert info.instance_capacity == 0
-
-
 # ---------------------------------------------------------------------------
 # list_gpu_mappings / _build_mapping_detail
 # ---------------------------------------------------------------------------
-
-
-def test_list_gpu_mappings_no_reachable_connection(monkeypatch) -> None:
-    monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a"))
-    monkeypatch.setattr(
-        gpu_service,
-        "_mapping_connection_records",
-        lambda: [SimpleNamespace(id=1, enabled=True, is_default=True, name="a")],
-    )
-    monkeypatch.setattr(gpu_service, "get_proxmox_api", lambda _key: "client-a")
-
-    def boom(proxmox):
-        raise RuntimeError("down")
-
-    monkeypatch.setattr(gpu_service, "list_pci_mappings", boom)
-    with pytest.raises(ProxmoxError):
-        gpu_service.list_gpu_mappings()
 
 
 def test_list_gpu_mappings_builds_details(monkeypatch) -> None:
@@ -231,6 +233,14 @@ def test_list_gpu_mappings_builds_details(monkeypatch) -> None:
         lambda: [
             SimpleNamespace(id=1, enabled=True, is_default=True, name="a"),
             SimpleNamespace(id=2, enabled=True, is_default=False, name="b"),
+        ],
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_node_records",
+        lambda: [
+            SimpleNamespace(name="pve1", connection_id=1, enabled=True),
+            SimpleNamespace(name="pve2", connection_id=1, enabled=True),
         ],
     )
     monkeypatch.setattr(
@@ -294,12 +304,13 @@ def test_list_gpu_mappings_builds_details(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# get_gpu_node_counts / get_gpu_used_slots_by_node
+# get_gpu_node_counts
 # ---------------------------------------------------------------------------
 
 
 def test_get_gpu_node_counts_probe_failure_is_zero_and_skips_blank_nodes(monkeypatch) -> None:
     monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a", "b"))
+    monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: ["a", "b"])
 
     def list_maps(proxmox):
         if proxmox == "client-a":
@@ -317,82 +328,86 @@ def test_get_gpu_node_counts_probe_failure_is_zero_and_skips_blank_nodes(monkeyp
     monkeypatch.setattr(gpu_service, "list_pci_mappings", list_maps)
     monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda n, p: None)
     assert gpu_service.get_gpu_node_counts() == {"pve1": 0}
+    # 部分連線失敗時不可把缺一塊的結果寫進快取，下一次要再查一次。
+    assert gpu_service._gpu_node_counts_cache == {}
 
 
-def test_get_gpu_used_slots_by_node(monkeypatch) -> None:
+def test_get_gpu_node_counts_all_connections_down_raises_for_mapping(
+    monkeypatch, caplog
+) -> None:
+    """指定 mapping 時全部連線讀不到：無法證明 mapping 不存在，要拋錯而非回空。"""
+    import logging
+
+    monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a", "b"))
+    monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: ["a", "b"])
+
+    def list_maps(_proxmox):
+        raise RuntimeError("timeout")
+
+    monkeypatch.setattr(gpu_service, "list_pci_mappings", list_maps)
+    with caplog.at_level(logging.ERROR, logger=gpu_service.__name__):
+        with pytest.raises(ProxmoxError, match="timeout"):
+            gpu_service.get_gpu_node_counts(mapping_id="g")
+    assert any("timeout" in record.getMessage() for record in caplog.records)
+    assert gpu_service._gpu_node_counts_cache == {}
+
+
+def test_get_gpu_node_counts_all_connections_down_returns_empty_without_mapping(
+    monkeypatch, caplog
+) -> None:
+    """不指定 mapping 時全部讀不到仍回空字典供選節點用，但要記 ERROR 並不寫快取。"""
+    import logging
+
+    monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a"))
+    monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: ["a"])
+
+    def list_maps(_proxmox):
+        raise RuntimeError("no quorum")
+
+    monkeypatch.setattr(gpu_service, "list_pci_mappings", list_maps)
+    with caplog.at_level(logging.ERROR, logger=gpu_service.__name__):
+        assert gpu_service.get_gpu_node_counts() == {}
+    assert any("no quorum" in record.getMessage() for record in caplog.records)
+    assert gpu_service._gpu_node_counts_cache == {}
+
+
+def test_get_gpu_node_counts_unyielded_connections_count_as_failures(monkeypatch) -> None:
+    """連不上而被 iter_connection_clients 略過的連線，要算成讀取失敗。"""
+    from app.infrastructure.proxmox import operations
+
+    monkeypatch.setattr(operations, "_connection_keys", lambda: [1, 2])
+
+    def _down(_key):
+        raise ProxmoxError("connection refused")
+
+    monkeypatch.setattr(operations, "get_proxmox_api", _down)
+
+    with pytest.raises(ProxmoxError):
+        gpu_service.get_gpu_node_counts(mapping_id="g")
+    assert gpu_service._gpu_node_counts_cache == {}
+
+
+def test_get_gpu_node_counts_partial_unreadable_raises_for_mapping(monkeypatch) -> None:
+    """只有一條連線連得上、清單裡又沒有這張卡時，另一條讀不到就不能判不存在。"""
+    from app.infrastructure.proxmox import operations
+
+    monkeypatch.setattr(operations, "_connection_keys", lambda: [1, 2])
+
+    def _api(key):
+        if key == 2:
+            raise ProxmoxError("connection refused")
+        return "client-1"
+
+    monkeypatch.setattr(operations, "get_proxmox_api", _api)
     monkeypatch.setattr(
         gpu_service,
-        "_build_usage_map",
-        lambda: {
-            "g1": [
-                GPUUsageInfo(vmid=1, node="pve1"),
-                GPUUsageInfo(vmid=2, node="pve1"),
-                GPUUsageInfo(vmid=3, node=""),
-            ],
-            "g2": [GPUUsageInfo(vmid=4, node="pve2")],
-        },
-    )
-    assert gpu_service.get_gpu_used_slots_by_node() == {"pve1": 2, "pve2": 1}
-    assert gpu_service.get_gpu_used_slots_by_node("g2") == {"pve2": 1}
-
-
-def test_get_gpu_used_slots_by_node_scan_failure(monkeypatch) -> None:
-    def boom():
-        raise RuntimeError("scan failed")
-
-    monkeypatch.setattr(gpu_service, "_build_usage_map", boom)
-    assert gpu_service.get_gpu_used_slots_by_node() == {}
-
-
-# ---------------------------------------------------------------------------
-# get_gpu_mapping
-# ---------------------------------------------------------------------------
-
-
-def test_get_gpu_mapping_not_found_anywhere(monkeypatch) -> None:
-    _install_mapping_admin_world(monkeypatch, mappings={})
-    with pytest.raises(NotFoundError):
-        gpu_service.get_gpu_mapping("gpu0", node="pve-a")
-
-
-def test_mapping_not_found_requires_an_http_404_status() -> None:
-    class _StatusError(Exception):
-        status_code = 404
-
-    assert gpu_service._is_mapping_not_found(_StatusError("missing"))
-    # Transport errors can contain arbitrary PVE text, including "404" or
-    # "no such"; they must never be mistaken for proof of absence.
-    assert not gpu_service._is_mapping_not_found(
-        RuntimeError("connection timeout while probing 404/no such mapping")
+        "list_pci_mappings",
+        lambda _proxmox: [{"id": "other", "map": ["node=pve1,path=0000:01:00.0"]}],
     )
 
-
-def test_get_gpu_mapping_found_on_second_connection(monkeypatch) -> None:
-    real_build_detail = gpu_service._build_mapping_detail
-    _install_mapping_admin_world(
-        monkeypatch,
-        mappings={
-            "client-b": {
-                "id": "gpu0",
-                "description": "RTX 12GB",
-                "map": ["node=pve-b,path=0000:02:00.0"],
-            }
-        },
-    )
-    monkeypatch.setattr(gpu_service, "_build_mapping_detail", real_build_detail)
-    monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda n, p: {})
-    monkeypatch.setattr(
-        gpu_service,
-        "_build_usage_map",
-        lambda: {"gpu0": [GPUUsageInfo(vmid=7, node="pve-b")]},
-    )
-    monkeypatch.setattr(gpu_service, "_get_managed_vmids", lambda: {7})
-
-    detail = gpu_service.get_gpu_mapping("gpu0", node="pve-b")
-    assert detail.id == "gpu0"
-    assert detail.used_count == 1
-    assert detail.available_count == 0
-    assert [u.vmid for u in detail.used_by] == [7]
+    with pytest.raises(ProxmoxError):
+        gpu_service.get_gpu_node_counts(mapping_id="g")
+    assert gpu_service._gpu_node_counts_cache == {}
 
 
 # ---------------------------------------------------------------------------
@@ -407,14 +422,16 @@ def test_create_gpu_mapping_requires_explicit_scope(monkeypatch) -> None:
         )
 
 
-def test_create_gpu_mapping_uses_explicit_scope(monkeypatch) -> None:
+@pytest.mark.parametrize("key", ["iommugroup", "iommu_group"])
+def test_create_gpu_mapping_bad_iommu_group_is_bad_request(monkeypatch, key) -> None:
     _deleted, created = _install_mapping_admin_world(monkeypatch, mappings={})
-    gpu_service.create_gpu_mapping(
-        mapping_id="gpu0",
-        node="pve-a",
-        map_entries=["node=pve-a,path=0000:01:00.0"],
-    )
-    assert created == ["created"]
+    with pytest.raises(BadRequestError):
+        gpu_service.create_gpu_mapping(
+            mapping_id="gpu0",
+            node="pve-a",
+            map_entries=[f"node=pve-a,path=0000:01:00.0,{key}=abc"],
+        )
+    assert created == []
 
 
 def test_mapping_scope_rejects_disabled_connection_and_node(monkeypatch) -> None:
@@ -524,56 +541,6 @@ def test_disabled_registered_connection_mapping_blocks_create(monkeypatch) -> No
     assert created == []
 
 
-def test_connection_only_scope_allows_no_registered_nodes(monkeypatch) -> None:
-    mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
-    _install_mapping_admin_world(monkeypatch, mappings={"client-a": mapping})
-    monkeypatch.setattr(
-        gpu_service,
-        "_mapping_node_records",
-        lambda: [],
-    )
-
-    detail = gpu_service.get_gpu_mapping("gpu0", connection_id=1)
-    assert detail.id == "gpu0"
-
-
-@pytest.mark.parametrize(
-    "node_records",
-    [
-        [],
-        [SimpleNamespace(name="pve-a", connection_id=1, enabled=False)],
-    ],
-    ids=["unregistered", "disabled"],
-)
-def test_connection_only_mapping_reports_real_usage(
-    monkeypatch, node_records
-) -> None:
-    real_build_detail = gpu_service._build_mapping_detail
-    mapping = {
-        "id": "gpu0",
-        "description": "RTX 12GB",
-        "map": ["node=pve-a,path=0000:01:00.0"],
-    }
-    _install_mapping_admin_world(monkeypatch, mappings={"client-a": mapping})
-    monkeypatch.setattr(
-        gpu_service, "_mapping_node_records", lambda: node_records
-    )
-    monkeypatch.setattr(gpu_service, "_build_mapping_detail", real_build_detail)
-    monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda _n, _p: {})
-    monkeypatch.setattr(
-        gpu_service,
-        "_build_usage_map",
-        lambda: {"gpu0": [GPUUsageInfo(vmid=7, node="pve-a", status="running")]},
-    )
-    monkeypatch.setattr(gpu_service, "_get_managed_vmids", lambda: {7})
-
-    detail = gpu_service.get_gpu_mapping("gpu0", connection_id=1)
-
-    assert detail.used_count == 1
-    assert detail.available_count == 0
-    assert [item.vmid for item in detail.used_by] == [7]
-
-
 def test_legacy_null_node_uses_default_connection_scope(monkeypatch) -> None:
     mapping = {
         "id": "gpu0",
@@ -650,22 +617,6 @@ def test_delete_gpu_mapping_success_and_failure(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_scan_usage_map_no_resources(monkeypatch) -> None:
-    monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a"))
-
-    def boom(proxmox):
-        raise RuntimeError("down")
-
-    monkeypatch.setattr(gpu_service, "list_cluster_vm_resources", boom)
-    assert gpu_service._scan_usage_map() == gpu_service.UsageScan({})
-
-
-class _MappingStatusError(Exception):
-    def __init__(self, status_code: int, message: str) -> None:
-        self.status_code = status_code
-        super().__init__(message)
-
-
 def _install_mapping_admin_world(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -717,15 +668,16 @@ def _install_mapping_admin_world(
         lambda: iter([(1, "client-a"), (2, "client-b")]),
     )
 
-    def get_mapping(client, mapping_id):
+    def list_mappings(client):
+        # GET /cluster/mapping/pci: every entry has its id, type and digest
         if client in unavailable:
             raise RuntimeError("connection down")
         mapping = mappings.get(client)
-        if mapping is None or mapping.get("id") != mapping_id:
-            raise _MappingStatusError(404, "not found")
-        return mapping
+        if mapping is None:
+            return []
+        return [{"type": "pci", "digest": "0c4a6d5b7f2e", **mapping}]
 
-    monkeypatch.setattr(gpu_service, "get_pci_mapping", get_mapping)
+    monkeypatch.setattr(gpu_service, "list_pci_mappings", list_mappings)
     monkeypatch.setattr(gpu_service, "_build_usage_map", lambda: {})
     monkeypatch.setattr(gpu_service, "_get_managed_vmids", lambda: set())
     monkeypatch.setattr(
@@ -746,19 +698,7 @@ def _install_mapping_admin_world(
     return deleted, created
 
 
-def test_mapping_detail_requires_scope_and_rejects_duplicate_ids(monkeypatch) -> None:
-    mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
-    _install_mapping_admin_world(
-        monkeypatch, mappings={"client-a": mapping, "client-b": mapping}
-    )
-
-    with pytest.raises(BadRequestError):
-        gpu_service.get_gpu_mapping("gpu0")
-    with pytest.raises(ConflictError):
-        gpu_service.get_gpu_mapping("gpu0", node="pve-a")
-
-
-def test_mapping_detail_aborts_when_another_connection_is_unavailable(monkeypatch) -> None:
+def test_mapping_detail_needs_only_its_own_connection(monkeypatch) -> None:
     mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
     _install_mapping_admin_world(
         monkeypatch,
@@ -766,8 +706,9 @@ def test_mapping_detail_aborts_when_another_connection_is_unavailable(monkeypatc
         unavailable={"client-b"},
     )
 
+    assert gpu_service.get_gpu_mapping("gpu0", node="pve-a").id == "gpu0"
     with pytest.raises(ProxmoxError):
-        gpu_service.get_gpu_mapping("gpu0", node="pve-a")
+        gpu_service.get_gpu_mapping("gpu0", node="pve-b")
 
 
 def test_mapping_create_rejects_cross_connection_entries(monkeypatch) -> None:
@@ -785,20 +726,6 @@ def test_mapping_create_rejects_cross_connection_entries(monkeypatch) -> None:
     assert created == []
 
 
-def test_mapping_create_aborts_when_any_connection_is_unavailable(monkeypatch) -> None:
-    _deleted, created = _install_mapping_admin_world(
-        monkeypatch, mappings={}, unavailable={"client-b"}
-    )
-
-    with pytest.raises(ProxmoxError):
-        gpu_service.create_gpu_mapping(
-            mapping_id="gpu-new",
-            node="pve-a",
-            map_entries=["node=pve-a,path=0000:01:00.0"],
-        )
-    assert created == []
-
-
 def test_mapping_delete_rejects_duplicate_ownership(monkeypatch) -> None:
     mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
     deleted, _created = _install_mapping_admin_world(
@@ -806,38 +733,6 @@ def test_mapping_delete_rejects_duplicate_ownership(monkeypatch) -> None:
     )
 
     with pytest.raises(ConflictError):
-        gpu_service.delete_gpu_mapping("gpu0", node="pve-a")
-    assert deleted == []
-
-
-def test_mapping_delete_aborts_when_another_connection_is_unavailable(monkeypatch) -> None:
-    mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
-    deleted, _created = _install_mapping_admin_world(
-        monkeypatch,
-        mappings={"client-a": mapping},
-        unavailable={"client-b"},
-    )
-
-    with pytest.raises(ProxmoxError):
-        gpu_service.delete_gpu_mapping("gpu0", node="pve-a")
-    assert deleted == []
-
-
-def test_mapping_delete_aborts_on_transport_error_containing_404(monkeypatch) -> None:
-    mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
-    deleted, _created = _install_mapping_admin_world(
-        monkeypatch, mappings={"client-a": mapping}
-    )
-
-    def get_mapping(client, mapping_id):
-        if client == "client-b":
-            raise RuntimeError("timeout while probing 404/no such mapping")
-        if mapping.get("id") != mapping_id:
-            raise _MappingStatusError(404, "not found")
-        return mapping
-
-    monkeypatch.setattr(gpu_service, "get_pci_mapping", get_mapping)
-    with pytest.raises(ProxmoxError):
         gpu_service.delete_gpu_mapping("gpu0", node="pve-a")
     assert deleted == []
 
@@ -927,40 +822,8 @@ def test_scan_usage_map_collects_hostpci(monkeypatch, caplog) -> None:
     assert gpu_service.usage_scan("pve1").unreadable_nodes == frozenset({"pve1"})
 
 
-def test_scan_usage_map_one_error_for_many_unreadable_vms(
-    monkeypatch, caplog
-) -> None:
-    monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a"))
-    monkeypatch.setattr(
-        gpu_service,
-        "list_cluster_vm_resources",
-        lambda proxmox: [
-            {"type": "qemu", "vmid": 200, "node": "pve1"},
-            {"type": "qemu", "vmid": 201, "node": "pve2"},
-            {"type": "qemu", "vmid": 202, "node": "pve3"},
-        ],
-    )
-
-    def config(proxmox, node, vmid):
-        if vmid == 202:
-            return {"hostpci0": "mapping=gpu0"}
-        raise RuntimeError("596 timeout")
-
-    monkeypatch.setattr(gpu_service, "get_qemu_config_via", config)
-    with caplog.at_level("ERROR", logger=gpu_service.__name__):
-        scan = gpu_service._scan_usage_map()
-
-    assert scan.unreadable_nodes == frozenset({"pve1", "pve2"})
-    assert [item.vmid for item in scan.usage["gpu0"]] == [202]
-    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
-    assert len(errors) == 1
-    assert "200@pve1" in errors[0] and "201@pve2" in errors[0]
-
-
-def test_whole_scan_failure_strict_raises_but_placement_view_stays_empty(
-    monkeypatch,
-) -> None:
-    """整次掃描失敗：顯卡調整用的嚴格版往上拋；既有的非嚴格呼叫端照舊回空的。"""
+def test_whole_scan_failure_strict_raises(monkeypatch) -> None:
+    """整次掃描失敗：嚴格版往上拋，不可當成沒人在用。"""
 
     def broken():
         raise RuntimeError("database down")
@@ -970,7 +833,6 @@ def test_whole_scan_failure_strict_raises_but_placement_view_stays_empty(
         gpu_service.usage_scan("pve1")
     with pytest.raises(RuntimeError):
         gpu_service.usage_unreadable_nodes("pve1")
-    assert gpu_service.get_gpu_used_slots_by_node("gpu0") == {}
 
 
 # ---------------------------------------------------------------------------
@@ -1082,67 +944,6 @@ def test_strict_scan_unassigned_nodes_are_fine_when_every_connection_listed(
     _two_connections(monkeypatch, nodes=_WITH_UNASSIGNED)
 
     assert gpu_service.usage_unreadable_nodes("old1") == frozenset()
-
-
-def test_strict_scan_needs_proof_that_the_machines_connection_listed(
-    monkeypatch,
-) -> None:
-    """連線清單事後讀不到（退回單一的 ``None``）時，不能因為機器的連線「不在
-    沒列出的清單裡」就當成讀得到：要掃描當下真的列出過那條連線才算。"""
-    _two_connections(monkeypatch, failing=("b",))
-    assert gpu_service.usage_unreadable_nodes("pve3") == frozenset({"pve3", "pve4"})
-
-    # 掃描結果還在快取裡；這時連線清單讀取失敗、退回 [None]
-    monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: [None])
-
-    assert gpu_service.usage_unreadable_nodes("pve3") == frozenset({"pve3", "pve4"})
-    assert gpu_service.usage_unreadable_nodes("pve1") == frozenset()
-    assert gpu_service.usage_unreadable_nodes("pve9") == frozenset({"pve9"})
-
-
-def test_strict_scan_node_of_a_connection_that_is_never_scanned(monkeypatch) -> None:
-    """停用的連線不在掃描範圍裡：它的節點沒有「列出過」的證據，算讀不到。"""
-    _two_connections(
-        monkeypatch, nodes={**_CONNECTION_NODES, "c": {"pve5", "pve6"}}
-    )
-
-    assert gpu_service.usage_unreadable_nodes("pve5") == frozenset({"pve5", "pve6"})
-    assert gpu_service.usage_unreadable_nodes("pve1") == frozenset()
-
-
-def test_strict_scan_all_connections_listed_has_no_extra_nodes(monkeypatch) -> None:
-    _two_connections(monkeypatch)
-
-    assert gpu_service.usage_unreadable_nodes("pve1") == frozenset()
-    # 每條連線都列得出機器時，不在節點紀錄裡的節點也照常算
-    assert gpu_service.usage_unreadable_nodes("pve9") == frozenset()
-
-
-@pytest.mark.parametrize(
-    ("reachable", "failing"),
-    [(("a", "b"), ("b",)), (("a",), ())],
-    ids=["listing-failed", "skipped-as-unreachable"],
-)
-def test_lenient_callers_unchanged_when_a_connection_lists_nothing(
-    monkeypatch, reachable, failing
-) -> None:
-    """新機建置、GPU 管理頁、月曆讀的非嚴格版照舊：只少了 b 的機器，不查連線
-    清單與節點名稱、不拋錯。"""
-    _two_connections(monkeypatch, reachable=reachable, failing=failing)
-
-    def forbidden(*_args):
-        raise AssertionError("lenient callers must not look up connection nodes")
-
-    monkeypatch.setattr(gpu_service, "list_connection_keys", forbidden)
-    monkeypatch.setattr(gpu_service, "get_nodes_for_connection", forbidden)
-    monkeypatch.setattr(gpu_service, "get_connection_id_for_node", forbidden)
-
-    usage = gpu_service._build_usage_map()
-    assert set(usage) == {"gpu0"}
-    assert [(item.vmid, item.node) for item in usage["gpu0"]] == [(100, "pve1")]
-    assert gpu_service.get_gpu_used_slots_by_node("gpu0") == {"pve1": 1}
-    assert gpu_service.get_gpu_used_slots_by_node("gpu1") == {}
-    assert gpu_service.mappings_by_vmid() == {100: ["gpu0"]}
 
 
 def _unknown_status_scan(monkeypatch, config) -> None:

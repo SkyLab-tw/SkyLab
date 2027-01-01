@@ -7,17 +7,7 @@ from pathlib import Path
 
 import pytest
 
-
-def _bash() -> str:
-    if os.name == "nt":
-        candidate = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/bash.exe"
-        if candidate.exists():
-            return str(candidate)
-        pytest.skip("Git Bash required on Windows")
-    bash = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash required")
-    return bash
+from tests.utils.shell import find_bash
 
 
 @pytest.mark.parametrize("initially_active", [True, False])
@@ -68,7 +58,7 @@ ufw() {
 }
 '''.replace("INITIAL_ACTIVE", "true" if initially_active else "false")
     result = subprocess.run(
-        [_bash(), "-c", mock + block + block + '\nprintf "%s\\n" "${rules[@]}"'],
+        [find_bash(), "-c", mock + block + block + '\nprintf "%s\\n" "${rules[@]}"'],
         capture_output=True, text=True, check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -89,7 +79,7 @@ def test_backend_selects_new_or_legacy_gateway_policy(modern):
         + 'printf "%s %s" "$SKYLAB_WG_TABLE" "$SKYLAB_WG_FIREWALL_UNIT"'
     )
     result = subprocess.run(
-        [_bash(), "-eu", "-c", script], capture_output=True, text=True, check=False,
+        [find_bash(), "-eu", "-c", script], capture_output=True, text=True, check=False,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == (

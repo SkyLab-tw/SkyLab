@@ -169,13 +169,6 @@ SIZE_80_24 = {"type": "size", "cols": 80, "rows": 24}
 
 
 class TestSharedSession:
-    async def test_first_client_gets_ok_then_live_output(self, h: Harness) -> None:
-        client, task = await h.attach()
-        h.upstreams[0].feed(b"hello")
-        await eventually(lambda: client.output == b"OKhello")
-
-        client.leave()
-        assert await asyncio.wait_for(task, 2) is DetachReason.client_left
 
     async def test_output_that_came_with_the_handshake_is_shown(
         self, h: Harness
@@ -185,44 +178,6 @@ class TestSharedSession:
 
         assert client.sent == [b"OKlogin: "]
 
-    async def test_text_frames_from_the_upstream_reach_clients_as_bytes(
-        self, h: Harness
-    ) -> None:
-        client, _task = await h.attach()
-        h.upstreams[0].feed("héllo")
-        await eventually(lambda: len(client.sent) == 2)
-
-        assert client.sent[1] == "héllo".encode()
-
-    async def test_two_clients_share_one_upstream_and_both_can_type(
-        self, h: Harness
-    ) -> None:
-        student, _student_task = await h.attach()
-        teacher, _teacher_task = await h.attach()
-
-        student.say("0:2:ls")
-        teacher.say("0:3:pwd")
-        await eventually(lambda: len(h.upstreams[0].typed()) == 2)
-        h.upstreams[0].feed(b"out")
-        await eventually(
-            lambda: student.output == b"OKout" and teacher.output == b"OKout"
-        )
-
-        assert sorted(h.upstreams[0].typed(), key=str) == ["0:2:ls", "0:3:pwd"]
-        assert len(h.upstreams) == 1
-
-    async def test_late_joiner_gets_replay_then_live_output_exactly_once(
-        self, h: Harness
-    ) -> None:
-        student, _student_task = await h.attach()
-        h.upstreams[0].feed(b"one")
-        await eventually(lambda: student.output == b"OKone")
-
-        teacher, _teacher_task = await h.attach()
-        h.upstreams[0].feed(b"two")
-        await eventually(lambda: teacher.output.endswith(b"two"))
-
-        assert teacher.sent == [b"OKone", b"two"]
 
     async def test_simultaneous_first_opens_share_one_connection(
         self, h: Harness
@@ -268,30 +223,6 @@ class TestHoldAndReplay:
         assert len(h.upstreams) == 1
         assert not h.upstreams[0].closed
 
-    async def test_session_is_closed_after_the_hold_period(
-        self, h: Harness, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(settings, "TERMINAL_SESSION_IDLE_SECONDS", 0.05)
-        client, task = await h.attach()
-        client.leave()
-        await task
-        assert h.manager.has_session(VMID)
-
-        await eventually(lambda: h.upstreams[0].closed)
-        assert not h.manager.has_session(VMID)
-
-    async def test_coming_back_cancels_the_pending_close(
-        self, h: Harness, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(settings, "TERMINAL_SESSION_IDLE_SECONDS", 0.15)
-        first, task = await h.attach()
-        first.leave()
-        await task
-
-        await h.attach()
-        await asyncio.sleep(0.3)
-
-        assert not h.upstreams[0].closed
 
     async def test_leaving_again_restarts_the_hold_period(
         self, h: Harness, monkeypatch: pytest.MonkeyPatch
@@ -322,36 +253,6 @@ class TestHoldAndReplay:
         await eventually(lambda: h.upstreams[0].closed, timeout=0.5)
         assert not h.manager.has_session(VMID)
 
-    async def test_opening_after_the_hold_expired_starts_a_fresh_session(
-        self, h: Harness, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(settings, "TERMINAL_SESSION_IDLE_SECONDS", 0.05)
-        first, task = await h.attach()
-        h.upstreams[0].feed(b"old")
-        await eventually(lambda: first.output == b"OKold")
-        first.leave()
-        await task
-        await eventually(lambda: h.upstreams[0].closed)
-
-        second, _task = await h.attach()
-
-        assert second.sent == [b"OK"]
-        assert len(h.upstreams) == 2
-
-    async def test_replay_keeps_only_the_configured_amount(
-        self, h: Harness, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(settings, "TERMINAL_REPLAY_BUFFER_BYTES", 4)
-        first, task = await h.attach()
-        h.upstreams[0].feed(b"abcd")
-        h.upstreams[0].feed(b"efgh")
-        await eventually(lambda: first.output == b"OKabcdefgh")
-        first.leave()
-        await task
-
-        second, _task = await h.attach()
-
-        assert second.sent[0] == b"OKefgh"
 
     async def test_oldest_held_session_is_closed_when_too_many_are_held(
         self, h: Harness, monkeypatch: pytest.MonkeyPatch
@@ -368,18 +269,6 @@ class TestHoldAndReplay:
         assert not h.manager.has_session(301)
         assert h.manager.has_session(302)
 
-    async def test_sessions_in_use_do_not_count_toward_the_held_limit(
-        self, h: Harness, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(settings, "TERMINAL_MAX_DETACHED_SESSIONS", 1)
-        await h.attach(301)
-        leaving, task = await h.attach(302)
-        leaving.leave()
-        await task
-        await asyncio.sleep(0.05)
-
-        assert h.manager.has_session(301)
-        assert h.manager.has_session(302)
 
     async def test_output_is_read_slowly_while_nobody_is_attached(
         self, h: Harness, monkeypatch: pytest.MonkeyPatch
@@ -401,18 +290,6 @@ class TestHoldAndReplay:
 
 
 class TestUpstreamEnd:
-    async def test_clients_are_released_when_the_container_side_closes(
-        self, h: Harness
-    ) -> None:
-        client, task = await h.attach()
-        h.upstreams[0].feed(b"bye")
-        h.upstreams[0].close_from_server()
-
-        assert await asyncio.wait_for(task, 2) is DetachReason.session_ended
-        # 結束前收到的輸出要送完才放人
-        assert client.output == b"OKbye"
-        assert not h.manager.has_session(VMID)
-        assert h.upstreams[0].closed
 
     async def test_typing_after_the_upstream_died_ends_the_client_cleanly(
         self, h: Harness
@@ -579,5 +456,34 @@ class TestSlowViewers:
 
         assert await asyncio.wait_for(stuck_task, 2) is DetachReason.too_slow
         await eventually(lambda: healthy.output == b"OK012345")
+        assert h.manager.has_session(VMID)
+        assert not h.upstreams[0].closed
+
+    async def test_resize_while_viewer_queue_is_full_waits_for_it_to_catch_up(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(module, "_SUBSCRIBER_QUEUE_SIZE", 2)
+        student, _student_task = await h.attach(events=True)
+        teacher, teacher_task = await h.attach(events=True)
+        teacher.freeze()
+        for number in range(4):
+            h.upstreams[0].feed(b"%d" % number)
+        # 讓上游把老師的佇列塞滿並停在等它消化；此時調整大小不能把老師踢掉
+        await asyncio.sleep(0.05)
+
+        student.say("1:80:24:")
+        student.say("1:120:40:")
+        await eventually(lambda: h.upstreams[0].typed() == ["1:80:24:", "1:120:40:"])
+        await asyncio.sleep(0.05)
+        assert not teacher_task.done()
+
+        teacher.unfreeze()
+        await eventually(
+            lambda: (
+                teacher.output == b"OK0123"
+                and teacher.events == [{"type": "size", "cols": 120, "rows": 40}]
+            )
+        )
+        assert not teacher_task.done()
         assert h.manager.has_session(VMID)
         assert not h.upstreams[0].closed

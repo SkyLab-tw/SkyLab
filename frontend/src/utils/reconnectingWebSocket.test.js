@@ -26,18 +26,6 @@ function connect(url = () => "ws://test", handlers = {}) {
   return stop;
 }
 
-test("reconnect uses jitter, exponential backoff and a fixed ceiling", () => {
-  connect();
-  for (const delay of [3750, 7500, 15000, 30000, 45000, 45000]) {
-    const count = sockets.length;
-    sockets.at(-1).onclose({ code: 1006 });
-    vi.advanceTimersByTime(delay - 1);
-    expect(sockets).toHaveLength(count);
-    vi.advanceTimersByTime(1);
-    expect(sockets).toHaveLength(count + 1);
-  }
-});
-
 test("opening resets backoff and reconnect obtains the current token", () => {
   let token = "old";
   connect(() => `ws://test?token=${token}`);

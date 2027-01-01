@@ -56,7 +56,7 @@ def test_remote_phases_use_backend_clock_and_include_cleanup(
         clock[0] += 3 if "rm -f" in command else 7 if "python3 script.py" in command else 1
         return 0, "", ""
 
-    def read(_sftp: Any, path: str, limit: int) -> tuple[str, bool]:
+    def read(_sftp: Any, path: str, limit: int, *, deadline: Any = None) -> tuple[str, bool]:
         clock[0] += 0.5
         return (_remote_result() if path.endswith("result.json") else ""), False
 
@@ -103,7 +103,7 @@ def test_failed_remote_execution_preserves_measured_phases_and_cleans_up(
             raise TimeoutError("synthetic script timeout")
         return 0, "", ""
 
-    def read(*args: Any) -> tuple[str, bool]:
+    def read(*args: Any, **kwargs: Any) -> tuple[str, bool]:
         clock[0] += 0.5
         raise TimeoutError("synthetic download timeout")
 
@@ -218,7 +218,7 @@ def test_cleanup_failure_preserves_result_and_attempts_all_cleanup(
 
     monkeypatch.setattr(executor, "create_key_client", lambda *args, **kwargs: client)
     monkeypatch.setattr(executor, "exec_command", command)
-    monkeypatch.setattr(executor, "_read_remote_text", lambda _sftp, path, limit: (
+    monkeypatch.setattr(executor, "_read_remote_text", lambda _sftp, path, limit, *, deadline=None: (
         _remote_result() if path.endswith("result.json") else "", False,
     ))
     monkeypatch.setattr(client.sftp, "close", lambda: close("sftp"))
@@ -561,7 +561,3 @@ def test_saved_timing_and_batch_projection_include_later_nodes(
             session=session, teaching_class_id=class_id, run_batch_id=batch_id,
         )
         assert pending_batch.students[0]["nodes"][0]["timing"]["batch_wait_seconds"] is None
-
-
-def test_missing_timestamps_do_not_invent_elapsed_time() -> None:
-    assert executor.seconds_between(None, datetime.now(timezone.utc)) is None

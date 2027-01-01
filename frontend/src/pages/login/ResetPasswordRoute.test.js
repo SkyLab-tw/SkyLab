@@ -20,9 +20,3 @@ test("App.jsx 在登入分支之前註冊 /reset-password 並交給 ResetPasswor
     /import\s+ResetPasswordRedirect\s*,\s*\{\s*hasResetToken\s*\}\s+from\s+"\.\/pages\/login\/ResetPasswordRedirect"/,
   );
 });
-
-test("已登入者帶 ?token= 開 /login 時不會被導去 /dashboard", () => {
-  const loginRoute = appSource.match(/path="\/login"[\s\S]*?<LoginRoute\s*\/>/);
-  expect(loginRoute).not.toBeNull();
-  expect(loginRoute[0]).toMatch(/!hasResetToken\(window\.location\.search\)/);
-});

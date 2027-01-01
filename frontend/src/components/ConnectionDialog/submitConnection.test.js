@@ -10,16 +10,18 @@ vi.mock("../../services/firewall", () => ({
   createConnection: vi.fn(),
   createVmRule: vi.fn(),
   publishService: vi.fn(),
+  replacePublishedService: vi.fn(),
 }));
 
-import { createConnection, createVmRule, publishService } from "../../services/firewall";
-import { submitEdge, submitInbound, submitRequest, submitRule } from "./submitConnection";
+import { createConnection, createVmRule, publishService, replacePublishedService } from "../../services/firewall";
+import { submitEdge, submitEditedService, submitInbound, submitRequest, submitRule } from "./submitConnection";
 
 beforeEach(() => {
   vi.clearAllMocks();
   createConnection.mockResolvedValue({});
   createVmRule.mockResolvedValue({});
   publishService.mockResolvedValue({});
+  replacePublishedService.mockResolvedValue({});
 });
 
 describe("submitRule", () => {
@@ -29,11 +31,15 @@ describe("submitRule", () => {
     expect(res).toEqual({ ok: true, result: { kind: "rule", vmid: 101 } });
   });
 
-  test("失敗時優先帶出後端訊息", async () => {
-    createVmRule.mockRejectedValue(new Error("rule rejected"));
+  test("逾時失敗時 error 帶 timeout 旗標", async () => {
+    createVmRule.mockRejectedValue({ status: 408, timeout: true, message: "api.requestTimeout" });
     const res = await submitRule({ vmid: 101, body: {} });
     expect(res.ok).toBe(false);
-    expect(res.error).toEqual({ key: "ConnectionDialog.createFailed", text: "rule rejected" });
+    expect(res.error).toEqual({
+      key: "ConnectionDialog.createFailed",
+      text: "api.requestTimeout",
+      timeout: true,
+    });
   });
 });
 
@@ -61,12 +67,6 @@ describe("submitInbound：新增發布", () => {
     expect(res.result.count).toBe(3);
   });
 
-  test("只有無 port 協定時不呼叫 publishService", async () => {
-    const res = await submitInbound({ vmid: 101, publish: [], raw: [{ port: 0, protocol: "icmp" }] });
-    expect(publishService).not.toHaveBeenCalled();
-    expect(res.result.count).toBe(1);
-  });
-
   test("第二筆失敗時回報已成功一筆，並帶出是哪個 port", async () => {
     publishService
       .mockResolvedValueOnce({})
@@ -76,7 +76,24 @@ describe("submitInbound：新增發布", () => {
     expect(res.ok).toBe(false);
     expect(res.partialDone).toBe(1);
     expect(res.error.key).toBe("ConnectionDialog.partialFailed");
+    expect(res.error.timeout).toBe(false);
     expect(res.error.params).toEqual({ done: 1, port: "443/tcp", message: "port in use" });
+  });
+
+  test("第二筆逾時時 error 帶 timeout 旗標，並回報已成功的一筆", async () => {
+    publishService
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce({ status: 408, timeout: true, message: "api.requestTimeout" });
+
+    const res = await submitInbound({ vmid: 101, publish, raw: [] });
+    expect(res.ok).toBe(false);
+    expect(res.partialDone).toBe(1);
+    expect(res.published).toEqual(["80/tcp"]);
+    expect(res.error).toEqual({
+      key: "ConnectionDialog.partialFailed",
+      timeout: true,
+      params: { done: 1, port: "443/tcp", message: "api.requestTimeout" },
+    });
   });
 
   test("第一筆就失敗時 partialDone 為 0，且不再送出後續", async () => {
@@ -87,13 +104,7 @@ describe("submitInbound：新增發布", () => {
     expect(res.error.params.port).toBe("80/tcp");
   });
 
-  test("後端沒給訊息時留空，讓呼叫端填通用文案", async () => {
-    publishService.mockRejectedValue({});
-    const res = await submitInbound({ vmid: 101, publish, raw: [] });
-    expect(res.error.params.message).toBeNull();
-  });
-
-  test("發布都成功但 raw 失敗時，仍回報已完成的筆數", async () => {
+  test("發布都成功但 raw 失敗時，回 partialFailed 並帶出已完成筆數與失敗的協定", async () => {
     createConnection.mockRejectedValue(new Error("conn failed"));
     const res = await submitInbound({
       vmid: 101,
@@ -102,7 +113,52 @@ describe("submitInbound：新增發布", () => {
     });
     expect(res.ok).toBe(false);
     expect(res.partialDone).toBe(2);
-    expect(res.error.text).toBe("conn failed");
+    expect(res.published).toEqual(["80/tcp", "443/tcp"]);
+    expect(res.error).toEqual({
+      key: "ConnectionDialog.partialFailed",
+      timeout: false,
+      params: { done: 2, port: "icmp", message: "conn failed" },
+    });
+  });
+
+  test("raw 有多個無 port 協定時，失敗訊息列出全部協定", async () => {
+    createConnection.mockRejectedValue(new Error("conn failed"));
+    const res = await submitInbound({
+      vmid: 101,
+      publish,
+      raw: [
+        { port: 0, protocol: "icmp" },
+        { port: 0, protocol: "icmpv6" },
+      ],
+    });
+    expect(res.error.params).toEqual({ done: 2, port: "icmp, icmpv6", message: "conn failed" });
+  });
+
+  test("只有 raw 且失敗時沒有已完成筆數，仍用一般錯誤訊息", async () => {
+    createConnection.mockRejectedValue(new Error("conn failed"));
+    const res = await submitInbound({
+      vmid: 101,
+      publish: [],
+      raw: [{ port: 0, protocol: "icmp" }],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.partialDone).toBe(0);
+    expect(res.error).toEqual({ key: "ConnectionDialog.createFailed", text: "conn failed", timeout: false });
+  });
+
+  test("只有 raw 且逾時時 error 帶 timeout 旗標", async () => {
+    createConnection.mockRejectedValue({ status: 408, timeout: true, message: "api.requestTimeout" });
+    const res = await submitInbound({
+      vmid: 101,
+      publish: [],
+      raw: [{ port: 0, protocol: "icmp" }],
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toEqual({
+      key: "ConnectionDialog.createFailed",
+      text: "api.requestTimeout",
+      timeout: true,
+    });
   });
 });
 
@@ -124,21 +180,66 @@ describe("submitEdge", () => {
     expect(res.result).toEqual({ kind: "connection", source_vmid: 101, target_vmid: null });
   });
 
-  test("VM 對 VM 照實帶出方向", async () => {
-    await submitEdge({
-      sourceVmid: 101,
-      targetVmid: 102,
-      ports: [{ port: 5432, protocol: "tcp" }],
-      direction: "bidirectional",
-    });
-    expect(createConnection.mock.calls[0][0].direction).toBe("bidirectional");
-  });
-
   test("失敗時帶出後端訊息", async () => {
     createConnection.mockRejectedValue(new Error("nope"));
     const res = await submitEdge({ sourceVmid: 101, targetVmid: 102, ports: [], direction: "one_way" });
     expect(res.ok).toBe(false);
     expect(res.error.text).toBe("nope");
+  });
+});
+
+describe("submitEditedService", () => {
+  const current = { port: 22, protocol: "tcp" };
+  const publish = [{ port: 22, protocol: "tcp", mode: "port_forward", external_port: 30022 }];
+
+  test("成功時走替換端點並回報一筆", async () => {
+    const res = await submitEditedService({ vmid: 101, current, publish, raw: [] });
+    expect(replacePublishedService).toHaveBeenCalledWith(101, current, publish[0]);
+    expect(res).toEqual({ ok: true, result: { kind: "publish", vmid: 101, count: 1 } });
+  });
+
+  test("不是恰好一筆發布時不呼叫替換端點", async () => {
+    const res = await submitEditedService({ vmid: 101, current, publish: [], raw: [] });
+    expect(res).toEqual({ ok: false, error: { key: "ConnectionDialog.portsRequired" } });
+    expect(replacePublishedService).not.toHaveBeenCalled();
+  });
+
+  test("還有無 port 協定要走連線時不呼叫替換端點", async () => {
+    const res = await submitEditedService({
+      vmid: 101,
+      current,
+      publish,
+      raw: [{ port: 0, protocol: "icmp" }],
+    });
+    expect(res).toEqual({ ok: false, error: { key: "ConnectionDialog.portsRequired" } });
+    expect(replacePublishedService).not.toHaveBeenCalled();
+  });
+
+  test("失敗時帶出後端訊息", async () => {
+    replacePublishedService.mockRejectedValue(new Error("replace rejected"));
+    const res = await submitEditedService({ vmid: 101, current, publish, raw: [] });
+    expect(res.ok).toBe(false);
+    expect(res.error).toEqual({
+      key: "ConnectionDialog.createFailed",
+      text: "replace rejected",
+      timeout: false,
+    });
+  });
+
+  test("逾時失敗時保留 status 與 timeout 旗標", async () => {
+    replacePublishedService.mockRejectedValue({
+      status: 408,
+      timeout: true,
+      message: "api.requestTimeout",
+    });
+    const res = await submitEditedService({ vmid: 101, current, publish, raw: [] });
+    expect(res.ok).toBe(false);
+    expect(res.error).toEqual({
+      key: "ConnectionDialog.createFailed",
+      text: "api.requestTimeout",
+      status: 408,
+      timeout: true,
+    });
   });
 });
 

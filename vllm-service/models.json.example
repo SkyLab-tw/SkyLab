@@ -46,7 +46,7 @@
     "max_num_batched_tokens": 49152,
     "kv_cache_dtype": "fp8",
     "enable_auto_tool_choice": true,
-    "tool_call_parser": "qwen3_coder",
+    "tool_call_parser": "hermes",
     "reasoning_parser": "qwen3",
     "generation_config": "vllm",
     "scheduling_policy": "priority",

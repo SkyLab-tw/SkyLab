@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any, Literal
 
@@ -49,6 +50,8 @@ from app.models.trash import get_with_trashed
 from app.services.recycle_bin.core import mark_trashed
 from app.services.user import audit_service
 
+logger = logging.getLogger(__name__)
+
 _SESSIONS_TABLE = TeacherJudgeSession.__table__  # type: ignore[attr-defined]
 
 
@@ -92,7 +95,7 @@ def lock_script_workspace(
         .execution_options(populate_existing=True)
     ).first()
     if item is None:
-        raise HTTPException(status_code=404, detail="Teacher Judge workspace not found")
+        raise HTTPException(status_code=404, detail=t("artifact.workspace_not_found"))
     return item
 
 
@@ -154,7 +157,7 @@ def require_active_artifact(
             status_code=409,
             detail={
                 "code": "teacher_judge_script_set_not_active",
-                "message": "這份腳本不是這週正在使用的版本，請重新製作。",
+                "message": t("artifact.script_set_not_active_legacy"),
             },
         )
     workspace = (
@@ -163,7 +166,7 @@ def require_active_artifact(
         else session.get(TeacherJudgeSession, artifact.session_id)
     )
     if workspace is None or workspace.teaching_class_id != artifact.teaching_class_id:
-        raise HTTPException(status_code=404, detail="Teacher Judge workspace not found")
+        raise HTTPException(status_code=404, detail=t("artifact.workspace_not_found"))
     ensure_active(workspace)
     ensure_week_published(session, workspace)
     if artifact.id not in {
@@ -173,7 +176,7 @@ def require_active_artifact(
             status_code=409,
             detail={
                 "code": "teacher_judge_script_set_not_active",
-                "message": "生效腳本組已變更，請重新載入後執行。",
+                "message": t("artifact.script_set_not_active_changed"),
             },
         )
     return workspace
@@ -346,7 +349,7 @@ def get_artifact(
         or artifact.trashed_at is not None
         or artifact_session_in_trash(session, artifact)
     ):
-        raise HTTPException(status_code=404, detail="Script artifact not found")
+        raise HTTPException(status_code=404, detail=t("artifact.artifact_not_found"))
     return artifact
 
 
@@ -378,7 +381,7 @@ def partition_analysis_by_target_node(
                 status_code=422,
                 detail={
                     "code": "teacher_judge_target_node_required",
-                    "message": "每個可執行檢查項目都必須指定 target_node_key。",
+                    "message": t("artifact.target_node_required"),
                     "item_ids": [item.id],
                 },
             )
@@ -458,7 +461,7 @@ def _script_set_to_public(
 ) -> TeacherJudgeScriptSetPublic:
     children = latest_set_children(rows, node_order=node_order)
     if not children or children[0].artifact_set_id is None:
-        raise HTTPException(status_code=404, detail="Script set not found")
+        raise HTTPException(status_code=404, detail=t("artifact.script_set_not_found"))
     statuses = {child.status.value for child in children}
     status: Literal["approved", "review_failed", "mixed"] = (
         "approved"
@@ -495,7 +498,7 @@ def get_artifact_set(
         statement = statement.where(TeacherJudgeScriptArtifact.session_id == session_id)
     rows = list(session.exec(statement).all())
     if not rows:
-        raise HTTPException(status_code=404, detail="Script set not found")
+        raise HTTPException(status_code=404, detail=t("artifact.script_set_not_found"))
     nodes = load_class_machine_nodes(session, teaching_class_id)
     result = _script_set_to_public(
         rows,
@@ -571,7 +574,7 @@ def create_artifact_set(
         raise HTTPException(status_code=400, detail=t("artifact.name_blank"))
     workspace = session.get(TeacherJudgeSession, session_id)
     if workspace is None or workspace.teaching_class_id != teaching_class_id:
-        raise HTTPException(status_code=404, detail="Teacher Judge workspace not found")
+        raise HTTPException(status_code=404, detail=t("artifact.workspace_not_found"))
     expected_active_set_id = workspace.active_artifact_set_id
     commands = get_enabled_template_commands(
         session, template_key, include_cross_template=True
@@ -600,7 +603,7 @@ def create_artifact_set(
             status_code=422,
             detail={
                 "code": "teacher_judge_target_node_not_in_class",
-                "message": "檢查項目的 target_node_key 不屬於目前班級。",
+                "message": t("artifact.target_node_not_in_class"),
                 "target_node_keys": sorted(invalid_node_keys),
             },
         )
@@ -614,7 +617,7 @@ def create_artifact_set(
             status_code=422,
             detail={
                 "code": "teacher_judge_machine_contract_invalid",
-                "message": "檢查項目的執行節點、觀察節點或 peer token 不一致。",
+                "message": t("artifact.machine_contract_invalid"),
                 "items": machine_contract_issues,
             },
         )
@@ -625,7 +628,7 @@ def create_artifact_set(
             status_code=422,
             detail={
                 "code": "teacher_judge_check_plan_invalid",
-                "message": "完整 Check Plan 未通過契約驗證。",
+                "message": t("artifact.check_plan_invalid"),
                 "issues": exc.issues,
             },
         ) from exc
@@ -675,17 +678,18 @@ def create_artifact_set(
                 status_code=422,
                 detail={
                     "code": "teacher_judge_check_plan_invalid",
-                    "message": f"節點 {node_key} 的 Check Plan 未通過契約驗證。",
+                    "message": t("artifact.check_plan_invalid_node", node_key=node_key),
                     "target_node_key": node_key,
                     "issues": exc.issues,
                 },
             ) from exc
         except Exception as exc:
+            logger.exception("Teacher Judge compile failed node=%s", node_key)
             raise HTTPException(
-                status_code=502,
+                status_code=500,
                 detail={
                     "code": "teacher_judge_node_compile_failed",
-                    "message": f"節點 {node_key} 的 deterministic 腳本編譯失敗。",
+                    "message": t("artifact.node_compile_failed", node_key=node_key),
                     "target_node_key": node_key,
                     "item_ids": [item.id for item in partition.items],
                 },
@@ -695,7 +699,7 @@ def create_artifact_set(
         )
 
     if not build_results:
-        raise HTTPException(status_code=422, detail="沒有可製作的檢查項目。")
+        raise HTTPException(status_code=422, detail=t("artifact.no_creatable_items"))
     set_id = uuid.uuid4()
     version_by_node: dict[str, int] = {}
     if artifact_set_id is not None:
@@ -708,7 +712,9 @@ def create_artifact_set(
             ).all()
         )
         if not previous_rows:
-            raise HTTPException(status_code=404, detail="Script set not found")
+            raise HTTPException(
+                status_code=404, detail=t("artifact.script_set_not_found")
+            )
         if any(
             previous.session_id != session_id
             or previous.source_file_id != source_file_id
@@ -718,7 +724,7 @@ def create_artifact_set(
                 status_code=409,
                 detail={
                     "code": "teacher_judge_script_set_context_mismatch",
-                    "message": "script set 與目前 session 或檢查表來源不一致。",
+                    "message": t("artifact.script_set_context_mismatch"),
                 },
             )
         for previous in previous_rows:
@@ -738,7 +744,7 @@ def create_artifact_set(
             status_code=409,
             detail={
                 "code": "teacher_judge_script_generation_conflict",
-                "message": "檢查內容或正在使用的腳本已變更，請重新載入後再製作。",
+                "message": t("artifact.script_generation_conflict"),
             },
         )
     if source_file_id is not None:
@@ -756,7 +762,7 @@ def create_artifact_set(
                 status_code=409,
                 detail={
                     "code": "teacher_judge_analysis_revision_conflict",
-                    "message": "檢查表已更新，請重新載入後製作。",
+                    "message": t("artifact.analysis_revision_conflict"),
                 },
             )
     _, source_snapshot = source_file_snapshot(
@@ -815,34 +821,18 @@ def create_artifact_set(
     return result
 
 
-def approve_artifact(
-    *,
-    session: Session,
-    teaching_class_id: uuid.UUID,
-    artifact_id: uuid.UUID,
-    approved_by: uuid.UUID | None,
-) -> TeacherJudgeScriptArtifactPublic:
-    artifact = get_artifact(
-        session=session,
-        teaching_class_id=teaching_class_id,
-        artifact_id=artifact_id,
-    )
-    if artifact.status != TeacherJudgeScriptStatus.reviewed:
-        raise HTTPException(status_code=400, detail=t("artifact.not_reviewed"))
-    if artifact.policy_check_result_json.get("approved") is not True:
-        raise HTTPException(status_code=400, detail=t("artifact.policy_check_failed"))
-    if artifact.ai_review_result_json.get("approved") is not True:
-        raise HTTPException(status_code=400, detail=t("artifact.ai_review_failed"))
-    artifact.status = TeacherJudgeScriptStatus.approved
-    artifact.approved_by = approved_by
-    artifact.approved_at = _now()
-    artifact.updated_at = _now()
-    session.add(artifact)
-    session.commit()
-    session.refresh(artifact)
-    return _artifact_to_public(
-        artifact, _class_machine_display_names(session, teaching_class_id)
-    )
+def _ensure_artifact_session_active(
+    session: Session, artifact: TeacherJudgeScriptArtifact
+) -> None:
+    """掛在對話底下的腳本：對話已封存時，寫入一律擋下（沒有掛對話的舊腳本照舊）。"""
+    if artifact.session_id is None:
+        return
+    from app.ai.teacher_judge.session_service import ensure_active
+
+    workspace = session.get(TeacherJudgeSession, artifact.session_id)
+    if workspace is None or workspace.teaching_class_id != artifact.teaching_class_id:
+        raise HTTPException(status_code=404, detail=t("artifact.workspace_not_found"))
+    ensure_active(workspace)
 
 
 def archive_artifact(
@@ -876,6 +866,7 @@ def rename_artifact(
         teaching_class_id=teaching_class_id,
         artifact_id=artifact_id,
     )
+    _ensure_artifact_session_active(session, artifact)
     new_name = name.strip()
     if not new_name or len(new_name) > 255:
         raise HTTPException(status_code=400, detail=t("artifact.name_blank"))
@@ -958,6 +949,10 @@ def _ensure_artifact_can_retire(
         if artifact.session_id
         else None
     )
+    if workspace is not None:
+        from app.ai.teacher_judge.session_service import ensure_active
+
+        ensure_active(workspace)
     if (
         workspace
         and artifact.artifact_set_id is not None
@@ -967,7 +962,7 @@ def _ensure_artifact_can_retire(
             status_code=409,
             detail={
                 "code": "teacher_judge_active_script_protected",
-                "message": "正在使用的腳本不能單獨封存或刪除，請先成功製作新的腳本。",
+                "message": t("artifact.active_script_protected"),
             },
         )
     referenced = session.exec(
@@ -993,6 +988,6 @@ def _ensure_artifact_can_retire(
             status_code=409,
             detail={
                 "code": "teacher_judge_script_in_use",
-                "message": "腳本已有執行紀錄或已受理批次，無法封存或刪除。",
+                "message": t("artifact.script_in_use"),
             },
         )

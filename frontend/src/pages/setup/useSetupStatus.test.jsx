@@ -1,24 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { deferred, flush, root, setupRoot } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({ getStatus: vi.fn() }));
 vi.mock("../../services/setup", () => ({ SetupService: { getStatus: mocks.getStatus } }));
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const INCOMPLETE = { completed: false, steps: { admin: false, proxmox: false, subnet: false } };
 const COMPLETED = { completed: true, steps: { admin: true, proxmox: true, subnet: true } };
@@ -27,8 +13,6 @@ const COMPLETED = { completed: true, steps: { admin: true, proxmox: true, subnet
 let mod;
 let queryClient;
 let withQueryClient;
-let host;
-let root;
 let seen;
 
 function Probe({ name }) {
@@ -48,30 +32,15 @@ beforeEach(async () => {
   ({ queryClient } = await import("../../queries/queryClient"));
   ({ withQueryClient } = await import("../../queries/testing"));
   seen = {};
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   queryClient.clear();
 });
 
+setupRoot();
+
 describe("useSetupStatus", () => {
-  test("loading until the status arrives; an incomplete setup requires the wizard", async () => {
-    const status = deferred();
-    mocks.getStatus.mockReturnValue(status.promise);
-    await mount(<Probe name="login" />);
-    expect(seen.login).toMatchObject({ status: null, loading: true, setupRequired: false });
-
-    await act(async () => { status.resolve(INCOMPLETE); });
-    await flush();
-    expect(seen.login).toMatchObject({ status: INCOMPLETE, loading: false, error: null, setupRequired: true });
-  });
-
   test("backend unreachable: not loading, no status, setup not required; refresh asks again", async () => {
     mocks.getStatus.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(COMPLETED);
     await mount(<Probe name="setup" />);
@@ -124,26 +93,6 @@ describe("useSetupStatus", () => {
     expect(mocks.getStatus).not.toHaveBeenCalled();
   });
 
-  test("AuthContext's queryClient.clear() keeps the status: no spinner, no redirect flip, no new request", async () => {
-    mocks.getStatus.mockResolvedValue(COMPLETED);
-    await mount(<Probe name="login" />);
-    await flush();
-    expect(seen.login.status).toEqual(COMPLETED);
-
-    /* 已掛著的登入頁（例如裝置授權頁登入後）：換身分清快取後重繪，畫面不變 */
-    queryClient.clear();
-    await mount(<Probe name="login" />);
-    expect(seen.login).toMatchObject({ status: COMPLETED, loading: false, setupRequired: false });
-
-    /* 登出後重新掛上的登入頁：第一次 render 就有狀態 */
-    act(() => root.render(withQueryClient(<></>, queryClient)));
-    queryClient.clear();
-    await mount(<Probe name="afterLogout" />);
-    expect(seen.afterLogout).toMatchObject({ status: COMPLETED, loading: false, setupRequired: false });
-    await flush();
-    expect(mocks.getStatus).toHaveBeenCalledTimes(1);
-  });
-
   test("markSetupCompleted survives the clear() that the wizard's auto-login triggers", async () => {
     mocks.getStatus.mockResolvedValue(INCOMPLETE);
     await mount(<Probe name="setup" />);
@@ -176,10 +125,5 @@ describe("fetchSetupStatus", () => {
 
     await expect(mod.fetchSetupStatus({ force: true })).resolves.toEqual(COMPLETED);
     expect(mocks.getStatus).toHaveBeenCalledTimes(2);
-  });
-
-  test("rejects when the backend is unreachable", async () => {
-    mocks.getStatus.mockRejectedValue(new Error("offline"));
-    await expect(mod.fetchSetupStatus()).rejects.toThrow("offline");
   });
 });

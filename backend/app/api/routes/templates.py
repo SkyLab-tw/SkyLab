@@ -10,6 +10,7 @@ import uuid
 
 from fastapi import APIRouter, File, UploadFile
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import CurrentUser, SessionDep
 from app.core.i18n import t
@@ -65,9 +66,9 @@ async def create_template(
     template, record = await template_service.create_template(
         session=session, user=current_user, data=body
     )
-    return VMTemplateTaskResponse(
-        template=template, task=TaskRecordPublic.from_record(record)
-    )
+    # 入列的 commit 可能讓 record 屬性過期：轉換也要在 threadpool 內讀
+    task = await run_in_threadpool(_task_record_public, record)
+    return VMTemplateTaskResponse(template=template, task=task)
 
 
 @router.get("/{template_id}", response_model=VMTemplatePublic)
@@ -104,10 +105,8 @@ async def retry_template_conversion(
         user=current_user,
         template_id=template_id,
     )
-    return VMTemplateTaskResponse(
-        template=template,
-        task=TaskRecordPublic.from_record(record),
-    )
+    task = await run_in_threadpool(_task_record_public, record)
+    return VMTemplateTaskResponse(template=template, task=task)
 
 
 @router.delete("/{template_id}", response_model=Message)
@@ -132,9 +131,19 @@ async def clone_template(
     records = await clone_service.request_clone(
         session=session, user=current_user, template_id=template_id, data=body
     )
+    # 逐筆入列的 commit 會讓前面的 record 過期：轉換也要在 threadpool 內讀
+    tasks = await run_in_threadpool(_clone_tasks_public, records)
     return TemplateCloneResponse(
-        tasks=[TaskRecordPublic.from_record(r) for r in records]
+        tasks=tasks, failed_count=getattr(records, "failed_count", 0)
     )
+
+
+def _task_record_public(record) -> TaskRecordPublic:
+    return TaskRecordPublic.from_record(record)
+
+
+def _clone_tasks_public(records: list) -> list[TaskRecordPublic]:
+    return [TaskRecordPublic.from_record(record) for record in records]
 
 
 # --- 附件（使用手冊） ---
@@ -233,7 +242,7 @@ async def start_update_cycle(
     record = await template_service.start_update_cycle(
         session=session, user=current_user, template_id=template_id
     )
-    return TaskRecordPublic.from_record(record)
+    return await run_in_threadpool(_task_record_public, record)
 
 
 @router.post("/{template_id}/update-cycle/finish", response_model=TaskRecordPublic)
@@ -244,7 +253,7 @@ async def finish_update_cycle(
     record = await template_service.finish_update_cycle(
         session=session, user=current_user, template_id=template_id
     )
-    return TaskRecordPublic.from_record(record)
+    return await run_in_threadpool(_task_record_public, record)
 
 
 @router.post("/{template_id}/update-cycle/cancel", response_model=TaskRecordPublic)
@@ -255,4 +264,4 @@ async def cancel_update_cycle(
     record = await template_service.cancel_update_cycle(
         session=session, user=current_user, template_id=template_id
     )
-    return TaskRecordPublic.from_record(record)
+    return await run_in_threadpool(_task_record_public, record)

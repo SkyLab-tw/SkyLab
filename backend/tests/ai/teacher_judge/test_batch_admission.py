@@ -28,7 +28,7 @@ from app.models.teacher_judge_script_run import (
     TeacherJudgeScriptRunStatus,
 )
 from tests.ai.teacher_judge.helpers import make_script_workspace, make_session
-from tests.ai.teacher_judge.test_script_artifact_service_coverage import _add_node
+from tests.ai.teacher_judge.test_script_artifact_service import _add_node
 
 
 @pytest.fixture
@@ -208,13 +208,26 @@ async def test_cancellation_drains_preparation_and_never_dispatches_ssh(
     batch = admit(context)
     batch_id = uuid.UUID(batch.run_batch_id)
     started, release = Event(), Event()
+    # 工作執行緒裡的例外會被排空迴圈吃掉，只能把觀察結果記下來，
+    # 在主執行緒斷言取消有設定 stop_event、且記失敗等前置工作收完。
+    stop_observed: list[bool] = []
+    events: list[str] = []
 
     def prepare(_batch_id, *, stop_event):
         started.set()
         assert release.wait(5)
-        assert stop_event.is_set()
+        stop_observed.append(stop_event.is_set())
+        events.append("prepare_finished")
 
     monkeypatch.setattr(executor, "_prepare_script_run_batch", prepare)
+
+    original_mark_failed = executor.mark_run_executor_failed
+
+    def mark_failed(run_id, message, *args, **kwargs):
+        events.append("mark_failed")
+        return original_mark_failed(run_id, message, *args, **kwargs)
+
+    monkeypatch.setattr(executor, "mark_run_executor_failed", mark_failed)
 
     async def forbidden(run_id):
         pytest.fail("cancelled preparation dispatched SSH")
@@ -224,12 +237,16 @@ async def test_cancellation_drains_preparation_and_never_dispatches_ssh(
     try:
         assert await asyncio.to_thread(started.wait, 5)
         task.cancel()
-        await asyncio.sleep(0)
+        # 前置工作還卡著時，給事件迴圈足夠時間：沒有等前置工作就往下走的話，這段時間內就會記失敗
+        await asyncio.sleep(0.2)
+        assert events == []
         assert not task.done()
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.gather(task)
+    assert stop_observed == [True]
+    assert events.index("prepare_finished") < events.index("mark_failed")
     db.expire_all()
     run = db.exec(select(TeacherJudgeScriptRun)).one()
     assert run.status == TeacherJudgeScriptRunStatus.failed

@@ -383,11 +383,26 @@
 
 .rowName {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: $spacing-8;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-size: $font-size-14;
   font-weight: $font-weight-500;
   color: var(--color-text-primary);
+
+  /* 連線名稱等徽章太長時在 .rowName 內截斷，換行後再顯示整段。
+     .badge 是 inline-flex，text-overflow 對裡面的直接文字不起作用，
+     改成 inline-block 才截得斷並顯示「…」 */
+  > .badge {
+    display: inline-block;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 
 .rowMeta {

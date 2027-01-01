@@ -6,7 +6,8 @@
 
 - Docker Engine 與 Compose ≥ 2.20（根目錄 compose 檔用到 `include`）
 - Python 用 [uv](https://docs.astral.sh/uv/)、前端用 [Bun](https://bun.sh/)
-- 後端需要 Python **3.11 以上**（`requires-python = ">=3.11"`；程式用到 3.10 沒有的 `datetime.UTC`）。CI 以 3.11 測試，正式映像跑 3.15；系統內建的版本太舊時 `uv sync` 會自動下載合適的直譯器
+- 後端需要 Python **3.15 以上**（`requires-python = ">=3.15"`），與 CI、正式映像同一版。系統內建的版本較舊時 `uv sync` 會自動下載；這需要 uv 0.13 以上（`uv self update`）。電腦上已經裝過 3.15 的早期測試版時，先跑 `uv python install 3.15`，否則 uv 會一直用舊的那版
+- 前端、官網與文件站需要 Node.js **26**（LTS）：Bun 負責安裝套件與執行腳本，Vite 和 Vitest 本身跑在 Node.js 上。確切版本寫在 repo 根目錄的 `.node-version`，CI 與 Cloudflare Pages 都讀這個檔，fnm 之類的版本管理工具也會讀
 - 要實際建機器才需要連得到的 Proxmox VE 節點或叢集；介面、認證、文件與大多數測試不需要
 
 ## Docker Compose
@@ -42,14 +43,14 @@ docker compose up -d --build --scale litellm=0    # 建置映像並啟動整個 
 docker compose logs -f backend
 docker compose exec backend bash
 docker compose --profile monitoring up -d       # 加上監控 stack
-docker compose down -v --remove-orphans         # 連 volume 一起清掉（含資料庫）
+docker compose down -v --remove-orphans         # 連 volume 一起清掉（含資料庫與上傳的檔案）
 ```
 
 第一次啟動會比較久：`prestart` 要等 PostgreSQL 就緒並套用 200 多支 migration。起來後打開 http://localhost:8082。全新資料庫會先進初始化精靈（`/setup`）：建立（或接管）管理員、測試 Proxmox 連線、設定 IP 網段；Gateway 與平台入口兩步在開發環境可以略過。
 
 ### MailCatcher
 
-用 Compose 時，除非 `.env` 設了 `SMTP_HOST`，後端會指向 MailCatcher（`SMTP_HOST=mailcatcher`、port 1025）。後端寄出的每封信（重設密碼、新帳號、告警、治理通知）都會出現在 http://localhost:1080。注意：從正式 `.env` 複製來的 `SMTP_PORT=587`／`SMTP_TLS=True` 會讓 MailCatcher 收不到信。
+Compose 不會預設把後端指向 MailCatcher。要使用它，必須在 `.env` 設齊四個值：`SMTP_HOST=mailcatcher`、`SMTP_PORT=1025`、`SMTP_TLS=False` 與 `EMAILS_FROM_EMAIL`。之後後端寄出的每封信（重設密碼、新帳號、告警、治理通知）都會出現在 http://localhost:1080。注意：從正式 `.env` 複製來的 `SMTP_PORT=587`／`SMTP_TLS=True` 會讓 MailCatcher 收不到信。
 
 ## 在主機上跑個別服務
 
@@ -89,7 +90,7 @@ Vite dev server 會把 `/api` 與 `/ws` 代理到 `http://localhost:8000`；要�
 - 失敗提示的 toast 依賴 `useLoadFailureMessage(query, 預設訊息)` 回傳的訊息字串，不要依賴錯誤物件（每次失敗都是新物件）。同一串失敗只提示一次，成功過一次之後再失敗才會再提示。
 - 全站預設切回視窗會重抓。原本只在進頁與自己寫入後才讀取的查詢（設定表單、經 SSH 讀的 Gateway 狀態、單台機器的各種清單）要設 `refetchOnWindowFocus: false`。只初始化一次的表單要等進頁那次重抓結束（`isFetchedAfterMount`）才填值，不可以從快取裡的舊值開始。
 - 拆成多支查詢的資料不會自己保持一致：一支的輪詢條件取決於另一支的資料時，狀態一變就要重抓被影響的那支。`setQueryData` 一定要在 `await cancelQueries(...)` 之後，否則在途的背景重抓會蓋掉剛寫入的值。以位置指定項目的清單操作（防火牆規則）在清單重抓期間要停用，確認視窗按下確認後也要再核對一次那一項。
-- 頁面測試用 `src/queries/testing.jsx` 的 `withQueryClient` 包元件。查詢結果是存取追蹤的，要斷言的欄位必須在 render 期間讀過；TanStack Query 以 macrotask 通知，斷言前要先等一個 timer tick。
+- 頁面測試用 `src/queries/testing.jsx` 的 `withQueryClient` 包元件。查詢結果是存取追蹤的，要斷言的欄位必須在 render 期間讀過；TanStack Query 以 macrotask 通知，斷言前要先等一個 timer tick。掛載點、等待、假計時器、輸入框填值等共用小工具在 `src/testUtils.js`（`setupRoot()` 會在每支測試前後建立與卸載 `host`／`root`），不要在各檔重寫。
 - React Compiler 在建置時執行（`vite.config.js` 以 `@rolldown/plugin-babel` 掛 `reactCompilerPreset`），新元件不必再手寫 `useMemo`／`useCallback`。違反 hooks 規則的元件會被整個略過，不會壞掉。在 render 期間讀可變實例的程式（例如 TanStack Virtual）要以 `"use no memo"` 退出。`@babel/core` 要留在 7：換成 Babel 8 時，解構參數帶預設值的元件會被 compiler 略過。hook 參數的預設值寫成運算式或箭頭函式（`{ enabled = id != null }`）也會讓整支 hook 被略過，改在本體裡給預設值（`enabled: enabled ?? (id != null)`）。
 - 所有 `<table>` 都用 TanStack Table v9，經 `src/components/DataTable`（`DataTable`、`DataTableHead`、`DataTableCells`，以及 `features.js` 的 `baseFeatures`／`sortableFeatures`）建立。欄位定義放在模組層級：v9 的 `FlexRender` 會把任何函式型的 `cell` 當成元件掛載，在 render 裡建立欄位的話，每次 render 每一格都會重新掛載。儲存格是元件，可以直接用 hook；頁面層級的處理函式經 `useTable({ meta })` 傳進去。列本身有互動狀態時保留列元件，由它自己畫 `<tr>`，再用 `<DataTableCells row={row} rowState={…} />` 把狀態交給各欄的儲存格。輸出的 DOM 與手寫表格相同，風格指南的表格 mixin 照常適用。
 - 長表格用 `useVirtualRows`（`src/hooks/useVirtualRows.js`，TanStack Virtual、以視窗為捲動容器）。不到 60 列時每一列都渲染，超過才只在 DOM 裡保留視窗附近的列。
@@ -168,4 +169,5 @@ uv run prek run --all-files   # 手動執行
 - **Docker 網段與 PVE 網路重疊**：預設 `docker0` 的 172.17/16 與 Compose 自動網段可能跟校內 PVE 網段撞到；容器連不到 PVE 主機時，在 `daemon.json` 改 `bip` 與 `default-address-pools`。
 - **沒有 Proxmox 時的排程錯誤**：還沒有任何 PVE 連線前，排程任務每輪都會記錯誤，空資料庫上這是預期行為。
 - **日誌格式**：vmid 用 `%s` 不要用 `%d`，它傳到 logger 時常常已是字串。
+- **新增上傳檔案的端點**：路徑沒有自己的上限時，請求內容最多 2 MiB。要同時在 `backend/app/core/request_body_limit.py` 與 `nginx/default.conf.template` 加上限，否則較大的檔案會被以 413 擋下；`backend/tests/test_request_body_limit.py` 會檢查兩邊是否一致。
 - **禁止 silent fallback**：捕到例外只能 re-raise 或記 ERROR，不可吞掉後用預設值繼續跑（曾因此讓靜態 IP 無聲退回 DHCP）。

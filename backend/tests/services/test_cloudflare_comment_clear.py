@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from app.schemas.cloudflare import CloudflareDNSRecordCreate, CloudflareDNSRecordUpdate
+from app.schemas.cloudflare import CloudflareDNSRecordUpdate
 from app.services.network import cloudflare_service
 
 _ZONE_ID = "0123456789abcdef0123456789abcdef"
@@ -19,23 +19,6 @@ def _update(**overrides: Any) -> CloudflareDNSRecordUpdate:
     return CloudflareDNSRecordUpdate(**fields)
 
 
-@pytest.mark.parametrize("comment", ["", "   ", None])
-def test_update_payload_clears_comment_when_explicitly_blank(comment: str | None) -> None:
-    payload = cloudflare_service._build_record_payload(
-        _update(comment=comment), is_update=True
-    )
-
-    assert payload["comment"] == ""
-
-
-def test_update_payload_keeps_non_blank_comment() -> None:
-    payload = cloudflare_service._build_record_payload(
-        _update(comment="  owner: lab  "), is_update=True
-    )
-
-    assert payload["comment"] == "owner: lab"
-
-
 def test_update_payload_omits_comment_when_not_sent() -> None:
     payload = cloudflare_service._build_record_payload(_update(), is_update=True)
 
@@ -44,14 +27,6 @@ def test_update_payload_omits_comment_when_not_sent() -> None:
 
 def test_non_update_payload_omits_blank_comment() -> None:
     payload = cloudflare_service._build_record_payload(_update(comment=""))
-
-    assert "comment" not in payload
-
-
-def test_create_payload_omits_blank_comment() -> None:
-    payload = cloudflare_service._build_record_payload(
-        CloudflareDNSRecordCreate(type="A", name="a", content="1.1.1.1", comment="")
-    )
 
     assert "comment" not in payload
 

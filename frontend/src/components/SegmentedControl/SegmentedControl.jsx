@@ -42,22 +42,54 @@ export default function SegmentedControl({
   const [menuOpen, setMenuOpen] = useState(false);
   const collapsedRef = useRef(false);
   const menuOpenRef = useRef(false);
+  const restoreTriggerFocusRef = useRef(false);
   collapsedRef.current = collapsed;
   menuOpenRef.current = menuOpen;
   const menu = useDialogPresence(menuOpen && collapsed, 130);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
 
+  // 放不下：整組溢出，或任一段的內容比按鈕本身還寬。後者只會發生在 fullWidth：
+  // 各段被壓到比內容還窄時文字向兩側溢出，溢出落在組內、整組 scrollWidth 不會變大
+  const isOverflowing = () => {
+    const group = groupRef.current;
+    if (!group) return false;
+    if (group.scrollWidth > group.clientWidth + 1) return true;
+    return [...group.children].some((child) => child.scrollWidth > child.clientWidth + 1);
+  };
+
+  // 試著展開前先記下觸發鈕是否還握著焦點：展開後若又量到放不下會立刻收回，
+  // 觸發鈕會被重建，收回後要把焦點放回新按鈕
+  const rememberTriggerFocus = () => {
+    if (collapsedRef.current && triggerRef.current && document.activeElement === triggerRef.current) {
+      restoreTriggerFocusRef.current = true;
+    }
+  };
+
   // 每次以分段排出來之後量一次：放不下就收成下拉（在畫面更新前完成，不會先閃出被切掉的分段）
   useLayoutEffect(() => {
     const group = groupRef.current;
     if (!group || collapsed) return;
-    if (group.scrollWidth > group.clientWidth + 1) setCollapsed(true);
+    if (isOverflowing()) setCollapsed(true);
     else if (menuOpenRef.current) setMenuOpen(false);
   });
 
-  // 自己或外層「寬度」變了：分段狀態就直接量一次（變窄放不下就收）；下拉狀態就試著展開，
+  // 展開又收回後的新觸發鈕接手焦點。只在焦點掉到 body（舊按鈕被卸載）時還，
+  // 使用者已經把焦點移到別處時不要搶
+  useLayoutEffect(() => {
+    if (!restoreTriggerFocusRef.current || !collapsed) return;
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    restoreTriggerFocusRef.current = false;
+    if (document.activeElement === document.body || document.activeElement == null) trigger.focus();
+  });
+
+  // 「寬度」變了：分段狀態就直接量一次（變窄放不下就收）；下拉狀態就試著展開，
   // 展開後放不下，上面的 layout effect 會在畫面更新前收回去。
-  // 只看寬度（清單下方的內容自動更新、高度變了不算），清單開著時也不動，免得選到一半被關掉
+  // 只看寬度（清單下方的內容自動更新、高度變了不算），清單開著時也不動，免得選到一半被關掉。
+  // 自己也要觀察：同一列的兄弟元素變寬把分段擠窄時，外層寬度不變、元件也不重繪，
+  // 只有自己寬度變了才能量到溢出。收成下拉後外框寬度跟著目前選項的標籤走，
+  // 選到字數不同的選項就會自己變寬變窄，那不是外層變寬：只更新已記的寬度，
+  // 不算成需要重量（選項文字變短的情況改由下面的選項內容變化處理）
   useEffect(() => {
     const group = groupRef.current;
     if (!group || typeof ResizeObserver === "undefined") return undefined;
@@ -66,20 +98,40 @@ export default function SegmentedControl({
       let widthChanged = false;
       for (const entry of entries) {
         const width = Math.round(entry.contentRect.width);
-        if (widths.get(entry.target) !== width) widthChanged = true;
+        if (!(collapsedRef.current && entry.target === group) && widths.get(entry.target) !== width) {
+          widthChanged = true;
+        }
         widths.set(entry.target, width);
       }
       if (!widthChanged || menuOpenRef.current) return;
-      if (collapsedRef.current) setCollapsed(false);
-      else if (group.scrollWidth > group.clientWidth + 1) setCollapsed(true);
+      if (collapsedRef.current) {
+        rememberTriggerFocus();
+        setCollapsed(false);
+      } else if (isOverflowing()) setCollapsed(true);
     });
-    let node = group;
+    observer.observe(group);
+    let node = group.parentElement;
     for (let depth = 0; node && node !== document.body && depth <= OBSERVED_ANCESTORS; depth += 1) {
       observer.observe(node);
       node = node.parentElement;
     }
     return () => observer.disconnect();
   }, []);
+
+  // 收成下拉後選項的文字或徽章變短（例如換語言、清單筆數變少）時，外層寬度不變，
+  // 觸發鈕的寬度變化已被上面的觀察者忽略；這裡靠選項內容本身的變化重量一次。
+  // 清單開著時不動，免得選到一半被收回；重量後放不下，上面的 layout effect 會收回去
+  const optionsSignature = options
+    .map((option) => `${String(option.value)}\u0000${String(option.label ?? "")}\u0000${option.badge ?? ""}`)
+    .join("\u0001");
+  const previousOptionsSignatureRef = useRef(optionsSignature);
+  useEffect(() => {
+    if (previousOptionsSignatureRef.current === optionsSignature) return;
+    previousOptionsSignatureRef.current = optionsSignature;
+    if (!collapsedRef.current || menuOpenRef.current) return;
+    rememberTriggerFocus();
+    setCollapsed(false);
+  }, [optionsSignature]);
 
   // 字型（含圖示字型）載完再試著展開重量：載入前圖示會先顯示成整串英文字，量到的寬度偏大、可能被誤收成下拉
   useEffect(() => {
@@ -89,8 +141,10 @@ export default function SegmentedControl({
     const remeasure = () => {
       const group = groupRef.current;
       if (!alive || !group || menuOpenRef.current) return;
-      if (collapsedRef.current) setCollapsed(false);
-      else if (group.scrollWidth > group.clientWidth + 1) setCollapsed(true);
+      if (collapsedRef.current) {
+        rememberTriggerFocus();
+        setCollapsed(false);
+      } else if (isOverflowing()) setCollapsed(true);
     };
     fonts.ready?.then(remeasure);
     fonts.addEventListener("loadingdone", remeasure);

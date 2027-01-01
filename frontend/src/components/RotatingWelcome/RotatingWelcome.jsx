@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES } from "../../i18n";
 import styles from "./RotatingWelcome.module.scss";
@@ -36,11 +36,49 @@ export default function RotatingWelcome({ i18nKey, ns = "login", className }) {
   const { t, i18n } = useTranslation(ns);
   const reducedMotion = usePrefersReducedMotion();
   const current = SUPPORTED_LANGUAGES.includes(i18n.language) ? i18n.language : DEFAULT_LANGUAGE;
-  const greetings = useMemo(
-    () => SUPPORTED_LANGUAGES.map((lang) => ({ lang, text: i18n.getFixedT(lang, ns)(i18nKey) })),
-    [i18n, ns, i18nKey],
+  // 已載入的語言用 state 保存：載入完成後更新 state 才會讓 greetings 重算，
+  // 直接在 render 查 hasResourceBundle 會被編譯器的快取沿用舊結果。
+  const [loadedLangs, setLoadedLangs] = useState(() =>
+    SUPPORTED_LANGUAGES.filter((lang) => i18n.hasResourceBundle(lang, ns)),
   );
-  const startIndex = Math.max(0, greetings.findIndex((greeting) => greeting.lang === current));
+
+  // en／ja 的語系檔是切換到該語言時才載入的，getFixedT 不會觸發載入，
+  // 未載入的語言會退回 fallback 語言，輪播就會重複顯示同一句。
+  // 先載入缺的語言，載入完成前只輪播已經載入的語言。
+  useEffect(() => {
+    setLoadedLangs(SUPPORTED_LANGUAGES.filter((lang) => i18n.hasResourceBundle(lang, ns)));
+    const missing = SUPPORTED_LANGUAGES.filter((lang) => !i18n.hasResourceBundle(lang, ns));
+    if (missing.length === 0) return undefined;
+    let cancelled = false;
+    void Promise.resolve(i18n.loadLanguages(missing)).then(
+      () => {
+        if (!cancelled) {
+          setLoadedLangs(SUPPORTED_LANGUAGES.filter((lang) => i18n.hasResourceBundle(lang, ns)));
+        }
+      },
+      () => {
+        if (!cancelled) {
+          setLoadedLangs(SUPPORTED_LANGUAGES.filter((lang) => i18n.hasResourceBundle(lang, ns)));
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [i18n, ns]);
+
+  // 還沒有任何語言載入時，仍顯示全部（getFixedT 會退回 fallback），避免畫面空白
+  const greetings = (loadedLangs.length > 0 ? loadedLangs : SUPPORTED_LANGUAGES).map((lang) => ({
+    lang,
+    text: i18n.getFixedT(lang, ns)(i18nKey),
+  }));
+  let startIndex = 0;
+  for (let i = 0; i < greetings.length; i += 1) {
+    if (greetings[i].lang === current) {
+      startIndex = i;
+      break;
+    }
+  }
   const [index, setIndex] = useState(startIndex);
   const [leaving, setLeaving] = useState(false);
 

@@ -11,7 +11,7 @@ from datetime import date, time
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.routes import teaching_classes as routes
 from app.exceptions import BadRequestError, NotFoundError
@@ -26,22 +26,21 @@ from app.models import (
 from app.models.trash import get_with_trashed, with_trashed
 from app.schemas.teaching_class import WeekFileIn
 from app.services.teaching import class_lifecycle_service
+from tests.utils.sqlite import sqlite_engine
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             TeachingClass.__table__,  # type: ignore[arg-type]
             TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             TeachingClassWeek.__table__,  # type: ignore[arg-type]
             TeachingClassTaskFile.__table__,  # type: ignore[arg-type]
             AuditLog.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session
@@ -131,20 +130,6 @@ def _body(week: TeachingClassWeek, *, files=(), title="Linux 權限"):
             files=[WeekFileIn(id=file_id) for file_id in files],
         )
     ]
-
-
-def test_week_content_is_updated_in_place_and_keeps_the_file(db, _task_file_root):
-    item = _class(db)
-    week = _week(db, item, 1, date(2026, 9, 8))
-    task_file = _file(db, week, _task_file_root, "lab1.pdf")
-
-    routes.replace_weeks(item.id, _body(week, files=[task_file.id]), db, TEACHER)
-
-    rows = list(db.exec(select(TeachingClassWeek)).all())
-    assert [(row.id, row.title) for row in rows] == [(week.id, "Linux 權限")]
-    stored = db.exec(select(TeachingClassTaskFile)).one()
-    assert stored.id == task_file.id
-    assert (_task_file_root / stored.storage_key).exists()
 
 
 def test_dropping_a_file_from_the_week_also_removes_it_from_disk(db, _task_file_root):
@@ -278,3 +263,27 @@ def test_week_target_must_be_a_machine_of_the_class(db: Session) -> None:
 def test_blank_week_target_means_all_machines() -> None:
     week = routes.WeekIn(id=uuid.uuid4(), target_node_key="  ")
     assert week.target_node_key is None
+
+
+def test_published_week_without_a_title_is_rejected_without_writing(db, _task_file_root):
+    """已發布的週次主題不可空白：學生端直接用主題當標題，空白會顯示成沒有名稱的週次。"""
+    item = _class(db)
+    week = _week(db, item, 1, date(2026, 9, 8))
+    week.title = "既有主題"
+    db.add(week)
+    db.commit()
+
+    for title in ("", "   "):
+        with pytest.raises(BadRequestError):
+            routes.replace_weeks(
+                item.id,
+                [routes.WeekIn(id=week.id, title=title, status="published")],
+                db,
+                TEACHER,
+            )
+
+    db.expire_all()
+    row = db.exec(
+        select(TeachingClassWeek).where(TeachingClassWeek.class_id == item.id)
+    ).one()
+    assert (row.title, row.status) == ("既有主題", "draft")

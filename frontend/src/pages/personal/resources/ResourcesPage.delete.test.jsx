@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { withQueryClient } from "../../../queries/testing";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 /**
  * 刪除機器改成移到資源回收桶：後端回 trashed=true 時提示「已移到資源回收桶」，
@@ -52,16 +52,6 @@ const machine = {
   machine_kind: "personal",
 };
 
-let root;
-let host;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 const rowOf = (name) => [...host.querySelectorAll("tbody tr")].find((tr) => tr.textContent.includes(name));
 
 async function deleteRow(name) {
@@ -73,20 +63,13 @@ async function deleteRow(name) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.list.mockResolvedValue([machine]);
   mocks.listMySessions.mockResolvedValue([]);
   mocks.listRequests.mockResolvedValue({ data: [] });
   mocks.confirm.mockResolvedValue(true);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("ResourcesPage delete", () => {
   test("the confirmation explains the recycle bin; a trashed machine leaves the list with a recycle-bin toast", async () => {
@@ -114,6 +97,7 @@ describe("ResourcesPage delete", () => {
     await deleteRow("web-lab-01");
 
     expect(mocks.toast.success).toHaveBeenCalledWith("ResourceRow.deleteQueued");
-    expect(mocks.toast.success).not.toHaveBeenCalledWith("ResourceRow.movedToRecycleBin");
+    expect(mocks.toast.success).not.toHaveBeenCalledWith("TrashToast.moved", expect.anything());
+    expect(mocks.toast.success).toHaveBeenCalledTimes(1);
   });
 });
