@@ -125,7 +125,7 @@ Proxmox 連線**不在** `.env`：在初始化精靈或「PVE 管理」頁填入
 uv run bash ./scripts/test.sh        # pytest 含覆蓋率 → htmlcov/
 ```
 
-測試在主機上跑（映像裡沒有 `tests/`）。`tests/conftest.py` 的 `db` fixture 會拒絕對名稱不像測試庫的資料庫執行；設 `PYTEST_ALLOW_NON_TEST_DB=1` 可覆蓋、`PYTEST_ENABLE_DB_CLEANUP=1` 可啟用清理。測試一律停用 Sentry。純函式層（`domain/`、`services/*/*policy.py` 這些模組、`tests/performance/` 層 2）不需任何外部依賴。
+測試在主機上跑（映像裡沒有 `tests/`）。`tests/conftest.py` 的 `db` fixture 會拒絕對名稱不像測試庫的資料庫執行；設 `PYTEST_ALLOW_NON_TEST_DB=1` 可覆蓋、`PYTEST_ENABLE_DB_CLEANUP=1` 可啟用清理。測試一律停用 Sentry。需要資料表、但不需要 PostgreSQL 特性的測試，用 `session` fixture（全新的記憶體 SQLite）或 `tests/utils/sqlite.py`；多個檔會用到的替身與資料建立函式放 `tests/utils/`。同一個模組的測試寫在 `test_<模組>.py`，不要為了補覆蓋率另開一個檔；新增測試前先看既有的測試是否已經驗過同一個行為，只差資料時用 `pytest.mark.parametrize` 加一組。純函式層（`domain/`、`services/*/*policy.py` 這些模組、`tests/performance/` 層 2）不需任何外部依賴。
 
 CI 以 Python 3.15 跑測試（`.github/workflows/backend-tests.yml`），與正式映像（`python:3.15-slim`）同一版。併發壓力測試（`tests/performance/`，標記 `performance`）另在一個不擋合併的 job 跑：它們的延遲門檻取決於 GitHub 共用 runner 的速度，失敗時 PR 上會出現紅叉，但不會擋合併。
 
