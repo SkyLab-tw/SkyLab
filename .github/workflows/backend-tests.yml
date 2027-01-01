@@ -131,6 +131,40 @@ jobs:
       - name: Sync dependencies (incl. dev)
         run: uv sync --frozen
 
+      # 生產程式碼無條件 import skylab_native（沒有 Python fallback），
+      # CI 也必須先建置擴充套件，否則 conftest 經 app.main 匯入時就失敗。
+      # 步驟與 backend/Dockerfile 的建置階段相同：Rust 1.89.0、maturin 1.17.3，
+      # maturin build 出 wheel 再裝進 workspace 的 .venv。
+      - name: Build and install skylab_native
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain 1.89.0 --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" "maturin==1.17.3"
+          "$GITHUB_WORKSPACE/.venv/bin/maturin" build --locked --release \
+            --manifest-path native/skylab_native/Cargo.toml \
+            --interpreter "$GITHUB_WORKSPACE/.venv/bin/python" \
+            --out /tmp/native-wheels
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" /tmp/native-wheels/*.whl
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c "import skylab_native; assert skylab_native.__version__() != ''"
+
+      # Rust 單元測試目前是 0 支，但要編譯驗證（PYO3_PYTHON 指 venv 的 Python，
+      # abi3 建置不需要 Python DLL，仍要讓 pyo3-build-config 找到直譯器）。
+      - name: cargo test (native)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export PYO3_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python"
+          cargo test --locked --manifest-path native/skylab_native/Cargo.toml
+
+      # cargo-audit 0.23.0 不支援 --manifest-path，改以 --file 指 Cargo.lock。
+      - name: cargo audit (native)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo install --locked cargo-audit==0.23.0
+          cargo audit --file native/skylab_native/Cargo.lock
+
       - name: Wait for Postgres
         run: |
           for i in {1..30}; do
@@ -237,6 +271,25 @@ jobs:
 
       - name: Sync dependencies (incl. dev)
         run: uv sync --frozen
+
+      # 生產程式碼無條件 import skylab_native（沒有 Python fallback），
+      # CI 也必須先建置擴充套件，否則 conftest 經 app.main 匯入時就失敗。
+      # 步驟與 backend/Dockerfile 的建置階段相同：Rust 1.89.0、maturin 1.17.3，
+      # maturin build 出 wheel 再裝進 workspace 的 .venv。
+      - name: Build and install skylab_native
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain 1.89.0 --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" "maturin==1.17.3"
+          "$GITHUB_WORKSPACE/.venv/bin/maturin" build --locked --release \
+            --manifest-path native/skylab_native/Cargo.toml \
+            --interpreter "$GITHUB_WORKSPACE/.venv/bin/python" \
+            --out /tmp/native-wheels
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" /tmp/native-wheels/*.whl
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c "import skylab_native; assert skylab_native.__version__() != ''"
 
       - name: Wait for Postgres
         run: |

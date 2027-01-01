@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.17.3,<1.18.0"]
+build-backend = "maturin"
+
+[project]
+name = "skylab_native"
+version = "0.1.0"
+description = "SkyLab native acceleration extension"
+requires-python = ">=3.11"
+license = { text = "AGPL-3.0-only" }
+authors = [{ name = "SkyLab" }]
+
+[tool.maturin]
+module-name = "skylab_native"
+features = ["pyo3/extension-module", "pyo3/abi3-py310"]

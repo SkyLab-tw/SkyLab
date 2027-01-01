@@ -47,6 +47,13 @@ Licenses are taken from each package's own metadata (`License-Expression` / `Lic
 
 Development tooling (uv, pytest, pytest-xdist, Hypothesis, ruff, mypy, prek, coverage) is not distributed with the application.
 
+## Native extension (`backend/native/skylab_native/`, Rust)
+
+| Package | License | Link |
+| --- | --- | --- |
+| PyO3 | MIT OR Apache-2.0 | https://github.com/PyO3/pyo3 |
+| regex | MIT OR Apache-2.0 | https://github.com/rust-lang/regex |
+
 ## Frontend (`frontend/`, JavaScript)
 
 | Package | License | Link |
