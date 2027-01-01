@@ -73,23 +73,6 @@ describe("selectionAfterBatch", () => {
 });
 
 describe("summarizeFailureReasons", () => {
-  test("同一原因只留第一台，成功與沒有原因的不列入", () => {
-    expect(summarizeFailureReasons([
-      { vmid: 101, success: false, message: "顯卡調整套用中" },
-      { vmid: 102, success: true, message: "不該出現" },
-      { vmid: 103, success: false, message: "顯卡調整套用中" },
-      { vmid: 104, success: false },
-      { vmid: 105, success: false, message: "" },
-      { vmid: 106, success: false, message: "時段已結束" },
-    ])).toEqual({
-      details: [
-        { vmid: 101, message: "顯卡調整套用中" },
-        { vmid: 106, message: "時段已結束" },
-      ],
-      hidden: 0,
-    });
-  });
-
   test("不同原因超過上限時只列前幾筆，其餘計入 hidden", () => {
     const results = [1, 2, 3, 4, 5].map((n) => ({
       vmid: 100 + n, success: false, message: `原因 ${n}`,

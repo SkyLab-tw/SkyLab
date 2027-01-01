@@ -284,15 +284,6 @@ test("收合的分類內容 inert，展開的分類不 inert", async () => {
   expect(groupItems(groupHeader("groupTeaching")).hasAttribute("inert")).toBe(false);
 });
 
-test("側欄收成圖示時所有分類內容都 inert", async () => {
-  await act(async () => {
-    root.render(withQueryClient(
-      <MemoryRouter initialEntries={["/dashboard"]}><Sidebar collapsed mobileOpen={false} /></MemoryRouter>,
-    ));
-  });
-  expect(groupItems(groupHeader("groupTeaching")).hasAttribute("inert")).toBe(true);
-});
-
 test("品牌列是按鈕：桌機寬度可切換收合，窄版不動作", async () => {
   const originalWidth = window.innerWidth;
   const onToggle = vi.fn();

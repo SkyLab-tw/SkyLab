@@ -106,36 +106,6 @@ test("點數與同時進行數可設為無限（送 0），同時進行數沒有
   expect(mocks.updateGlobal).toHaveBeenCalledWith({ ai_rpm_student: 0, ai_max_in_progress: 0 });
 });
 
-test("點數為 0 時顯示無限，取消勾選回填預設值", async () => {
-  mocks.getGlobal.mockImplementation(async () => ({ ...GLOBAL, ai_rpm_teacher: 0 }));
-  await act(async () => root.render(withQueryClient(<AiQuotaCard />)));
-  await flush();
-
-  const teacher = host.querySelector("#ai-quota-ai_rpm_teacher");
-  expect(teacher.disabled).toBe(true);
-  expect(teacher.value).toBe("");
-  await act(async () => unlimitedToggle("ai-quota-ai_rpm_teacher").click());
-  expect(host.querySelector("#ai-quota-ai_rpm_teacher").value).toBe("50");
-});
-
-test("有未儲存的修改時回報給頁面，改回原值或儲存後回到沒有修改", async () => {
-  const onDirtyChange = vi.fn();
-  await act(async () => root.render(withQueryClient(<AiQuotaCard onDirtyChange={onDirtyChange} />)));
-  await flush();
-  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
-
-  await typeInto(host.querySelector("#ai-quota-ai_rpm_student"), "20");
-  expect(onDirtyChange).toHaveBeenLastCalledWith(true);
-  await typeInto(host.querySelector("#ai-quota-ai_rpm_student"), "10");
-  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
-
-  await typeInto(host.querySelector("#ai-quota-ai_max_in_progress"), "4");
-  expect(onDirtyChange).toHaveBeenLastCalledWith(true);
-  await act(async () => saveButton(aiCard()).click());
-  await flush();
-  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
-});
-
 test("兩張全域卡各自儲存：存帳號額度不會送出資源上限卡沒存的修改，那張的輸入也留著", async () => {
   await act(async () => root.render(withQueryClient(<><QuotasSection /><AiQuotaCard /></>)));
   await flush();

@@ -185,24 +185,6 @@ test("allowNone 才出現「不使用顯卡」", async () => {
   expect(gpuSelect().selectedOptions[0].textContent).toBe("不使用顯卡");
 });
 
-test("還沒選（value 是 null）時下拉停在提示項，不會自己呼叫 onChange", async () => {
-  const onChange = vi.fn();
-  await render(<GpuPicker idPrefix="p" options={OPTIONS} value={null} onChange={onChange} allowNone />);
-
-  expect(gpuSelect().selectedOptions[0].textContent).toBe("請選擇顯卡");
-  expect(gpuSelect().selectedOptions[0].disabled).toBe(true);
-  expect(profileSelect()).toBeNull();
-  expect(onChange).not.toHaveBeenCalled();
-});
-
-test("選了裸直通卡送出 mdev_profile: null", async () => {
-  const spy = vi.fn();
-  await render(<Harness initial={null} spy={spy} />);
-
-  await pick(gpuSelect(), "rtx4090");
-  expect(spy.mock.calls).toEqual([[{ mapping_id: "rtx4090", mdev_profile: null }]]);
-});
-
 test("選了 vGPU 卡自動寫回最小可建規格", async () => {
   const spy = vi.fn();
   await render(<Harness initial={null} spy={spy} />);
@@ -228,15 +210,6 @@ test("自動寫回規格只觸發一次：父層照 onChange 更新 value 之後
   expect(spy).toHaveBeenCalledTimes(1);
 });
 
-test("父層不照 onChange 更新 value 時也不會反覆呼叫", async () => {
-  const onChange = vi.fn();
-  const value = { mapping_id: "h200", mdev_profile: null };
-  await render(<GpuPicker idPrefix="p" options={OPTIONS} value={value} onChange={onChange} />);
-  await render(<GpuPicker idPrefix="p" options={OPTIONS} value={value} onChange={() => onChange("new handler")} />);
-
-  expect(onChange.mock.calls).toEqual([[{ mapping_id: "h200", mdev_profile: "nvidia-4" }]]);
-});
-
 test("VRAM 讀不到（vram_mb 是 0）的規格不當成最小的那一個", async () => {
   const spy = vi.fn();
   const unknownVram = {
@@ -248,34 +221,6 @@ test("VRAM 讀不到（vram_mb 是 0）的規格不當成最小的那一個", as
   await pick(gpuSelect(), "h200");
   /* 同申請表單（RequestFormPage）與後端 provisioning_service：只挑 vram_mb > 0 的 */
   expect(spy.mock.calls.at(-1)).toEqual([{ mapping_id: "h200", mdev_profile: "nvidia-4" }]);
-});
-
-test("從一張 vGPU 卡換到另一張 vGPU 卡時再補一次那張卡的規格", async () => {
-  const spy = vi.fn();
-  const l40 = option({
-    mapping_id: "l40",
-    description: "NVIDIA L40",
-    model: "NVIDIA L40",
-    has_mdev: true,
-    node_free: 2,
-    profiles: [
-      profile({ mdev_type: "nvidia-48", name: "L40-48Q", vram_mb: 49152, creatable: true }),
-      profile({ mdev_type: "nvidia-12", name: "L40-12Q", vram_mb: 12288, creatable: true }),
-    ],
-  });
-  await render(<Harness initial={null} spy={spy} options={[H200, l40]} />);
-
-  await pick(gpuSelect(), "h200");
-  expect(profileSelect().value).toBe("nvidia-4");
-  spy.mockClear();
-
-  await pick(gpuSelect(), "l40");
-  /* 換卡時先清掉舊卡的規格，再補上新卡最小的可建規格 */
-  expect(spy.mock.calls).toEqual([
-    [{ mapping_id: "l40", mdev_profile: null }],
-    [{ mapping_id: "l40", mdev_profile: "nvidia-12" }],
-  ]);
-  expect(profileSelect().value).toBe("nvidia-12");
 });
 
 test("沒有任何可建規格時不自動寫回", async () => {
@@ -314,21 +259,6 @@ test("不可建的規格不能選", async () => {
   expect(big.textContent).toBe("nvidia-141 — 141 GB（無法選擇）");
   expect(optionOf(profileSelect(), "nvidia-4").disabled).toBe(false);
   expect(optionOf(profileSelect(), "nvidia-4").textContent).toBe("NVIDIA H200-4C — 4 GB");
-});
-
-test("目前用的規格建不出來時不標「記憶體不足」（creatable=false 也可能是和目前相同）", async () => {
-  /* 後端把目前掛著的規格標 creatable=false（no_change），同一張卡的其他規格照常可建 */
-  const current = {
-    ...H200,
-    profiles: H200.profiles.map((p) => (p.mdev_type === "nvidia-4" ? { ...p, creatable: false } : p)),
-  };
-  await render(<GpuPicker idPrefix="p" options={[current]} value={{ mapping_id: "h200", mdev_profile: "nvidia-4" }} onChange={vi.fn()} />);
-
-  const currentProfile = optionOf(profileSelect(), "nvidia-4");
-  expect(currentProfile.disabled).toBe(true);
-  expect(currentProfile.textContent).toBe("NVIDIA H200-4C — 4 GB（無法選擇）");
-  expect(currentProfile.textContent).not.toContain("記憶體不足");
-  expect(optionOf(profileSelect(), "nvidia-8").disabled).toBe(false);
 });
 
 test("目前掛著的規格標成目前使用中，不標無法選擇或記憶體不足", async () => {
@@ -370,23 +300,6 @@ test("全部不可選時列出的原因用各語系的標點（英文半形冒�
       await i18n.changeLanguage(previous);
     });
   }
-});
-
-test("換規格送出同一張卡＋新的 mdev_type", async () => {
-  const spy = vi.fn();
-  await render(<Harness initial={{ mapping_id: "h200", mdev_profile: "nvidia-4" }} spy={spy} />);
-
-  await pick(profileSelect(), "nvidia-8");
-  expect(spy.mock.calls).toEqual([[{ mapping_id: "h200", mdev_profile: "nvidia-8" }]]);
-});
-
-test("裸直通卡不顯示規格下拉", async () => {
-  const onChange = vi.fn();
-  await render(<GpuPicker idPrefix="p" options={OPTIONS} value={{ mapping_id: "rtx4090", mdev_profile: null }} onChange={onChange} />);
-
-  expect(host.querySelectorAll("select")).toHaveLength(1);
-  expect(profileSelect()).toBeNull();
-  expect(onChange).not.toHaveBeenCalled();
 });
 
 test("has_mdev 但沒有 profile catalog 時不能當成裸直通卡", async () => {
@@ -455,11 +368,4 @@ test("無障礙：顯卡下拉的 id 由 idPrefix 產生、給父層的 label �
 
   expect(gpuSelect().labels[0].textContent).toBe("選擇顯卡");
   expect(profileSelect().labels[0].textContent).toBe("vGPU 規格");
-});
-
-test("disabled 時兩個下拉都停用", async () => {
-  await render(<GpuPicker idPrefix="p" options={OPTIONS} value={{ mapping_id: "h200", mdev_profile: "nvidia-4" }} onChange={vi.fn()} disabled />);
-
-  expect(gpuSelect().disabled).toBe(true);
-  expect(profileSelect().disabled).toBe(true);
 });

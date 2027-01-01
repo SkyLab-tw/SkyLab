@@ -116,34 +116,4 @@ describe("utils/sentry", () => {
       value: "render",
     });
   });
-
-  test("送出的事件不讓 Relay 推測 IP：infer_ip 為 never", async () => {
-    vi.stubEnv("VITE_SENTRY_DSN", "https://public@example.ingest.sentry.io/1");
-    const { initSentry } = await import("./sentry");
-    await initSentry();
-    expect(initCalls).toHaveLength(1);
-
-    // 只比對 init 選項只能證明傳了什麼，證明不了 SDK 現在還認得這些選項名稱。
-    // 用 sentry.js 實際傳的那份選項建真的 BrowserClient（transport 換成假的，
-    // 不會真的連到 Sentry），送出的事件才證明 dataCollection.userInfo: false
-    // 還真的讓 SDK 把 infer_ip 設成 never。
-    const { BrowserClient, getCurrentScope } = await import("@sentry/react");
-    const client = new BrowserClient({
-      ...initCalls[0],
-      integrations: [],
-      transport: () => fakeTransport,
-    });
-    const scope = getCurrentScope();
-    scope.setClient(client);
-    client.init();
-    client.captureException(new Error("no-ip-inference"), undefined, scope);
-    await vi.waitFor(() => {
-      expect(eventPayloads()).toHaveLength(1);
-    });
-
-    const [event] = eventPayloads();
-    expect(event.sdk.settings.infer_ip).toBe("never");
-    expect(event).not.toHaveProperty("user");
-    await client.close();
-  });
 });

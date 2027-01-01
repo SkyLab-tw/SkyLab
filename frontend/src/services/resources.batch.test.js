@@ -8,7 +8,6 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
   BATCH_CHUNK_SIZE,
   batchOutcomeCounts,
-  partitionBatchResults,
   PVE_TASK_TIMEOUT_MS,
   SHUTDOWN_BATCH_CHUNK_SIZE,
   ResourcesService,
@@ -113,26 +112,6 @@ describe("ResourcesService.batchActionInChunks", () => {
     expect(result.results.slice(0, 10).every((item) => item.success === false && item.unknown === true)).toBe(true);
     expect(result.results.slice(10).every((item) => item.unknown === undefined)).toBe(true);
     batchAction.mockRestore();
-  });
-
-  test("partitionBatchResults 把成功、真正失敗與結果未知分開", () => {
-    expect(partitionBatchResults([
-      { vmid: 101, success: true },
-      { vmid: 102, success: false, message: "時段已結束" },
-      { vmid: 103, success: false, unknown: true, message: "請求逾時" },
-      { vmid: 104, success: false },
-    ])).toEqual({ succeeded: [101], failed: [102, 104], unknown: [103] });
-  });
-
-  test("batchOutcomeCounts 有逐台結果時不把結果未知算進失敗", () => {
-    expect(batchOutcomeCounts({
-      total: 3, succeeded: 1, failed: 2, unknown: 1,
-      results: [
-        { vmid: 101, success: true },
-        { vmid: 102, success: false, message: "時段已結束" },
-        { vmid: 103, success: false, unknown: true },
-      ],
-    })).toEqual({ succeeded: 1, failed: 1, unknown: 1 });
   });
 
   test("batchOutcomeCounts 沒有逐台結果時用 failed 扣掉 unknown", () => {

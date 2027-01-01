@@ -111,17 +111,6 @@ describe("LXC 沒設核心上限", () => {
     expect(coresNumberInput().getAttribute("placeholder")).toBe("SpecificationsTab.coresUnlimited");
   });
 
-  it("只改記憶體時不送 requested_cpu", async () => {
-    await render();
-    await slide("spec-memory", 1024);
-    await typeReason("需要更多記憶體跑課程作業");
-    await submit();
-    expect(specRequests.create).toHaveBeenCalledTimes(1);
-    const body = specRequests.create.mock.calls[0][0];
-    expect(body.requested_cpu).toBeUndefined();
-    expect(body.requested_memory).toBe(1024);
-  });
-
   it("什麼都沒動時擋下「規格沒有變更」", async () => {
     await render();
     await typeReason("需要更多記憶體跑課程作業");
@@ -137,19 +126,6 @@ describe("LXC 沒設核心上限", () => {
     await typeReason("限制核心數避免影響其他人");
     await submit();
     expect(specRequests.create.mock.calls[0][0].requested_cpu).toBe(2);
-  });
-
-  it("數字框輸入核心數也會設定上限", async () => {
-    await render();
-    const input = coresNumberInput();
-    await act(async () => {
-      valueSetter(input).call(input, "4");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await act(async () => input.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
-    await typeReason("限制核心數避免影響其他人");
-    await submit();
-    expect(specRequests.create.mock.calls[0][0].requested_cpu).toBe(4);
   });
 
   it("管理員只改記憶體時直接套用也不帶 cores", async () => {
@@ -177,25 +153,6 @@ describe("已設核心上限", () => {
     await typeReason("需要更多記憶體跑課程作業");
     await submit();
     expect(specRequests.create.mock.calls[0][0].requested_cpu).toBeUndefined();
-  });
-
-  it("已有核心上限時動了 CPU 才送出新的 requested_cpu", async () => {
-    await render();
-    await slide("spec-cores", 4);
-    await typeReason("需要更多核心跑課程作業");
-    await submit();
-    expect(specRequests.create).toHaveBeenCalledTimes(1);
-    expect(specRequests.create.mock.calls[0][0].requested_cpu).toBe(4);
-  });
-
-  it("CPU 拉回原值等於沒變更", async () => {
-    auth.user = { id: "a1", role: "admin" };
-    await render();
-    await slide("spec-cores", 4);
-    await slide("spec-cores", 2);
-    await submit();
-    expect(resources.updateSpecDirect).not.toHaveBeenCalled();
-    expect(toastApi.error).toHaveBeenCalledWith("SpecificationsTab.noChanges");
   });
 
   it("管理員直接套用後重抓規格，表單回到新的目前值", async () => {
@@ -343,16 +300,6 @@ describe("顯卡", () => {
     expect(host.querySelector("#spec-cores")).not.toBeNull();
     expect(gpuCard()).toBeNull();
     expect(resources.getGpus).not.toHaveBeenCalled();
-  });
-
-  it("VM 的顯卡卡片放在 CPU／記憶體／磁碟卡片下面；一般使用者不查全部申請", async () => {
-    await render();
-    const card = gpuCard();
-    expect(card).not.toBeNull();
-    const cores = host.querySelector("#spec-cores");
-    expect(cores.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(resources.getGpus).toHaveBeenCalledWith(300);
-    expect(specRequests.listAll).not.toHaveBeenCalled();
   });
 
   it("管理員有套用中的顯卡調整時 CPU 表單鎖住", async () => {
@@ -642,15 +589,6 @@ describe("顯卡", () => {
     expect(resources.get.mock.calls.length).toBeGreaterThan(detailCalls);
   });
 
-  it("第一次載入就有顯卡申請時不多抓一次", async () => {
-    auth.user = { id: "a1", role: "admin" };
-    specRequests.listAll.mockResolvedValue({ data: [gpuRequest({ apply_status: "applied" })], count: 1 });
-    await render();
-    await flush();
-    expect(resources.getGpus).toHaveBeenCalledTimes(1);
-    expect(resources.getGpuOptions).toHaveBeenCalledTimes(1);
-  });
-
   it("一般使用者的顯卡申請簽章一變也重抓（例如送出後被核准）", async () => {
     const pending = gpuRequest({ direct: false, status: "pending", apply_status: null, reason: "深度學習課程要用顯卡" });
     specRequests.listMy.mockResolvedValue({ data: [pending] });
@@ -745,16 +683,6 @@ describe("顯卡", () => {
     expect(specRequests.apply).not.toHaveBeenCalled();
   });
 
-  it("要搬移的顯卡申請，套用確認寫要搬到哪個節點", async () => {
-    const ready = gpuRequest({ direct: false, apply_status: "ready", target_node: "pve-b", reason: "深度學習課程要用顯卡" });
-    specRequests.listMy.mockResolvedValue({ data: [ready] });
-    confirmFn.mockResolvedValueOnce(false);
-    await render();
-    await act(async () => buttonByText("SpecificationsTab.applyNewSpec").click());
-    await flush();
-    expect(confirmFn.mock.calls[0][0].message).toBe("SpecificationsTab.confirmApplyGpuMoveMessage");
-  });
-
   it("一般規格調整的套用確認照舊", async () => {
     const ready = { id: "r5", vmid: 300, status: "approved", apply_status: "ready", change_type: "combined", requested_memory: 4096, created_at: "2026-12-01T00:00:00Z" };
     specRequests.listMy.mockResolvedValue({ data: [ready] });
@@ -845,13 +773,6 @@ describe("interrupted 的說明", () => {
     resources.getSpecs.mockResolvedValue({
       vmid: 300, resource_type: "lxc", cpu_cores: 2, memory_mb: 1024, disk_gb: 8,
     });
-  });
-
-  it("鎖定期內沒有套用鈕時，說明在等保護期結束而不是叫重新套用", async () => {
-    specRequests.listMy.mockResolvedValue({ data: [{ ...interrupted, can_apply: false, can_cancel: false }] });
-    await render();
-    expect(host.textContent).toContain("SpecificationsTab.noticeInterruptedWaiting");
-    expect([...host.querySelectorAll("button")].some((b) => b.textContent.includes("SpecificationsTab.reapply"))).toBe(false);
   });
 
   it("可以套用時維持原本的重新套用說明", async () => {

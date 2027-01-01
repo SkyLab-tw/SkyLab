@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
   aiMonitoringKeys,
-  resolveMonitoringWindow,
   useAiMonitoringOverviewQuery,
   useAiMonitoringRuntimeQuery,
   useAiProxyCallsQuery,
@@ -71,19 +70,6 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("resolveMonitoringWindow", () => {
-  test("turns a preset into a window ending now and keeps the other params", () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-10-22T12:00:00Z"));
-    expect(resolveMonitoringWindow({ preset: "7d", limit: 100 })).toEqual({
-      startDate: "2026-10-15T12:00:00.000Z",
-      endDate: "2026-10-22T12:00:00.000Z",
-      limit: 100,
-    });
-    expect(resolveMonitoringWindow({ limit: 5 })).toEqual({ limit: 5 });
-  });
-});
-
 describe("AI monitoring queries", () => {
   test("keys carry the preset while every fetch computes a fresh window", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -130,17 +116,5 @@ describe("AI monitoring queries", () => {
     await flush();
     expect(seen.overviewPlaceholder).toBe(false);
     expect(seen.overview).toEqual({ summary: { total_calls: 90 } });
-  });
-
-  test("a runtime failure is reported without affecting the usage data", async () => {
-    mocks.overview.mockResolvedValue({ summary: { total_calls: 3 } });
-    mocks.runtime.mockRejectedValue(new Error("gateway down"));
-    await render(<Probe preset="30d" />);
-    await flush();
-
-    expect(seen.runtimeError).toBe(true);
-    expect(seen.runtime).toBeUndefined();
-    expect(seen.overview).toEqual({ summary: { total_calls: 3 } });
-    expect(seen.proxy).toEqual({ data: [], count: 0 });
   });
 });

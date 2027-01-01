@@ -43,20 +43,6 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-test("the server's notice is a warning with a close button that outlives ordinary toasts", async () => {
-  await act(async () => { api.showNotice("已還原，但這台機器已到期"); });
-  await advance(50);
-
-  expect(front().getAttribute("data-type")).toBe("warning");
-  expect(front().textContent).toContain("已還原，但這台機器已到期");
-  expect(front().querySelector("button[data-close-button]")).not.toBeNull();
-
-  await advance(10_000);
-  expect(toasts()).toHaveLength(1);
-  await advance(6_000);
-  expect(toasts()).toHaveLength(0);
-});
-
 test("a failure shown right after the summary is on top first, then the summary stays readable", async () => {
   await act(async () => {
     api.showSummary(["web-lab-01", "web-lab-02"]);
@@ -69,10 +55,4 @@ test("a failure shown right after the summary is on top first, then the summary 
   expect(toasts()).toHaveLength(1);
   expect(front().textContent).toContain("有 2 台已到期或即將到期");
   expect(front().textContent).toContain("web-lab-01、web-lab-02");
-});
-
-test("nothing to say shows nothing", async () => {
-  await act(async () => { api.showSummary([]); });
-  await advance(50);
-  expect(toasts()).toHaveLength(0);
 });

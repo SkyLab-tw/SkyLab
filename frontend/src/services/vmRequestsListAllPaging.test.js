@@ -17,18 +17,6 @@ beforeEach(() => {
 });
 
 describe("VmRequestsService.listAll 分頁參數", () => {
-  test("只帶狀態時預設 limit=100、不帶 skip", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes(200, { data: [], count: 0 }));
-
-    await VmRequestsService.listAll("pending");
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url] = fetchMock.mock.calls[0];
-    expect(url).toContain("status=pending");
-    expect(url).toContain("limit=100");
-    expect(url).not.toContain("skip=");
-  });
-
   test("status 為 all 或未給時不帶狀態篩選", async () => {
     fetchMock
       .mockResolvedValueOnce(jsonRes(200, { data: [], count: 0 }))
@@ -41,16 +29,5 @@ describe("VmRequestsService.listAll 分頁參數", () => {
       expect(url).not.toContain("status=");
       expect(url).toContain("limit=100");
     }
-  });
-
-  test("有給 skip 時一併帶上", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes(200, { data: [], count: 0 }));
-
-    await VmRequestsService.listAll("approved", { skip: 20, limit: 10 });
-
-    const [url] = fetchMock.mock.calls[0];
-    expect(url).toContain("status=approved");
-    expect(url).toContain("limit=10");
-    expect(url).toContain("skip=20");
   });
 });

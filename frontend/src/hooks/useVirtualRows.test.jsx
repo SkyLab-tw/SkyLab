@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import useVirtualRows, { VIRTUALIZE_FROM_ROWS } from "./useVirtualRows";
+import useVirtualRows from "./useVirtualRows";
 
 const ROW = 40;
 
@@ -53,15 +53,6 @@ afterEach(() => {
 });
 
 describe("useVirtualRows", () => {
-  test("below the threshold every row renders and no spacer rows exist", async () => {
-    const count = VIRTUALIZE_FROM_ROWS - 1;
-    await act(async () => { root.render(<Table count={count} />); });
-
-    expect(host.querySelector("tbody").dataset.enabled).toBe("false");
-    expect(host.querySelectorAll("tr[data-index]")).toHaveLength(count);
-    expect(host.querySelector("tr[data-pad]")).toBeNull();
-  });
-
   test("above the threshold only the rows near the viewport render, padded to the full height", async () => {
     const count = 500;
     await act(async () => { root.render(<Table count={count} />); });

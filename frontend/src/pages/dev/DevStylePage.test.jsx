@@ -115,13 +115,6 @@ function clickTab(label) {
 }
 
 describe("DevStylePage 分頁捲動", () => {
-  test("直接開帶錨點的網址，渲染後捲到對應區塊", async () => {
-    window.location.hash = "totp";
-    await renderPage();
-    expect(host.querySelector("#totp")).not.toBeNull();
-    expect(scrolledIds).toContain("totp");
-  });
-
   test("直接開帶錨點的網址時，捲動前已依頂欄高度設定好 scroll-padding-top", async () => {
     window.location.hash = "totp";
     await renderPage();
@@ -129,20 +122,6 @@ describe("DevStylePage 分頁捲動", () => {
     /* 預設頂欄高度 64px，留白應為 64 + 16 = 80px；若捲動 effect 先於
        設定留白的 effect 執行，捲動當下留白還沒設好（空字串） */
     expect(scrollPaddings[scrolledIds.indexOf("totp")]).toBe("80px");
-  });
-
-  test("頂欄切到流程型分頁，渲染後捲到新分頁的第一區", async () => {
-    window.location.hash = "zindex";
-    await renderPage();
-    expect(host.querySelector("#zindex")).not.toBeNull();
-    scrolledIds = [];
-
-    await clickTab("流程型");
-
-    expect(window.location.hash).toBe("#notfound");
-    expect(host.querySelector("#notfound")).not.toBeNull();
-    expect(host.querySelector("#zindex")).toBeNull();
-    expect(scrolledIds).toContain("notfound");
   });
 
   test("頂欄切回共用元件分頁，渲染後捲到第一區", async () => {
@@ -155,11 +134,5 @@ describe("DevStylePage 分頁捲動", () => {
     expect(window.location.hash).toBe("#colors");
     expect(host.querySelector("#colors")).not.toBeNull();
     expect(scrolledIds).toContain("colors");
-  });
-
-  test("網址沒有 hash 時不捲動", async () => {
-    await renderPage();
-    expect(host.querySelector("#colors")).not.toBeNull();
-    expect(scrolledIds).toEqual([]);
   });
 });

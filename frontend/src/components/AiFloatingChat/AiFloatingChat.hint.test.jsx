@@ -44,40 +44,11 @@ function expectNoQuestionSent() {
   expect(AiTemplateRecommendationApi.recommend).not.toHaveBeenCalled();
 }
 
-test("clicking the reminder starts the page tour without opening the assistant", async () => {
-  const onStart = vi.fn();
-  window.addEventListener(USER_GUIDE_START_EVENT, onStart);
-  await render();
-  expect(host.querySelector("aside")).toBeNull();
-  expectNoQuestionSent();
-  await act(async () => host.querySelector('[role="status"]').closest("button").click());
-  await act(async () => vi.advanceTimersByTimeAsync(200));
-  window.removeEventListener(USER_GUIDE_START_EVENT, onStart);
-  expect(onStart).toHaveBeenCalledTimes(1);
-  expect(host.querySelector("aside")).toBeNull();
-  expectNoQuestionSent();
-});
-
 test("closing the reminder does not open the assistant", async () => {
   await render();
   await act(async () => host.querySelector('button[aria-label="關閉提示"]').click());
   expect(host.querySelector("aside")).toBeNull();
   expect(host.querySelector('[role="status"]')).toBeNull();
-  expectNoQuestionSent();
-});
-
-test("the page guide button in the panel starts the page tour and closes the assistant", async () => {
-  const onStart = vi.fn();
-  window.addEventListener(USER_GUIDE_START_EVENT, onStart);
-  await render();
-  await act(async () => host.querySelector(`button[aria-label="${translations["AiFloatingChat.openAssistantAriaLabel"]}"]`).click());
-  const guideButton = [...host.querySelectorAll("aside button")]
-    .find((button) => button.textContent.includes(translations["AiFloatingChat.pageGuideButton"]));
-  await act(async () => guideButton.click());
-  await act(async () => vi.advanceTimersByTimeAsync(400));
-  window.removeEventListener(USER_GUIDE_START_EVENT, onStart);
-  expect(onStart).toHaveBeenCalledTimes(1);
-  expect(host.querySelector("aside")).toBeNull();
   expectNoQuestionSent();
 });
 

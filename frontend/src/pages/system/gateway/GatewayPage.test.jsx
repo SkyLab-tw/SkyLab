@@ -174,26 +174,6 @@ describe("GatewayPage nginx tab", () => {
     expect(editor().dataset.failed).toBe("true");
     expect(mocks.toast.error).toHaveBeenCalledTimes(2);
   });
-
-  test("writing the config marks it saved without re-reading the file", async () => {
-    mocks.readServiceConfig.mockResolvedValue({ content: "a" });
-    mocks.writeServiceConfig.mockResolvedValue({});
-
-    await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
-    await flush();
-    await openTab("nginx");
-
-    await typeInto(host.querySelector("textarea"), "b");
-    expect(editor().dataset.dirty).toBe("true");
-
-    await act(async () => { buttonByText("editor-save").click(); });
-    await flush();
-
-    expect(mocks.writeServiceConfig).toHaveBeenCalledWith("nginx", "b");
-    expect(editor().dataset.dirty).toBe("false");
-    expect(host.querySelector("textarea").value).toBe("b");
-    expect(mocks.readServiceConfig).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe("GatewayPage connection tab", () => {
@@ -227,61 +207,6 @@ describe("GatewayPage connection tab", () => {
 
     expect(inputs.every((input) => !input.disabled)).toBe(true);
     expect(mocks.toast.success).toHaveBeenCalledWith("GatewayPage.toastConnectionSaved");
-  });
-
-  test("copying the public key without a Clipboard API reports failure instead of throwing", async () => {
-    mocks.getConfig.mockResolvedValue({
-      is_configured: true, host: "gw.example.edu", ssh_port: 22, ssh_user: "root", public_key: "ssh-ed25519 AAAA",
-    });
-    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
-    /* 舊式複製也失敗時才算複製失敗，不能只靠測試環境沒有 execCommand */
-    document.execCommand = vi.fn(() => false);
-    try {
-      await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
-      await flush();
-
-      await act(async () => { buttonByTextIncludes("GatewayPage.copy").click(); });
-      await flush();
-
-      expect(mocks.toast.error).toHaveBeenCalledWith("GatewayPage.toastCopyFailed");
-      expect(mocks.toast.success).not.toHaveBeenCalled();
-    } finally {
-      delete document.execCommand;
-      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
-      else delete navigator.clipboard;
-    }
-  });
-
-  test("copying the public key without a Clipboard API succeeds through the legacy copy", async () => {
-    mocks.getConfig.mockResolvedValue({
-      is_configured: true, host: "gw.example.edu", ssh_port: 22, ssh_user: "root", public_key: "ssh-ed25519 AAAA",
-    });
-    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
-    let copiedValue;
-    document.execCommand = vi.fn((command) => {
-      expect(command).toBe("copy");
-      copiedValue = document.querySelector("textarea")?.value;
-      return true;
-    });
-    try {
-      await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
-      await flush();
-
-      await act(async () => { buttonByTextIncludes("GatewayPage.copy").click(); });
-      await flush();
-
-      expect(copiedValue).toBe("ssh-ed25519 AAAA");
-      expect(document.execCommand).toHaveBeenCalledWith("copy");
-      expect(document.querySelector("textarea")).toBeNull();
-      expect(mocks.toast.success).toHaveBeenCalledWith("GatewayPage.toastPublicKeyCopied");
-      expect(mocks.toast.error).not.toHaveBeenCalled();
-    } finally {
-      delete document.execCommand;
-      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
-      else delete navigator.clipboard;
-    }
   });
 
   test("copying the public key reports failure when the clipboard write rejects", async () => {

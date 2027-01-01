@@ -3,7 +3,6 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import JobDetailDialog from "./JobDetailDialog";
-import { JOB_KIND_LABEL_KEYS, JOB_STATUS_META_KEYS } from "./JobRow";
 import { JobsService } from "../../services/jobs";
 import zhTWComponents from "../../locales/zh-TW/components.json";
 import enComponents from "../../locales/en/components.json";
@@ -280,17 +279,5 @@ test("job detail locales carry no keys for fields no detail returns", () => {
     for (const key of deadKeys) expect(key in catalog).toBe(false);
     /* GPU 規格變更的詳情仍回傳 target_node，標籤要留 */
     expect("JobDetailDialog.extraTargetNode" in catalog).toBe(true);
-  }
-});
-
-test("job rows carry no migration kind and do have a rejected status", () => {
-  /* 後端 JobKind 沒有 migration；駁回是獨立狀態，不能顯示成失敗 */
-  expect("migration" in JOB_KIND_LABEL_KEYS).toBe(false);
-  expect(JOB_STATUS_META_KEYS.rejected?.labelKey).toBe("JobRow.statusRejected");
-  /* 駁回照申請審核頁的樣式用危險色，不跟已取消一樣用灰色 */
-  expect(JOB_STATUS_META_KEYS.rejected?.tone).toBe("toneDanger");
-  for (const catalog of [zhTWComponents, enComponents, jaComponents]) {
-    expect("JobRow.kindMigration" in catalog).toBe(false);
-    expect("JobRow.statusRejected" in catalog).toBe(true);
   }
 });

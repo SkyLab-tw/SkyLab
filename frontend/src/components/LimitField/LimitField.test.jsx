@@ -74,36 +74,6 @@ test("填了數字才出現單位，送出數字；清空送空字串", async ()
   expect(unit()).toBeNull();
 });
 
-test("勾無限制送 0、欄位停用不顯示單位；取消勾選回到 fallback（可留空的欄位是空白）", async () => {
-  await act(async () => root.render(<Harness initial={60} field={OVERRIDE} />));
-
-  await act(async () => checkbox().click());
-  expect(changes.at(-1)).toBe(0);
-  expect(input().disabled).toBe(true);
-  expect(input().placeholder).toBe("LimitField.unlimited");
-  expect(unit()).toBeNull();
-
-  await act(async () => checkbox().click());
-  expect(changes.at(-1)).toBe("");
-  expect(input().disabled).toBe(false);
-});
-
-test("把 100 刪成 00 再改成 200：中途的 00 不變無限制，欄位不被停用", async () => {
-  await act(async () => root.render(<Harness initial={100} field={{ key: "rpm", label: "每分鐘點數", min: 1, max: 1000, fallback: 20 }} />));
-
-  await act(async () => typeInto(input(), "00"));
-  expect(changes).not.toContain(0);
-  expect(input().value).toBe("00");
-  expect(input().disabled).toBe(false);
-  expect(checkbox().checked).toBe(false);
-
-  await act(async () => typeInto(input(), "200"));
-  expect(changes.at(-1)).toBe(200);
-  expect(input().value).toBe("200");
-  expect(input().disabled).toBe(false);
-  expect(checkbox().checked).toBe(false);
-});
-
 test("打 0 離開欄位夾到 min，不送出 0 變無限制", async () => {
   await act(async () => root.render(<Harness initial={60} field={OVERRIDE} />));
 

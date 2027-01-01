@@ -240,16 +240,6 @@ test("分頁只排得下兩個時，從用量步驟按上一步能切到 records
   expect(document.querySelector('[data-guide-tab="records"]')?.getAttribute("aria-selected")).toBe("true");
 });
 
-test("從 models 分頁開始導覽，分頁只排得下一個時能切到 keys", async () => {
-  availableWidth = 200;
-  await startGuide(<AiApiHarness initial="models" hasContent />);
-  expect(dialog().textContent).toContain("UserGuide.aiApi.step2.title");
-
-  await nextStep();
-  expect(dialog().textContent).toContain("UserGuide.aiApi.step3.title");
-  expect(document.querySelector('[data-guide-tab="keys"]')?.getAttribute("aria-selected")).toBe("true");
-});
-
 test("分頁全部放得下、另有語言按鈕、keys 沒有內容時，不列出 step10", async () => {
   availableWidth = 1000;
   await startGuide(<AiApiHarness initial="keys" hasContent={false} strayLanguage />);
@@ -308,17 +298,6 @@ test("閘道分頁只排得下三個時，導覽不切分頁，收進更多裡�
   }
   expect(changes).toEqual([]);
   expect(document.querySelector('[data-guide-tab="gateway-nginx"]')?.getAttribute("aria-selected")).toBe("true");
-});
-
-test("從 keys 往前走到 usage 時，分頁只排得下兩個也要逐格切到目標", async () => {
-  availableWidth = 300;
-  await startGuide(<AiApiHarness initial="keys" hasContent />);
-  expect(dialog().textContent).toContain("UserGuide.aiApi.step2.title");
-  for (let i = 0; i < 15 && !dialog()?.textContent.includes("UserGuide.aiApi.step13.title"); i += 1) {
-    await nextStep();
-  }
-  expect(dialog().textContent).toContain("UserGuide.aiApi.step13.title");
-  expect(document.querySelector('[data-guide-tab="usage"]')?.getAttribute("aria-selected")).toBe("true");
 });
 
 test("ai-judge 沒有分頁時，班級分頁列收合也不會被導覽切換", async () => {

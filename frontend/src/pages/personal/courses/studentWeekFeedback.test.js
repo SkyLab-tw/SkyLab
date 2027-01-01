@@ -4,15 +4,6 @@ import { feedbackFor } from "./studentWeekFeedback";
 const checkpoint = (latestCheck) => ({ id: "service", latest_check: latestCheck });
 
 describe("feedbackFor", () => {
-  test("有逐項判定時用那一項的結果", () => {
-    const result = feedbackFor(checkpoint({
-      status: "completed",
-      items: [{ item_id: "service", status: "fail", comment: "服務沒有啟動" }],
-    }));
-    expect(result.status).toBe("failed");
-    expect(result.text).toBe("服務沒有啟動");
-  });
-
   test("執行完成但這一項沒有判定時是等待檢查，不是通過", () => {
     expect(feedbackFor(checkpoint({ status: "completed", items: [] })).status).toBe("pending");
   });

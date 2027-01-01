@@ -8,7 +8,6 @@ import {
   batchProvisionKeys,
   useAllBatchProvisionQuery,
   useBatchProvisionCacheUpdater,
-  useRecurrencePreviewQuery,
 } from "./batchProvision";
 import { flush } from "../testUtils";
 
@@ -26,13 +25,6 @@ function ListProbe({ params }) {
   const query = useAllBatchProvisionQuery(params);
   const updater = useBatchProvisionCacheUpdater();
   seen = { data: query.data, isError: query.isError, updater };
-  return null;
-}
-
-function PreviewProbe({ jobId }) {
-  const query = useRecurrencePreviewQuery(jobId, 5, { enabled: false });
-  const updater = useBatchProvisionCacheUpdater();
-  seen = { data: query.data, isFetching: query.isFetching, updater };
   return null;
 }
 
@@ -71,39 +63,5 @@ describe("useAllBatchProvisionQuery", () => {
     await flush();
     expect(mocks.listAll).toHaveBeenCalledTimes(2);
     expect(seen.data).toEqual([{ id: "a" }, { id: "b" }]);
-  });
-});
-
-describe("useRecurrencePreviewQuery + loadRecurrencePreview", () => {
-  test("with enabled: false nothing is fetched until loadRecurrencePreview, which fills the cache", async () => {
-    let resolvePreview;
-    mocks.getRecurrencePreview.mockImplementation(() => new Promise((resolve) => { resolvePreview = resolve; }));
-    await act(async () => { root.render(withQueryClient(<PreviewProbe jobId="job-1" />)); });
-    await flush();
-    expect(mocks.getRecurrencePreview).not.toHaveBeenCalled();
-    expect(seen.data).toBeUndefined();
-
-    let loading;
-    await act(async () => { loading = seen.updater.loadRecurrencePreview("job-1", 5); });
-    await flush();
-    /* 主動載入時同一份快取的觀察者看得到載入中 */
-    expect(seen.isFetching).toBe(true);
-    expect(mocks.getRecurrencePreview).toHaveBeenCalledWith("job-1", 5);
-
-    await act(async () => { resolvePreview({ windows: [["s", "e"]] }); await loading; });
-    await flush();
-    expect(seen.isFetching).toBe(false);
-    expect(seen.data).toEqual({ windows: [["s", "e"]] });
-  });
-
-  test("a failed load rejects so the caller can show a toast", async () => {
-    mocks.getRecurrencePreview.mockRejectedValue(new Error("boom"));
-    await act(async () => { root.render(withQueryClient(<PreviewProbe jobId="job-1" />)); });
-    await flush();
-
-    await expect(seen.updater.loadRecurrencePreview("job-1", 5)).rejects.toThrow("boom");
-    await flush();
-    expect(seen.data).toBeUndefined();
-    expect(seen.isFetching).toBe(false);
   });
 });

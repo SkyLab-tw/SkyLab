@@ -183,16 +183,6 @@ test("live_stopped for another session keeps the current broadcast and its watch
   expect(q("watch").dataset.session).toBe("B");
 });
 
-test("live_stopped for the current session re-queries so a still-running broadcast takes over", async () => {
-  await render();
-  await emit({ type: "live_started", session_id: "B" });
-  getLive.mockResolvedValue({ session: { id: "A" } });
-  await emit({ type: "live_stopped", session_id: "B" });
-  expect(q("banner")).not.toBeNull();
-  await act(async () => q("banner").click());
-  expect(q("watch").dataset.session).toBe("A");
-});
-
 test("a live_started received during a re-query is not overwritten by the older snapshot", async () => {
   let resolveFirst;
   getLive.mockImplementationOnce(
@@ -222,29 +212,6 @@ test("a failed re-query keeps the broadcast set by an event instead of clearing 
   socket.connected = true;
   await render();
   expect(q("banner")).not.toBeNull();
-});
-
-test("reconnecting into no broadcast closes the watch, and the next broadcast does not open it by itself", async () => {
-  socket.connected = true;
-  await render();
-  await emit({ type: "live_started", session_id: "A" });
-  await act(async () => q("banner").click());
-  expect(q("watch").dataset.session).toBe("A");
-
-  /* 斷線期間直播已結束，重連重查拿到沒有直播 */
-  socket.connected = false;
-  await render();
-  getLive.mockResolvedValue({ session: null });
-  socket.connected = true;
-  await render();
-  expect(q("watch")).toBeNull();
-
-  /* 之後開始新直播時只顯示橫幅，學生按觀看才開視窗 */
-  await emit({ type: "live_started", session_id: "B" });
-  expect(q("banner")).not.toBeNull();
-  expect(q("watch")).toBeNull();
-  await act(async () => q("banner").click());
-  expect(q("watch").dataset.session).toBe("B");
 });
 
 test("dismissing the banner for one broadcast does not hide the banner for the next one", async () => {

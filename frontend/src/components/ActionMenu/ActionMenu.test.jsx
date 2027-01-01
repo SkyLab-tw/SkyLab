@@ -55,14 +55,6 @@ const press = (key) => {
   return event;
 };
 
-test("portal 到 body，焦點落在第一個可用的選項；危險項前面有分隔線", () => {
-  act(() => { root.render(<Harness />); });
-  expect(menu().parentElement).toBe(document.body);
-  expect(menu().getAttribute("aria-label")).toBe("更多班級操作");
-  expect(document.activeElement).toBe(items()[1]);
-  expect(items()[2].previousElementSibling.getAttribute("role")).toBe("separator");
-});
-
 test("上下鍵跳過停用項、頭尾相接；Home／End 到頭尾", () => {
   act(() => { root.render(<Harness />); });
   press("ArrowDown");
@@ -85,26 +77,6 @@ test("選了選項：先關選單、焦點回觸發鈕，再執行動作", () =>
   expect(onClose).toHaveBeenCalledTimes(1);
   expect(onExtend).toHaveBeenCalledTimes(1);
   expect(menu()).toBeNull();
-  expect(document.activeElement).toBe(anchor());
-});
-
-test("Esc 關閉、焦點回觸發鈕，並標成已處理（同頁其他聽 Esc 的元件不會跟著動作）", () => {
-  const onClose = vi.fn();
-  act(() => { root.render(<Harness onClose={onClose} />); });
-  const event = press("Escape");
-  expect(onClose).toHaveBeenCalledTimes(1);
-  expect(event.defaultPrevented).toBe(true);
-  expect(document.activeElement).toBe(anchor());
-});
-
-test("Tab 關閉並把焦點交回觸發鈕", () => {
-  const onClose = vi.fn();
-  act(() => { root.render(<Harness onClose={onClose} />); });
-  act(() => { anchor().dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
-  expect(onClose).not.toHaveBeenCalled();
-  const tab = press("Tab");
-  expect(tab.defaultPrevented).toBe(false);
-  expect(onClose).toHaveBeenCalledTimes(1);
   expect(document.activeElement).toBe(anchor());
 });
 

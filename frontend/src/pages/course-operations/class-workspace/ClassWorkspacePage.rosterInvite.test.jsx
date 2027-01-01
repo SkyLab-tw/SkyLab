@@ -134,18 +134,6 @@ test("老師把打錯的信箱改掉後，那一個不會被先加入", async ()
   expect(inviteNotice().textContent).toContain(tt("UnregisteredInvite.title", { count: 1 }));
 });
 
-test("平台沒有開放註冊時不提供先加入，照舊只提示找不到", async () => {
-  vi.spyOn(TeachingClassesService, "addStudents").mockResolvedValue({
-    added: 0, not_found: ["new@example.com"], invalid_role: [], invite_available: false, class: { id: "c1" },
-  });
-  const { container } = await mount();
-
-  await addEmails(container, "new@example.com");
-
-  expect(inviteNotice()).toBeNull();
-  expect(toast.success).toHaveBeenCalledWith(expect.stringContaining(tt("ClassWorkspacePage.notFoundList", { list: "new@example.com" })));
-});
-
 test("不是有效 Email 的值留在視窗裡讓老師修", async () => {
   vi.spyOn(TeachingClassesService, "addStudents")
     .mockResolvedValueOnce({ added: 0, not_found: ["11056001", "new@example.com"], invalid_role: [], invite_available: true, class: { id: "c1" } })

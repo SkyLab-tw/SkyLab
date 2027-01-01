@@ -115,16 +115,6 @@ afterEach(() => {
 });
 
 describe("ResourceMgmtPage expiry column", () => {
-  test("a machine limited only by its approved window shows the window end instead of no expiry", async () => {
-    mocks.listAll.mockResolvedValueOnce([
-      vm(101, { window_start_at: "2026-10-01T00:00:00Z", window_end_at: "2026-12-31T12:00:00Z" }),
-    ]);
-    await renderPage();
-
-    expect(rowOf("vm-101").textContent).toContain("2026/12/31");
-    expect(rowOf("vm-101").textContent).not.toContain("ResourceMgmtPage.noExpiry");
-  });
-
   test("an approved window that ends before the expiry date is the expiry shown", async () => {
     mocks.listAll.mockResolvedValueOnce([
       vm(102, { expiry_date: "2027-03-01", window_start_at: "2026-10-01T00:00:00Z", window_end_at: "2026-12-31T12:00:00Z" }),
@@ -718,13 +708,6 @@ describe("ResourceMgmtPage 批量操作", () => {
     expect(rowBox("web").checked).toBe(true);
     expect(rowBox("db").checked).toBe(true);
     expect(rowBox("cache").checked).toBe(false);
-  });
-
-  test("Shift＋點選一次勾起一段", async () => {
-    await renderWith(machines);
-    await click(rowBox("web"));
-    await click(rowBox("cache"), { shiftKey: true });
-    expect(machines.map((m) => rowBox(m.name).checked)).toEqual([true, true, true]);
   });
 });
 

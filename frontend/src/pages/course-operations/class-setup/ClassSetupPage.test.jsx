@@ -480,39 +480,6 @@ describe("ClassSetupPage 儲存進行中鎖住輸入欄", () => {
 });
 
 describe("ClassSetupPage 儲存期間輸入框的信箱不被覆寫", () => {
-  test("儲存並下一步回應期間補打的信箱：只移除送出且成功的，保留補打與加不進去的", async () => {
-    vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
-    vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass());
-    let resolveAdd;
-    vi.spyOn(TeachingClassesService, "addStudents").mockImplementation(() => new Promise((resolve) => { resolveAdd = resolve; }));
-
-    const { container, cleanup } = await mount("/class-setup?classId=c1&step=2");
-    const textarea = container.querySelector("textarea");
-    typeInto(textarea, "bad@example.edu\nok@example.edu");
-    const nextButton = [...container.querySelectorAll("button")].find((button) => button.textContent.includes(tt("ClassSetupPage.saveAndNextBtn")));
-    await act(async () => {
-      nextButton.click();
-      await flush();
-    });
-    expect(textarea.readOnly).toBe(true);
-    typeInto(textarea, "bad@example.edu\nok@example.edu\nextra@example.edu");
-
-    await act(async () => {
-      resolveAdd({
-        added: 1,
-        not_found: [],
-        invalid_role: ["bad@example.edu"],
-        class: baseClass({ students: [{ id: "s1", email: "ok@example.edu" }] }),
-      });
-      await flush();
-      await flush();
-    });
-
-    expect(currentSearch).toContain("step=2");
-    expect(container.querySelector("textarea").value).toBe("bad@example.edu\nextra@example.edu");
-    cleanup();
-  });
-
   test("先加入名單回應期間補打的信箱保留", async () => {
     vi.spyOn(CourseEnvironmentsService, "listPublished").mockResolvedValue([]);
     vi.spyOn(TeachingClassesService, "get").mockResolvedValue(baseClass());

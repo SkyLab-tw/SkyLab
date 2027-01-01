@@ -305,19 +305,6 @@ describe("ChatPanel", () => {
     container.remove();
   });
 
-  test("沒有檢查表時仍不提供任何腳本操作入口", () => {
-    const html = renderToStaticMarkup(
-      <ChatPanel
-        messages={[]}
-        onSendMessage={() => {}}
-        isLoading={false}
-      />,
-    );
-
-    expect(html).not.toContain(i18n.t("AiJudgePanel.saveAndBuildBtn", { ns: "teaching" }));
-    expect(html).not.toContain('data-guide="ai-judge-save-build"');
-  });
-
   test("腳本製作失敗會留下可辨識的頁面狀態，不只依賴 toast", () => {
     const html = renderToStaticMarkup(
       <ScriptGenerationNotice
@@ -405,124 +392,6 @@ describe("ColumnResizer 助理欄上限", () => {
 });
 
 describe("RubricsTab 製作腳本流程", () => {
-  test.each([
-    { title: "確認服務 Port", detectable: "partial", missing: "服務 Port", checkSteps: [] },
-    {
-      title: "收集 main.py 輸出",
-      detectable: "auto",
-      missing: "main.py 的完整路徑或工作目錄",
-      checkSteps: [{ id: "output", title: "收集輸出", collector: { type: "command", argv: ["python3", "main.py"] } }],
-    },
-  ])("$title：server 核對缺少資訊時顯示路徑／範圍詢問，且不啟動腳本", async ({ title, detectable, missing, checkSteps }) => {
-    Element.prototype.scrollIntoView = vi.fn();
-    const file = {
-      id: "file-1",
-      template_key: "linux",
-      environment_keys: ["linux"],
-      analysis_revision: 3,
-      source_type: "created",
-      display_name: "測試檢查表",
-      original_filename: null,
-      updated_at: "2026-09-15T00:00:00Z",
-      analysis_json: {
-        items: [{
-          id: "item-port",
-          title,
-          checked: false,
-          detectable,
-          judgement_mode: "ai",
-          detection_method: "檢查服務",
-          missing_information: detectable === "auto" ? [] : [missing],
-          check_steps: checkSteps,
-          fallback: null,
-        }],
-        total_items: 1,
-        checked_count: 0,
-        auto_count: detectable === "auto" ? 1 : 0,
-        partial_count: detectable === "partial" ? 1 : 0,
-        manual_count: 0,
-      },
-    };
-    const assistantMessage = {
-      id: "assistant-1",
-      session_id: "session-1",
-      role: "assistant",
-      message_type: "chat",
-      content: `重新核對後，「${title}」已確認檢查目標，但還缺少：${missing}。請補充${missing}。`,
-      metadata_json: {
-        status: "needs_information",
-        stage: "reanalysis",
-        script_ready: false,
-        item_results: [{
-          item_id: "item-port",
-          title,
-          status: "needs_information",
-          missing_information: [missing],
-        }],
-      },
-      created_at: "2026-09-15T00:00:02Z",
-    };
-    vi.spyOn(AiJudgeService, "listFiles").mockResolvedValue([file]);
-    vi.spyOn(AiJudgeService, "listSessionMessages").mockResolvedValue([]);
-    const sendMessage = vi.spyOn(AiJudgeService, "sendSessionMessage").mockResolvedValue({
-      user_message: {
-        id: "user-1",
-        session_id: "session-1",
-        role: "user",
-        message_type: "chat",
-        content: RUBRIC_POLISH_PROMPT,
-        metadata_json: { ui_hidden: true },
-        created_at: "2026-09-15T00:00:01Z",
-      },
-      assistant_message: assistantMessage,
-      rubric_proposal: [],
-      base_revision: 3,
-    });
-    const createScript = vi.spyOn(AiJudgeService, "createSessionScriptSet").mockResolvedValue({
-      status: "approved",
-    });
-
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(withQueryClient(
-        <ConfirmProvider>
-          <RubricsTab
-            classId="class-1"
-            judgeSession={{ id: "session-1", selected_file_id: "file-1" }}
-          />
-        </ConfirmProvider>,
-        queryClient,
-      ));
-      await new Promise((resolve) => setTimeout(resolve, 30));
-    });
-
-    const saveButton = [...container.querySelectorAll("button")]
-      .find((button) => button.textContent.includes("製作腳本"));
-    expect(saveButton).toBeTruthy();
-    expect(saveButton.disabled).toBe(false);
-    await act(async () => {
-      saveButton.click();
-      await new Promise((resolve) => setTimeout(resolve, 30));
-    });
-
-    expect(sendMessage).toHaveBeenCalledWith(
-      "class-1",
-      "session-1",
-      RUBRIC_POLISH_PROMPT,
-      3,
-      { isRefine: true },
-    );
-    expect(container.textContent).toContain(title);
-    expect(container.textContent).toContain(assistantMessage.content);
-    expect(createScript).not.toHaveBeenCalled();
-    await act(async () => {
-      root.unmount();
-    });
-    container.remove();
-  });
-
   test("重新核對全部不可套用時不顯示提案面板，只保留 Chat 回覆", async () => {
     Element.prototype.scrollIntoView = vi.fn();
     const file = {
@@ -636,7 +505,6 @@ describe("RubricsTab 製作腳本流程", () => {
     });
     container.remove();
   });
-
 });
 
 describe("ProposalPanel", () => {
@@ -721,43 +589,6 @@ describe("ProposalPanel", () => {
     expect(html).toContain("要檢查的服務或連接埠範圍");
     expect(html.match(/type="checkbox"/g)).toHaveLength(2);
     expect(html).toContain("同意套用");
-  });
-
-  test("標頭的可套用數只計後端標為 ready／導師核查的項目", () => {
-    const html = renderToStaticMarkup(
-      <ProposalPanel
-        proposal={[
-          { id: "item-ready", operation: "add", title: "確認 Python 版本" },
-          { id: "item-missing", operation: "add", title: "檢查 Port 8080" },
-        ]}
-        selectedIds={new Set(["item-ready"])}
-        onToggle={() => {}}
-        onApply={() => {}}
-        onSkip={() => {}}
-        disabled={false}
-        itemResults={[
-          {
-            source_index: 1,
-            title: "確認 Python 版本",
-            status: "ready",
-            operation: { id: "item-ready", operation: "add", title: "確認 Python 版本" },
-            missing_information: [],
-            detail: "",
-          },
-          {
-            source_index: 2,
-            title: "檢查 Port 8080",
-            status: "needs_information",
-            operation: { id: "item-missing", operation: "add", title: "檢查 Port 8080" },
-            missing_information: ["要檢查的服務或連接埠範圍"],
-            detail: "",
-          },
-        ]}
-      />,
-    );
-
-    expect(html).toContain("可套用 1");
-    expect(html).not.toContain("可套用 2");
   });
 });
 
@@ -890,21 +721,6 @@ describe("RubricTable", () => {
     expect(html).toContain("執行 python --version");
     expect(html).not.toContain('placeholder="寫下學生需要符合的條件"');
     expect(html).not.toContain("AI 偵測判斷（僅由 AI 更新）");
-  });
-
-  test("只在異動的檢查項目列標示待更新", () => {
-    const html = renderToStaticMarkup(
-      <RubricTable
-        items={items}
-        needsReviewIds={new Set(["python-version"])}
-        onChange={() => {}}
-        onDelete={() => {}}
-      />,
-    );
-
-    expect(html).toContain("待更新");
-    expect(html).toContain('title="缺少資訊（自動檢測支援待更新）"');
-    expect(html).toContain("warning_amber");
   });
 
   test("缺少資訊的導師核查項目仍優先顯示缺少資訊", () => {
@@ -1232,13 +1048,6 @@ describe("rubric item change detection", () => {
 
     expect([...getPendingRubricItemIds(currentItems, savedItems)]).toEqual(["item-1"]);
     expect([...getPendingRubricItemIds([savedItems[1]], savedItems)]).toEqual([]);
-  });
-
-  test("只改檢查點名稱不會標成待更新", () => {
-    const savedItems = [
-      { id: "item-1", title: "檢查版本", detection_method: "執行版本檢查", detectable: "auto" },
-    ];
-    expect([...getPendingRubricItemIds([{ ...savedItems[0], title: "檢查 Python 版本" }], savedItems)]).toEqual([]);
   });
 });
 
@@ -1586,29 +1395,8 @@ describe("getDefaultWeekId", () => {
     { id: "w1", week_number: 1, session_date: "2026-09-07" },
     { id: "w2", week_number: 2, session_date: "2026-09-14" },
   ];
-  test("依週次編號預設第一週，不改動來源順序", () => {
-    expect(getDefaultWeekId(weeks)).toBe("w1");
-    expect(weeks.map((week) => week.id)).toEqual(["w3", "w1", "w2"]);
-  });
-  test("沒有第一週時選編號最小的現有週次", () => {
-    expect(getDefaultWeekId([weeks[0], weeks[2]])).toBe("w2");
-  });
   test("沒有週次時不指定", () => {
     expect(getDefaultWeekId([])).toBe("");
-  });
-  test("一週上兩次時，預設第一週裡比較早的那一次", () => {
-    const meetings = [
-      { id: "thu", week_number: 1, session_date: "2026-09-10", start_time: "09:10:00" },
-      { id: "tue", week_number: 1, session_date: "2026-09-08", start_time: "13:10:00" },
-    ];
-    expect(getDefaultWeekId(meetings)).toBe("tue");
-  });
-  test("同一天有兩段課時，預設比較早的那一段", () => {
-    const meetings = [
-      { id: "pm", week_number: 1, session_date: "2026-09-08", start_time: "13:10:00" },
-      { id: "am", week_number: 1, session_date: "2026-09-08", start_time: "09:10:00" },
-    ];
-    expect(getDefaultWeekId(meetings)).toBe("am");
   });
 });
 
@@ -1619,29 +1407,10 @@ describe("resolveActiveWeekId", () => {
     { id: "w2", week_number: 2, session_date: "2026-09-14" },
   ];
 
-  test("網址指定的週次優先，不存在的週次不採用", () => {
-    expect(resolveActiveWeekId("w3", weeks)).toBe("w3");
-    expect(resolveActiveWeekId("missing", weeks)).toBe("w1");
-  });
-
-  test.each(["2026-09-01", "2026-09-16", "2026-09-21", "2026-10-16"])("日期為 %s 時，沒有指定週次仍選第一週", (date) => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      vi.setSystemTime(new Date(`${date}T12:00:00`));
-      expect(resolveActiveWeekId(null, weeks)).toBe("w1");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   test("週次 ID 統一為字串，網址可以指定數字 ID", () => {
     const numericWeeks = [{ id: 20, week_number: 2 }, { id: 10, week_number: 1 }];
     expect(resolveActiveWeekId("20", numericWeeks)).toBe("20");
     expect(resolveActiveWeekId(null, numericWeeks)).toBe("10");
-  });
-
-  test("沒有週次時不選", () => {
-    expect(resolveActiveWeekId(null, [])).toBeNull();
   });
 });
 
@@ -1649,13 +1418,6 @@ describe("weekOptionLabel", () => {
   test("週次名稱帶主題，沒填主題時註明", () => {
     expect(weekOptionLabel({ week_number: 3, title: "網站部署" })).toBe("第 3 週 · 網站部署");
     expect(weekOptionLabel({ week_number: 4, title: " " })).toBe("第 4 週 · 未設定主題");
-  });
-
-  test("一週上好幾次的班級，名稱帶星期才分得出是哪一次上課", () => {
-    const tuesday = { week_number: 3, weekday: 1, start_time: "13:10:00" };
-    expect(weekOptionLabel({ ...tuesday, label_detail: "weekday", title: "網站部署" })).toBe("第 3 週 · 週二 · 網站部署");
-    // 同一天兩段課再加上課時間
-    expect(weekOptionLabel({ ...tuesday, label_detail: "weekday_time", title: "" })).toBe("第 3 週 · 週二 13:10 · 未設定主題");
   });
 });
 

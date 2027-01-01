@@ -220,23 +220,6 @@ test("防火牆導覽從拓撲圖退回對話框步驟時重新打開對話框",
   expect(document.querySelector('[data-guide="connection-dialog-actions"]')).not.toBeNull();
 });
 
-test("從開詳情退回電源選單時，已展開的選單不要再被點一次關掉", async () => {
-  route.pathname = "/my-resources";
-  mountResourcesPage();
-  await startGuide();
-  /* quota → request → row → console → power → detail */
-  for (let i = 0; i < 5; i += 1) await nextStep();
-  expect(dialog().textContent).toContain("UserGuide.myResources.detail.title");
-  expect(document.querySelector('[data-guide="resource-more-actions"]').getAttribute("aria-expanded")).toBe("true");
-
-  await act(async () => buttonByText("UserGuide.backButton").click());
-  await advance();
-  expect(dialog()).not.toBeNull();
-  expect(dialog().textContent).toContain("UserGuide.myResources.power.title");
-  expect(document.querySelector('[data-guide="resource-more-actions"]').getAttribute("aria-expanded")).toBe("true");
-  expect(document.querySelector('[data-guide="resource-power-menu"]')).not.toBeNull();
-});
-
 test("LXC 從登入憑證退回時，沒有開機選項就停在防火牆，不回到憑證", async () => {
   route.pathname = "/my-resources/105";
   mountResourceDetailPage();

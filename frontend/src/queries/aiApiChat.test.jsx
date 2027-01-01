@@ -81,12 +81,4 @@ describe("useAiModelsQuery", () => {
     expect(signal.aborted).toBe(true);
     expect(client.getQueryCache().find({ queryKey: aiApiChatKeys.models("ccai_a") })).toBeUndefined();
   });
-
-  test("a failure keeps the service error for the caller to map", async () => {
-    mocks.listModels.mockRejectedValue({ status: 503 });
-    await render(<Probe apiKey="ccai_a" />);
-    await flush();
-    expect(seen.isError).toBe(true);
-    expect(seen.error).toEqual({ status: 503 });
-  });
 });

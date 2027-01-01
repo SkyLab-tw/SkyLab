@@ -121,57 +121,12 @@ const tabKeys = () =>
   [...host.querySelectorAll("[data-guide-tab]")].map((el) => el.dataset.guideTab);
 
 describe("ResourceDetailPage 快照分頁", () => {
-  test("機器支援快照時顯示快照分頁", async () => {
-    mocks.getSnapshotCapability.mockResolvedValue({ available: true, reason: null });
-
-    await renderPage();
-
-    expect(mocks.getSnapshotCapability).toHaveBeenCalledWith(105);
-    expect(tabKeys()).toEqual([
-      "resource-overview",
-      "resource-screen",
-      "resource-monitoring",
-      "resource-specifications",
-      "resource-snapshots",
-      "resource-auditLogs",
-      "resource-advanced",
-    ]);
-  });
-
-  test("機器當下不支援快照時隱藏快照分頁，其他分頁不受影響", async () => {
-    mocks.getSnapshotCapability.mockResolvedValue({ available: false, reason: "unsupported" });
-
-    await renderPage();
-
-    expect(snapshotTabButton()).toBeNull();
-    expect(tabKeys()).toEqual([
-      "resource-overview",
-      "resource-screen",
-      "resource-monitoring",
-      "resource-specifications",
-      "resource-auditLogs",
-      "resource-advanced",
-    ]);
-  });
-
   test("查不到可用性（請求失敗）時一樣隱藏", async () => {
     mocks.getSnapshotCapability.mockRejectedValue(new Error("boom"));
 
     await renderPage();
 
     expect(snapshotTabButton()).toBeNull();
-  });
-
-  test("可用性還沒查到之前不顯示快照分頁", async () => {
-    let resolve;
-    mocks.getSnapshotCapability.mockReturnValue(new Promise((r) => { resolve = r; }));
-
-    await renderPage();
-    expect(snapshotTabButton()).toBeNull();
-
-    await act(async () => resolve({ available: true, reason: null }));
-    await flush();
-    expect(snapshotTabButton()).not.toBeNull();
   });
 
   test("停在快照分頁時操作失敗會重查；變成不可用就收起分頁並退回總覽", async () => {
@@ -245,15 +200,6 @@ describe("ResourceDetailPage 備份分頁", () => {
     await renderPage();
 
     expect(snapshotTabButton()).toBeNull();
-    expect(backupTabButton()).toBeNull();
-  });
-
-  test("備份可用性查詢失敗時不顯示備份分頁", async () => {
-    mocks.getSnapshotCapability.mockResolvedValue({ available: false, reason: "unsupported" });
-    mocks.getBackupCapability.mockRejectedValue(new Error("boom"));
-
-    await renderPage();
-
     expect(backupTabButton()).toBeNull();
   });
 

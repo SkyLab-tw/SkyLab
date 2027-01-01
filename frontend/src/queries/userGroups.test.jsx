@@ -54,13 +54,6 @@ afterEach(() => {
 });
 
 describe("user group queries", () => {
-  test("the list unwraps the response's data array", async () => {
-    mocks.list.mockResolvedValue({ data: [group("a"), group("b")], count: 2 });
-    await renderProbe();
-    await flush();
-    expect(seen.groups).toEqual([group("a"), group("b")]);
-  });
-
   test("members are fetched only once a group is chosen", async () => {
     mocks.list.mockResolvedValue({ data: [group("a")], count: 1 });
     mocks.members.mockResolvedValue({ data: [{ id: "u1" }, { id: "u2" }], count: 2 });

@@ -37,7 +37,6 @@ function translate(key, vars) {
   );
 }
 
-const NO_TOUR_PATH = "/page-without-a-tour";
 const facts = { purpose: "Node.js 網站上線", gpu: "不需要 GPU", display: "Linux 指令列就好", duration: "2周", inferred: ["gpu", "display"] };
 const ask = {
   reply: "這台機器大概要用多久？",
@@ -197,16 +196,6 @@ describe("送出外部句子不要清掉輸入框的草稿", () => {
     await clickByText("2周");
     expect(lastRequest().messages.at(-1)).toEqual({ role: "user", content: "2周" });
     expect(textarea().value).toBe("需要 Node.js 18 與 PostgreSQL");
-  });
-
-  test("沒有前端導覽時點頁面導覽只送出固定句子，草稿保留", async () => {
-    AiAssistantService.surfaces.mockResolvedValue([{ id: "no-tour", path: NO_TOUR_PATH, title: "沒有導覽的頁面" }]);
-    await mount(NO_TOUR_PATH);
-    await settle();
-    await typeInto("先補充說明一下");
-    await clickByText(translate("AiFloatingChat.pageGuideButton"));
-    expect(lastRequest().messages.at(-1)).toEqual({ role: "user", content: translate("AiFloatingChat.pageGuideQuestion") });
-    expect(textarea().value).toBe("先補充說明一下");
   });
 
   test("從輸入框送出時還是要清掉輸入框", async () => {

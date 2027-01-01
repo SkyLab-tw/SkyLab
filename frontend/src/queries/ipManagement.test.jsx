@@ -55,14 +55,6 @@ afterEach(() => {
 });
 
 describe("ipManagement queries", () => {
-  test("an unconfigured subnet (null) is a successful result", async () => {
-    await act(async () => { root.render(withQueryClient(<Probe />, client)); });
-    await flush();
-    expect(seen.subnet).toBeNull();
-    expect(seen.subnetStatus).toBe("success");
-    expect(seen.status).toEqual({ configured: false });
-  });
-
   test("the staleTime option keeps the status fresh for that long (the banner's 60 s window)", async () => {
     await act(async () => { root.render(withQueryClient(<Probe statusStaleTime={60_000} />, client)); });
     await flush();

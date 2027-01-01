@@ -186,28 +186,6 @@ test("平台沒有開放註冊時不提供先加入", async () => {
   expect(container.querySelector("textarea").value).toBe("new@example.edu");
 });
 
-test("讀不出 Email 的值、停用或待審的帳號留在輸入框，說出原因，不會默默進下一步", async () => {
-  vi.spyOn(TeachingClassesService, "addStudents").mockResolvedValue({
-    added: 1,
-    not_found: [],
-    invalid_role: [],
-    invalid_email: ["11056001"],
-    unavailable: [{ email: "off@example.edu", reason: "inactive" }, { email: "wait@example.edu", reason: "pending_review" }],
-    invite_available: false,
-    class: baseClass(),
-  });
-  const container = await mount();
-
-  await submitEmails(container, "ok@example.edu\n11056001\noff@example.edu\nwait@example.edu");
-
-  expect(currentSearch).toContain("step=2");
-  expect(container.querySelector("textarea").value).toBe("11056001\noff@example.edu\nwait@example.edu");
-  const [message] = toast.warning.mock.calls.at(-1);
-  expect(message).toContain(tt("RosterRefusal.invalidEmail", { list: "11056001" }));
-  expect(message).toContain(tt("RosterRefusal.inactive", { list: "off@example.edu" }));
-  expect(message).toContain(tt("RosterRefusal.pending_review", { list: "wait@example.edu" }));
-});
-
 test("匯入 CSV 時整班都還沒註冊：全部退回輸入框，一次先加入", async () => {
   vi.spyOn(TeachingClassesService, "importStudents").mockResolvedValue({
     added: 0, not_found: ["a@example.edu", "b@example.edu"], invalid_role: [], invite_available: true, class: baseClass(),

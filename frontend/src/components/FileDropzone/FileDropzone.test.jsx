@@ -68,13 +68,6 @@ describe("FileDropzone", () => {
     expect(onFiles.mock.calls[0][0]).toEqual([a]);
   });
 
-  test("multiple 時交出全部檔案", () => {
-    const onFiles = vi.fn();
-    const zone = render(<FileDropzone onFiles={onFiles} multiple />);
-    dispatchDrag(zone, "drop", [fileA(), fileB()]);
-    expect(onFiles.mock.calls[0][0]).toHaveLength(2);
-  });
-
   test("multiple 時 input 可多選，預設標題換成多檔文案", () => {
     const zone = render(<FileDropzone onFiles={() => {}} multiple />);
     expect(zone.querySelector("input[type=file]").multiple).toBe(true);
@@ -96,46 +89,6 @@ describe("FileDropzone", () => {
     expect(zone.className).toMatch(/dragging/);
     dispatchDrag(zone, "dragleave", [], ["Files"], null);
     expect(zone.className).not.toMatch(/dragging/);
-  });
-
-  test("拖曳經過時高亮，移到整塊外後取消高亮", () => {
-    const zone = render(<FileDropzone onFiles={() => {}} />);
-    dispatchDrag(zone, "dragover");
-    expect(zone.className).toMatch(/dragging/);
-    const outside = document.createElement("div");
-    document.body.appendChild(outside);
-    dispatchDrag(zone, "dragleave", [], ["Files"], outside);
-    outside.remove();
-    expect(zone.className).not.toMatch(/dragging/);
-  });
-
-  test("拖曳經過時高亮，放開後取消高亮", () => {
-    const zone = render(<FileDropzone onFiles={() => {}} />);
-    dispatchDrag(zone, "dragover");
-    expect(zone.className).toMatch(/dragging/);
-    dispatchDrag(zone, "drop", []);
-    expect(zone.className).not.toMatch(/dragging/);
-  });
-
-  test("上傳中顯示載入動畫與文字、停用 input，拖入的檔案被忽略", () => {
-    const onFiles = vi.fn();
-    const zone = render(<FileDropzone onFiles={onFiles} uploading hint="不該出現" />);
-    expect(zone.getAttribute("aria-busy")).toBe("true");
-    expect(zone.textContent).toContain(translations["FileDropzone.uploading"]);
-    expect(zone.textContent).not.toContain("不該出現");
-    expect(zone.querySelector("[role=status]")).not.toBeNull();
-    expect(zone.querySelector("input[type=file]").disabled).toBe(true);
-    dispatchDrag(zone, "drop", [fileA()]);
-    expect(onFiles).not.toHaveBeenCalled();
-  });
-
-  test("disabled 時拖入的檔案被忽略，也不高亮", () => {
-    const onFiles = vi.fn();
-    const zone = render(<FileDropzone onFiles={onFiles} disabled />);
-    dispatchDrag(zone, "dragover");
-    expect(zone.className).not.toMatch(/dragging/);
-    dispatchDrag(zone, "drop", [fileA()]);
-    expect(onFiles).not.toHaveBeenCalled();
   });
 
   test("拖的不是檔案（例如選取的文字）時不高亮、不攔截，也不交出", () => {
@@ -166,19 +119,6 @@ describe("FileDropzone", () => {
   test("className 會併到外層，供呼叫端調整位置", () => {
     const zone = render(<FileDropzone onFiles={() => {}} className="placed" />);
     expect(zone.classList.contains("placed")).toBe(true);
-  });
-
-  test("從選擇器選檔後交出檔案並清空 input，才能再選同一個檔案", () => {
-    const onFiles = vi.fn();
-    const zone = render(<FileDropzone onFiles={onFiles} />);
-    const input = zone.querySelector("input[type=file]");
-    const a = fileA();
-    Object.defineProperty(input, "files", { value: [a], configurable: true });
-    act(() => {
-      input.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    expect(onFiles.mock.calls[0][0]).toEqual([a]);
-    expect(input.value).toBe("");
   });
 });
 

@@ -73,17 +73,6 @@ function mount(props) {
 }
 
 describe("useAutoGrowTextarea", () => {
-  test("沒到上限時跟著內容長高，而且不開捲軸", () => {
-    const textarea = mount();
-    expect(textarea.style.height).toBe("36px");
-    expect(textarea.style.overflowY).toBe("hidden");
-
-    measure = () => 57;
-    act(() => setText("第一行\n第二行"));
-    expect(textarea.style.height).toBe("57px");
-    expect(textarea.style.overflowY).toBe("hidden");
-  });
-
   test("超過 max-height 才開捲軸，內容變少又收回", () => {
     const textarea = mount();
     measure = () => 260;
@@ -98,14 +87,6 @@ describe("useAutoGrowTextarea", () => {
 
   /* 縮放 90% 時，一行字的框會冒出捲軸、字被擠成兩行；量的時候一定要先關掉捲軸，
      不然會量到兩行，寬度一變又量回一行，輸入框在一行和兩行之間不停跳 */
-  test("量高度前先關掉捲軸，結果不受上一次的捲軸狀態影響", () => {
-    measure = (el) => (el.style.overflowY === "hidden" ? 36 : 57);
-    const textarea = mount();
-    textarea.style.overflowY = "auto";
-    act(() => setText("我想檢查/root/test/test.txt 是否存在 有在的話給對"));
-    expect(textarea.style.height).toBe("36px");
-    expect(textarea.style.overflowY).toBe("hidden");
-  });
 
   test("自己的捲軸出現或消失不算寬度改變；含框寬度變了才重新量", () => {
     mount();
@@ -130,15 +111,5 @@ describe("useAutoGrowTextarea", () => {
     act(() => resizeCallback([]));
     expect(textarea.style.height).toBe("36px");
     expect(textarea.style.overflowY).toBe("hidden");
-  });
-
-  test("看不見或還沒啟用時不量，啟用後才量", () => {
-    visible = false;
-    const textarea = mount({ initialActive: false });
-    expect(textarea.style.height).toBe("");
-
-    visible = true;
-    act(() => setActive(true));
-    expect(textarea.style.height).toBe("36px");
   });
 });

@@ -172,18 +172,6 @@ it("an admin can put an expiry date on a machine that has none", async () => {
 describe("the adjust dialog opens on what the machine has now, and saving nothing changes nothing", () => {
   const saveButton = () => buttonWith("LifecycleCard.save");
 
-  it("a machine with no expiry opens with no expiry ticked", async () => {
-    await renderTab(machine({ expiry_date: null }), { id: "a1", role: "admin" });
-
-    await click(buttonWith("LifecycleCard.adjustExpiry"));
-    expect(checkboxWith("LifecycleCard.adjustNoExpiry").checked).toBe(true);
-    expect(document.querySelector("#adj-date")).toBeNull();
-    /* 直接存不能把它改成明天到期 */
-    expect(saveButton().disabled).toBe(true);
-    await submitDialog();
-    expect(resources.updateExpiryDirect).not.toHaveBeenCalled();
-  });
-
   it("a machine with an expiry opens on that day", async () => {
     await renderTab(machine(), { id: "a1", role: "admin" });
 

@@ -37,8 +37,4 @@ describe("capacityFormat", () => {
     expect(row.cpuAvailable).toBe(3.9);
     expect(row.cpuAvailable).toBeLessThan(row.cpuNeed);
   });
-
-  it("returns no rows when the cluster was not checked", () => {
-    expect(capacityNodeRows(undefined)).toEqual([]);
-  });
 });

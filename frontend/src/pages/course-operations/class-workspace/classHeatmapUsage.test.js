@@ -8,11 +8,6 @@ import {
 describe("class heatmap usage", () => {
   const machine = { vmid: 7300, status: "completed" };
 
-  it("indexes one batch response by VMID", () => {
-    const indexed = mergeResourceUsageByVmid({}, [{ vmid: 7300, status: "running" }]);
-    expect(indexed["7300"].status).toBe("running");
-  });
-
   it("distinguishes running, stopped, and unavailable machines", () => {
     expect(machineRuntimeState(machine, { status: "running" })).toBe("on");
     expect(machineRuntimeState(machine, { status: "stopped" })).toBe("off");

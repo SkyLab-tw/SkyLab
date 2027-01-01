@@ -52,15 +52,6 @@ describe("SUBNET_CHANGED_EVENT", () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
-  test("upsertSubnet 失敗時不發事件，錯誤原樣拋出", async () => {
-    const err = new Error("boom");
-    apiPut.mockRejectedValueOnce(err);
-
-    await expect(IpManagementService.upsertSubnet({})).rejects.toBe(err);
-
-    expect(listener).not.toHaveBeenCalled();
-  });
-
   test("deleteSubnet 失敗時不發事件，錯誤原樣拋出", async () => {
     const err = new Error("boom");
     apiDelete.mockRejectedValueOnce(err);

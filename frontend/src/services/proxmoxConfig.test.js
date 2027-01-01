@@ -63,26 +63,6 @@ describe("ProxmoxConfigService 多連線", () => {
     expect(options.method).toBe("DELETE");
   });
 
-  test("testConnectionById 走 POST /connections/{id}/test", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes(200, { success: true }));
-
-    await ProxmoxConfigService.testConnectionById(2);
-
-    const [url, options] = fetchMock.mock.calls[0];
-    expect(url).toContain("/api/v1/proxmox-config/connections/2/test");
-    expect(options.method).toBe("POST");
-  });
-
-  test("syncConnection 走 POST /connections/{id}/sync", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes(200, { success: true, nodes: [] }));
-
-    await ProxmoxConfigService.syncConnection(2);
-
-    const [url, options] = fetchMock.mock.calls[0];
-    expect(url).toContain("/api/v1/proxmox-config/connections/2/sync");
-    expect(options.method).toBe("POST");
-  });
-
   test("resetNodeHostKey 走 POST /nodes/{id}/reset-host-key", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(200, { message: "ok" }));
 

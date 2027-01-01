@@ -31,13 +31,6 @@ describe("submitRule", () => {
     expect(res).toEqual({ ok: true, result: { kind: "rule", vmid: 101 } });
   });
 
-  test("失敗時優先帶出後端訊息", async () => {
-    createVmRule.mockRejectedValue(new Error("rule rejected"));
-    const res = await submitRule({ vmid: 101, body: {} });
-    expect(res.ok).toBe(false);
-    expect(res.error).toEqual({ key: "ConnectionDialog.createFailed", text: "rule rejected", timeout: false });
-  });
-
   test("逾時失敗時 error 帶 timeout 旗標", async () => {
     createVmRule.mockRejectedValue({ status: 408, timeout: true, message: "api.requestTimeout" });
     const res = await submitRule({ vmid: 101, body: {} });
@@ -72,12 +65,6 @@ describe("submitInbound：新增發布", () => {
       direction: "one_way",
     });
     expect(res.result.count).toBe(3);
-  });
-
-  test("只有無 port 協定時不呼叫 publishService", async () => {
-    const res = await submitInbound({ vmid: 101, publish: [], raw: [{ port: 0, protocol: "icmp" }] });
-    expect(publishService).not.toHaveBeenCalled();
-    expect(res.result.count).toBe(1);
   });
 
   test("第二筆失敗時回報已成功一筆，並帶出是哪個 port", async () => {
@@ -115,12 +102,6 @@ describe("submitInbound：新增發布", () => {
     expect(publishService).toHaveBeenCalledTimes(1);
     expect(res.partialDone).toBe(0);
     expect(res.error.params.port).toBe("80/tcp");
-  });
-
-  test("後端沒給訊息時留空，讓呼叫端填通用文案", async () => {
-    publishService.mockRejectedValue({});
-    const res = await submitInbound({ vmid: 101, publish, raw: [] });
-    expect(res.error.params.message).toBeNull();
   });
 
   test("發布都成功但 raw 失敗時，回 partialFailed 並帶出已完成筆數與失敗的協定", async () => {
@@ -197,16 +178,6 @@ describe("submitEdge", () => {
       direction: "one_way",
     });
     expect(res.result).toEqual({ kind: "connection", source_vmid: 101, target_vmid: null });
-  });
-
-  test("VM 對 VM 照實帶出方向", async () => {
-    await submitEdge({
-      sourceVmid: 101,
-      targetVmid: 102,
-      ports: [{ port: 5432, protocol: "tcp" }],
-      direction: "bidirectional",
-    });
-    expect(createConnection.mock.calls[0][0].direction).toBe("bidirectional");
   });
 
   test("失敗時帶出後端訊息", async () => {

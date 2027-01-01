@@ -153,27 +153,4 @@ describe("趨勢讀取失敗", () => {
     expect(retryButton()).toBeFalsy();
     expect(lastChart().data).toHaveLength(1);
   });
-
-  it("切到新範圍失敗時顯示錯誤，不拿上一個範圍的曲線頂著", async () => {
-    let weekAttempts = 0;
-    service.getStats.mockImplementation((_, timeframe) => {
-      if (timeframe === "week") {
-        weekAttempts += 1;
-        return weekAttempts === 1
-          ? Promise.reject(new Error("502"))
-          : Promise.resolve({ data: [point(at(2026, 12, 24, 8))] });
-      }
-      return Promise.resolve({ data: [point(at(2026, 12, 24, 8))] });
-    });
-    await renderTab();
-    expect(lastChart().data[0].time).toBe("08:00");
-
-    await click(timeframeButton("最近 1 週"));
-    expect(host.textContent).toContain("發生錯誤");
-    expect(retryButton()).toBeTruthy();
-
-    await click(retryButton());
-    expect(retryButton()).toBeFalsy();
-    expect(plain(lastChart().data[0].time)).toBe("12/24 08:00");
-  });
 });

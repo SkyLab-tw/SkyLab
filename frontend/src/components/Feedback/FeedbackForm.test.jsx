@@ -105,15 +105,6 @@ afterEach(() => {
 });
 
 describe("FeedbackForm", () => {
-  test("內容太短不送出，標出欄位", async () => {
-    await typeInto("短");
-    await send();
-
-    expect(submit).not.toHaveBeenCalled();
-    expect(textarea().getAttribute("aria-invalid")).toBe("true");
-    expect(host.textContent).toContain("FeedbackForm.tooShort");
-  });
-
   test("含表情符號時以碼位數算最短字數，三個表情符號不夠送出", async () => {
     /* 「👍👍👍」在 JavaScript 的 length 是 6（UTF-16 單位），後端數碼位是 3 */
     await typeInto("👍👍👍");

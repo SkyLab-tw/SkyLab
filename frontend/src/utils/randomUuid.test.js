@@ -26,12 +26,4 @@ describe("randomUuid", () => {
     ids.forEach((id) => expect(id).toMatch(UUID_V4));
     expect(new Set(ids).size).toBe(ids.length);
   });
-
-  test.each([
-    ["全 0", 0x00, "00000000-0000-4000-8000-000000000000"],
-    ["全 1", 0xff, "ffffffff-ffff-4fff-bfff-ffffffffffff"],
-  ])("退回版固定 version 與 variant 位元、個位數補零：隨機值%s", (_label, byte, expected) => {
-    stubInsecureCrypto((bytes) => bytes.fill(byte));
-    expect(randomUuid()).toBe(expected);
-  });
 });

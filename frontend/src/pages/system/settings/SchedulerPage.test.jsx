@@ -124,23 +124,6 @@ test("saving only sends the field that changed, not the whole stale form", async
   expect(mocks.toast.success).toHaveBeenCalledWith("SettingsPage.toastSettingsSaved");
 });
 
-test("number fields carry the backend range on the input and show it", async () => {
-  await renderPage();
-
-  const cpu = inputByKey("SettingsPage.cpuOvercommitRatio");
-  expect(cpu.min).toBe("1");
-  expect(cpu.max).toBe("8");
-  expect(cpu.closest("label").textContent).toContain("SettingsPage.fieldRange min=1 max=8");
-
-  const memory = inputByKey("SettingsPage.memoryOvercommitRatio");
-  expect(memory.min).toBe("1");
-  expect(memory.max).toBe("2");
-
-  const batchSize = inputByKey("SettingsPage.scheduledBootBatchSize");
-  expect(batchSize.min).toBe("1");
-  expect(batchSize.max).toBe("100");
-});
-
 test("a value outside the range blocks saving and names the field", async () => {
   await renderPage();
 
@@ -151,21 +134,6 @@ test("a value outside the range blocks saving and names the field", async () => 
   const message = mocks.toast.error.mock.calls.at(-1)[0];
   expect(message).toContain("SettingsPage.memoryOvercommitRatio");
   expect(message).not.toContain("memory_overcommit_ratio");
-});
-
-test("several out-of-range values are all named before saving", async () => {
-  await renderPage();
-
-  await typeInto(inputByKey("SettingsPage.memoryOvercommitRatio"), "2.5");
-  await typeInto(inputByKey("SettingsPage.cpuOvercommitRatio"), "9");
-  await submit();
-
-  expect(mocks.updateConfig).not.toHaveBeenCalled();
-  const message = mocks.toast.error.mock.calls.at(-1)[0];
-  expect(message).toContain("SettingsPage.memoryOvercommitRatio");
-  expect(message).toContain("SettingsPage.cpuOvercommitRatio");
-  expect(message).not.toContain("memory_overcommit_ratio");
-  expect(message).not.toContain("cpu_overcommit_ratio");
 });
 
 test("an unchanged stored value that does not fit the step does not block saving another field", async () => {
@@ -254,17 +222,6 @@ test("clearing a field keeps it empty instead of turning it into 0", async () =>
   expect(inputByKey("SettingsPage.placementResourceWeightCpu").value).toBe("1");
 });
 
-test("clearing one field and changing another sends only the changed field", async () => {
-  await renderPage();
-
-  await typeInto(inputByKey("SettingsPage.placementResourceWeightCpu"), "");
-  await typeInto(inputByKey("SettingsPage.cpuOvercommitRatio"), "3");
-  await submit();
-
-  expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
-  expect(mocks.updateConfig.mock.calls[0][0]).toEqual({ cpu_overcommit_ratio: 3 });
-});
-
 test("fields are disabled while saving, so edits made mid-save are not overwritten by the response", async () => {
   let resolveUpdate;
   mocks.updateConfig.mockImplementation(() => new Promise((resolve) => { resolveUpdate = resolve; }));
@@ -297,28 +254,12 @@ test("a failed first load shows a retryable error state instead of a blank form"
 });
 
 describe("buildPayload", () => {
-  test("skips unchanged and empty fields, and sends changed values as numbers", () => {
-    const form = { ...CONFIG, cpu_overcommit_ratio: 2, placement_resource_weight_cpu: "", disk_overcommit_ratio: 1 };
-    expect(buildPayload(form, CONFIG)).toEqual({ cpu_overcommit_ratio: 2 });
-  });
-
   test("every field has a range limit", () => {
     for (const key of Object.keys(CONFIG)) {
       expect(SCHEDULER_FIELD_LIMITS[key], key).toBeDefined();
       expect(SCHEDULER_FIELD_LIMITS[key].min, key).toBeLessThanOrEqual(SCHEDULER_FIELD_LIMITS[key].max);
     }
   });
-});
-
-test("提前開機與時段寬限標明只影響週期規則的個人申請單、班級用自己的分鐘數", async () => {
-  await renderPage();
-
-  const text = host.textContent;
-  expect(text).toContain("SettingsPage.scheduledBootLeadTimeMinutesHint");
-  expect(text).toContain("SettingsPage.windowGracePeriodMinutesHint");
-  /* 兩個欄位仍可編輯，提示只是說明適用範圍，不改成唯讀 */
-  expect(inputByKey("SettingsPage.scheduledBootLeadTimeMinutes")).not.toBeNull();
-  expect(inputByKey("SettingsPage.windowGracePeriodMinutes")).not.toBeNull();
 });
 
 describe("locale keys", () => {

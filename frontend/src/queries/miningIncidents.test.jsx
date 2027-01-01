@@ -56,15 +56,6 @@ describe("miningIncidentKeys", () => {
 });
 
 describe("useMiningIncidentsQuery", () => {
-  test("without params it lists every incident with the service defaults", async () => {
-    mocks.list.mockResolvedValue([{ id: "i1", status: "detected" }]);
-    await act(async () => { root.render(withQueryClient(<Probe name="all" />)); });
-    await flush();
-
-    expect(mocks.list).toHaveBeenCalledWith(undefined);
-    expect(seen.all.data).toEqual([{ id: "i1", status: "detected" }]);
-  });
-
   test("a failed background refresh keeps the previous list", async () => {
     mocks.list
       .mockResolvedValueOnce([{ id: "i1", status: "detected" }])

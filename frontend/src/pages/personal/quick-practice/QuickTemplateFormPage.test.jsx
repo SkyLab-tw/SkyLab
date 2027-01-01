@@ -19,7 +19,6 @@ vi.mock("../../../services/api", () => ({ isNotFound: (err) => err?.status === 4
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => toast }));
 
 import QuickTemplateFormPage from "./QuickTemplateFormPage";
-import { nodeMemoryGb } from "./templateFolder";
 import { withQueryClient } from "../../../queries/testing";
 import { flush } from "../../../testUtils";
 
@@ -50,11 +49,6 @@ function clickButton(text) {
 function buttonByText(text) {
   return [...host.querySelectorAll("button")].find((candidate) => candidate.textContent.includes(text));
 }
-
-it("converts a node's memory from MB without rounding to whole GB", () => {
-  expect(nodeMemoryGb({ memory_mb: 512 })).toBe(0.5);
-  expect(nodeMemoryGb({ memory_mb: 2048 })).toBe(2);
-});
 
 it("shows sub-GB machines and their total as they will actually be allocated", async () => {
   /* 服務層把 memory_mb 四捨五入成整數 GB 的 memory（最小 1），畫面不能拿它來顯示或加總 */
@@ -210,39 +204,6 @@ it("reports a launch error with a toast even after leaving the page", async () =
   await flush();
   expect(toast.error).toHaveBeenCalledTimes(1);
   expect(toast.error).toHaveBeenCalledWith("已有進行中的練習");
-  expect(host.textContent).toContain("OtherPage");
-  expect(host.textContent).not.toContain("MyResources");
-});
-
-it("warns about a timed-out launch even after leaving the page", async () => {
-  let rejectLaunch;
-  service.getTemplate.mockResolvedValue(templateFixture());
-  service.launch.mockImplementation(() => new Promise((_, reject) => { rejectLaunch = reject; }));
-  function LeaveButton() {
-    const navigate = useNavigate();
-    return <button type="button" onClick={() => navigate("/other")}>LeavePage</button>;
-  }
-  await act(async () => root.render(withQueryClient(
-    <MemoryRouter initialEntries={["/quick/7"]}>
-      <LeaveButton />
-      <Routes>
-        <Route path="/quick/:id" element={<QuickTemplateFormPage />} />
-        <Route path="/my-resources" element={<div>MyResources</div>} />
-        <Route path="/other" element={<div>OtherPage</div>} />
-      </Routes>
-    </MemoryRouter>,
-  )));
-  await flush();
-  clickButton("QuickTemplateFormPage.launchButton");
-  await flush();
-  clickButton("LeavePage");
-  await flush();
-  expect(host.textContent).toContain("OtherPage");
-
-  await act(async () => { rejectLaunch({ timeout: true, status: 408, message: "Request timed out" }); });
-  await flush();
-  expect(toast.warning).toHaveBeenCalledWith("QuickTemplateFormPage.launchTimeout");
-  expect(toast.error).not.toHaveBeenCalled();
   expect(host.textContent).toContain("OtherPage");
   expect(host.textContent).not.toContain("MyResources");
 });

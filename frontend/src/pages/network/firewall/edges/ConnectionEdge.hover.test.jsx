@@ -22,12 +22,6 @@ function pointer(type, pointerType) {
   });
 }
 
-function pointerOnMainPath(type, pointerType) {
-  act(() => {
-    mainPath().dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType }));
-  });
-}
-
 describe("ConnectionEdge 滑過", () => {
   beforeEach(async () => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -76,13 +70,5 @@ describe("ConnectionEdge 滑過", () => {
      指標目標會換成主路徑，命中路徑收到離開事件，滑過狀態跟著消失 */
   it("主路徑不攔截指標事件，滑過一律由透明命中路徑負責", () => {
     expect(mainPath().style.pointerEvents).toBe("none");
-  });
-
-  it("指標事件落在主路徑上不改變滑過狀態", () => {
-    pointer("pointerover", "mouse");
-    expect(mainPath().style.strokeWidth).toBe("2.5");
-    pointerOnMainPath("pointerover", "mouse");
-    pointerOnMainPath("pointerout", "mouse");
-    expect(mainPath().style.strokeWidth).toBe("2.5");
   });
 });

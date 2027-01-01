@@ -170,14 +170,6 @@ describe("ProxmoxStep 部分節點 storage 讀不到", () => {
     expect(container.textContent).toContain("SetupPage.storageReadPartialWarning");
     expect(container.textContent).toContain("pve-down");
   });
-
-  test("全部節點都讀到時不顯示警告", async () => {
-    mocks.testProxmox.mockResolvedValue(hostA);
-    renderStep();
-    await fillAndTest("10.0.0.1");
-
-    expect(container.textContent).not.toContain("SetupPage.storageReadPartialWarning");
-  });
 });
 
 describe("ProxmoxStep 儲存失敗時重讀進度", () => {

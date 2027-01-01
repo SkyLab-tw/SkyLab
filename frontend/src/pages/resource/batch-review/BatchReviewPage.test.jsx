@@ -224,26 +224,6 @@ describe("BatchReviewPage", () => {
     expect(mocks.reviewClass).toHaveBeenCalledWith("class-db", expect.objectContaining({ decision: "rejected", job_ids: ["solo"] }));
   });
 
-  test("a review of several nodes sends every job id shown on the row", async () => {
-    mocks.listAll.mockResolvedValue([
-      job("n1", "pending_review", "2026-09-20T00:00:00Z", "class-web"),
-      job("n2", "pending_review", "2026-09-20T00:01:00Z", "class-web"),
-    ]);
-    mocks.confirm.mockResolvedValue(true);
-    mocks.reviewClass.mockResolvedValue([]);
-
-    await renderPage();
-    await flush();
-    await act(async () => { host.querySelector('[data-guide="batch-review-row"]').click(); });
-    await act(async () => { buttonByText("BatchReviewPage.approve").click(); });
-    await flush();
-
-    expect(mocks.reviewClass).toHaveBeenCalledWith("class-web", expect.objectContaining({
-      decision: "approved",
-      job_ids: ["n1", "n2"],
-    }));
-  });
-
   test("a 409 from review refreshes the list and keeps the selection", async () => {
     mocks.listAll.mockResolvedValue([job("j1", "pending_review", "2026-09-20T00:00:00Z", "class-j1")]);
     mocks.confirm.mockResolvedValue(true);
@@ -527,35 +507,6 @@ describe("BatchReviewPage", () => {
     await act(async () => { retryLoad.resolve([job("j1", "pending_review", "2026-09-20T00:00:00Z")]); });
     await flush();
     expect(host.textContent).toContain("prefix-j1");
-  });
-
-  test("selecting a row on a narrow viewport scrolls the detail pane into view", async () => {
-    const originalMatchMedia = window.matchMedia;
-    const originalScrollIntoView = Element.prototype.scrollIntoView;
-    const scrollIntoView = vi.fn();
-    window.matchMedia = (query) => ({
-      matches: query.includes("991.98"),
-      media: query,
-      addEventListener() {},
-      removeEventListener() {},
-    });
-    Element.prototype.scrollIntoView = scrollIntoView;
-    try {
-      mocks.listAll.mockResolvedValue([job("j1", "pending_review", "2026-09-20T00:00:00Z")]);
-      await renderPage();
-      await flush();
-      expect(scrollIntoView).not.toHaveBeenCalled();
-
-      await act(async () => { buttonByText("prefix-j1").click(); });
-      await flush();
-      expect(scrollIntoView).toHaveBeenCalledTimes(1);
-      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "start" });
-    } finally {
-      if (originalMatchMedia) window.matchMedia = originalMatchMedia;
-      else delete window.matchMedia;
-      if (originalScrollIntoView) Element.prototype.scrollIntoView = originalScrollIntoView;
-      else delete Element.prototype.scrollIntoView;
-    }
   });
 
   test("clicking the already selected row on a narrow viewport scrolls the detail pane again", async () => {

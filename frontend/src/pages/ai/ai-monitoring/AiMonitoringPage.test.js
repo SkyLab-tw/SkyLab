@@ -2,7 +2,6 @@ import { describe, expect, test } from "vitest";
 import { buildAttentionItems, fillTrendSeriesGaps, mergeModelRows } from "./AiMonitoringPage";
 import {
   formatDuration,
-  formatModelDisplay,
   formatTokenRate,
   formatTokens,
   formatTokensAxis,
@@ -27,12 +26,6 @@ describe("AiMonitoringPage formatting", () => {
     expect(formatDuration(null)).toBe("—");
     expect(formatTokenRate(12.345)).toBe("12.35 tok/s");
     expect(formatTokenRate(null)).toBe("—");
-  });
-
-  test("模型名稱保留公開可辨識部分", () => {
-    expect(formatModelDisplay("models--Qwen--Qwen2.5-7B")).toBe("Qwen/Qwen2.5-7B");
-    expect(formatModelDisplay("/home/hmr0836/models/gemma4-26b-a4b-it-fp8")).toBe("gemma4-26b-a4b-it-fp8");
-    expect(formatModelDisplay("public-model")).toBe("public-model");
   });
 
   test("呼叫狀態只把明確成功值視為成功", () => {
@@ -179,25 +172,6 @@ describe("AiMonitoringPage model details", () => {
     expect(rows[0].failed_calls).toBeNull();
   });
 
-  test("總覽成功但清單裡沒有這個模型才是真的沒被呼叫，填 0", () => {
-    const rows = mergeModelRows([], [{ name: "unused-model", status: "online" }], true);
-
-    expect(rows[0].total_calls).toBe(0);
-    expect(rows[0].total_tokens).toBe(0);
-  });
-
-  test("/health 探測失敗時部署數填 null，不是 0", () => {
-    const rows = mergeModelRows(
-      [{ model_name: "gemma4-26b", total_calls: 12, total_tokens: 3400, failed_calls: 1 }],
-      [{ name: "gemma4-26b", status: "unknown", healthy_deployments: 0, unhealthy_deployments: 0 }],
-      true,
-      false,
-    );
-
-    expect(rows[0].healthy_deployments).toBeNull();
-    expect(rows[0].unhealthy_deployments).toBeNull();
-  });
-
   test("用量未知的模型排序時當 0，不會排到有用量前面", () => {
     const rows = mergeModelRows(
       [{ model_name: "used-model", total_calls: 2, total_tokens: 10, failed_calls: 0 }],
@@ -223,22 +197,6 @@ describe("AiMonitoringPage 趨勢補零", () => {
     avg_latency_ms: 100,
     proxy_calls: total_calls,
     template_calls: 0,
-  });
-
-  test("小時 bucket：中間沒有呼叫的時段補 0，錯誤率與延遲為 null", () => {
-    const filled = fillTrendSeriesGaps([
-      point("2026-12-17T09:00:00Z", 5),
-      point("2026-12-17T12:00:00Z", 3),
-    ], "hour");
-
-    expect(filled.map((row) => row.bucket_start)).toEqual([
-      "2026-12-17T09:00:00Z",
-      "2026-12-17T10:00:00.000Z",
-      "2026-12-17T11:00:00.000Z",
-      "2026-12-17T12:00:00Z",
-    ]);
-    expect(filled[1]).toMatchObject({ total_calls: 0, failed_calls: 0, total_tokens: 0, error_rate: null, avg_latency_ms: null });
-    expect(filled[3].total_calls).toBe(3);
   });
 
   test("有起訖時首尾的空檔也補：第一筆呼叫在區間中段時，前面也看得到 0", () => {

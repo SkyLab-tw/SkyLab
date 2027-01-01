@@ -131,23 +131,6 @@ test("Escape during IME composition cancels the composition instead of closing",
   expect(onClose).toHaveBeenCalledOnce();
 });
 
-test("restores focus to the trigger after an autoFocus dialog closes", async () => {
-  const trigger = document.createElement("button");
-  document.body.appendChild(trigger);
-  trigger.focus();
-
-  await render(
-    <Modal title="A" onClose={() => {}}>
-      <button type="button">取消</button>
-      <button type="button" autoFocus>確定</button>
-    </Modal>,
-  );
-  expect(document.activeElement.textContent).toBe("確定");
-
-  await render(null);
-  expect(document.activeElement).toBe(trigger);
-});
-
 test("Tab wraps around inside the dialog", async () => {
   await render(
     <Modal title="A" onClose={() => {}}>

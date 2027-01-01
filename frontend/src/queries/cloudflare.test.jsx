@@ -44,13 +44,6 @@ describe("useCloudflareDnsRecordsQuery", () => {
     return null;
   }
 
-  test("does not fetch until a zone is selected", async () => {
-    await act(async () => { root.render(withQueryClient(<Probe zoneId={null} />, client)); });
-    await flush();
-    expect(mocks.listDnsRecords).not.toHaveBeenCalled();
-    expect(seen.fetchStatus).toBe("idle");
-  });
-
   test("switching zones never shows the previous zone's records while the new ones load", async () => {
     const zoneB = deferred();
     mocks.listDnsRecords

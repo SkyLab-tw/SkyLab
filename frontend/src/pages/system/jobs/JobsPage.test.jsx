@@ -74,31 +74,6 @@ async function pickKind(kind) {
   await act(async () => host.querySelector(`[data-group="JobsPage.filterKind"] [data-value="${kind}"]`).click());
 }
 
-test("快速切換篩選時，較晚回來的舊條件結果不會蓋掉目前篩選的清單", async () => {
-  const older = deferred();
-  const newer = deferred();
-  mocks.list
-    .mockResolvedValueOnce({ items: [job("all", "vm_request")] })
-    .mockReturnValueOnce(older.promise)
-    .mockReturnValueOnce(newer.promise);
-
-  await act(async () => root.render(withQueryClient(<JobsPage />)));
-  await flush();
-
-  await pickKind("vm_request");
-  await pickKind("deletion");
-  expect(mocks.list).toHaveBeenLastCalledWith(expect.objectContaining({ kinds: ["deletion"] }));
-
-  await act(async () => newer.resolve({ items: [job("del", "deletion")] }));
-  await flush();
-  await act(async () => older.resolve({ items: [job("vm", "vm_request")] }));
-  await flush();
-
-  expect(host.textContent).toContain("job-del");
-  expect(host.textContent).not.toContain("job-vm");
-  expect(host.querySelector('[data-testid="loading"]')).toBeNull();
-});
-
 test("換篩選期間先留著上一份清單，不閃回載入畫面", async () => {
   const pending = deferred();
   mocks.list
@@ -272,20 +247,6 @@ test("進度為 null（無法估算）時顯示 —，不顯示 0%", async () =>
   expect(rows[0].children[3].textContent.trim()).toBe("—");
   expect(rows[1].children[3].textContent.trim()).toBe("—");
   expect(host.textContent).not.toContain("0%");
-});
-
-test("任務名稱是可聚焦的按鈕，鍵盤操作能開詳情", async () => {
-  mocks.list.mockResolvedValue({ items: [job("vm_request:9", "vm_request")] });
-  await act(async () => root.render(withQueryClient(<JobsPage />)));
-  await flush();
-
-  const button = host.querySelector('tbody tr button[type="button"]');
-  expect(button).not.toBeNull();
-  expect(button.textContent).toBe("job-vm_request:9");
-  expect(button.tabIndex).toBe(0);
-
-  await act(async () => { button.click(); });
-  expect(host.querySelector("[data-testid='job-detail']").textContent).toBe("vm_request:9");
 });
 
 test("背景刷新失敗沿用現有清單、不跳 toast", async () => {

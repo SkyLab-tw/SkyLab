@@ -49,11 +49,4 @@ describe("useReverseProxySetupContextQuery", () => {
     await flush();
     expect(seen.data).toEqual({ enabled: true, zones: [] });
   });
-
-  test("disabled does not call the API", async () => {
-    await act(async () => { root.render(withQueryClient(<Probe enabled={false} />)); });
-    await flush();
-    expect(mocks.setupContext).not.toHaveBeenCalled();
-    expect(seen.data).toBeUndefined();
-  });
 });

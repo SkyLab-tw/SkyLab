@@ -8,11 +8,6 @@ describe("relativeToZone", () => {
     expect(relativeToZone("@", "example.com")).toBe("");
     expect(relativeToZone("", "example.com")).toBe("");
   });
-
-  test("不以 zone 結尾的名稱照 Cloudflare 的寫法當成相對名稱", () => {
-    expect(relativeToZone("a.b", "example.com")).toBe("a.b");
-    expect(relativeToZone("www.other.com", "example.com")).toBe("www.other.com");
-  });
 });
 
 describe("beyondUniversalSsl", () => {

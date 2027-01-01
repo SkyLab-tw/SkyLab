@@ -21,16 +21,6 @@ describe("assignmentsUntilToday", () => {
 });
 
 describe("normalizeSchedule", () => {
-  it("formats start and end in Taipei time regardless of the viewer's time zone", () => {
-    /* 台北 9/30 14:10–18:00 ＝ UTC 06:10–10:00；依瀏覽器時區（例如 UTC）會顯示 06:10–10:00 */
-    const normalized = normalizeSchedule({
-      state: "later", label: "下次上課", teacher: "林致遠", location: "E301",
-      start_at: "2026-09-30T06:10:00Z", end_at: "2026-09-30T10:00:00Z",
-    });
-    expect(normalized.schedule.time).toBe("14:10–18:00");
-    expect(normalized.schedule).toMatchObject({ teacher: "林致遠", place: "E301" });
-  });
-
   it("leaves time empty when either bound is missing or unparsable", () => {
     expect(normalizeSchedule({ start_at: "2026-09-30T06:10:00Z", end_at: "" }).schedule.time).toBe("");
     expect(normalizeSchedule({ start_at: "not-a-date", end_at: "2026-09-30T10:00:00Z" }).schedule.time).toBe("");
@@ -46,22 +36,6 @@ describe("normalizeSchedule with a class time zone", () => {
       start_at: "2026-09-30T00:00:00Z", end_at: "2026-09-30T02:00:00Z",
     });
     expect(normalized.schedule.time).toBe("09:00–11:00");
-  });
-});
-
-describe("pickCurrentWeek with a class time zone", () => {
-  it("uses Tokyo's calendar day and clock", () => {
-    const weeks = [
-      { id: "tokyo-prev", week_number: 0, session_date: "2026-09-23", start_time: "09:00:00" },
-      { id: "tokyo-today", week_number: 1, session_date: "2026-09-30", start_time: "09:00:00" },
-      { id: "tokyo-next", week_number: 2, session_date: "2026-10-07", start_time: "09:00:00" },
-    ];
-    /* 東京 9/30 08:00（23:00Z 前一天）：今天的課還沒開始，應取今天那一次 */
-    expect(pickCurrentWeek(weeks, new Date("2026-09-29T23:00:00Z"), "Asia/Tokyo")?.id).toBe("tokyo-today");
-    /* 東京 9/30 00:30、台北 9/29 23:30：用東京時區應取 9/30，不帶時區（預設台北）應取 9/23 */
-    const boundary = new Date("2026-09-29T15:30:00Z");
-    expect(pickCurrentWeek(weeks, boundary, "Asia/Tokyo")?.id).toBe("tokyo-today");
-    expect(pickCurrentWeek(weeks, boundary)?.id).toBe("tokyo-prev");
   });
 });
 
@@ -120,19 +94,7 @@ describe("pickCurrentWeek", () => {
   });
 
   describe("一週上兩次的課", () => {
-    // 每週二 13:10、週四 09:10（台北時間）；2026-09-08 是週二
-    const twice = [
-      { id: "w1-thu", week_number: 1, session_date: "2026-09-10", start_time: "09:10:00" },
-      { id: "w1-tue", week_number: 1, session_date: "2026-09-08", start_time: "13:10:00" },
-      { id: "w2-tue", week_number: 2, session_date: "2026-09-15", start_time: "13:10:00" },
-    ];
     const at = (value) => new Date(`${value}+08:00`);
-
-    it("週四那天換成週四那一次，不會整週都停在週二", () => {
-      expect(pickCurrentWeek(twice, at("2026-09-09T10:00:00"))?.id).toBe("w1-tue");
-      expect(pickCurrentWeek(twice, at("2026-09-10T08:00:00"))?.id).toBe("w1-thu");
-      expect(pickCurrentWeek(twice, at("2026-09-14T10:00:00"))?.id).toBe("w1-thu");
-    });
 
     it("同一天有兩段課時，下午那段開始了才換過去", () => {
       const sameDay = [

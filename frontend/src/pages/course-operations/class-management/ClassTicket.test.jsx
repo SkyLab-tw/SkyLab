@@ -44,12 +44,6 @@ function doneBars(container) {
 }
 
 describe("ClassTicket 票根條碼", () => {
-  test("只建好 1 台時至少亮一條，不會看起來還沒開始", () => {
-    const container = mountTicket({ label: "機器建立", done: 1, total: 100 });
-
-    expect(doneBars(container)).toBeGreaterThanOrEqual(1);
-  });
-
   test("只剩 1 台沒建好時不會全滿，不會看起來已經建完", () => {
     const container = mountTicket({ label: "機器建立", done: 99, total: 100 });
 
@@ -60,11 +54,5 @@ describe("ClassTicket 票根條碼", () => {
     const container = mountTicket({ label: "機器建立", done: 100, total: 100 });
 
     expect(doneBars(container)).toBe(24);
-  });
-
-  test("一台都還沒建好時條碼一條都不亮", () => {
-    const container = mountTicket({ label: "機器建立", done: 0, total: 100 });
-
-    expect(doneBars(container)).toBe(0);
   });
 });

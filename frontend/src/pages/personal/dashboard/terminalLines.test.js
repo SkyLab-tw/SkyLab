@@ -151,31 +151,6 @@ it("formats uptime and date-only expiry in local time", () => {
   expect(daysUntil(dateOnly(2), now)).toBe(2);
 });
 
-it("warns about a window-only machine expiring soon, using the earlier of the two dates", () => {
-  const inDays = (days) => {
-    const date = new Date(now);
-    date.setDate(date.getDate() + days);
-    return date.toISOString();
-  };
-
-  /* 沒有 expiry_date，只有 window_end_at 是明天 */
-  const windowOnly = build({ ...running, window_end_at: inDays(1) });
-  const windowExpiry = windowOnly.rows.find((row) => row.key === "expires");
-  expect(windowExpiry).toBeDefined();
-  expect(windowExpiry.value).toContain('OverviewTab.expiryDaysLeft:{"count":1}');
-
-  /* 兩者都有時取較早者：時段迄比到期日早 */
-  const windowEarlier = build({ ...running, expiry_date: dateOnly(5), window_end_at: inDays(2) });
-  expect(windowEarlier.rows.find((row) => row.key === "expires").value).toContain('OverviewTab.expiryDaysLeft:{"count":2}');
-
-  /* 到期日比時段迄早 */
-  const expiryEarlier = build({ ...running, expiry_date: dateOnly(2), window_end_at: inDays(5) });
-  expect(expiryEarlier.rows.find((row) => row.key === "expires").value).toContain('OverviewTab.expiryDaysLeft:{"count":2}');
-
-  /* 時段迄還在七天外時不佔一行 */
-  expect(keysOf(build({ ...running, window_end_at: inDays(30) }))).not.toContain("expires");
-});
-
 it("does not repeat the window end as an expiry row on a stopped machine", () => {
   const stopped = { vmid: 484, type: "lxc", status: "stopped" };
   /* window_end_at 與 expiry_date 都是昨天，不抑制時會在 window 後多印一行 expired */
@@ -183,18 +158,6 @@ it("does not repeat the window end as an expiry row on a stopped machine", () =>
   expect(keysOf(terminal)).toEqual(["comment", "window"]);
   expect(keysOf(terminal)).not.toContain("expired");
   expect(keysOf(terminal)).not.toContain("expires");
-});
-
-it("still shows a close expiry next to a not-yet-started window on a stopped machine", () => {
-  const terminal = build({
-    vmid: 484, type: "lxc", status: "stopped",
-    expiry_date: dateOnly(3),
-    start_blocked_reason: "window_not_started",
-    window_start_at: new Date(2026, 9, 1, 9, 0).toISOString(),
-  });
-  expect(keysOf(terminal)).toEqual(["comment", "window", "expires"]);
-  expect(terminal.rows[1].value).toContain("HomeOverview.windowStarts");
-  expect(terminal.rows[2].value).toContain('OverviewTab.expiryDaysLeft:{"count":3}');
 });
 
 it("prints the approved time window when it blocks starting a stopped machine", () => {

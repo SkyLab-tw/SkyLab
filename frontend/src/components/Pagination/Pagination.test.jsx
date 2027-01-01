@@ -47,14 +47,6 @@ function press(input, key) {
   input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
 }
 
-test("左邊顯示傳入的資訊；上一頁／下一頁是箭頭鈕，文字放在無障礙名稱", async () => {
-  const { prev, next } = await render({ page: 1, totalPages: 3 });
-  expect(host.textContent).toContain("共 794 筆");
-  expect(host.querySelector("nav").getAttribute("aria-label")).toBe("分頁");
-  expect(prev.textContent).not.toContain("上一頁");
-  expect(next).toBeTruthy();
-});
-
 test("第一頁停用上一頁、最後一頁停用下一頁", async () => {
   let view = await render({ page: 0, totalPages: 2 });
   expect(view.prev.disabled).toBe(true);

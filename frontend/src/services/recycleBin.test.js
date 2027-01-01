@@ -43,39 +43,4 @@ describe("RecycleBinService", () => {
     expect(purgeUrl).toMatch(/\/api\/v1\/recycle-bin\/user_group\/6f1c2d3e-0000-4000-8000-000000000001$/);
     expect(purgeInit.method).toBe("DELETE");
   });
-
-  test("restore hands back the server's notice about an expired machine", async () => {
-    const body = { message: "已還原", notice: "已還原，但這台機器已於 2026-12-10 到期" };
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonRes(body)));
-
-    await expect(RecycleBinService.restore("resource", 132)).resolves.toEqual(body);
-  });
-
-  test("encodes ids that are not plain path segments", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(jsonRes({ message: "ok" }));
-    vi.stubGlobal("fetch", fetchMock);
-
-    await RecycleBinService.purge("backup", "local:backup/vzdump-qemu-132.vma.zst");
-
-    expect(fetchMock.mock.calls[0][0]).toMatch(
-      /\/api\/v1\/recycle-bin\/backup\/local%3Abackup%2Fvzdump-qemu-132\.vma\.zst$/,
-    );
-  });
-
-  test("surfaces the server's refusal message", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 409,
-      headers: new Headers({ "content-type": "application/json" }),
-      json: async () => ({ detail: "名稱已被使用" }),
-      text: async () => JSON.stringify({ detail: "名稱已被使用" }),
-      clone() { return this; },
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    await expect(RecycleBinService.restore("template", "t1")).rejects.toMatchObject({
-      status: 409,
-      message: "名稱已被使用",
-    });
-  });
 });

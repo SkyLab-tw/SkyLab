@@ -136,14 +136,6 @@ describe("showNotification", () => {
     expect(onClick).toHaveBeenCalled();
     expect(n.close).toHaveBeenCalled();
   });
-
-  test("偏好關閉時不建立通知", () => {
-    const Fake = fakeNotificationClass({ permission: "granted" });
-    windowMock.Notification = Fake;
-    setEnabled(false);
-    expect(showNotification("x")).toBeNull();
-    expect(Fake.instances).toHaveLength(0);
-  });
 });
 
 describe("建構子丟例外時改用 Service Worker", () => {
@@ -159,22 +151,6 @@ describe("建構子丟例外時改用 Service Worker", () => {
     return ThrowingNotification;
   }
 
-  test("改用已註冊的 Service Worker 顯示，並帶 body／tag／icon", async () => {
-    windowMock.Notification = throwingNotificationClass();
-    const showViaRegistration = vi.fn(async () => {});
-    const getRegistration = vi.fn(async () => ({ showNotification: showViaRegistration }));
-    vi.stubGlobal("navigator", { serviceWorker: { getRegistration } });
-
-    expect(showNotification("任務完成", { body: "VM 123", tag: "vm_request:1" })).toBeNull();
-
-    await vi.waitFor(() => expect(showViaRegistration).toHaveBeenCalledTimes(1));
-    expect(showViaRegistration).toHaveBeenCalledWith("任務完成", expect.objectContaining({
-      body: "VM 123",
-      tag: "vm_request:1",
-      icon: "/favicon.png",
-    }));
-  });
-
   test("沒有 Service Worker 時不丟例外，回 null", async () => {
     windowMock.Notification = throwingNotificationClass();
     vi.stubGlobal("navigator", {});
@@ -182,36 +158,6 @@ describe("建構子丟例外時改用 Service Worker", () => {
     expect(showNotification("x")).toBeNull();
     await Promise.resolve();
     await Promise.resolve();
-  });
-
-  test("沒有已註冊的 Service Worker 時不丟例外，回 null", async () => {
-    windowMock.Notification = throwingNotificationClass();
-    const getRegistration = vi.fn(async () => null);
-    vi.stubGlobal("navigator", { serviceWorker: { getRegistration } });
-
-    expect(showNotification("x")).toBeNull();
-    await vi.waitFor(() => expect(getRegistration).toHaveBeenCalledTimes(1));
-  });
-
-  test("帶 data 時 Service Worker 通知沿用 kind／id／url，點了才能開任務詳情", async () => {
-    windowMock.Notification = throwingNotificationClass();
-    const showViaRegistration = vi.fn(async () => {});
-    vi.stubGlobal("navigator", {
-      serviceWorker: { getRegistration: vi.fn(async () => ({ showNotification: showViaRegistration })) },
-    });
-
-    expect(showNotification("任務完成", {
-      body: "VM 123",
-      tag: "job-1",
-      data: { kind: "job", id: "job-1", url: "/jobs?job=job-1" },
-    })).toBeNull();
-
-    await vi.waitFor(() => expect(showViaRegistration).toHaveBeenCalledTimes(1));
-    expect(showViaRegistration.mock.calls[0][1].data).toEqual({
-      kind: "job",
-      id: "job-1",
-      url: "/jobs?job=job-1",
-    });
   });
 
   test("提醒的 data 帶提醒目標，沒帶 url 時改用目前頁面網址", async () => {

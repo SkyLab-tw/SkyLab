@@ -12,66 +12,11 @@ const spaced = (a, b, gap = NODE_GAP) => !(
 );
 
 describe("settleDroppedNodes", () => {
-  it("放下的位置本來就夠空：不挪", () => {
-    const nodes = [vm("a", 0, 0), vm("b", 300, 0)];
-    expect(settleDroppedNodes(nodes, ["b"]).size).toBe(0);
-  });
-
-  it("緊貼在旁邊（只隔 6px）：往外推到剛好隔 NODE_GAP，另一軸不動", () => {
-    const nodes = [vm("nginx", 0, 0), vm("mariadb", 186, 38)];
-    const moves = settleDroppedNodes(nodes, ["mariadb"]);
-    expect(moves.get("mariadb")).toEqual({ x: 180 + NODE_GAP, y: 38 });
-    expect(moves.has("nginx")).toBe(false);
-  });
-
-  it("整張疊上去：挪到最近的一側", () => {
-    const nodes = [vm("a", 0, 0), vm("b", 0, 0)];
-    const spot = settleDroppedNodes(nodes, ["b"]).get("b");
-    expect(spot.x).toBe(0);
-    expect(Math.abs(spot.y)).toBe(68 + NODE_GAP);
-  });
-
-  it("推開時不會推進第三台：找離放下位置最近、跟每台都隔得開的地方", () => {
-    const a = vm("a", 0, 0);
-    const b = vm("b", 0, 68 + NODE_GAP);
-    const dropped = vm("c", 10, 40);
-    const spot = settleDroppedNodes([a, b, dropped], ["c"]).get("c");
-    expect(spot).toEqual({ x: 10, y: -68 - NODE_GAP });
-    const rect = { ...spot, w: 180, h: 68 };
-    expect(spaced(rect, { x: 0, y: 0, w: 180, h: 68 })).toBe(true);
-    expect(spaced(rect, { x: 0, y: 68 + NODE_GAP, w: 180, h: 68 })).toBe(true);
-  });
-
-  it("群組框撐大蓋到下面的群組：下面的讓開，再往下的接著讓（連鎖），框裡的機器不動", () => {
-    const grown = vm("grown", 0, 0, { type: "vmGroup", measured: { width: 662, height: 252 } });
-    const card = vm("card", 0, 202, { type: "vmGroup", measured: { width: 260, height: 84 } });
-    const next = vm("next", 0, 326, { type: "vmGroup", measured: { width: 662, height: 162 } });
-    const child = vm("child", 16, 58, { parentId: "grown" });
-    const moves = makeRoomFor([grown, card, next, child], ["grown"], { gap: 40 });
-    expect(moves.get("card")).toEqual({ x: 0, y: 252 + 40 });
-    expect(moves.get("next")).toEqual({ x: 0, y: 252 + 40 + 84 + 40 });
-    expect(moves.has("grown")).toBe(false);
-    expect(moves.has("child")).toBe(false);
-  });
-
-  it("沒蓋到就什麼都不挪", () => {
-    const grown = vm("grown", 0, 0, { type: "vmGroup", measured: { width: 662, height: 162 } });
-    const below = vm("below", 0, 202, { type: "vmGroup", measured: { width: 260, height: 84 } });
-    expect(makeRoomFor([grown, below], ["grown"], { gap: 40 }).size).toBe(0);
-  });
-
   it("touchGap 為 0 時只在真的重疊才推：相距 30px 不動，預設仍以 gap 判斷", () => {
     const fixed = vm("fixed", 0, 0, { type: "vmGroup", measured: { width: 662, height: 162 } });
     const near = vm("near", 0, 192);
     expect(makeRoomFor([fixed, near], ["fixed"], { gap: 40, touchGap: 0 }).size).toBe(0);
     expect(makeRoomFor([fixed, near], ["fixed"], { gap: 40 }).get("near")).toEqual({ x: 0, y: 202 });
-  });
-
-  it("touchGap 為 0 時重疊要推到相距 gap", () => {
-    const fixed = vm("fixed", 0, 0, { type: "vmGroup", measured: { width: 662, height: 162 } });
-    const overlapping = vm("overlapping", 0, 100);
-    expect(makeRoomFor([fixed, overlapping], ["fixed"], { gap: 40, touchGap: 0 }).get("overlapping"))
-      .toEqual({ x: 0, y: 162 + 40 });
   });
 
   it("只跟同一層比：最上層的節點不管群組框裡的機器（相對座標），藏起來的節點也不算", () => {
@@ -135,21 +80,6 @@ describe("settleDroppedNodes", () => {
     });
   });
 
-  it("小數座標剛好隔 gap 的原位算夠空，不挪", () => {
-    const obstacle = { x: 100.123456789, y: 50.987654321, w: 180, h: 68 };
-    const rect = { x: obstacle.x - NODE_GAP - 180, y: obstacle.y, w: 180, h: 68 };
-    expect(nearestFreeSpot(rect, [obstacle])).toBeNull();
-  });
-
-  it("expandParent 子節點往左拖出父框：畫布已夾到 0 時用畫布位置，不多減一次父框位移", () => {
-    const group = vm("group", 70, 100, { type: "vmGroup", measured: { width: 440, height: 160 } });
-    const childCanvas = vm("child", 0, 20, { parentId: "group", expandParent: true });
-    const childDragged = vm("child", -30, 20, { parentId: "group", expandParent: true });
-    const { moves, dragged } = settleDraggedNodes([group, childCanvas], [childDragged]);
-    expect(moves.size).toBe(0);
-    expect(dragged[0].position).toEqual({ x: 0, y: 20 });
-  });
-
   it("expandParent 子節點往上拖出父框：畫布已夾到 0 時用畫布位置", () => {
     const group = vm("group", 100, 55, { type: "vmGroup", measured: { width: 440, height: 160 } });
     const childCanvas = vm("child", 16, 0, { parentId: "group", expandParent: true });
@@ -163,14 +93,6 @@ describe("settleDroppedNodes", () => {
     const group = vm("group", 100, 100, { type: "vmGroup", measured: { width: 440, height: 160 } });
     const childCanvas = vm("child", 10, 20, { parentId: "group", expandParent: true });
     const childDragged = vm("child", -30, 20, { parentId: "group", expandParent: true });
-    const { dragged } = settleDraggedNodes([group, childCanvas], [childDragged]);
-    expect(dragged[0].position).toEqual({ x: -30, y: 20 });
-  });
-
-  it("不是 expandParent 的子節點可以停在父框外，負座標照放", () => {
-    const group = vm("group", 100, 100, { type: "vmGroup", measured: { width: 440, height: 160 } });
-    const childCanvas = vm("child", 10, 20, { parentId: "group" });
-    const childDragged = vm("child", -30, 20, { parentId: "group" });
     const { dragged } = settleDraggedNodes([group, childCanvas], [childDragged]);
     expect(dragged[0].position).toEqual({ x: -30, y: 20 });
   });

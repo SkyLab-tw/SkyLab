@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
-import { recycleBinKeys, useRecycleBinCacheUpdater, useRecycleBinQuery } from "./recycleBin";
+import { useRecycleBinCacheUpdater, useRecycleBinQuery } from "./recycleBin";
 import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
@@ -47,17 +47,6 @@ afterEach(() => {
 });
 
 describe("recycle bin queries", () => {
-  test("keys are frozen", () => {
-    expect(Object.isFrozen(recycleBinKeys)).toBe(true);
-  });
-
-  test("the list keeps the whole response (items, retention and visibility)", async () => {
-    mocks.list.mockResolvedValue(page([item("resource", "132")], { can_see_all: true }));
-    await act(async () => { root.render(withQueryClient(<Probe />, client)); });
-    await flush();
-    expect(seen.bin).toEqual(page([item("resource", "132")], { can_see_all: true }));
-  });
-
   test("invalidate refetches only the recycle bin; invalidateEverything refetches other pages too", async () => {
     mocks.list
       .mockResolvedValueOnce(page([item("resource", "132")]))

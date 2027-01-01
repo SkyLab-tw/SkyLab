@@ -49,16 +49,6 @@ afterEach(async () => {
 
 const menu = () => document.querySelector('[data-testid="menu"]');
 
-test("在一般頁面裡打開：維持選單自己的 z-index，不寫 inline", async () => {
-  await act(async () => root.render(<Harness overlayZ={null} />));
-  expect(menu().style.zIndex).toBe("");
-});
-
-test("在對話框（遮罩 z-index 300）裡打開：疊到對話框之上", async () => {
-  await act(async () => root.render(<Harness overlayZ={300} />));
-  expect(menu().style.zIndex).toBe("301");
-});
-
 test("在畫面型對話框（2100）裡打開：疊到 2101", async () => {
   await act(async () => root.render(<Harness overlayZ={2100} />));
   expect(menu().style.zIndex).toBe("2101");

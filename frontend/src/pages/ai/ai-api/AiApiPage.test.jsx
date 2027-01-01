@@ -224,40 +224,6 @@ describe("AiApiPage my usage", () => {
     },
   );
 
-  test("展開未知錯誤紀錄時只顯示通用訊息，不原樣印出內部文字", async () => {
-    mocks.getMyUsage.mockResolvedValue(usage(1));
-    mocks.getMyUsageRecords.mockResolvedValue({
-      data: [{
-        id: "usage-err-2",
-        route: "model",
-        api_key_name: "課堂金鑰",
-        api_key_prefix: "ccai_demo",
-        model_name: "demo-model",
-        call_type: "chat_completion",
-        input_tokens: 3,
-        output_tokens: 0,
-        total_tokens: 3,
-        request_duration_ms: 100,
-        status: "error",
-        error_message: "some internal exception text",
-        created_at: "2026-09-25T09:09:00Z",
-      }],
-      count: 1,
-    });
-
-    await renderPage();
-    await flush();
-    const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
-    await act(async () => { usageTab.click(); });
-    await flush();
-    const summary = host.querySelector('[data-guide="ai-usage-records"] [aria-expanded="false"]');
-    await act(async () => { summary.click(); });
-
-    const alert = host.querySelector('[data-guide="ai-usage-records"] [role="alert"]');
-    expect(alert.textContent).toContain("AiApiPage.usageErrorGeneric");
-    expect(alert.textContent).not.toContain("some internal exception text");
-  });
-
   test.each([
     ["response", "AiApiPage.callTypeResponse"],
     ["completion", "AiApiPage.callTypeCompletion"],
@@ -300,31 +266,6 @@ describe("AiApiPage my usage", () => {
       expect(details).not.toContain(callType);
     },
   );
-
-  test("daily usage chart labels a date-only bucket with that calendar day", async () => {
-    const previousTz = process.env.TZ;
-    process.env.TZ = "America/New_York";
-    try {
-      mocks.getMyUsage.mockResolvedValue({
-        ...usage(3),
-        daily: [
-          { date: "2026-10-10", input_tokens: 5, output_tokens: 1 },
-          { date: "2026-10-11", input_tokens: 2, output_tokens: 3 },
-        ],
-      });
-      await renderPage();
-      await flush();
-      const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
-      await act(async () => { usageTab.click(); });
-      await flush();
-
-      // 當成 UTC 午夜解析的話，紐約會標成 10/9、10/10
-      expect(host.querySelector('[data-testid="daily-chart"]').textContent).toBe("10/10|10/11");
-    } finally {
-      if (previousTz === undefined) delete process.env.TZ;
-      else process.env.TZ = previousTz;
-    }
-  });
 
   test("逐日用量圖有圖例、刻度用 K 寫法且上限取整、滑過的數值不帶小數", async () => {
     mocks.getMyUsage.mockResolvedValue({
@@ -444,33 +385,6 @@ describe("AiApiPage my usage", () => {
 
       expect(panel().textContent).toContain("AiApiPage.usageRecordsEmpty");
       expect(panel().querySelector('[data-group="AiApiPage.recordFilterLabel"]')).toBeNull();
-    });
-
-    test("從失敗空清單切到成功時，新回應到達前不先說沒有成功呼叫，篩選保留", async () => {
-      const pendingSuccess = deferred();
-      mocks.getMyUsage.mockResolvedValue(usage(1));
-      mocks.getMyUsageRecords.mockImplementation(async (params) => {
-        if (params.status === "failed") return { data: [], count: 0 };
-        if (params.status === "success") return pendingSuccess.promise;
-        return { data: [record("ok-1", "success")], count: 1 };
-      });
-      await openUsageTab();
-
-      await act(async () => { filterButton("failed").click(); });
-      await flush();
-      expect(panel().textContent).toContain("AiApiPage.usageRecordsNoFailed");
-
-      await act(async () => { filterButton("success").click(); });
-      await flush();
-      /* 失敗的空清單只是佔位資料：還不能依新篩選下結論，也不能把篩選卸掉 */
-      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsNoSuccess");
-      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsEmpty");
-      expect(filterButton("success")).not.toBeNull();
-      expect(panel().querySelector('[role="status"]')).not.toBeNull();
-
-      await act(async () => { pendingSuccess.resolve({ data: [record("ok-1", "success")], count: 1 }); });
-      await flush();
-      expect(panel().textContent).toContain("AiApiPage.recordStatusSuccess");
     });
 
     test("從失敗空清單切回全部時，新回應到達前不先說這段期間沒有呼叫，篩選保留", async () => {

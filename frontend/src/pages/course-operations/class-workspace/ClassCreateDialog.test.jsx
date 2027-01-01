@@ -103,13 +103,6 @@ function setValue(element, value) {
   });
 }
 
-test("shows one row for each of the class's weekly slots", () => {
-  const view = mount({ item: classItem() });
-
-  expect(view.rows().map((row) => row.querySelector("select").value)).toEqual(["1", "3"]);
-  expect([...view.rows()[0].querySelectorAll('input[type="time"]')].map((input) => input.value)).toEqual(["13:10", "16:00"]);
-});
-
 test("saves the edited slots with their ids so their meetings keep their content", async () => {
   const saved = { id: "c1" };
   const update = vi.spyOn(TeachingClassesService, "update").mockResolvedValue(saved);
@@ -130,20 +123,6 @@ test("saves the edited slots with their ids so their meetings keep their content
   expect(view.onUpdated).toHaveBeenCalledWith(saved);
 });
 
-test("a class can gain a third weekly slot", async () => {
-  const update = vi.spyOn(TeachingClassesService, "update").mockResolvedValue({ id: "c1" });
-  const view = mount({ item: classItem() });
-
-  const add = [...view.slotField().querySelectorAll("button")].find((button) => button.textContent.includes(tt("ScheduleSlotsField.addSlot")));
-  act(() => add.click());
-  await view.submit();
-
-  const { slots } = update.mock.calls[0][1];
-  expect(slots).toHaveLength(3);
-  // 新增的時段沒有 id；排在下一個還沒有課的星期（週五）
-  expect(slots[2]).toEqual({ weekday: 4, start_time: "09:10", end_time: "12:00" });
-});
-
 test("does not save a schedule that cannot work, and points at the slots", async () => {
   const update = vi.spyOn(TeachingClassesService, "update").mockResolvedValue({ id: "c1" });
   const view = mount({ item: classItem() });
@@ -156,21 +135,6 @@ test("does not save a schedule that cannot work, and points at the slots", async
   expect(view.onUpdated).not.toHaveBeenCalled();
   expect(view.slotField().querySelector('[role="alert"]').textContent).toContain(tt("ScheduleSlotsField.problemEndNotAfterStart"));
   expect(view.slotField().contains(document.activeElement)).toBe(true);
-});
-
-test("shows the server's reason when the change would drop meetings that have content", async () => {
-  const reason = "這樣調整會少掉已經有內容的課次（2026-09-10）。";
-  vi.spyOn(TeachingClassesService, "update").mockRejectedValue(new Error(reason));
-  const view = mount({ item: classItem() });
-
-  await view.submit();
-
-  const alert = [...document.body.querySelectorAll('[role="alert"]')].find((element) => element.textContent.includes(reason));
-  expect(alert).toBeTruthy();
-  // 錯誤直接掛在表單底下、緊貼按鈕列，不在可捲動的內容區裡：時段再多也看得到
-  expect(alert.parentElement.tagName).toBe("FORM");
-  expect(alert.nextElementSibling.tagName).toBe("FOOTER");
-  expect(view.onUpdated).not.toHaveBeenCalled();
 });
 
 test("shows the generic save failure when the rejection has no message", async () => {

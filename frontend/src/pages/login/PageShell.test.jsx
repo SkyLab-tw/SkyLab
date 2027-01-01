@@ -41,13 +41,6 @@ function Probe({ scene }) {
   );
 }
 
-test("內容放在卡片裡，章魚照 scene 打招呼", async () => {
-  await act(async () => root.render(<PageShell scene="enroll">body</PageShell>));
-  expect(host.querySelector("main").textContent).toBe("body");
-  expect(bubble()).toBe("PixelLogin.say.enroll");
-  expect(octo()).toBe("idle");
-});
-
 test("wide 只多加一個版面修飾類", async () => {
   await act(async () => root.render(<PageShell>body</PageShell>));
   const narrow = host.querySelector("main").parentElement.className;

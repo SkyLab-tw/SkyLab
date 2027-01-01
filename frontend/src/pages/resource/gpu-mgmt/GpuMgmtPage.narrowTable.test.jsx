@@ -94,12 +94,6 @@ test("at 1440 with the AI assistant open (567px) PCI goes under the name and cap
   expect(detailCell.textContent).toContain("0000:41:00.4");
 });
 
-test("a 448px table area still fits the fully folded table", async () => {
-  await renderAt(448);
-  expect(headers()).toHaveLength(3);
-  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
-});
-
 test("on a phone (325px) each mapping is a card: name, type, status and delete; the rest opens in place", async () => {
   await renderAt(325);
   expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");

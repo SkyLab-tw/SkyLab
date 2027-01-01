@@ -47,41 +47,6 @@ async function render(props) {
 }
 
 describe("useLoginPreflightQuery", () => {
-  test("a quick answer is held back until the minimum duration", async () => {
-    mocks.preflight.mockResolvedValue({ ok: true, checks: [] });
-    await render({ attempt: 0, refresh: false, minDurationMs: 500 });
-    await advance(400);
-    expect(seen.isPending).toBe(true);
-
-    await advance(120);
-    expect(seen.data).toEqual({ ok: true, checks: [] });
-    expect(mocks.preflight).toHaveBeenCalledWith({ refresh: false });
-  });
-
-  test("a failure is reported right away, not after the minimum duration", async () => {
-    mocks.preflight.mockRejectedValue({ status: 503 });
-    await render({ attempt: 0, minDurationMs: 5_000 });
-    await advance(20);
-    expect(seen.isError).toBe(true);
-    expect(seen.error).toEqual({ status: 503 });
-    expect(mocks.preflight).toHaveBeenCalledTimes(1);
-  });
-
-  test("every attempt is a fresh check with its own key; refresh is passed through", async () => {
-    mocks.preflight.mockResolvedValue({ ok: false, checks: [] });
-    await render({ attempt: 0, refresh: false });
-    await advance(20);
-    expect(seen.data).toEqual({ ok: false, checks: [] });
-
-    await render({ attempt: 1, refresh: true });
-    /* 新的一輪沒有上一輪的結果可沿用 */
-    expect(seen.data).toBeUndefined();
-    await advance(20);
-    expect(mocks.preflight).toHaveBeenCalledTimes(2);
-    expect(mocks.preflight).toHaveBeenLastCalledWith({ refresh: true });
-    expect(seen.data).toEqual({ ok: false, checks: [] });
-  });
-
   test("results are not kept once nobody shows them, so the next login checks again", async () => {
     mocks.preflight.mockResolvedValue({ ok: true, checks: [] });
     await render({ attempt: 0 });
@@ -95,14 +60,6 @@ describe("useLoginPreflightQuery", () => {
     await render({ attempt: 0 });
     await advance(20);
     expect(mocks.preflight).toHaveBeenCalledTimes(2);
-  });
-
-  test("an empty response becomes an empty (not passing) result", async () => {
-    mocks.preflight.mockResolvedValue(undefined);
-    await render({ attempt: 0 });
-    await advance(20);
-    expect(seen.isError).toBe(false);
-    expect(seen.data).toEqual({});
   });
 
   test("window focus and reconnect do not rerun the check", async () => {

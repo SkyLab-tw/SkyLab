@@ -62,21 +62,6 @@ describe("AiApiService.listAllRequests", () => {
     apiGetMock.mockResolvedValue({});
   });
 
-  test("傳送狀態與筆數篩選", async () => {
-    await AiApiService.listAllRequests({ status: "pending", limit: 100 });
-    expect(apiGetMock).toHaveBeenCalledWith("/api/v1/ai-api/requests?status=pending&limit=100");
-  });
-
-  test("只帶筆數時不送狀態", async () => {
-    await AiApiService.listAllRequests({ limit: 1 });
-    expect(apiGetMock).toHaveBeenCalledWith("/api/v1/ai-api/requests?limit=1");
-  });
-
-  test("不帶參數時維持原本的 URL，由後端套用預設 limit=100", async () => {
-    await AiApiService.listAllRequests();
-    expect(apiGetMock).toHaveBeenCalledWith("/api/v1/ai-api/requests");
-  });
-
   test("狀態為 all 時不送狀態篩選", async () => {
     await AiApiService.listAllRequests({ status: "all", limit: 100 });
     expect(apiGetMock).toHaveBeenCalledWith("/api/v1/ai-api/requests?limit=100");

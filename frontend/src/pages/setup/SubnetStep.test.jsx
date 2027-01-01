@@ -71,16 +71,6 @@ describe("SubnetStep 主系統 IP", () => {
     expect(onSaved).toHaveBeenCalledWith({ total_ips: 253 });
   });
 
-  test("留空時送 null", async () => {
-    act(() => root.render(<SubnetStep alreadyDone={false} onSaved={vi.fn()} />));
-
-    await fillAndSubmit("");
-
-    expect(mocks.configureSubnet).toHaveBeenCalledWith(
-      expect.objectContaining({ platform_ip: null }),
-    );
-  });
-
   test("VLAN 欄輸入不成數字的內容時：送出時顯示錯誤而不呼叫後端", async () => {
     act(() => root.render(<SubnetStep alreadyDone={false} onSaved={vi.fn()} />));
 

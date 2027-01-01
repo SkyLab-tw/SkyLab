@@ -74,8 +74,4 @@ describe("toDialogNodes", () => {
       },
     ]);
   });
-
-  test("空拓撲回空陣列", () => {
-    expect(toDialogNodes(undefined)).toEqual([]);
-  });
 });

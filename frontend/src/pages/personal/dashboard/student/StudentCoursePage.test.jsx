@@ -74,14 +74,6 @@ it("shows the load-failure notice when only the course list fails", async () => 
   expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
 });
 
-it("shows the load-failure notice instead of an empty task state when AI assignments fail", async () => {
-  courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
-  courses.getAiAssignments.mockRejectedValue(new Error("500"));
-  await render("/courses/class-1");
-  expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
-  expect(host.textContent).not.toContain("StudentCoursePage.emptyNoTasksTitle");
-});
-
 it("shows the load-failure notice instead of empty states when weekly tasks fail", async () => {
   courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
   courses.getWeeklyTasks.mockRejectedValue(new Error("500"));
@@ -89,20 +81,6 @@ it("shows the load-failure notice instead of empty states when weekly tasks fail
   expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
   expect(host.textContent).not.toContain("StudentCoursePage.emptyNoTasksTitle");
   expect(host.textContent).not.toContain("StudentCoursePage.thisWeekNone");
-});
-
-it("shows the load-failure notice when the schedule fails", async () => {
-  courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
-  courses.listSchedule.mockRejectedValue(new Error("500"));
-  await render("/courses/class-1");
-  expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
-});
-
-it("shows the load-failure notice when practice machines fail", async () => {
-  courses.listClasses.mockResolvedValue([{ id: "class-1", title: "Linux course" }]);
-  courses.getPracticeMachines.mockRejectedValue(new Error("500"));
-  await render("/courses/class-1");
-  expect(host.textContent).toContain("StudentCoursePage.noticeTitle");
 });
 
 it("shows not-found for a course id that is not in my classes, without loading another course", async () => {

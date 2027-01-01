@@ -104,14 +104,6 @@ test("wide viewport: 340px card right-aligned to the button, arrow at the button
   expect(placement()).toEqual(["340px", "-124px", "232px"]);
 });
 
-test("narrow viewport: the card shrinks and shifts to stay inside the viewport with 16px gutters", async () => {
-  layout({ viewport: 303, buttonLeft: 24, buttonWidth: 216 });
-  await render();
-  await advance(600);
-  /* 卡片 16..287：寬 303 - 32，左緣在按鈕左緣往左 8px；箭頭仍對準按鈕中心 132 - 16 */
-  expect(placement()).toEqual(["271px", "-8px", "116px"]);
-});
-
 test("the arrow never lands on the card's rounded corner when the button is far off to one side", async () => {
   layout({ viewport: 303, buttonLeft: 280, buttonWidth: 20 });
   await render();

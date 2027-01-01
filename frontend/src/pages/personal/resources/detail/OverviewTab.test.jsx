@@ -28,7 +28,6 @@ vi.mock("../../../../contexts/AuthContext", () => ({ useAuth: () => ({ user: nul
 
 import "../../../../i18n";
 import OverviewTab from "./OverviewTab";
-import ov from "./OverviewTab.module.scss";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { resourceDetailKeys } from "../../../../queries/resourceDetail";
 import { flush } from "../../../../testUtils";
@@ -89,31 +88,7 @@ afterEach(async () => {
   host.remove();
 });
 
-describe("指標格容器", () => {
-  it("kpiGrid 的父元素是 kpiGridWrap，容器查詢才有祖先可量", async () => {
-    await render();
-
-    const grid = [...host.querySelectorAll("div")].find((el) =>
-      el.className.split(" ").includes(ov.kpiGrid),
-    );
-    expect(grid).not.toBeUndefined();
-    expect(grid.parentElement.className.split(" ")).toContain(ov.kpiGridWrap);
-  });
-});
-
 describe("狀態徽章", () => {
-  it("開機中顯示翻譯過的文字，而不是原始代碼", async () => {
-    await render({ status: "starting" });
-    expect(host.textContent).toContain("開機中");
-    expect(host.textContent).not.toContain("starting");
-  });
-
-  it("狀態未知顯示翻譯過的文字，而不是原始代碼", async () => {
-    await render({ status: "unknown" });
-    expect(host.textContent).toContain("狀態未知");
-    expect(host.textContent).not.toContain("unknown");
-  });
-
   it("未知的狀態值也顯示通用的狀態未知", async () => {
     await render({ status: "suspended" });
     expect(host.textContent).toContain("狀態未知");

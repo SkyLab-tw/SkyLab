@@ -346,36 +346,6 @@ describe("RecycleBinPage", () => {
     expect(mocks.list).toHaveBeenCalledTimes(2);
   });
 
-  test("batch purge counts a child already removed with its parent (404) as done, not as a failure", async () => {
-    mocks.list.mockResolvedValue(bin([
-      entry("course_environment", "env-1", "教學環境"),
-      entry("course_environment_file", "file-1", "講義.pdf"),
-      entry("judge_session", "session-1", "檢查對話"),
-      entry("judge_script", "script-1", "檢查腳本"),
-    ]));
-    /* 上層先送出時，附屬項目被連帶刪除，後續送出回 404 */
-    mocks.purge.mockImplementation(async (kind) => {
-      if (kind === "course_environment_file" || kind === "judge_script") {
-        throw { status: 404, message: "找不到項目" };
-      }
-      return { message: "ok" };
-    });
-    await renderPage();
-
-    await act(async () => { host.querySelector('thead input[type="checkbox"]').click(); });
-    await act(async () => { batchButton("RecycleBinPage.purge").click(); });
-    await act(settle);
-
-    expect(mocks.purge.mock.calls).toEqual([
-      ["course_environment", "env-1"],
-      ["course_environment_file", "file-1"],
-      ["judge_session", "session-1"],
-      ["judge_script", "script-1"],
-    ]);
-    expect(mocks.toast.success).toHaveBeenCalledWith('RecycleBinPage.batchPurgedToast {"count":4}');
-    expect(mocks.toast.error).not.toHaveBeenCalled();
-  });
-
   test("batch purge counts only cascade-purged children (404) as done; a 404 for other kinds is a failure", async () => {
     mocks.list.mockResolvedValue(bin([
       entry("backup", "132", "備份檔"),

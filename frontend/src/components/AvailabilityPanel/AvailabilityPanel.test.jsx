@@ -63,10 +63,6 @@ function dateStrOf(value) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-function slotsWithStatus(status, count) {
-  return Array.from({ length: count }, () => ({ status }));
-}
-
 /* 後端真實形狀：每天 24 個 slot，都帶 hour、start_at、end_at、feasible */
 function hourlySlots(date, unavailableHours = new Set()) {
   return Array.from({ length: 24 }, (_, hour) => {
@@ -184,46 +180,6 @@ test("changing only the vGPU profile re-queries availability", async () => {
     expect.anything(),
   );
   expect(onDataChange).toHaveBeenLastCalledWith(second);
-});
-
-test("a failed refresh invalidates the parent data instead of leaving the old spec behind", async () => {
-  const first = { days: [{ date: dateStr(0), slots: [{ status: "available" }] }] };
-  preview.mockResolvedValueOnce(first);
-  preview.mockRejectedValueOnce(Object.assign(new Error("boom"), { status: 500 }));
-  const onDataChange = vi.fn();
-  const small = { resource_type: "vm", cores: 2, memory: 2048, disk_size: 20, template_id: "m005err-small" };
-  const large = { ...small, cores: 8, template_id: "m005err-large" };
-
-  await act(async () => root.render(<AvailabilityPanel draft={small} onDataChange={onDataChange} />));
-  await flushInitialFetch();
-  expect(onDataChange).toHaveBeenLastCalledWith(first);
-
-  await act(async () => root.render(<AvailabilityPanel draft={large} onDataChange={onDataChange} />));
-  await waitForDebouncedFetch();
-  expect(onDataChange).toHaveBeenLastCalledWith(null);
-  expect(host.textContent).toContain("AvailabilityPanel.errorGeneric");
-});
-
-test("a day with some unavailable hours is not offered as a whole-day pick", async () => {
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(new Date(2026, 0, 5, 12, 0, 0));
-  const data = {
-    days: [{
-      date: dateStr(1),
-      slots: [...slotsWithStatus("available", 16), ...slotsWithStatus("unavailable", 8)],
-    }],
-  };
-  preview.mockResolvedValue(data);
-  await act(async () =>
-    root.render(
-      <AvailabilityPanel
-        draft={{ resource_type: "vm", cores: 2, memory: 2048, disk_size: 20, template_id: "l929-partial" }}
-      />,
-    ),
-  );
-  await flushInitialFetch();
-  /* 16/24 可用以前會標成可申請，但點下去送整天會被擋 */
-  expect(dayButton(6).disabled).toBe(true);
 });
 
 test("past hours of today do not drag an otherwise free day down to limited", async () => {

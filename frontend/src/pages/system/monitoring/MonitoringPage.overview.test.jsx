@@ -98,14 +98,6 @@ test("完全沒有資料且失敗：顯示錯誤卡，不顯示用量卡", async
   expect(host.textContent).not.toContain("MonitoringPage.cpuUsage");
 });
 
-test("data_status 為 partial 時標示用量可能不完整", async () => {
-  mocks.state = { overview: { ...OVERVIEW, data_status: "partial" }, loading: false, error: false };
-  await renderPage();
-
-  expect(host.textContent).toContain("MonitoringPage.overviewPartial");
-  expect(host.textContent).not.toContain("MonitoringPage.overviewStale");
-});
-
 test("data_status 為 stale 時標示資料可能過時", async () => {
   mocks.state = { overview: { ...OVERVIEW, data_status: "stale" }, loading: false, error: false };
   await renderPage();

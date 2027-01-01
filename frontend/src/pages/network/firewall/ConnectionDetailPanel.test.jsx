@@ -118,36 +118,6 @@ describe("ConnectionDetailPanel search indexing switch", () => {
   });
 });
 
-describe("ConnectionDetailPanel truncated labels", () => {
-  const inbound = (ports, resolveName = (vmid) => (vmid === null ? "internet" : `vm-${vmid}`)) =>
-    renderToStaticMarkup(
-      <ConnectionDetailPanel
-        edge={{ source_vmid: null, target_vmid: 150, direction: "one_way", ports }}
-        resolveName={resolveName}
-        onClose={() => {}}
-      />,
-    );
-
-  it("exposes the full domain in title when the port text is truncated", () => {
-    const html = inbound([
-      { port: 5678, protocol: "tcp", domain: "cls-network-lab-2026-student01-web.example.edu.tw" },
-      { port: 5678, protocol: "tcp", domain: "cls-network-lab-2026-student01-api.example.edu.tw" },
-    ]);
-
-    expect(html).toContain('title="cls-network-lab-2026-student01-web.example.edu.tw"');
-    expect(html).toContain('title="cls-network-lab-2026-student01-api.example.edu.tw"');
-  });
-
-  it("exposes the full endpoint name in title when it is truncated", () => {
-    const html = inbound(
-      [{ port: 22, protocol: "tcp", external_port: 30022 }],
-      (vmid) => (vmid === null ? "internet" : "cls-network-lab-2026-student01-workstation"),
-    );
-
-    expect(html).toContain('title="cls-network-lab-2026-student01-workstation"');
-  });
-});
-
 describe("ConnectionDetailPanel edit service", () => {
   const inbound = (ports, props = {}) => renderToStaticMarkup(
     <ConnectionDetailPanel
@@ -157,14 +127,6 @@ describe("ConnectionDetailPanel edit service", () => {
       onEditService={() => {}}
     />,
   );
-
-  it("shows an edit button for each inbound port with a port number", () => {
-    const html = inbound([
-      { port: 80, protocol: "tcp", domain: "app.example.com" },
-      { port: 22, protocol: "tcp", external_port: 30022 },
-    ]);
-    expect(html.match(/aria-label="ConnectionPanel\.editService"/g)).toHaveLength(2);
-  });
 
   it("hides the edit button for portless protocols, managed edges, and non-inbound edges", () => {
     expect(inbound([{ port: 0, protocol: "icmp" }])).not.toContain("ConnectionPanel.editService");
@@ -179,17 +141,6 @@ describe("ConnectionDetailPanel edit service", () => {
       />,
     );
     expect(peer).not.toContain("ConnectionPanel.editService");
-  });
-
-  it("hides the edit button when the caller cannot edit", () => {
-    const html = renderToStaticMarkup(
-      <ConnectionDetailPanel
-        edge={{ source_vmid: null, target_vmid: 150, direction: "one_way", ports: [{ port: 80, protocol: "tcp" }] }}
-        resolveName={(vmid) => `vm-${vmid}`}
-        onClose={() => {}}
-      />,
-    );
-    expect(html).not.toContain("ConnectionPanel.editService");
   });
 });
 

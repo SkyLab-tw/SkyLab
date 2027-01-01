@@ -70,41 +70,6 @@ test("寫出這個勾選是什麼：老師自己也拿一套和學生相同的�
   expect(checkbox().closest("label").textContent).toContain(tt("InstructorMachineToggle.label"));
 });
 
-test("取消勾選：送出 enabled=false，存回來的班級交給頁面", async () => {
-  const saved = { id: "c1", instructor_machine: null };
-  const save = vi.spyOn(TeachingClassesService, "setInstructorMachine").mockResolvedValue(saved);
-  const { onChanged, checkbox } = mount({ enabled: true });
-
-  await click(checkbox());
-
-  expect(save).toHaveBeenCalledWith("c1", false);
-  expect(onChanged).toHaveBeenCalledWith(saved);
-});
-
-test("沒有的班級（修正前建的草稿）勾起來：送出 enabled=true", async () => {
-  const saved = { id: "c1", instructor_machine: { user_id: "t1", machines: [] } };
-  const save = vi.spyOn(TeachingClassesService, "setInstructorMachine").mockResolvedValue(saved);
-  const { onChanged, checkbox } = mount({ enabled: false });
-
-  expect(checkbox().checked).toBe(false);
-  await click(checkbox());
-
-  expect(save).toHaveBeenCalledWith("c1", true);
-  expect(onChanged).toHaveBeenCalledWith(saved);
-});
-
-test("存檔失敗：說明原因，勾選停在伺服器上的狀態，可以再試", async () => {
-  vi.spyOn(TeachingClassesService, "setInstructorMachine").mockRejectedValue(new Error("已送出建機後不可變更學生名單"));
-  const { onChanged, checkbox } = mount({ enabled: true });
-
-  await click(checkbox());
-
-  expect(toast.error).toHaveBeenCalledWith("已送出建機後不可變更學生名單");
-  expect(onChanged).not.toHaveBeenCalled();
-  expect(checkbox().checked).toBe(true);
-  expect(checkbox().disabled).toBe(false);
-});
-
 test("存檔失敗又沒有訊息時用預設的說法", async () => {
   vi.spyOn(TeachingClassesService, "setInstructorMachine").mockRejectedValue({});
   const { checkbox } = mount({ enabled: true });

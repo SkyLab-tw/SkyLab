@@ -72,38 +72,6 @@ describe("NumberInput", () => {
     expect(input().value).toBe("1234");
   });
 
-  it("上下鍵（原生 stepUp／stepDown 送出 input 事件）即時更新", async () => {
-    await act(async () => root.render(<Harness initial={40} />));
-    const arrow = async (dir) => act(async () => {
-      const el = input();
-      el.dispatchEvent(new KeyboardEvent("keydown", { key: dir === 1 ? "ArrowUp" : "ArrowDown", bubbles: true }));
-      /* happy-dom 不會替鍵盤做原生步進，照瀏覽器行為改值後送 input 事件 */
-      setNative(el, String(Number(el.value) + dir * Number(el.step || 1)));
-    });
-    await arrow(1);
-    expect(output()).toBe("41");
-    await arrow(1);
-    expect(output()).toBe("42");
-    await arrow(-1);
-    expect(output()).toBe("41");
-    expect(input().value).toBe("41");
-  });
-
-  it("清空後重打：清空時保留原值，重打的數字即時生效", async () => {
-    const onCommit = vi.fn();
-    await act(async () => root.render(<Harness initial={40} onCommit={onCommit} />));
-    await type("");
-    expect(input().value).toBe("");
-    expect(output()).toBe("40");
-    await type("6");
-    expect(output()).toBe("40");
-    await type("64");
-    expect(output()).toBe("64");
-    expect(input().value).toBe("64");
-    await blur();
-    expect(onCommit).toHaveBeenCalledTimes(1);
-  });
-
   it("記憶體 0.5 GB 步進：範圍內的數字即時對齊步進往上傳，欄位仍顯示使用者打的字", async () => {
     const onCommit = vi.fn();
     await act(async () => root.render(

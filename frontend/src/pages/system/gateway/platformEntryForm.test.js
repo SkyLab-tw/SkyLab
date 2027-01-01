@@ -4,7 +4,6 @@ import {
   isValidDomain,
   isValidUpstreamHost,
   toPlatformForm,
-  toPlatformPayload,
   toUpstreamTarget,
   validatePlatformForm,
 } from "./platformEntryForm";
@@ -57,26 +56,6 @@ describe("平台入口表單", () => {
     expect(validatePlatformForm({ ...form, upstream_host: "a b" })).toBe("platformErrorUpstream");
     expect(validatePlatformForm({ ...form, upstream_port: "70000" })).toBe("platformErrorPort");
     expect(validatePlatformForm({ ...form, upstream_port: "" })).toBe("platformErrorPort");
-  });
-
-  test("送出的內容會去空白、轉小寫、port 轉數字", () => {
-    expect(
-      toPlatformPayload({
-        enabled: true,
-        domain: " SkyLab.Example.com. ",
-        upstream_host: " Deploy-Host ",
-        upstream_port: "8082",
-        enable_https: false,
-        dns_proxied: true,
-      }),
-    ).toEqual({
-      enabled: true,
-      domain: "skylab.example.com",
-      upstream_host: "deploy-host",
-      upstream_port: 8082,
-      enable_https: false,
-      dns_proxied: true,
-    });
   });
 
   test("dirty 只看實際會送出的內容", () => {

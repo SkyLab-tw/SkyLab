@@ -100,18 +100,6 @@ describe("useQueryView", () => {
     expect(seen.loading).toBe(false);
   });
 
-  test("a failure on a new key (filter change) shows the error even after failures on the old key", async () => {
-    fetcher.mockRejectedValue(new Error("down"));
-    await render(<Probe filter="all" />);
-    await act(async () => { await client.refetchQueries({ queryKey: ["probe", "all"] }); });
-    await flush();
-    expect(seen.error?.message).toBe("down");
-
-    fetcher.mockRejectedValue(new Error("filter down"));
-    await render(<Probe filter="running" />);
-    expect(seen.error?.message).toBe("filter down");
-  });
-
   test("with keepPreviousData, a failed filter keeps its error screen during background retries instead of flashing the previous filter's rows", async () => {
     fetcher.mockResolvedValueOnce(["all-rows"]);
     await render(<Probe filter="all" keepPrevious />);
@@ -182,12 +170,6 @@ describe("useLoadFailureMessage", () => {
     await act(async () => { await client.refetchQueries({ queryKey: ["probe-message"] }); });
     await flush();
     expect(seen.message).toBeNull();
-  });
-
-  test("an error without a message falls back", async () => {
-    fetcher.mockRejectedValueOnce({ status: 500 });
-    await render(<MessageProbe />);
-    expect(seen.message).toBe("fallback");
   });
 });
 

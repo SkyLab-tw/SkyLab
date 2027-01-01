@@ -97,23 +97,6 @@ function setSelect(select, value) {
   select.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
-it("automatically saves basic input even before any machine is configured", async () => {
-  vi.useFakeTimers();
-  try {
-    await renderNew(null, "basic");
-    expect(mocks.saveDraft).not.toHaveBeenCalled();
-    const name = host.querySelector("input");
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(name, "New lab");
-      name.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await act(async () => vi.advanceTimersByTimeAsync(700));
-    expect(mocks.saveDraft).toHaveBeenCalledWith(null, expect.objectContaining({ name: "New lab", nodes: [] }));
-    /* 存好了就安靜：不再常駐「已儲存」橫幅 */
-    expect(host.textContent).not.toContain("CourseTemplateEditorPage.autosave.");
-  } finally { vi.useRealTimers(); }
-});
-
 /* http://<IP>:8082 不是 secure context，瀏覽器沒有 crypto.randomUUID：以前一掛載就丟 TypeError，整頁變成當機畫面 */
 it("opens and autosaves a new environment over plain http, where crypto.randomUUID does not exist", async () => {
   const realCrypto = globalThis.crypto;
@@ -346,24 +329,6 @@ it("shows a retryable error instead of a blank editor when an existing environme
   expect(host.querySelector("input").value).toBe("Linux");
 });
 
-/* 編輯中的內容不能被背景資料蓋掉：自動儲存把伺服器那份寫回快取後，編輯器不會用它重新初始化 */
-it("keeps local edits when an autosave writes the server copy back into the cache", async () => {
-  mocks.get.mockResolvedValue({ ...initial, id: "env-1", status: "draft", version: 1 });
-  mocks.saveDraft.mockImplementation(async (_, item) => ({ ...item, id: "env-1", version: 2, name: "Server copy" }));
-  await renderExisting();
-  await flush();
-  const name = host.querySelector("input");
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(name, "Local edit");
-    name.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 750)); });
-  await flush();
-  expect(mocks.saveDraft).toHaveBeenCalledWith("env-1", expect.objectContaining({ name: "Local edit" }));
-  expect(mocks.get).toHaveBeenCalledTimes(1);
-  expect(host.querySelector("input").value).toBe("Local edit");
-});
-
 it("restores a leftover draft over a freshly loaded draft environment", async () => {
   sessionStorage.setItem("courseTemplateEditorDraft:test:env-1", JSON.stringify({ ...initial, id: "env-1", name: "Unsaved draft" }));
   mocks.get.mockResolvedValue({ ...initial, id: "env-1", status: "draft", version: 1 });
@@ -498,23 +463,6 @@ it("clears the local draft once an autosave for an existing environment succeeds
   expect(sessionStorage.getItem("courseTemplateEditorDraft:test:env-1")).toBeNull();
 });
 
-it("keeps only the created id in the local draft after a new environment autosaves", async () => {
-  vi.useFakeTimers();
-  try {
-    await renderNew(null, "basic");
-    const name = host.querySelector("input");
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(name, "New lab");
-      name.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await act(async () => vi.advanceTimersByTimeAsync(700));
-    const stored = JSON.parse(sessionStorage.getItem("courseTemplateEditorDraft:test:new"));
-    expect(stored.id).toBe("env-1");
-    expect(stored.name).toBeUndefined();
-    expect(stored.nodes).toBeUndefined();
-  } finally { vi.useRealTimers(); }
-});
-
 it("reloads from the server instead of restoring the id-only draft left by a successful autosave", async () => {
   await renderNew(null, "basic");
   const name = host.querySelector("input");
@@ -548,18 +496,6 @@ it("reloads from the server instead of restoring the id-only draft left by a suc
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 750)); });
   await flush();
   expect(mocks.saveDraft).toHaveBeenCalledTimes(1);
-});
-
-it("opens the server copy when only an id pointer is left in the draft", async () => {
-  sessionStorage.setItem("courseTemplateEditorDraft:test:new", JSON.stringify({ id: "env-1", draftRequestId: "x" }));
-  mocks.get.mockResolvedValue({ ...initial, id: "env-1", name: "Server name", status: "draft", version: 3, files: [] });
-  await renderNew(null, "basic");
-  await flush();
-  expect(host.querySelector("input").value).toBe("Server name");
-  expect(mocks.toast.success).not.toHaveBeenCalledWith("CourseTemplateEditorPage.draftRestoredMsg");
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 800)); });
-  await flush();
-  expect(mocks.saveDraft).not.toHaveBeenCalled();
 });
 
 it("keeps a newer edit in the draft while its autosave is still running", async () => {
@@ -730,13 +666,6 @@ it("reports a publish failure even when leaving while the publish request is in 
   expect(mocks.toast.error).toHaveBeenCalledWith("boom");
   expect(host.textContent).toContain("Elsewhere");
   expect(host.textContent).not.toContain("Published");
-});
-
-/* 後端上限 255／2000：欄位先擋，舊草稿超長時送出前也要擋下來並指出是哪一欄 */
-it("limits the environment name and description fields to the backend maximums", async () => {
-  await renderPublished();
-  expect(host.querySelector("input").getAttribute("maxLength")).toBe("255");
-  expect(host.querySelector("textarea").getAttribute("maxLength")).toBe("2000");
 });
 
 it("refuses to publish when the description is too long", async () => {

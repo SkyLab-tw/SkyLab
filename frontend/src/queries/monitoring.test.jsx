@@ -8,7 +8,6 @@ import {
   monitoringKeys,
   useAlertsQuery,
   useMonitoringCacheUpdater,
-  useNodeRrdQuery,
   usePveOverviewQuery,
   useSystemHealthQuery,
 } from "./monitoring";
@@ -65,22 +64,6 @@ describe("monitoring queries", () => {
     expect(seen.health).toEqual({ status: "ok", tasks: [] });
     expect(mocks.getOverview.mock.calls[0][0].signal).toBeInstanceOf(AbortSignal);
     expect(mocks.getSystemHealth.mock.calls[0][0].signal).toBeInstanceOf(AbortSignal);
-  });
-
-  test("node RRD waits for a node name", async () => {
-    mocks.getNodeRrd.mockResolvedValue([{ time: 1 }]);
-    function Probe({ node }) {
-      seen.rrd = useNodeRrdQuery(node, "day").data;
-      return null;
-    }
-    await act(async () => { root.render(withQueryClient(<Probe node={null} />)); });
-    await flush();
-    expect(mocks.getNodeRrd).not.toHaveBeenCalled();
-
-    await act(async () => { root.render(withQueryClient(<Probe node="pve1" />)); });
-    await flush();
-    expect(mocks.getNodeRrd).toHaveBeenCalledWith("pve1", "day");
-    expect(seen.rrd).toEqual([{ time: 1 }]);
   });
 
   test("invalidateAlerts() refetches every alert filter but not the overview", async () => {

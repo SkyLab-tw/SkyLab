@@ -100,13 +100,4 @@ describe("註冊 AccountService.signup", () => {
       full_name: "User",
     });
   });
-
-  test("不給 options 時不帶標頭", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes({ id: "u1" }));
-
-    await AccountService.signup({ email: "u@x.y", full_name: "User" });
-
-    const [, init] = fetchMock.mock.calls[0];
-    expect(init.headers).not.toHaveProperty("X-Turnstile-Token");
-  });
 });

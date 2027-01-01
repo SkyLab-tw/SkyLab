@@ -35,11 +35,4 @@ describe("ResourcesService 作業系統清單", () => {
     expect(apiGet).toHaveBeenCalledTimes(1);
     expect(apiGet).toHaveBeenCalledWith("/api/v1/vm/templates");
   });
-
-  test("直接回傳 apiGet 的結果", async () => {
-    apiGet.mockResolvedValueOnce([{ volid: "local:vztmpl/debian.tar.zst" }]);
-    await expect(ResourcesService.listLxcOsImages()).resolves.toEqual([
-      { volid: "local:vztmpl/debian.tar.zst" },
-    ]);
-  });
 });

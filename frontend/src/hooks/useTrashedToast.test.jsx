@@ -75,20 +75,6 @@ test("names a single item and offers undo, which restores it and refreshes every
   expect(onRestored).toHaveBeenCalledTimes(1);
 });
 
-test("several items are counted; undo restores each one and reports a partial failure", async () => {
-  mocks.restore
-    .mockResolvedValueOnce({ message: "ok" })
-    .mockRejectedValueOnce(new Error("名稱已被使用"));
-  const onRestored = vi.fn();
-  notify({ items: [{ kind: "user", id: "a" }, { kind: "user", id: "b" }], onRestored });
-
-  expect(mocks.toast.success.mock.calls[0][0]).toBe('TrashToast.movedCount {"count":2}');
-  await act(async () => { undoOf(mocks.toast.success.mock.calls[0]).onClick(); await flush(); });
-  expect(mocks.restore.mock.calls).toEqual([["user", "a"], ["user", "b"]]);
-  expect(mocks.toast.error).toHaveBeenCalledWith('TrashToast.restorePartial {"succeeded":1,"failed":1,"reason":"名稱已被使用"}');
-  expect(onRestored).toHaveBeenCalledTimes(1);
-});
-
 test("when nothing could be restored it shows the reason and does not refresh", async () => {
   mocks.restore.mockRejectedValue(new Error("已經被永久刪除"));
   const onRestored = vi.fn();

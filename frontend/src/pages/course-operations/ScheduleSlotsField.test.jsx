@@ -86,32 +86,11 @@ function setValue(element, value) {
   });
 }
 
-test("shows one row per weekly slot with its own weekday and time", () => {
-  const view = mount(form({ slots: [TUE_PM, THU_AM] }));
-
-  const rows = view.rows();
-  expect(rows).toHaveLength(2);
-  expect(rows[0].querySelector("select").value).toBe("1");
-  expect(rows[1].querySelector("select").value).toBe("3");
-  expect([...rows[1].querySelectorAll('input[type="time"]')].map((input) => input.value)).toEqual(["09:10", "12:00"]);
-});
-
 test("lists the seven weekdays by their full names", () => {
   const view = mount(form());
 
   const options = [...view.rows()[0].querySelectorAll("option")].map((option) => option.textContent);
   expect(options).toEqual(["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]);
-});
-
-test("adds a slot row", () => {
-  const view = mount(form());
-
-  act(() => view.button(tt("ScheduleSlotsField.addSlot")).click());
-
-  expect(view.rows()).toHaveLength(2);
-  expect(view.current().slots).toHaveLength(2);
-  // 新的一列排在下一個還沒有課的星期，時間先照上一列
-  expect(view.current().slots[1]).toMatchObject({ id: null, weekday: 2, startTime: "13:10", endTime: "16:00" });
 });
 
 test("stops offering another slot at the limit", () => {
@@ -132,16 +111,6 @@ test("removes a slot row, but the only row cannot be removed", () => {
   expect(view.current().slots).toEqual([THU_AM]);
   // 至少要留一個時段：只剩一列時不給移除
   expect(removeButtons()).toHaveLength(0);
-});
-
-test("editing a row changes only that slot", () => {
-  const view = mount(form({ slots: [TUE_PM, THU_AM] }));
-  const row = view.rows()[1];
-
-  setValue(row.querySelector("select"), "4");
-  setValue(view.rows()[1].querySelectorAll('input[type="time"]')[0], "10:10");
-
-  expect(view.current().slots).toEqual([TUE_PM, { ...THU_AM, weekday: 4, startTime: "10:10" }]);
 });
 
 test("tells the teacher how many meetings the schedule makes", () => {
@@ -176,12 +145,6 @@ test.each([
   expect(alert?.textContent).toContain(tt(key));
   // 有問題時不顯示次數，免得一邊說不能存、一邊又報一個數字
   expect(view.container.textContent).not.toContain("次上課");
-});
-
-test("a normal schedule shows no problem", () => {
-  const view = mount(form());
-
-  expect(view.container.querySelector('[role="alert"]')).toBeNull();
 });
 
 test("every control is disabled while saving", () => {

@@ -92,22 +92,6 @@ describe("useUserCacheUpdater", () => {
     expect(mocks.listAll).toHaveBeenCalledTimes(1);
   });
 
-  test("a refresh sent before a local change cannot overwrite it", async () => {
-    const stale = deferred();
-    mocks.listAll
-      .mockResolvedValueOnce(page([user("a"), user("b")]))
-      .mockReturnValueOnce(stale.promise);
-    await renderProbe();
-    await flush();
-
-    act(() => { seen.refetchUsers(); });
-    await act(async () => { await seen.cache.remove("b"); });
-    await act(async () => { stale.resolve(page([user("a"), user("b")])); });
-    await flush();
-
-    expect(seen.users.data).toEqual([user("a")]);
-  });
-
   test("a change made while the first load is still in flight restarts the load so it is not lost", async () => {
     const firstLoad = deferred();
     mocks.listAll

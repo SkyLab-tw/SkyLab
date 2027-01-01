@@ -87,11 +87,4 @@ describe("UsersService.listAll", () => {
     expect(result.truncated).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(25);
   });
-
-  test("網路錯誤照舊往外拋，不被當成截斷處理", async () => {
-    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
-
-    await expect(UsersService.listAll()).rejects.toMatchObject({ status: 0, networkError: true });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
 });

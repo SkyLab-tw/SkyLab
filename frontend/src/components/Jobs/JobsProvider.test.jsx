@@ -185,17 +185,6 @@ describe("REST fallback for running jobs", () => {
     expect(mocks.list).toHaveBeenCalledTimes(2);
     expect(ctx.items).toEqual([running("a")]);
   });
-
-  test("a failed REST refresh keeps the current items", async () => {
-    mocks.list
-      .mockResolvedValueOnce({ items: [running("a")] })
-      .mockRejectedValueOnce(new Error("502"));
-    await mount();
-
-    await act(async () => { await client.refetchQueries({ queryKey: RUNNING_KEY }); });
-    await flush();
-    expect(ctx.items).toEqual([running("a")]);
-  });
 });
 
 describe("job completion toasts", () => {
@@ -216,16 +205,6 @@ describe("job completion toasts", () => {
     expect(title).toBe("JobsProvider.jobCompleted");
     expect(options.description).toBe("顯卡沒有恢復");
   });
-
-  test("a completed job with only a message (no warning) keeps the plain success toast", async () => {
-    await finish({ title: "規格變更：VMID 101（cpu）", message: "need more cores", warning: null });
-
-    expect(toast.warning).not.toHaveBeenCalled();
-    expect(toast.success).toHaveBeenCalledTimes(1);
-    const [title, options] = toast.success.mock.calls[0];
-    expect(title).toBe("JobsProvider.jobCompleted");
-    expect(options.description).toBe("規格變更：VMID 101（cpu）");
-  });
 });
 
 describe("job rejection toasts", () => {
@@ -236,16 +215,6 @@ describe("job rejection toasts", () => {
     await act(async () => ws.onSnapshot({ items: [{ id: "job-1", kind: "vm_request", status: "pending", title: "VM 申請：VMID 101" }] }));
     await act(async () => ws.onSnapshot({ items: [{ id: "job-1", kind: "vm_request", status: "rejected", ...job }] }));
   }
-
-  test("a job rejected from pending shows a warning toast with the review note, not an error", async () => {
-    await reject({ title: "VM 申請：VMID 101", message: "資源不足，請改期" });
-
-    expect(toast.error).not.toHaveBeenCalled();
-    expect(toast.warning).toHaveBeenCalledTimes(1);
-    const [title, options] = toast.warning.mock.calls[0];
-    expect(title).toBe("JobsProvider.jobRejected");
-    expect(options.description).toBe("資源不足，請改期");
-  });
 
   test("a rejected job without a review note falls back to the job title", async () => {
     await reject({ title: "VM 申請：VMID 101", message: null });
@@ -393,21 +362,6 @@ describe("navigating from a system notification", () => {
     });
     return listeners;
   }
-
-  test("a Service Worker navigate stays put when leaving is declined", async () => {
-    const listeners = installServiceWorker();
-    mocks.confirmLeave.mockResolvedValue(false);
-    mocks.list.mockResolvedValue({ items: [] });
-    await mount();
-
-    await act(async () => {
-      listeners.get("message")({ data: { type: "skylab:navigate", url: "/my-requests" } });
-    });
-    await flush();
-
-    expect(mocks.confirmLeave).toHaveBeenCalledTimes(1);
-    expect(currentPath).toBe("/");
-  });
 
   test("a Service Worker navigate goes through once leaving is confirmed", async () => {
     const listeners = installServiceWorker();

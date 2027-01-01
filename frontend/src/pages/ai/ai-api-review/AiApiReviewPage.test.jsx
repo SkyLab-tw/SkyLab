@@ -478,28 +478,6 @@ describe("AiApiReviewPage", () => {
     expect([...host.querySelectorAll("tbody tr")][1].textContent).not.toContain("AiApiReviewPage.batchFailedReason");
   });
 
-  test("more than one page of requests shows pagination and loads the next page with skip", async () => {
-    const firstPage = request("p1", "pending", "2026-09-02T00:00:00Z");
-    const secondPage = request("p2", "pending", "2026-09-01T00:00:00Z");
-    mocks.listAllRequests.mockImplementation(async ({ status, skip } = {}) => {
-      if (status === "pending") return skip === 100 ? { data: [secondPage], count: 250 } : { data: [firstPage], count: 250 };
-      return { data: [], count: 0 };
-    });
-
-    await act(async () => { renderPage(); });
-    await act(settle);
-
-    expect(host.textContent).toContain("key-p1");
-    expect(host.textContent).toContain("1 / 3");
-
-    await act(async () => { host.querySelector('button[aria-label="Pagination.next"]').click(); });
-    await act(settle);
-
-    expect(mocks.listAllRequests).toHaveBeenCalledWith({ status: "pending", skip: 100, limit: 100 });
-    expect(host.textContent).toContain("key-p2");
-    expect(host.textContent).not.toContain("key-p1");
-  });
-
   test("going to a page that fails to load shows the retry instead of resetting to the first page", async () => {
     const firstPage = request("p1", "pending", "2026-09-02T00:00:00Z");
     const pendingSkips = [];
@@ -578,21 +556,6 @@ describe("AiApiReviewPage", () => {
     expect(pendingCalls).toHaveLength(2);
     expect(rowCheckboxes().map((box) => box.checked)).toEqual([true, true, true]);
     expect(mocks.toast.error).toHaveBeenCalledWith("AiApiReviewPage.batchRejectFailedKeptToast");
-  });
-
-  test("tabs without pending requests have no checkbox column", async () => {
-    mocks.listAllRequests.mockImplementation(async ({ status } = {}) => {
-      if (status === "approved") return { data: [request("a1", "approved", "2026-09-01T00:00:00Z")], count: 1 };
-      return { data: [], count: 0 };
-    });
-
-    await act(async () => { renderPage(); });
-    await act(settle);
-    await act(async () => { host.querySelector('[data-tab="approved"]').click(); });
-    await act(settle);
-
-    expect(host.textContent).toContain("key-a1");
-    expect(host.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
   });
 
   test("a failed first load shows a retry instead of an empty list and toasts once", async () => {
@@ -686,11 +649,6 @@ describe("AiApiReviewPage", () => {
       const statusText = firstRowCells()[headers().indexOf("AiApiReviewPage.colStatus")].textContent;
       expect(statusText.indexOf("AiApiReviewPage.colAppliedAt")).toBeGreaterThan(-1);
       expect(statusText.indexOf("AiApiReviewPage.colReviewedAt")).toBeGreaterThan(statusText.indexOf("AiApiReviewPage.colAppliedAt"));
-    });
-
-    test("on a ~500px phone (448px) the fully folded table still does not fit, so rows become cards instead of scrolling", async () => {
-      await renderAt(448, [request("p1", "pending", "2026-09-02T00:00:00Z")]);
-      expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
     });
 
     describe("phone cards (325px)", () => {

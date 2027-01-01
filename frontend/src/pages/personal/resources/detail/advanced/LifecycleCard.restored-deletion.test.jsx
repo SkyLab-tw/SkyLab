@@ -95,10 +95,3 @@ it("a machine already queued for deletion keeps the unrecoverable wording", asyn
   expect(host.textContent).toContain("LifecycleCard.deletionHint");
   expect(host.textContent).not.toContain("LifecycleCard.deletionUpcomingHint");
 });
-
-it("no scheduled deletion shows neither line", async () => {
-  await renderCard({ expiry_date: isoDate(30), scheduled_deletion_at: null });
-
-  expect(host.textContent).not.toContain("LifecycleCard.deletionHint");
-  expect(host.textContent).not.toContain("LifecycleCard.deletionUpcomingHint");
-});

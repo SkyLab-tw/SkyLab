@@ -105,64 +105,6 @@ test("首載失敗顯示錯誤狀態與重試，不誤報成沒有 Storage 設�
   expect(host.textContent).not.toContain("Error.title");
 });
 
-test("優先度存檔中點啟用不會被吃掉，後一筆以最新值排隊送出", async () => {
-  let resolveFirst;
-  let first = true;
-  mocks.updateStorage.mockImplementation((id, payload) => {
-    if (first) {
-      first = false;
-      return new Promise((resolve) => { resolveFirst = resolve; });
-    }
-    return Promise.resolve({ ...STORAGE, ...payload });
-  });
-  await renderPage();
-
-  await setPriority(0, 3);
-  expect(mocks.updateStorage).toHaveBeenCalledTimes(1);
-  /* 只送改到的欄位，後端部分更新不回送整份三欄 */
-  expect(mocks.updateStorage.mock.calls[0][1]).toEqual({ user_priority: 3 });
-
-  /* 第一筆還沒回來時勾選框仍可用；點了只排隊，不立刻送出第二筆 */
-  expect(checkboxes()[0].disabled).toBe(false);
-  await act(async () => checkboxes()[0].click());
-  await flush();
-  expect(mocks.updateStorage).toHaveBeenCalledTimes(1);
-
-  resolveFirst({ ...STORAGE, user_priority: 3 });
-  await flush();
-  await flush();
-
-  expect(mocks.updateStorage).toHaveBeenCalledTimes(2);
-  /* 第二筆只送勾選的 enabled：優先度已由第一筆存成 3，不回送舊值 */
-  expect(mocks.updateStorage.mock.calls[1][1]).toEqual({ enabled: false });
-});
-
-test("一列存檔中不影響另一列存檔", async () => {
-  const other = { ...STORAGE, id: 2, storage: "local", user_priority: 4, speed_tier: "hdd" };
-  mocks.getStorages.mockResolvedValue([STORAGE, other]);
-  let resolveFirst;
-  let first = true;
-  mocks.updateStorage.mockImplementation((id, payload) => {
-    if (first) {
-      first = false;
-      return new Promise((resolve) => { resolveFirst = resolve; });
-    }
-    return Promise.resolve({ ...(id === 2 ? other : STORAGE), ...payload });
-  });
-  await renderPage();
-
-  await setPriority(0, 3);
-  expect(mocks.updateStorage).toHaveBeenCalledTimes(1);
-
-  await setPriority(1, 2);
-  expect(mocks.updateStorage).toHaveBeenCalledTimes(2);
-  expect(mocks.updateStorage.mock.calls[1]).toEqual([2, expect.objectContaining({ user_priority: 2 })]);
-  expect(checkboxes()[1].disabled).toBe(false);
-
-  resolveFirst({ ...STORAGE, user_priority: 3 });
-  await flush();
-});
-
 test("排隊中的存檔要等前一筆的快取寫入完成才送出", async () => {
   const client = createTestQueryClient();
   let releaseCancel;

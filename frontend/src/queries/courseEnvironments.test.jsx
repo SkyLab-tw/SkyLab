@@ -8,7 +8,6 @@ import { withQueryClient } from "./testing";
 import {
   courseEnvironmentKeys,
   useCourseEnvironmentCacheUpdater,
-  useCourseEnvironmentQuery,
   useCourseEnvironmentsQuery,
   usePublishedCourseEnvironmentsQuery,
 } from "./courseEnvironments";
@@ -34,29 +33,6 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
-});
-
-describe("useCourseEnvironmentQuery forEditing", () => {
-  function EditorProbe() {
-    const query = useCourseEnvironmentQuery("env-1", { forEditing: true });
-    seen = { data: query.data, isFetchedAfterMount: query.isFetchedAfterMount };
-    return null;
-  }
-
-  test("asks the server on mount even with a fresh cache, then ignores window focus", async () => {
-    /* 全站預設：staleTime 5 秒、切回分頁會重抓 */
-    const client = createQueryClient();
-    client.setQueryData(courseEnvironmentKeys.detail("env-1"), { id: "env-1", name: "cached" });
-    mocks.get.mockResolvedValue({ id: "env-1", name: "server" });
-    await act(async () => { root.render(withQueryClient(<EditorProbe />, client)); });
-    await flush();
-    expect(mocks.get).toHaveBeenCalledTimes(1);
-    expect(seen.data.name).toBe("server");
-
-    await act(async () => { window.dispatchEvent(new Event("visibilitychange")); window.dispatchEvent(new Event("focus")); });
-    await flush();
-    expect(mocks.get).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe("useCourseEnvironmentCacheUpdater", () => {

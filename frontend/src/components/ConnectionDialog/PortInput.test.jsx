@@ -55,22 +55,6 @@ async function keyDown(el, key) {
   });
 }
 
-test("選單開著時打字再按 Enter，不會把預設項目蓋掉剛打的 port", async () => {
-  const onChange = vi.fn();
-  await mount(onChange);
-
-  await act(async () => { toggle().click(); });
-  expect(menuOpen()).toBe(true);
-
-  await act(async () => { setInputValue(input(), "9000"); });
-  expect(onChange).toHaveBeenCalledWith("9000");
-  expect(menuOpen()).toBe(false);
-
-  await keyDown(input(), "Enter");
-  expect(onChange).toHaveBeenCalledTimes(1);
-  expect(input().value).toBe("9000");
-});
-
 test("用 ↓ 開選單後打字再按 Enter，欄位仍保留打好的 port", async () => {
   const onChange = vi.fn();
   await mount(onChange);

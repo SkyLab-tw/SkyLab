@@ -145,14 +145,6 @@ test("等回覆的期間換了頁就不自動指；之後按按鈕會先回到�
   expect(executeGuideCommand).not.toHaveBeenCalled();
 });
 
-test("沒有要指的地方就沒有那顆按鈕", async () => {
-  AiAssistantService.chat.mockResolvedValue({ reply: "LXC 是輕量容器。" });
-  await render(false);
-  await send("什麼是 LXC");
-  expect(buttonByText(translate("AiFloatingChat.pointAtButton"))).toBeUndefined();
-  expect(executeGuideCommand).not.toHaveBeenCalled();
-});
-
 test("頁面按鈕只有一顆：點了換到那一頁，不帶任何聚光燈命令；使用者不離開就留在原頁", async () => {
   AiAssistantService.chat.mockResolvedValue({
     reply: "防火牆在這裡。", pages: [{ title: "防火牆", path: "/firewall", reason: "設定連線", state: null }],

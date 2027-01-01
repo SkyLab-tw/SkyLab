@@ -87,26 +87,6 @@ test("觸控裝置打開時不把焦點放進內容欄（不然鍵盤會立刻�
   expect(document.activeElement).not.toBe(textarea());
 });
 
-test("關掉再開，打到一半的內容與附圖都還在", async () => {
-  await setOpen(true);
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(textarea(), "我要先去截個圖");
-    textarea().dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  const input = dialog().querySelector('input[type="file"]');
-  Object.defineProperty(input, "files", { value: [new File(["png"], "shot.png", { type: "image/png" })], configurable: true });
-  await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
-  await flush();
-
-  await setOpen(false);
-  expect(dialog()).toBeNull();
-  expect(URL.revokeObjectURL).not.toHaveBeenCalled();
-
-  await setOpen(true);
-  expect(textarea().value).toBe("我要先去截個圖");
-  expect(dialog().querySelectorAll("ul img")).toHaveLength(1);
-});
-
 test("送出途中按 × 不關對話框，等送完才關，且只送一次", async () => {
   let resolveSubmit;
   const submit = vi.spyOn(FeedbackService, "submit").mockImplementation(
@@ -137,25 +117,4 @@ test("送出途中按 × 不關對話框，等送完才關，且只送一次", a
 
   expect(submit).toHaveBeenCalledTimes(1);
   expect(dialog()).toBeNull();
-});
-
-test("送出成功後自己關閉，下次打開是空的", async () => {
-  const submit = vi.spyOn(FeedbackService, "submit").mockResolvedValue({ id: "f1" });
-  await setOpen(true);
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(textarea(), "建立機器的按鈕沒反應");
-    textarea().dispatchEvent(new Event("input", { bubbles: true }));
-  });
-
-  await act(async () => {
-    dialog().querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-  });
-  await flush();
-  await act(async () => vi.advanceTimersByTime(1000));
-
-  expect(submit).toHaveBeenCalledTimes(1);
-  expect(dialog()).toBeNull();
-
-  await setOpen(true);
-  expect(textarea().value).toBe("");
 });

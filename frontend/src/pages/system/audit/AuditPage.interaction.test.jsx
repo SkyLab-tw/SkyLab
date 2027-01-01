@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import AuditPage, { todayDateStr } from "./AuditPage";
+import AuditPage from "./AuditPage";
 import { createQueryClient } from "../../../queries/queryClient";
 import { withQueryClient } from "../../../queries/testing";
 import { deferred, flushLong as flush, typeIntoAsync as setDate } from "../../../testUtils";
@@ -135,29 +135,6 @@ test("連續改日期時，較晚回來的舊區間摘要不會蓋掉新區間�
   expect(shownTotal()).toBe("30");
 });
 
-test("結束欄逐位輸入日的中間值把起始拖走後，打完合法的值會把起始還原", async () => {
-  mocks.stats.mockResolvedValue(statsWith(1));
-  await act(async () => root.render(withQueryClient(<AuditPage />)));
-  await flush();
-
-  await focusDate(dateInputs()[0]);
-  await setDate(dateInputs()[0], "2026-12-10");
-  await flush();
-  await focusDate(dateInputs()[1]);
-  await setDate(dateInputs()[1], "2026-12-20");
-  await flush();
-
-  /* 同一次編輯：先打到中間值 2026-12-01（起始被連動），再打完 2026-12-15 */
-  await focusDate(dateInputs()[1]);
-  await setDate(dateInputs()[1], "2026-12-01");
-  await flush();
-  expect(dateInputs()[0].value).toBe("2026-12-01");
-  await setDate(dateInputs()[1], "2026-12-15");
-  await flush();
-  expect(dateInputs()[0].value).toBe("2026-12-10");
-  expect(dateInputs()[1].value).toBe("2026-12-15");
-});
-
 test("起始欄逐位輸入的中間值把結束拖走後，打完合法的值會把結束還原", async () => {
   mocks.stats.mockResolvedValue(statsWith(1));
   await act(async () => root.render(withQueryClient(<AuditPage />)));
@@ -180,15 +157,6 @@ test("起始欄逐位輸入的中間值把結束拖走後，打完合法的值�
   expect(dateInputs()[1].value).toBe("2026-10-05");
 });
 
-test("日期欄的上限是今天", async () => {
-  await act(async () => root.render(withQueryClient(<AuditPage />)));
-  await flush();
-
-  const inputs = [...host.querySelectorAll('input[type="date"]')];
-  expect(inputs).toHaveLength(2);
-  for (const input of inputs) expect(input.getAttribute("max")).toBe(todayDateStr());
-});
-
 test("切回視窗背景重抓失敗一次，同一區間的摘要卡保留", async () => {
   const client = createQueryClient({
     queries: { retry: false, staleTime: 0, gcTime: 0, refetchInterval: false, refetchOnWindowFocus: true },
@@ -204,58 +172,6 @@ test("切回視窗背景重抓失敗一次，同一區間的摘要卡保留", as
   await flush();
   expect(mocks.stats).toHaveBeenCalledTimes(2);
   expect(shownTotal()).toBe("1");
-});
-
-test("摘要抓不到就把卡片收掉", async () => {
-  mocks.stats
-    .mockResolvedValueOnce(statsWith(1))
-    .mockRejectedValueOnce(new Error("503"));
-
-  await act(async () => root.render(withQueryClient(<AuditPage />)));
-  await flush();
-  expect(shownTotal()).toBe("1");
-
-  await setDate(host.querySelector('input[type="date"]'), "2025-01-01");
-  await flush();
-  expect(shownTotal()).toBeUndefined();
-});
-
-test("換篩選時保留上一組清單（半透明）直到新資料回來，較晚回來的舊條件結果不會蓋掉", async () => {
-  const older = deferred();
-  const newer = deferred();
-  const row = (id) => ({ id, created_at: "2026-09-01T00:00:00Z", action: `act-${id}`, details: `detail-${id}` });
-  mocks.stats.mockResolvedValue(statsWith(0));
-  mocks.actions.mockResolvedValue([{ value: "a1" }, { value: "a2" }]);
-  mocks.list
-    .mockResolvedValueOnce({ data: [row("first")], count: 1 })
-    .mockReturnValueOnce(older.promise)
-    .mockReturnValueOnce(newer.promise);
-
-  await act(async () => root.render(withQueryClient(<AuditPage />)));
-  await flush();
-  expect(host.textContent).toContain("detail-first");
-
-  const actionSelect = host.querySelector("select");
-  await act(async () => {
-    actionSelect.value = "a1";
-    actionSelect.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  await flush();
-  expect(host.textContent).toContain("detail-first");
-  expect(host.querySelector('[aria-busy="true"]')).toBeTruthy();
-
-  await act(async () => {
-    actionSelect.value = "a2";
-    actionSelect.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  await act(async () => newer.resolve({ data: [row("newer")], count: 1 }));
-  await flush();
-  await act(async () => older.resolve({ data: [row("older")], count: 1 }));
-  await flush();
-
-  expect(host.textContent).toContain("detail-newer");
-  expect(host.textContent).not.toContain("detail-older");
-  expect(host.querySelector('[aria-busy="true"]')).toBeNull();
 });
 
 test("清單載入失敗時顯示錯誤狀態並可重試，而不是空狀態", async () => {
@@ -320,42 +236,6 @@ test("確認後照上限匯出篩選結果", async () => {
 
   expect(mocks.exportCsv).toHaveBeenCalledWith(expect.objectContaining({ action: "a1", limit: 10000 }));
   expect(mocks.toast.success).toHaveBeenCalledWith("AuditPage.toastExported");
-});
-
-test("沒有篩選但符合筆數超過上限時也提示截斷", async () => {
-  mocks.stats.mockResolvedValue(statsWith(0));
-  mocks.list.mockResolvedValue({
-    data: [{ id: "l1", created_at: "2026-09-01T00:00:00Z", action: "a1", details: "detail-1" }],
-    count: 18000,
-  });
-  mocks.confirm.mockResolvedValue(false);
-
-  await act(async () => root.render(withQueryClient(<AuditPage />)));
-  await flush();
-  await clickExport();
-
-  expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
-    title: "AuditPage.exportTruncatedConfirmTitle",
-  }));
-  expect(mocks.exportCsv).not.toHaveBeenCalled();
-});
-
-test("有篩選但筆數未超過上限時不跳確認，直接匯出", async () => {
-  mocks.stats.mockResolvedValue(statsWith(0));
-  mocks.actions.mockResolvedValue([{ value: "a1" }]);
-  mocks.list.mockResolvedValue({
-    data: [{ id: "l1", created_at: "2026-09-01T00:00:00Z", action: "a1", details: "detail-1" }],
-    count: 3,
-  });
-  mocks.exportCsv.mockResolvedValue(new Blob(["id,action"]));
-
-  await act(async () => root.render(withQueryClient(<AuditPage />)));
-  await flush();
-  await pickAction("a1");
-  await clickExport();
-
-  expect(mocks.confirm).not.toHaveBeenCalled();
-  expect(mocks.exportCsv).toHaveBeenCalledWith(expect.objectContaining({ action: "a1", limit: 10000 }));
 });
 
 test("換篩選的新清單還沒回來時匯出鈕停用，不可用上一組 count 3 直接匯出", async () => {

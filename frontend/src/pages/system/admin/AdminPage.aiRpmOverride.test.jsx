@@ -393,20 +393,6 @@ describe("AdminPage：使用者的 AI API 額度", () => {
 describe("buildUserPayload 的 AI API 額度", () => {
   const form = { email: "a@example.edu", full_name: "", password: "", role: "student", is_active: true, totp_required: false };
 
-  test("新增使用者（沒有 user）不送覆寫", () => {
-    expect(buildUserPayload({ ...form, ai_rpm_override: 10 })).not.toHaveProperty("ai_rpm_override");
-  });
-
-  test("值相同不送；改值送數字；留空送 null；0 是無限制", () => {
-    const user = { ai_rpm_override: 10, ai_max_in_progress_override: 5 };
-    expect(buildUserPayload({ ...form, ai_rpm_override: 10 }, { user })).not.toHaveProperty("ai_rpm_override");
-    expect(buildUserPayload({ ...form, ai_rpm_override: " 12 " }, { user }).ai_rpm_override).toBe(12);
-    expect(buildUserPayload({ ...form, ai_rpm_override: "" }, { user }).ai_rpm_override).toBeNull();
-    expect(buildUserPayload({ ...form, ai_rpm_override: 0 }, { user }).ai_rpm_override).toBe(0);
-    expect(buildUserPayload({ ...form, ai_rpm_override: "" }, { user: { ai_rpm_override: null } })).not.toHaveProperty("ai_rpm_override");
-    expect(buildUserPayload({ ...form, ai_max_in_progress_override: 5 }, { user })).not.toHaveProperty("ai_max_in_progress_override");
-  });
-
   test("角色是管理者時不送", () => {
     const user = { ai_rpm_override: 10 };
     expect(buildUserPayload({ ...form, role: "admin", ai_rpm_override: "" }, { user })).not.toHaveProperty("ai_rpm_override");

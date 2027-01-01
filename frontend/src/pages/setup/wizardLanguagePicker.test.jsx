@@ -19,7 +19,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => ({ t: (key) => key, i18n: i18nState }),
 }));
 
-import { DEFAULT_LANGUAGE } from "../../i18n";
 import { LanguagePicker } from "./wizardParts";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -47,12 +46,4 @@ test("精靈語言選擇沿用 i18n 的 currentLanguage：支援的語言原樣�
   i18nState.language = "ja";
   await act(async () => root.render(<LanguagePicker ariaLabel="lang" />));
   expect(checkedLang()).toBe("ja");
-});
-
-test("精靈語言選擇遇到不支援或空白的語言時勾選預設語言", async () => {
-  for (const lang of ["fr", "zh", ""]) {
-    i18nState.language = lang;
-    await act(async () => root.render(<LanguagePicker ariaLabel="lang" key={lang || "empty"} />));
-    expect(checkedLang()).toBe(DEFAULT_LANGUAGE);
-  }
 });

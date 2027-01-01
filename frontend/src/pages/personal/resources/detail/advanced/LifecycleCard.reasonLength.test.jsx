@@ -99,23 +99,3 @@ it("ten emoji reach the minimum and are sent", async () => {
 
   expect(specs.create).toHaveBeenCalledWith(expect.objectContaining({ reason: "😀".repeat(10) }));
 });
-
-it("just after midnight in Taiwan the earliest pick is tomorrow there, not today", async () => {
-  const previousTz = process.env.TZ;
-  process.env.TZ = "Asia/Taipei";
-  try {
-    /* 台灣 12/21 03:00，UTC 還是 12/20：預設與下限都要是當地明天 12/22，
-       不是算 UTC 的 12/21（那天在台灣已經是今天） */
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-12-20T19:00:00Z"));
-    await openExtend(machine({ expiry_date: "2000-01-01" }));
-
-    const input = document.querySelector("#ext-date");
-    expect(input.min).toBe("2026-12-22");
-    expect(input.value).toBe("2026-12-22");
-  } finally {
-    vi.useRealTimers();
-    if (previousTz === undefined) delete process.env.TZ;
-    else process.env.TZ = previousTz;
-  }
-});

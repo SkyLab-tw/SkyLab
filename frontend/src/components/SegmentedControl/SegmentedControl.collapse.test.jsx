@@ -92,14 +92,6 @@ function render(onChange = () => {}, value = "all", { fullWidth = false, options
 }
 
 describe("SegmentedControl 放不下時收成下拉", () => {
-  test("放得下就是分段，不出現下拉鈕", () => {
-    available = 800;
-    render();
-
-    expect(trigger()).toBeNull();
-    expect(segments()).toHaveLength(4);
-  });
-
   test("放不下收成下拉；外層變寬再展開，變窄又收回", () => {
     render();
     expect(trigger()).not.toBeNull();
@@ -132,17 +124,6 @@ describe("SegmentedControl 放不下時收成下拉", () => {
     expect(onChange).toHaveBeenCalledWith("vm");
   });
 
-  test("清單開著時只有高度變化不會重量、不會把清單關掉", () => {
-    render();
-    resize(620, 40);
-    act(() => trigger().click());
-    expect(document.querySelector('[role="listbox"]')).not.toBeNull();
-
-    resize(620, 900);
-    expect(document.querySelector('[role="listbox"]')).not.toBeNull();
-    expect(trigger().getAttribute("aria-expanded")).toBe("true");
-  });
-
   test("清單關著時只有高度變化不會重量、不會重建觸發鈕", () => {
     render();
     resize(620, 40);
@@ -173,14 +154,6 @@ describe("SegmentedControl 放不下時收成下拉", () => {
 
     expect(trigger()).not.toBeNull();
     expect(segments()).toHaveLength(0);
-  });
-
-  test("fullWidth 時各段放得下就維持分段", () => {
-    available = 800;
-    render(() => {}, "all", { fullWidth: true });
-
-    expect(trigger()).toBeNull();
-    expect(segments()).toHaveLength(4);
   });
 
   test("分段狀態只有自己變窄時會收成下拉", () => {

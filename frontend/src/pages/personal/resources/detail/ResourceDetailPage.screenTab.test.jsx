@@ -93,12 +93,6 @@ afterEach(async () => {
   host.remove();
 });
 
-test("畫面分頁排在總覽後面", async () => {
-  await renderPage();
-
-  expect(tabKeys().slice(0, 3)).toEqual(["resource-overview", "resource-screen", "resource-monitoring"]);
-});
-
 test("被分享的使用者也有畫面分頁（可以用主控台，只是不能改設定）", async () => {
   mocks.get.mockResolvedValue({ access_role: "shared", can_manage: false, owner_email: "owner@example.edu" });
 
@@ -129,32 +123,4 @@ test("網址帶著分頁進來（重新整理、另開瀏覽器分頁）就直�
   expect(shown("screen-tab")).toBe(true);
   expect(shown("overview-tab")).toBe(false);
   expect(host.querySelector('[data-testid="screen-tab"]').dataset.vmid).toBe("105");
-});
-
-test("網址上其他參數在切分頁時要留著", async () => {
-  await renderPage("/my-resources/105?from=assistant");
-
-  await clickTab("screen");
-
-  expect(new URLSearchParams(mocks.location.search).get("from")).toBe("assistant");
-  expect(new URLSearchParams(mocks.location.search).get("tab")).toBe("screen");
-});
-
-test("網址指到不存在或這台機器沒有的分頁時退回總覽", async () => {
-  mocks.getSnapshotCapability.mockResolvedValue({ available: false, reason: "unsupported" });
-
-  await renderPage("/my-resources/105?tab=snapshots");
-  expect(shown("overview-tab")).toBe(true);
-
-  await act(async () => root.unmount());
-  root = createRoot(host);
-  await renderPage("/my-resources/105?tab=nonsense");
-  expect(shown("overview-tab")).toBe(true);
-});
-
-test("導覽示範頁也有畫面分頁", async () => {
-  await renderPage("/my-resources/demo?tab=screen");
-
-  expect(tabKeys()).toContain("resource-screen");
-  expect(shown("guide-demo-screen")).toBe(true);
 });

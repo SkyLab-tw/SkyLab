@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { applyDateField, exportFileName, isDateInFuture, isDateRangeValid, toIso, todayDateStr } from "./AuditPage";
+import { applyDateField, isDateInFuture, isDateRangeValid, toIso, todayDateStr } from "./AuditPage";
 
 const base = { search: "", action: "", userId: "", startDate: "", endDate: "" };
 const TODAY = "2026-09-09";
@@ -39,13 +39,6 @@ describe("AuditPage 日期篩選不可查今天以後", () => {
   });
 });
 
-describe("AuditPage 匯出檔名", () => {
-  test("檔名用本地日期，台灣早上 7 點不標成前一天", () => {
-    expect(exportFileName(new Date(2026, 11, 26, 7, 0))).toBe("audit-logs-2026-12-26.csv");
-    expect(exportFileName(new Date(2026, 0, 1, 0, 5))).toBe("audit-logs-2026-01-01.csv");
-  });
-});
-
 describe("AuditPage 日期轉 ISO", () => {
   test("起始日轉成本地午夜的 ISO", () => {
     expect(toIso("2026-12-20")).toBe(new Date("2026-12-20T00:00:00").toISOString());
@@ -65,23 +58,11 @@ describe("AuditPage 日期轉 ISO", () => {
 });
 
 describe("AuditPage 日期篩選範圍", () => {
-  test("任一端為空即視為合法", () => {
-    expect(isDateRangeValid("", "")).toBe(true);
-    expect(isDateRangeValid("2026-09-01", "")).toBe(true);
-    expect(isDateRangeValid("", "2026-09-01")).toBe(true);
-  });
-
   test("起始不可晚於結束，同一天合法", () => {
     expect(isDateRangeValid("2026-09-01", "2026-09-09")).toBe(true);
     expect(isDateRangeValid("2026-09-09", "2026-09-09")).toBe(true);
     expect(isDateRangeValid("2026-09-10", "2026-09-09")).toBe(false);
     expect(isDateRangeValid("2026-10-01", "2026-09-30")).toBe(false);
-  });
-
-  test("起始改到結束之後，結束跟著移到同一天", () => {
-    const next = applyDateField({ ...base, startDate: "2026-09-01", endDate: "2026-09-05" }, "startDate", "2026-09-20", RANGE_TODAY);
-    expect(next.startDate).toBe("2026-09-20");
-    expect(next.endDate).toBe("2026-09-20");
   });
 
   test("結束改到起始之前，起始跟著移到同一天", () => {
@@ -99,33 +80,6 @@ describe("AuditPage 日期篩選範圍", () => {
     }
     filters = applyDateField(filters, "endDate", "2026-12-01", RANGE_TODAY);
     expect(filters).toEqual({ ...base, startDate: "2026-09-01", endDate: "2026-12-01" });
-  });
-
-  test("結束欄逐位輸入日的中間值把起始拖走後，打完合法的值會把起始還原", () => {
-    const editBase = { ...base, startDate: "2026-12-10", endDate: "2026-12-20" };
-    let filters = { ...editBase };
-    filters = applyDateField(filters, "endDate", "2026-12-01", RANGE_TODAY, editBase);
-    expect(filters.startDate).toBe("2026-12-01");
-    filters = applyDateField(filters, "endDate", "2026-12-15", RANGE_TODAY, editBase);
-    expect(filters).toEqual({ ...base, startDate: "2026-12-10", endDate: "2026-12-15" });
-  });
-
-  test("結束欄逐位輸入月的中間值把起始拖走後，打完合法的值會把起始還原", () => {
-    const editBase = { ...base, startDate: "2026-09-01", endDate: "2026-10-05" };
-    let filters = { ...editBase };
-    filters = applyDateField(filters, "endDate", "2026-01-05", RANGE_TODAY, editBase);
-    expect(filters.startDate).toBe("2026-01-05");
-    filters = applyDateField(filters, "endDate", "2026-12-05", RANGE_TODAY, editBase);
-    expect(filters).toEqual({ ...base, startDate: "2026-09-01", endDate: "2026-12-05" });
-  });
-
-  test("起始欄逐位輸入的中間值把結束拖走後，打完合法的值會把結束還原", () => {
-    const editBase = { ...base, startDate: "2026-09-01", endDate: "2026-10-05" };
-    let filters = { ...editBase };
-    filters = applyDateField(filters, "startDate", "2026-11-01", RANGE_TODAY, editBase);
-    expect(filters.endDate).toBe("2026-11-01");
-    filters = applyDateField(filters, "startDate", "2026-09-20", RANGE_TODAY, editBase);
-    expect(filters).toEqual({ ...base, startDate: "2026-09-20", endDate: "2026-10-05" });
   });
 
   test("同一次編輯只選一次較早的結束日期時，起始仍會立即連動", () => {

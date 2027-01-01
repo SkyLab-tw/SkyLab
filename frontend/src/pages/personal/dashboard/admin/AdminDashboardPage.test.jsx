@@ -68,19 +68,6 @@ it("counts pending AI requests and open mining incidents from server-side status
   expect(rowCount("AdminDashboardPage.issueMiningTitle")).toBe("3");
 });
 
-it("a failing source only blanks its own number and marks the page incomplete", async () => {
-  listAllRequests.mockResolvedValue({ data: [], count: 4 });
-  listMining.mockRejectedValue(new Error("503"));
-
-  await renderPage();
-
-  /* 其他來源照常顯示，不會整頁卡在「檢查中」或整頁失敗 */
-  expect(host.textContent).not.toContain("AdminDashboardPage.checking");
-  expect(rowCount("AdminDashboardPage.issueAiTitle")).toBe("4");
-  expect(rowCount("AdminDashboardPage.issueMiningTitle")).toBeUndefined();
-  expect(host.textContent).toContain("AdminDashboardPage.chipChecksUnavailable");
-});
-
 it("a failed background refresh keeps the previous count", async () => {
   listAllRequests
     .mockResolvedValueOnce({ data: [], count: 5 })

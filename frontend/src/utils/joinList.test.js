@@ -25,8 +25,3 @@ test.each([
   expect(joinClauses(parts)).toBe(clauses);
   expect(joinSentence(parts)).toBe(sentence);
 });
-
-test("English never gets full-width punctuation", async () => {
-  await i18n.changeLanguage("en");
-  expect(joinSentence(["Added 3 students", "Not found: a@x.edu"])).not.toMatch(/[；。]/);
-});

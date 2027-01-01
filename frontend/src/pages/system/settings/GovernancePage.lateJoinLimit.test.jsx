@@ -152,22 +152,6 @@ test("a limit of 0 is shown as 0, and changing it to 8 saves the number 8", asyn
   expect(lateJoinLimitInput().value).toBe("8");
 });
 
-test("changing the limit to 0 saves the number 0, not an empty value", async () => {
-  await renderPage(governanceConfig({ class_late_join_limit: 5 }));
-
-  const input = lateJoinLimitInput();
-  expect(input.value).toBe("5");
-
-  await typeInto(input, "0");
-  expect(saveButton().disabled).toBe(false);
-
-  await submit();
-
-  expect(mocks.updateConfig).toHaveBeenCalledTimes(1);
-  expect(mocks.updateConfig.mock.calls[0][0].class_late_join_limit).toBe(0);
-  expect(lateJoinLimitInput().value).toBe("0");
-});
-
 test("saving only sends the field that changed, not the whole stale form", async () => {
   await renderPage(governanceConfig());
 

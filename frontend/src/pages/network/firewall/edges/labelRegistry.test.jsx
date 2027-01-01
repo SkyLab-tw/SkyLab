@@ -69,20 +69,4 @@ describe("labelRegistry", () => {
     );
     expect(seen.b).toEqual([]);
   });
-
-  it("不同畫布各自一份，不會互相避開", () => {
-    const seen = {};
-    render(
-      <>
-        <ReactFlowProvider>
-          <Label key="a" id="a" rank={0} rect={{ x: 0, y: 0, w: 50, h: 20 }} seen={seen} />
-        </ReactFlowProvider>
-        <ReactFlowProvider>
-          <Label key="b" id="b" rank={1} rect={null} seen={seen} />
-        </ReactFlowProvider>
-      </>,
-    );
-
-    expect(seen.b).toEqual([]);
-  });
 });

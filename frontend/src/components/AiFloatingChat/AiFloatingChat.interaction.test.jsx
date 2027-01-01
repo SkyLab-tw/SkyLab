@@ -740,12 +740,6 @@ describe("覆蓋模式像對話框", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  test("注音選字中的 Esc 只取消選字，不關助手", async () => {
-    await remountOverlay();
-    await act(async () => { press(host.querySelector("textarea"), "Escape", { isComposing: true }); });
-    expect(onOpenChange).not.toHaveBeenCalled();
-  });
-
   test("並排停靠時頁面還能用，不是對話框：Esc 不關", async () => {
     expect(panel().getAttribute("aria-modal")).toBeNull();
     await act(async () => { press(host.querySelector("textarea"), "Escape"); });

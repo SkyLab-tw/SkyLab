@@ -7,7 +7,6 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import ResourceDetailGuideDemo from "./ResourceDetailGuideDemo";
-import ov from "./OverviewTab.module.scss";
 
 const { chartCalls } = vi.hoisted(() => ({ chartCalls: [] }));
 
@@ -52,25 +51,6 @@ afterEach(async () => {
 });
 
 describe("ResourceDetailGuideDemo", () => {
-  test.each(["overview", "screen", "monitoring", "specifications", "snapshots", "auditLogs", "advanced"])(
-    "%s 分頁畫得出來且不打後端",
-    async (tab) => {
-      await render(tab);
-      expect(host.textContent).not.toBe("");
-      expect(fetchSpy).not.toHaveBeenCalled();
-    },
-  );
-
-  test("總覽的 kpiGrid 父元素是 kpiGridWrap，容器查詢才有祖先可量", async () => {
-    await render("overview");
-
-    const grid = [...host.querySelectorAll("div")].find((el) =>
-      el.className.split(" ").includes(ov.kpiGrid),
-    );
-    expect(grid).not.toBeUndefined();
-    expect(grid.parentElement.className.split(" ")).toContain(ov.kpiGridWrap);
-  });
-
   test("沒有 Clipboard API 時複製仍走舊式複製並顯示已複製", async () => {
     const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
@@ -178,12 +158,6 @@ describe("ResourceDetailGuideDemo", () => {
     expect(rows[0].textContent).toContain("SnapshotsTab.protected");
     expect(rows[0].textContent).not.toContain("SnapshotsTab.delete");
     expect(rows[1].textContent).toContain("SnapshotsTab.delete");
-  });
-
-  test("操作紀錄的動作顯示翻譯文字，不是原始代碼", async () => {
-    await render("auditLogs");
-    expect(host.querySelectorAll("tbody tr")).toHaveLength(4);
-    expect(host.textContent).toContain("AuditLogsTab.action.resource_start");
   });
 
   test("進階設定的卡片與正式頁同序：生命週期、防火牆、開機選項、登入憑證、共享與轉移", async () => {

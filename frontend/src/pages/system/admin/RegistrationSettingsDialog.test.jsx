@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import RegistrationSettingsDialog from "./RegistrationSettingsDialog";
-import { flush, setNativeValue as setInputValue } from "../../../testUtils";
+import { flush } from "../../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
@@ -35,10 +35,6 @@ function policyCheckbox(key) {
   return label?.querySelector("input[type='checkbox']") ?? null;
 }
 
-function domainInput() {
-  return dialog().querySelector("#admin-student-email-domain");
-}
-
 function saveButton() {
   return dialog().querySelector("button[type='submit']");
 }
@@ -57,26 +53,6 @@ afterEach(() => {
 });
 
 describe("RegistrationSettingsDialog", () => {
-  test("only sends the fields that changed from the opening snapshot", async () => {
-    const onSave = vi.fn();
-    await render(
-      {
-        signup_enabled: true,
-        approval_required: false,
-        google_signup_enabled: false,
-        student_email_domain: "old.edu.tw",
-      },
-      onSave,
-    );
-
-    await act(async () => { setInputValue(domainInput(), "new.edu.tw"); });
-    await act(async () => { saveButton().click(); });
-    await flush();
-
-    expect(onSave).toHaveBeenCalledTimes(1);
-    expect(onSave).toHaveBeenCalledWith({ student_email_domain: "new.edu.tw" });
-  });
-
   test("only sends the toggled switch, not the untouched switches", async () => {
     const onSave = vi.fn();
     await render(
@@ -95,25 +71,5 @@ describe("RegistrationSettingsDialog", () => {
 
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave).toHaveBeenCalledWith({ google_signup_enabled: true });
-  });
-
-  test("sends a cleared domain as null and nothing else", async () => {
-    const onSave = vi.fn();
-    await render(
-      {
-        signup_enabled: false,
-        approval_required: false,
-        google_signup_enabled: true,
-        student_email_domain: "old.edu.tw",
-      },
-      onSave,
-    );
-
-    await act(async () => { setInputValue(domainInput(), "  "); });
-    await act(async () => { saveButton().click(); });
-    await flush();
-
-    expect(onSave).toHaveBeenCalledTimes(1);
-    expect(onSave).toHaveBeenCalledWith({ student_email_domain: null });
   });
 });

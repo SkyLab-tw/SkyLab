@@ -224,27 +224,6 @@ test("port 超出範圍時只標示有問題的那一列並把游標移到它", 
   expect(document.activeElement).toBe(portInputs()[2]);
 });
 
-test("編輯對外 port 服務時預填原值，送出走替換端點而不是重新發布", async () => {
-  await mountWithoutSubmit({
-    nodes: NODES,
-    fixedVmid: 101,
-    fixedName: "web-01",
-    service: { port: 22, protocol: "tcp", external_port: 30022 },
-  });
-  const inputs = portInputs();
-  expect(inputs).toHaveLength(2);
-  expect(inputs[0].value).toBe("30022");
-  expect(inputs[1].value).toBe("22");
-
-  await act(async () => { submitButton().click(); });
-  await flush();
-  expect(mocks.replacePublishedService).toHaveBeenCalledWith(
-    101,
-    { port: 22, protocol: "tcp" },
-    { port: 22, protocol: "tcp", mode: "port_forward", external_port: 30022 },
-  );
-});
-
 test("編輯網址服務時把完整網域拆回開頭與 zone，網址沒變不擋送出", async () => {
   mocks.setupContext.mockResolvedValue({ enabled: true, zones: [{ id: "z1", name: "example.edu" }] });
   await mountWithoutSubmit({

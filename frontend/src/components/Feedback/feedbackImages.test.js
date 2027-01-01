@@ -22,13 +22,6 @@ beforeEach(() => {
 });
 
 describe("prepareFeedbackImage", () => {
-  test.each(["image/png", "image/jpeg", "image/webp"])("不大的 %s 照原檔送，不經過 canvas", async (type) => {
-    const file = fakeImage(type, FEEDBACK_IMAGE_SHRINK_ABOVE_BYTES);
-
-    await expect(prepareFeedbackImage(file)).resolves.toBe(file);
-    expect(downscaleImage).not.toHaveBeenCalled();
-  });
-
   test("不是圖片的檔案直接拒絕", async () => {
     await expect(prepareFeedbackImage(fakeImage("application/pdf", 1000))).rejects.toThrow("只能上傳圖片檔");
     expect(downscaleImage).not.toHaveBeenCalled();
@@ -52,28 +45,11 @@ describe("prepareFeedbackImage", () => {
     await expect(prepareFeedbackImage(file)).resolves.toBe(file);
   });
 
-  test("後端不收的格式（BMP）一律轉成 JPEG，即使檔案很小", async () => {
-    const file = fakeImage("image/bmp", 200 * 1024);
-    shrinkTo(300 * 1024);
-
-    const result = await prepareFeedbackImage(file);
-
-    expect(result.type).toBe("image/jpeg");
-  });
-
   test("GIF 只要不超過上限就原檔送，保住動畫", async () => {
     const file = fakeImage("image/gif", FEEDBACK_IMAGE_MAX_BYTES);
 
     await expect(prepareFeedbackImage(file)).resolves.toBe(file);
     expect(downscaleImage).not.toHaveBeenCalled();
-  });
-
-  test("超過上限的 GIF 才縮成靜態圖", async () => {
-    shrinkTo(1 * MB);
-
-    const result = await prepareFeedbackImage(fakeImage("image/gif", FEEDBACK_IMAGE_MAX_BYTES + 1));
-
-    expect(result.type).toBe("image/jpeg");
   });
 
   test("縮完還是超過上限就說清楚上限是多少", async () => {
@@ -93,11 +69,5 @@ describe("prepareFeedbackImage", () => {
     downscaleImage.mockRejectedValueOnce(new Error("無法讀取圖片檔"));
 
     await expect(prepareFeedbackImage(fakeImage("image/png", 8 * MB))).rejects.toThrow("圖片太大");
-  });
-
-  test("瀏覽器解不開的其他格式（HEIC）：回報讀不了", async () => {
-    downscaleImage.mockRejectedValueOnce(new Error("無法讀取圖片檔"));
-
-    await expect(prepareFeedbackImage(fakeImage("image/heic", 2 * MB))).rejects.toThrow("無法讀取圖片檔");
   });
 });

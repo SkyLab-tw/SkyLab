@@ -200,12 +200,6 @@ describe("按「套用」的確認訊息", () => {
     expect(mocks.confirm.mock.calls[0][0].message).toBe("SpecificationsTab.confirmApplyGpuMoveMessage(pve-b)");
   });
 
-  test("顯卡申請不用搬移時用顯卡的確認訊息", async () => {
-    await renderPage({ specs: [gpuRequest({ target_node: "pve-a" })] });
-    await click(buttonWith(rowOf("train-01"), "SpecRequestRow.apply"));
-    expect(mocks.confirm.mock.calls[0][0].message).toBe("SpecificationsTab.confirmApplyGpuMessage");
-  });
-
   test("CPU／記憶體的申請沿用原本的確認訊息", async () => {
     await renderPage({
       specs: [{

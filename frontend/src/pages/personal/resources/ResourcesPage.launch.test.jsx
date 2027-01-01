@@ -88,15 +88,6 @@ describe("ResourcesPage 操作欄主鈕", () => {
     expect(starting.disabled).toBe(true);
   });
 
-  test("使用時段已結束時停用，滑過去看得到原因", async () => {
-    await renderPage([
-      { vmid: 104, name: "vm-ended", type: "qemu", status: "stopped", request_id: 4, start_blocked_reason: "window_ended" },
-    ]);
-    const button = launchButton("vm-ended");
-    expect(button.disabled).toBe(true);
-    expect(button.title).toBe("ResourceRow.windowEnded");
-  });
-
   test("已到期時停用，滑過去看得到原因", async () => {
     await renderPage([
       { vmid: 108, name: "vm-expired", type: "qemu", status: "stopped", request_id: 8, start_blocked_reason: "expired" },

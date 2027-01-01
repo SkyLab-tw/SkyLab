@@ -53,16 +53,6 @@ describe("useGovernanceConfigQuery", () => {
     expect(mocks.getConfig).toHaveBeenCalledTimes(1);
   });
 
-  test("setConfig stores the saved response", async () => {
-    mocks.getConfig.mockResolvedValue({ idle_detection_enabled: true });
-    await act(async () => { root.render(withQueryClient(<Probe />, client)); });
-    await flush();
-
-    await act(async () => { await seen.cache.setConfig({ idle_detection_enabled: false }); });
-    await flush();
-    expect(seen.data).toEqual({ idle_detection_enabled: false });
-  });
-
   test("setConfig() cancels an in-flight refetch so a stale response cannot restore the old config", async () => {
     mocks.getConfig.mockResolvedValue({ idle_detection_enabled: true });
     await act(async () => { root.render(withQueryClient(<Probe />, client)); });

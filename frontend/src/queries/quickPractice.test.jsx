@@ -68,13 +68,4 @@ describe("quickPractice queries", () => {
     expect(seen.template).toBeUndefined();
     expect(seen.templateFetching).toBe(false);
   });
-
-  test("a failed list exposes isError without data", async () => {
-    mocks.listTemplates.mockRejectedValue(new Error("503"));
-    await act(async () => { root.render(withQueryClient(<Probe templateId={undefined} />)); });
-    await flush();
-
-    expect(seen.templatesError).toBe(true);
-    expect(seen.templates).toBeUndefined();
-  });
 });

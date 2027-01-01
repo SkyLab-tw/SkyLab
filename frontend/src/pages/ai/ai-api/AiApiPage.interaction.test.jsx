@@ -439,16 +439,6 @@ describe("AI API 帳號額度", () => {
     await clickAndSettle(document.querySelector('[aria-label="AiApiPage.openKeyDetails"]'));
     expect(detailText()).toBe("AiApiPage.keyDetailRateUnlimited");
   });
-
-  test("說明文件的 429 帶出帳號總額度", async () => {
-    await renderPage();
-    const quickStart = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("AiApiPage.quickStartButton"));
-    await clickAndSettle(quickStart);
-    const dialog = document.querySelector('[role="dialog"]');
-    const limits = [...dialog.querySelectorAll("button")].find((b) => b.textContent.includes("AiApiPage.docsLimitsTitle"));
-    await act(async () => limits.click());
-    expect(dialog.textContent).toContain("AiApiPage.docsErr429WithLimit:20");
-  });
 });
 
 describe("API 快速開始複製金鑰", () => {

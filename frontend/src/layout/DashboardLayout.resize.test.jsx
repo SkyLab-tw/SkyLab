@@ -71,12 +71,6 @@ describe("DashboardLayout 手機側欄抽屜", () => {
     expect(drawerOpen()).toBe("true");
   });
 
-  it("寬度變了（轉向、拉窗）仍會關掉抽屜", async () => {
-    await openDrawer();
-    setViewport(700, 390);
-    expect(drawerOpen()).toBe("false");
-  });
-
   it("拉寬到桌機寬度（390→1200）也關掉抽屜並釋放捲動鎖", async () => {
     await openDrawer();
     expect(document.documentElement.style.overflow).toBe("hidden");

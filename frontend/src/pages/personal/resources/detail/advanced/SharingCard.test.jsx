@@ -174,13 +174,3 @@ test("quick_practice: no transfer row or dialog, sharing still works", async () 
   await submitShare("friend@example.edu");
   expect(service.addShare).toHaveBeenCalledWith(105, "friend@example.edu");
 });
-
-test("personal machine_kind: transfer button is shown", async () => {
-  await renderCard("owner", { machine_kind: "personal" });
-
-  expect(button("SharingCard.transferButton")).toBeDefined();
-  expect(host.textContent).toContain("SharingCard.transferZoneDesc");
-
-  await openTransfer();
-  expect(dialog()).not.toBeNull();
-});

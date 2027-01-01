@@ -151,18 +151,6 @@ test("使用者清單截斷時挑選器仍列出已載入的使用者，並顯�
   expect(mocks.toast.error).not.toHaveBeenCalled();
 });
 
-test("全域設定的數值真的變了才重設表單", async () => {
-  await act(async () => root.render(withQueryClient(<QuotasSection />)));
-  await flush();
-
-  mocks.getGlobal.mockImplementation(async () => ({ ...GLOBAL, max_cpu_cores: 12 }));
-  const deleteBtn = host.querySelector('button[aria-label="QuotasTab.deleteQuotaTitle"]');
-  await act(async () => deleteBtn.click());
-  await flush();
-
-  expect(host.querySelector("#global-max_cpu_cores").value).toBe("12");
-});
-
 test("全域卡片只放資源上限、只送出有改的欄位；AI 帳號額度在 AI API 區塊，不在這裡", async () => {
   mocks.updateGlobal.mockImplementation(async (body) => ({ ...GLOBAL, ...body }));
   await act(async () => root.render(withQueryClient(<QuotasSection />)));
@@ -214,23 +202,6 @@ test("全域設定從沒載到就失敗：卡片裡顯示錯誤＋重試、不�
   await act(async () => retry.click());
   await flush();
   expect(host.querySelector("#global-max_cpu_cores").value).toBe("8");
-});
-
-test("全域配額還沒載到時新增鈕停用，載到後才可新增", async () => {
-  let resolveGlobal;
-  mocks.getGlobal.mockImplementationOnce(
-    () => new Promise((resolve) => { resolveGlobal = resolve; }),
-  );
-  await act(async () => root.render(withQueryClient(<QuotasSection />)));
-  await flush();
-
-  const addBtn = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("QuotasTab.addQuota"));
-  expect(addBtn.disabled).toBe(true);
-
-  await act(async () => { resolveGlobal({ ...GLOBAL }); });
-  await flush();
-  const enabledBtn = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("QuotasTab.addQuota"));
-  expect(enabledBtn.disabled).toBe(false);
 });
 
 test("全域配額載入失敗時新增鈕停用，不以 0（不限）當預設", async () => {

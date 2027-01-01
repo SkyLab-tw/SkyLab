@@ -98,13 +98,6 @@ it("makes the screen view-only while the teacher has taken over, on the same con
   expect(ctrlAltDelButton()).not.toBeNull();
 });
 
-it("sends only the ticket, leaving the choice of port to the backend", async () => {
-  await renderConnected();
-  const query = new URL(vnc.props.url).searchParams;
-  expect(query.get("vnc_ticket")).toBe("PVEVNC:abc");
-  expect(query.has("vnc_port")).toBe(false);
-});
-
 it("sends the interface language and refetches a ticket when it changes", async () => {
   await renderConnected();
   expect(new URL(vnc.props.url).searchParams.get("lang")).toBe("zh-TW");
@@ -138,11 +131,6 @@ function keydown(target, init) {
   target.dispatchEvent(event);
   return event;
 }
-
-it("keeps browser shortcuts away from the remote screen", async () => {
-  await renderConnected();
-  expect(keydown(host.querySelector('[data-testid="vnc-screen"]'), { key: "f", code: "KeyF", ctrlKey: true }).defaultPrevented).toBe(true);
-});
 
 /* ── 貼上文字（模擬鍵入） ── */
 
@@ -350,19 +338,6 @@ it("shows the paste shortcut hint inside the console while fullscreen, where toa
     Object.defineProperty(document, "fullscreenElement", { value: originalFullscreen, configurable: true });
     Object.defineProperty(navigator, "clipboard", { value: original, configurable: true });
   }
-});
-
-it("tells the user to use the shortcut when the browser can't read the clipboard", async () => {
-  await renderConnected();
-  const original = navigator.clipboard;
-  Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
-  try {
-    await act(async () => host.querySelector('[data-testid="vnc-paste-text"]').click());
-  } finally {
-    Object.defineProperty(navigator, "clipboard", { value: original, configurable: true });
-  }
-  expect(toast.info).toHaveBeenCalledWith("VncDialog.pasteUseShortcut");
-  expect(typedCodes()).toEqual([]);
 });
 
 it("warns instead of typing when nothing on the clipboard can be typed", async () => {

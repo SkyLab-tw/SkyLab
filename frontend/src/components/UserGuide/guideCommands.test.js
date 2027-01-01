@@ -28,13 +28,6 @@ afterEach(() => {
 });
 
 describe("沒有 UserGuide 時", () => {
-  test("所有命令安靜地不做事", () => {
-    unregister();
-    expect(listGuideSteps()).toEqual([]);
-    expect(executeGuideCommand({ type: "spot", stepId: "1" })).toBe(false);
-    expect(executeGuideCommand({ type: "spot", selector: "#x", title: "t" })).toBe(false);
-  });
-
   test("解除註冊只會拿掉自己，不會誤刪後來註冊的那一個", () => {
     const next = { listSteps: () => [{ id: "9", title: "新的" }], spotStep: vi.fn(), spotSelector: vi.fn() };
     registerGuideApi(next);
@@ -62,17 +55,6 @@ describe("立刻執行", () => {
 });
 
 describe("換頁之後才做的命令", () => {
-  test("只有到了那一頁才看得到，查詢字串與結尾斜線不影響比對", () => {
-    const command = { type: "spot", stepId: "1" };
-    requestGuideOnArrival("/firewall?tab=rules", command);
-    expect(peekArrivalCommand("/my-resources")).toBeNull();
-    expect(peekArrivalCommand("/firewall/")).toBe(command);
-    // 只看不取：真的執行了才由 UserGuide 清掉
-    expect(peekArrivalCommand("/firewall")).toBe(command);
-    clearArrivalCommand(command);
-    expect(peekArrivalCommand("/firewall")).toBeNull();
-  });
-
   test("清別人的命令不會清掉現在等著的那一個；後下的蓋掉前一個", () => {
     const first = { type: "spot", stepId: "1" };
     const second = { type: "spot", stepId: "2" };

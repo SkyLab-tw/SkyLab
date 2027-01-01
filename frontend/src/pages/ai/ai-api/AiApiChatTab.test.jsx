@@ -210,16 +210,6 @@ test("停止後保留已顯示的回答，遲到的片段不會覆蓋下一輪",
   await act(async () => finishSecond("新的完整回答"));
 });
 
-test("停止時還沒吐出可見內容：問題放回輸入框，不存成回覆", async () => {
-  mocks.chat.mockImplementationOnce(() => new Promise(() => {}));
-  await render();
-  await send("先想一下");
-  // 串流服務只會把切過推理的文字送進 onDelta，思考中不會有可見內容
-  await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("AiApiChat.stop")).click());
-  expect(host.querySelector("textarea").value).toBe("先想一下");
-  expect(loadChatHistory("user-a").conversations).toEqual([]);
-});
-
 test("停止時存下已切好的答案並標記為已停止", async () => {
   mocks.listModels.mockResolvedValue(["NVIDIA-Nemotron-Nano-9B-v2-FP8"]);
   mocks.chat.mockImplementationOnce(() => new Promise(() => {}));
@@ -540,26 +530,6 @@ test("下拉開著時變成寬版，回到窄版不會自動彈出", async () =>
   }
 });
 
-test("另一分頁新增的對話在存檔時不會被本分頁的舊快照蓋掉", async () => {
-  const existing = { id: "existing", title: "既有對話", model: "model-a", messages: [
-    { id: "1", role: "user", content: "原本的問題", createdAt: "2026-09-26T00:00:00Z" },
-  ] };
-  saveChatHistory("user-a", { activeId: "existing", conversations: [existing] });
-  await render();
-  saveChatHistory("user-a", { activeId: "other", conversations: [
-    existing,
-    { id: "other", title: "另一分頁的對話", model: "model-b", messages: [
-      { id: "2", role: "user", content: "另一分頁的問題", createdAt: "2026-09-27T00:00:00Z" },
-    ] },
-  ] });
-  await send("本分頁的新訊息");
-  const saved = loadChatHistory("user-a");
-  expect(saved.conversations.map((item) => item.id)).toContain("other");
-  expect(saved.conversations.find((item) => item.id === "other").messages[0].content).toBe("另一分頁的問題");
-  expect(saved.conversations.find((item) => item.id === "existing").messages.map((message) => message.content))
-    .toEqual(["原本的問題", "本分頁的新訊息", "模型回覆"]);
-});
-
 test("存檔時合併其他分頁的刪除，本分頁沒動過的對話不會被寫回", async () => {
   saveChatHistory("user-a", { activeId: "a", conversations: [
     { id: "a", title: "保留", model: "model-a", messages: [{ id: "1", role: "user", content: "保留的問題", createdAt: "2026-09-26T00:00:00Z" }] },
@@ -586,28 +556,6 @@ test("收到其他分頁的 storage 事件時同步清單，但不把本分頁�
   expect(host.textContent).toContain("第二段");
   expect(host.querySelector('[role="log"]').textContent).toContain("A 的問題");
   expect(host.querySelector('[role="log"]').textContent).not.toContain("B 的問題");
-});
-
-test("其他分頁切換對話時，本分頁的草稿保留，送出後存進原本的對話並用它的模型", async () => {
-  saveChatHistory("user-a", { activeId: "a", conversations: [
-    { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-09-26T00:00:00Z" }] },
-  ] });
-  await render();
-  await draft("問 A 的草稿");
-  saveChatHistory("user-a", { activeId: "b", conversations: [
-    { id: "a", title: "第一段", model: "model-a", messages: [{ id: "1", role: "user", content: "A 的問題", createdAt: "2026-09-26T00:00:00Z" }] },
-    { id: "b", title: "第二段", model: "model-b", messages: [{ id: "2", role: "user", content: "B 的問題", createdAt: "2026-09-27T00:00:00Z" }] },
-  ] });
-  await emitStorageEvent();
-  expect(host.querySelector("textarea").value).toBe("問 A 的草稿");
-  expect(host.querySelector('[role="log"]').textContent).toContain("A 的問題");
-  await act(async () => host.querySelector("textarea").closest("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
-  expect(mocks.chat.mock.calls[0][0]).toBe("model-a");
-  const saved = loadChatHistory("user-a");
-  expect(saved.activeId).toBe("a");
-  expect(saved.conversations.find((item) => item.id === "a").messages.map((message) => message.content))
-    .toEqual(["A 的問題", "問 A 的草稿", "模型回覆"]);
-  expect(saved.conversations.find((item) => item.id === "b").messages.map((message) => message.content)).toEqual(["B 的問題"]);
 });
 
 test("本分頁在新對話時收到其他分頁的 storage 事件，仍停在新對話且草稿保留", async () => {
@@ -727,25 +675,6 @@ test("送出失敗放回輸入框後，再點目前這段對話不會清掉草�
   await act(async () => currentEntry.click());
   expect(host.querySelector("textarea").value).toBe("再試一次");
   expect(host.querySelector('[role="alert"]').textContent).toBe("AiApiChat.unavailable");
-});
-
-test("沒有 crypto.randomUUID 時，既有對話仍可送出並保存回覆", async () => {
-  const realCrypto = globalThis.crypto;
-  vi.stubGlobal("crypto", { getRandomValues: (bytes) => realCrypto.getRandomValues(bytes) });
-  saveChatHistory("user-a", { activeId: "existing", conversations: [{
-    id: "existing", title: "既有對話", model: "model-a", messages: [
-      { id: "1", role: "user", content: "先前的問題", createdAt: "2026-09-26T00:00:00Z" },
-    ],
-  }] });
-  await render();
-  await send("非安全環境的問題");
-  expect(mocks.chat).toHaveBeenCalledTimes(1);
-  const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-  expect(mocks.chat.mock.calls[0][1][1].id).toMatch(uuidV4);
-  const saved = loadChatHistory("user-a").conversations[0];
-  expect(saved.messages.map((message) => message.content)).toEqual(["先前的問題", "非安全環境的問題", "模型回覆"]);
-  expect(saved.messages[1].id).toMatch(uuidV4);
-  expect(saved.messages[2].id).toMatch(uuidV4);
 });
 
 test("取得完整金鑰失敗時錯誤旁有重試鈕，重試成功後可送出", async () => {

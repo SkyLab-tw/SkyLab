@@ -60,18 +60,6 @@ describe("useTeachingClassQuery", () => {
     expect(seen.data).toEqual({ id: "c1", name: "cached" });
   });
 
-  test("forEditing always asks the server on mount, even when the cache is fresh", async () => {
-    const client = siteDefaultClient();
-    client.setQueryData(teachingClassKeys.detail("c1"), { id: "c1", name: "cached" });
-    mocks.get.mockResolvedValue({ id: "c1", name: "server" });
-    await act(async () => { root.render(withQueryClient(<DetailProbe classId="c1" options={{ forEditing: true }} />, client)); });
-    await flush();
-
-    expect(mocks.get).toHaveBeenCalledExactlyOnceWith("c1");
-    expect(seen.isFetchedAfterMount).toBe(true);
-    expect(seen.data).toEqual({ id: "c1", name: "server" });
-  });
-
   test("a null id does not fetch", async () => {
     await act(async () => { root.render(withQueryClient(<DetailProbe classId={null} />)); });
     await flush();

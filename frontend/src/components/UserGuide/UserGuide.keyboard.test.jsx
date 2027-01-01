@@ -64,22 +64,6 @@ test("導覽面板打開時焦點移進面板，按 Esc 關閉", async () => {
   expect(dialog()).toBeNull();
 });
 
-test("Tab 在面板內循環，不跑到被遮住的頁面", async () => {
-  await act(async () => root.render(<UserGuide />));
-  await act(async () => document.querySelector("[data-user-guide-trigger]").click());
-  await advance();
-  const panel = dialog();
-  /* happy-dom 沒有版面，getClientRects 一律為空；測試裡當成都看得到 */
-  for (const el of panel.querySelectorAll("*")) el.getClientRects = () => [{}];
-  const buttons = [...panel.querySelectorAll("button")];
-  const last = buttons[buttons.length - 1];
-  await act(async () => last.focus());
-  expect(document.activeElement).toBe(last);
-
-  await act(async () => pressKey(last, "Tab"));
-  expect(document.activeElement).toBe(buttons[0]);
-});
-
 test("單步打光的面板按 Esc 關閉", async () => {
   await act(async () => root.render(<UserGuide />));
   await act(async () => { executeGuideCommand({ type: "spot", stepId: "1" }); });

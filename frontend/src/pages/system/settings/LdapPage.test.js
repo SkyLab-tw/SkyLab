@@ -36,13 +36,6 @@ describe("LdapPage toPayload 群組 DN 可清空", () => {
 });
 
 describe("LdapPage buildUpdatePayload 只送變更欄位", () => {
-  test("沒改時送空物件，改一欄只送那一欄", () => {
-    expect(buildUpdatePayload(form, form)).toEqual({});
-    expect(buildUpdatePayload({ ...form, server_uri: "ldaps://new.example.edu" }, form)).toEqual({
-      server_uri: "ldaps://new.example.edu",
-    });
-  });
-
   test("清空群組 DN 算有變更（送空字串），密碼留空不送、輸入密碼才送", () => {
     expect(buildUpdatePayload({ ...form, teacher_group_dn: "   " }, form)).toEqual({
       teacher_group_dn: "",

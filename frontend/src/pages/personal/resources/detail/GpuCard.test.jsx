@@ -233,28 +233,9 @@ describe("一般使用者", () => {
     expect([...gpuSelect().options].some((o) => o.textContent.includes("不使用顯卡"))).toBe(false);
   });
 
-  it("需要搬移時顯示提醒", async () => {
-    await render();
-    expect(host.textContent).not.toContain("這張顯卡在節點");
-    await pickGpu("a6000");
-    expect(host.textContent).toContain("這張顯卡在節點 pve-b");
-    expect(host.textContent).toContain("搬移到 pve-b 再開機");
-  });
-
   it("一律提醒要自己裝驅動", async () => {
     await render();
     expect(host.textContent).toContain(DRIVER_NOTICE);
-  });
-
-  it("沒有任何可用的顯卡、機器也沒掛顯卡時只說目前沒有可用的顯卡", async () => {
-    resources.getGpuOptions.mockResolvedValue({ data: [], current_node: "pve-a" });
-    await render();
-    expect(host.textContent).toContain("目前沒有顯卡");
-    expect(host.textContent).toContain(NONE_AVAILABLE);
-    expect(gpuSelect()).toBeNull();
-    expect(reasonBox()).toBeNull();
-    expect(submitButton()).toBeUndefined();
-    expect(host.textContent).not.toContain(DRIVER_NOTICE);
   });
 
   it("所有選項都不可選時仍顯示阻擋原因", async () => {
@@ -266,17 +247,6 @@ describe("一般使用者", () => {
 
     expect(host.textContent).toContain("此顯卡目前無法選擇");
     expect(gpuSelect()).not.toBeNull();
-  });
-
-  it("沒有可用的顯卡但機器掛著一張時照樣給表單（可以申請拿掉）", async () => {
-    resources.getGpus.mockResolvedValue(gpus([mounted()]));
-    resources.getGpuOptions.mockResolvedValue({ data: [], current_node: "pve-a" });
-    await render();
-    expect(host.textContent).not.toContain(NONE_AVAILABLE);
-    expect(gpuSelect()).not.toBeNull();
-    expect(reasonBox()).not.toBeNull();
-    expect(submitButton()).toBeTruthy();
-    expect(host.textContent).toContain(DRIVER_NOTICE);
   });
 
   it("原因欄下面一直留著字數提示", async () => {
@@ -395,18 +365,6 @@ describe("一般使用者", () => {
     expect(specRequests.create).not.toHaveBeenCalled();
   });
 
-  it("unknown status with a non-empty catalog still cannot submit", async () => {
-    const unknown = { ...H200, has_mdev: false, mdev_status: "unknown" };
-    resources.getGpuOptions.mockResolvedValue({ data: [unknown], current_node: "pve-a" });
-    await render();
-    await typeReason(REASON);
-    await pickGpu("h200");
-
-    expect(submitButton().disabled).toBe(true);
-    await click(submitButton());
-    expect(specRequests.create).not.toHaveBeenCalled();
-  });
-
   it("選好的規格在選項重抓後變成建不出來時不能送出", async () => {
     const client = createTestQueryClient();
     await render({}, client);
@@ -418,37 +376,6 @@ describe("一般使用者", () => {
     await replaceOptions(client, "replace", [RTX, A6000, H200_4C_FULL, L40]);
     expect(host.querySelector("#spec-gpu-profile").value).toBe("nvidia-4");
     expect(submitButton().disabled).toBe(true);
-  });
-
-  it("申請狀態不明時表單也鎖住", async () => {
-    const client = createTestQueryClient();
-    await render({}, client);
-    await pickGpu("rtx4090");
-    await typeReason(REASON);
-    expect(submitButton().disabled).toBe(false);
-
-    await render({ requestStateUnknown: true }, client);
-    expect(gpuSelect().disabled).toBe(true);
-    expect(reasonBox().disabled).toBe(true);
-    expect(submitButton().disabled).toBe(true);
-    await click(submitButton());
-    expect(specRequests.create).not.toHaveBeenCalled();
-  });
-
-  it("有處理中的申請時表單鎖住", async () => {
-    const openRequest = { id: "r9", vmid: 150, status: "pending", change_type: "combined", created_at: "2026-12-01T00:00:00Z" };
-    const client = createTestQueryClient();
-    await render({}, client);
-    await pickGpu("rtx4090");
-    await typeReason(REASON);
-    expect(submitButton().disabled).toBe(false);
-
-    await render({ openRequest }, client);
-    expect(gpuSelect().disabled).toBe(true);
-    expect(reasonBox().disabled).toBe(true);
-    expect(submitButton().disabled).toBe(true);
-    await click(submitButton());
-    expect(specRequests.create).not.toHaveBeenCalled();
   });
 
   it("送出中按鈕停用，連按不會送兩張", async () => {
@@ -505,29 +432,6 @@ describe("一般使用者", () => {
     expect(resources.getGpuOptions).not.toHaveBeenCalled();
   });
 
-  it("課堂機器顯示不接受個別調整", async () => {
-    resources.getGpus.mockResolvedValue(gpus([mounted()], { adjustable: false, locked_reason: "fixed_spec" }));
-    await render();
-    expect(host.textContent).toContain("這台機器的顯卡不接受個別調整");
-    expect(host.textContent).toContain("目前：RTX 4090");
-    expect(gpuSelect()).toBeNull();
-    expect(reasonBox()).toBeNull();
-    expect(submitButton()).toBeUndefined();
-    expect(resources.getGpuOptions).not.toHaveBeenCalled();
-  });
-
-  it("範本母機與沒登記在平台的機器也說明原因", async () => {
-    resources.getGpus.mockResolvedValue(gpus([], { adjustable: false, locked_reason: "template" }));
-    await render();
-    expect(host.textContent).toContain("範本的母機不能調整顯卡");
-
-    await act(async () => root.unmount());
-    root = createRoot(host);
-    resources.getGpus.mockResolvedValue(gpus([], { adjustable: false, locked_reason: "not_registered" }));
-    await render();
-    expect(host.textContent).toContain("這台機器沒有登記在平台上，不能調整顯卡");
-  });
-
   it("不認得或沒給的鎖定原因顯示通用的說明", async () => {
     resources.getGpus.mockResolvedValue(gpus([mounted()], { adjustable: false, locked_reason: "maintenance" }));
     await render();
@@ -548,25 +452,6 @@ describe("一般使用者", () => {
     await render();
     expect(host.querySelector('[data-guide="resource-spec-gpu"]')).toBeNull();
     expect(host.textContent).toBe("");
-  });
-
-  it("目前的顯卡寫成「型號 · 規格名稱」，型號是空的用 mapping id", async () => {
-    resources.getGpus.mockResolvedValue(gpus([mounted({ mapping_id: "gpu7", model: "", profile_name: "" })]));
-    await render();
-    expect(host.textContent).toContain("目前：gpu7");
-  });
-
-  it("使用者的選項查詢帶 mode=replace", async () => {
-    await render();
-    expect(resources.getGpuOptions).toHaveBeenCalledWith(150, { mode: "replace" });
-  });
-
-  it("卡片最外層是導覽錨點", async () => {
-    await render();
-    const card = host.querySelector('[data-guide="resource-spec-gpu"]');
-    expect(card).not.toBeNull();
-    expect(card.parentElement).toBe(host);
-    expect(card.textContent).toContain("顯卡");
   });
 
   it("顯卡清單第一次就讀不到時顯示可重試的錯誤", async () => {

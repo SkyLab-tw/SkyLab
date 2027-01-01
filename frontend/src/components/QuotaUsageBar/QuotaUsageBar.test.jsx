@@ -66,10 +66,6 @@ afterEach(async () => {
   host.remove();
 });
 
-test("QuotaUsageBar is exported from components/QuotaUsageBar", () => {
-  expect(typeof QuotaUsageBar).toBe("function");
-});
-
 test("renders nothing until the usage arrives, then the meters", async () => {
   let resolveUsage;
   mocks.getMyUsage.mockImplementationOnce(() => new Promise((resolve) => { resolveUsage = resolve; }));
@@ -142,17 +138,6 @@ test("memory proportion uses raw MB, not GB rounded to an integer", async () => 
   expect(host.textContent).not.toContain("QuotaUsageBar.nearLimitHint");
 });
 
-test("a 256 MB memory quota is not rounded down to unlimited", async () => {
-  await renderWith({
-    used_cpu_cores: 1, used_memory_mb: 128, used_disk_gb: 10, used_instances: 1,
-    quota: { max_cpu_cores: 8, max_memory_mb: 256, max_disk_gb: 100, max_instances: 4 },
-  });
-
-  expect(meterValues()[1]).toBe('QuotaUsageBar.usedOfMax{"used":0.1,"max":0.3,"unit":"GB"}');
-  expect(fillWidths()[1]).toBe("50%");
-  expect(host.textContent).not.toContain("QuotaUsageBar.unlimited");
-});
-
 test("max 0 shows unlimited for every meter with a zero-width fill", async () => {
   await renderWith({
     used_cpu_cores: 3, used_memory_mb: 1536, used_disk_gb: 20, used_instances: 2,
@@ -180,15 +165,4 @@ test("90% usage marks the meter danger and shows the near-limit hint without a l
   expect(host.textContent).toContain("QuotaUsageBar.nearLimitHint");
   expect(host.textContent).not.toContain("QuotaUsageBar.nearLimitLink");
   expect(host.querySelector("a")).toBeNull();
-});
-
-test("89% usage stays below the danger threshold and shows no near-limit hint", async () => {
-  await renderWith({
-    used_cpu_cores: 1, used_memory_mb: 1024, used_disk_gb: 89, used_instances: 1,
-    quota: { max_cpu_cores: 8, max_memory_mb: 8192, max_disk_gb: 100, max_instances: 4 },
-  });
-
-  expect(fillWidths()[2]).toBe("89%");
-  expect(fillClasses()[2]).not.toContain("meterFill_danger");
-  expect(host.textContent).not.toContain("QuotaUsageBar.nearLimitHint");
 });

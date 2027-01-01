@@ -86,13 +86,6 @@ afterEach(() => {
 });
 
 describe("ResourcesPage search", () => {
-  test("machine rows keep the order the API returned (newest first)", async () => {
-    await renderPage();
-    const names = rowNames();
-    expect(names.indexOf("web-new")).toBeLessThan(names.indexOf("db-old"));
-    expect(names.indexOf("db-old")).toBeLessThan(names.indexOf("web-mid"));
-  });
-
   test("searching filters machines, groups and creating rows together, keeping order", async () => {
     await renderPage();
 

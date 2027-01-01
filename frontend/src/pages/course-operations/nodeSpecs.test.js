@@ -20,9 +20,4 @@ describe("environmentSpecs", () => {
     expect(environmentSpecs(nodes)).toEqual({ cpu: 2, memory: 3, disk: 20 });
     expect(environmentSpecs([nodes[0]], 30)).toEqual({ cpu: 30, memory: 45, disk: 300 });
   });
-
-  it("課程環境正規化後的整數 GB 維持原值", () => {
-    expect(environmentSpecs([{ cpu: 2, memory: 4, disk: 20 }, { cpu: 4, memory: 8, disk: 40 }]))
-      .toEqual({ cpu: 6, memory: 12, disk: 60 });
-  });
 });

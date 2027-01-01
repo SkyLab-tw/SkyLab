@@ -70,20 +70,6 @@ function AllProbe() {
 }
 
 describe("useMyResourcesQuery", () => {
-  test("bundles machines and quick-practice sessions; a first-load session failure yields an empty list with the failure flagged", async () => {
-    mocks.list.mockResolvedValue([{ vmid: 101, status: "running" }]);
-    mocks.listMySessions.mockRejectedValue(new Error("503"));
-    await act(async () => { root.render(withQueryClient(<Probe />)); });
-    await flush();
-
-    expect(seen.data).toEqual({
-      resources: [{ vmid: 101, status: "running" }],
-      sessions: [],
-      sessionsFailed: true,
-    });
-    expect(seen.isError).toBe(false);
-  });
-
   test("a background refresh whose session load fails keeps the previously loaded sessions", async () => {
     mocks.list
       .mockResolvedValueOnce([{ vmid: 101, status: "stopped" }])

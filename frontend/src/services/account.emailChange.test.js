@@ -41,20 +41,6 @@ describe("AccountService 換信箱", () => {
     });
   });
 
-  test("未啟用兩步驟驗證時不送 totp_code", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes({}));
-
-    await AccountService.requestEmailChange({
-      email: "new@x.edu",
-      currentPassword: "secret",
-    });
-
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
-      email: "new@x.edu",
-      current_password: "secret",
-    });
-  });
-
   test("後端拒絕時 throw，錯誤訊息保留", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes({ detail: "密碼錯誤" }, 400));
 

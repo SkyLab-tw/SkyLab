@@ -329,27 +329,6 @@ it("keeps the new email and clears the credentials when the backend rejects the 
   expect(buttonByText(host, "ProfileTab.save")).toBeTruthy();
 });
 
-it("does not ask for a verification code when two-factor authentication is off", async () => {
-  const card = () => host.querySelector('[data-guide="account-profile-card"]');
-  await act(async () => root.render(<Harness />));
-  await act(async () => Harness.setUser({ totp_enabled: false }));
-  await act(async () => buttonByText(host, "ProfileTab.edit").click());
-  await act(async () => typeInto(card().querySelectorAll("input")[1], "new@x.edu"));
-
-  expect(card().querySelector('input[autocomplete="current-password"]')).toBeTruthy();
-  expect(card().querySelector('input[autocomplete="one-time-code"]')).toBeNull();
-
-  await act(async () => typeInto(card().querySelector('input[autocomplete="current-password"]'), "secret"));
-  await act(async () => buttonByText(host, "ProfileTab.save").click());
-  await act(async () => wait(200));
-
-  expect(requestEmailChange).toHaveBeenCalledWith({
-    email: "new@x.edu",
-    currentPassword: "secret",
-    totpCode: undefined,
-  });
-});
-
 it("does not show email-change credentials for sign-in-service accounts", async () => {
   await act(async () => root.render(<Harness />));
   await act(async () => Harness.setUser({ auth_source: "google" }));

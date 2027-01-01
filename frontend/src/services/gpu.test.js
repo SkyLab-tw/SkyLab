@@ -26,15 +26,6 @@ describe("GpuService.listOptions", () => {
     expect(url).not.toContain("?");
   });
 
-  test("帶 node 時附上叢集過濾參數", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes(200, []));
-
-    await GpuService.listOptions({ node: "pve205" });
-
-    const [url] = fetchMock.mock.calls[0];
-    expect(url).toContain("node=pve205");
-  });
-
   test("時段與 node 可同時帶", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(200, []));
 

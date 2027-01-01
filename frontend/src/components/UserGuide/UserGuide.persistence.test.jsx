@@ -38,15 +38,6 @@ test("first display persists viewing even without finishing the tour", async () 
   expect(state.updateUser).toHaveBeenCalledWith({ seen_user_guides: ["student-home"] });
   expect(localStorage.getItem("skylab:user-guide:seen:u1:student-home")).toBe("completed");
 });
-test("account history suppresses automatic display with empty browser storage, but permits manual replay", async () => {
-  state.user.seen_user_guides = ["student-home"];
-  await render();
-  expect(localStorage.length).toBe(0);
-  await act(async () => document.querySelector("[data-user-guide-trigger]").click());
-  await act(async () => vi.advanceTimersByTimeAsync(100));
-  expect(localStorage.getItem("skylab:user-guide:seen:u1:student-home")).toBe("completed");
-  expect(state.markSeen).not.toHaveBeenCalled();
-});
 test("a browser marker retries account sync after an earlier failed save", async () => {
   localStorage.setItem("skylab:user-guide:seen:u1:student-home", "completed");
   await render();

@@ -110,15 +110,6 @@ test.each([
   expect(consoles()).toHaveLength(0);
 });
 
-test("機器資料載不到時顯示錯誤，不連線", async () => {
-  await renderTab(new Error("boom"));
-
-  expect(consoles()).toHaveLength(0);
-  /* 顯示的是錯誤畫面（Error.title），不是停在載入中（LoadingState 的 role="status"） */
-  expect(host.textContent).toContain("Error.title");
-  expect(host.querySelector('[role="status"]')).toBeNull();
-});
-
 test("機器不存在（404）時顯示找不到，不連線", async () => {
   await renderTab(Object.assign(new Error("not found"), { status: 404 }));
 

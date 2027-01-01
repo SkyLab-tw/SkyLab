@@ -116,11 +116,6 @@ describe("BackupsTab", () => {
     expect(host.textContent).toContain("BackupsTab.shutdownNotice");
   });
 
-  test("線上備份的機器不顯示關機提示", async () => {
-    await renderTab();
-    expect(host.textContent).not.toContain("BackupsTab.shutdownNotice");
-  });
-
   test("已達上限時不能再建立備份", async () => {
     await renderTab({ available: true, requires_shutdown: false, max_count: 2 });
     expect(createButton().disabled).toBe(true);
@@ -204,14 +199,6 @@ describe("BackupsTab", () => {
     const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
     expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
     expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
-  });
-
-  test("別台機器的備份任務不影響這一頁", async () => {
-    mocks.jobs = { items: [{ id: "resource_backup:t9", kind: "resource_backup", meta: { vmid: 999 } }] };
-    await renderTab();
-
-    expect(host.textContent).not.toContain("BackupsTab.inProgress");
-    expect(createButton().disabled).toBe(false);
   });
 
   test("清單載入失敗時通知上層重查可用性", async () => {

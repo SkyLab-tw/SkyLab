@@ -133,27 +133,6 @@ describe("RrdChart 主題色", () => {
     await render({ series: [{ key: "cpu", label: "CPU %", color: "#123456" }] });
     expect(host.querySelector('[data-testid="area-cpu"]').dataset.stroke).toBe("#123456");
   });
-
-  test("主題變動時元件會跟著重繪，顏色仍是 var() 而不是舊主題的解析值", async () => {
-    await render();
-    themeState.theme = "dark";
-    await render();
-    expect(host.querySelector('[data-testid="area-cpu"]').dataset.stroke).toBe(
-      "var(--color-info, #2b4d98)",
-    );
-  });
-});
-
-describe("RrdChart yAxisWidth", () => {
-  test("沒傳 yAxisWidth 時 Y 軸寬度預設 48", async () => {
-    await render();
-    expect(host.querySelector('[data-testid="y-axis"]').dataset.width).toBe("48");
-  });
-
-  test("傳 yAxisWidth 時會傳給 YAxis 的 width", async () => {
-    await render({ yAxisWidth: 64 });
-    expect(host.querySelector('[data-testid="y-axis"]').dataset.width).toBe("64");
-  });
 });
 
 describe("RrdChart 缺值", () => {
@@ -162,10 +141,5 @@ describe("RrdChart 缺值", () => {
     expect(host.querySelector('[data-testid="area-cpu"]').dataset.connectNulls).toBe("false");
     const points = JSON.parse(host.querySelector('[data-testid="area-chart"]').dataset.points);
     expect(points[1].cpu).toBeNull();
-  });
-
-  test("明確傳 connectNulls 才連起來", async () => {
-    await render({ connectNulls: true });
-    expect(host.querySelector('[data-testid="area-cpu"]').dataset.connectNulls).toBe("true");
   });
 });

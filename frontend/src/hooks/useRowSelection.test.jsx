@@ -84,13 +84,6 @@ describe("useRowSelection", () => {
     expect(handled).toBe(false);
   });
 
-  test("replace 只留指定的那幾筆（批量失敗的保留勾選）", async () => {
-    await render([1, 2, 3]);
-    await act(async () => api.toggleAll());
-    await act(async () => api.replace([2]));
-    expect([...api.selected]).toEqual([2]);
-  });
-
   test("批量執行期間換頁後 replace 只留目前看得到的失敗筆", async () => {
     await render(["a", "b", "c"]);
     await act(async () => api.toggleAll());

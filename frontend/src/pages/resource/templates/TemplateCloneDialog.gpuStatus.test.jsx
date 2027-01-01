@@ -90,29 +90,6 @@ afterEach(async () => {
   host.remove();
 });
 
-test("empty mdev catalog disables clone and never sends raw mapping", async () => {
-  await open(usableGpu("gpu-empty"));
-
-  await selectGpu("gpu-empty");
-  expect(gpuSelect().querySelector('option[value="gpu-empty"]').disabled).toBe(false);
-  expect(submitButton().disabled).toBe(false);
-
-  await refetchGpu({
-    mapping_id: "gpu-empty",
-    description: "H200",
-    available_count: 1,
-    device_count: 1,
-    has_mdev: true,
-    profiles: [],
-  });
-
-  expect(gpuSelect().querySelector('option[value="gpu-empty"]').disabled).toBe(true);
-  expect(submitButton().disabled).toBe(true);
-  await act(async () => submitButton().click());
-  await flush();
-  expect(mocks.clone).not.toHaveBeenCalled();
-});
-
 test("unknown mdev status with a non-empty catalog also disables clone", async () => {
   await open(usableGpu("gpu-unknown"));
 

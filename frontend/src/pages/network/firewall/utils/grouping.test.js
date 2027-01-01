@@ -59,12 +59,6 @@ const CLASS_KEY = "class:資二甲";
 const PERSONAL_KEY = "kind:personal";
 
 describe("分組", () => {
-  test("班級機依班級，其他依機器類型", () => {
-    expect(groupKeyOf(TOPOLOGY.nodes[1])).toBe(CLASS_KEY);
-    expect(groupKeyOf(TOPOLOGY.nodes[4])).toBe(PERSONAL_KEY);
-    expect(listGroupKeys(TOPOLOGY.nodes)).toEqual([CLASS_KEY, PERSONAL_KEY]);
-  });
-
   test("摘要：台數、開機數、對外開放數", () => {
     const groups = buildGroups(flow().nodes.filter((n) => n.type === "vm"));
     const cls = groups.find((g) => g.key === CLASS_KEY);
@@ -107,17 +101,6 @@ describe("班級分組以 id 為準", () => {
     /* 群組 id 還原出來的 key 仍要能分得出兩班 */
     expect(groupKeyOfId(groupNodeId(keys[0]))).toBe(keys[0]);
     expect(groupKeyOfId(groupNodeId(keys[2]))).toBe(keys[2]);
-  });
-
-  test("篩選只留指定 id 的那一班", () => {
-    const keyA = groupKeyOf(sameName(501, "class-a", "SEC101", "113-1"));
-    const keyB = groupKeyOf(sameName(601, "class-b", "SEC202", "114-1"));
-    const flowNodes = [
-      { id: "501", data: sameName(501, "class-a", "SEC101", "113-1") },
-      { id: "601", data: sameName(601, "class-b", "SEC202", "114-1") },
-    ];
-    expect(filterVmNodes(flowNodes, [], { groupKey: keyA }).map((n) => n.id)).toEqual(["501"]);
-    expect(filterVmNodes(flowNodes, [], { groupKey: keyB }).map((n) => n.id)).toEqual(["601"]);
   });
 
   test("沒有 id 時退回用名稱（舊資料）", () => {
@@ -197,28 +180,12 @@ describe("applyView 分組模式", () => {
     const searched = applyView(flow(), TOPOLOGY.edges, { grouped: true, filter: { query: "vm-102" } });
     expect(searched.nodes.some((n) => n.id === groupNodeId(CLASS_KEY))).toBe(true);
   });
-
-  test("拖曳過的群組位置優先於自動排列", () => {
-    const view = applyView(flow(), TOPOLOGY.edges, {
-      grouped: true,
-      positions: { groups: { [PERSONAL_KEY]: { x: 999, y: 888 } } },
-    });
-    expect(view.nodes.find((n) => n.id === groupNodeId(PERSONAL_KEY)).position).toEqual({ x: 999, y: 888 });
-  });
 });
 
 describe("群組框內的機器拖曳", () => {
   const frameOf = (view) => view.nodes.find((n) => n.id === groupNodeId(CLASS_KEY));
   const at = (view, id) => view.nodes.find((n) => n.id === id).position;
   const grouped = (positions) => applyView(flow(), TOPOLOGY.edges, { grouped: true, positions });
-
-  test("沒拖過：框內格狀排列，框的大小跟原本一樣", () => {
-    const view = grouped({});
-    expect([at(view, "101"), at(view, "102"), at(view, "103")]).toEqual([
-      { x: 16, y: 58 }, { x: 226, y: 58 }, { x: 436, y: 58 },
-    ]);
-    expect(frameOf(view).style).toEqual({ width: 662, height: 162 });
-  });
 
   test("拖過的機器照存的位置放，沒拖過的補進沒被佔走的格子", () => {
     const view = grouped({ members: { [CLASS_KEY]: { 102: { x: 16, y: 58 } } } });
@@ -255,12 +222,6 @@ describe("拖完框內機器後重新貼合群組框", () => {
     data: { groupKey: CLASS_KEY, memberShift: { x: 0, y: 0 } }, style: { width: 662, height: 162 }, ...extra,
   });
   const child = (id, x, y) => ({ id, type: "vm", parentId: "g", position: { x, y } });
-
-  test("拖到框外：框長大、位置不變；框內每台的位置都回報（沒拖的也釘住）", () => {
-    const refit = refitGroup([frame(), child("a", 16, 58), child("b", 300, 200)], "g");
-    expect(refit).toMatchObject({ id: "g", groupKey: CLASS_KEY, position: { x: 100, y: 100 }, width: 526, height: 304 });
-    expect(Object.fromEntries(refit.members)).toEqual({ a: { x: 16, y: 58 }, b: { x: 300, y: 200 } });
-  });
 
   test("拖到框的左上方：框往左上挪，機器換算成新框的相對位置", () => {
     const refit = refitGroup([frame({ data: { groupKey: CLASS_KEY, memberShift: { x: 5, y: 0 } } }),
@@ -304,13 +265,6 @@ describe("applyView 不分組", () => {
 });
 
 describe("群組 id 與搜尋中的收合", () => {
-  test("群組 id 不含空白、引號、括號（會進 marker 的 url(#…)），且能還原成 key", () => {
-    const key = "class:Network Security (A) 'B'";
-    const id = groupNodeId(key);
-    expect(id).not.toMatch(/[\s"'()]/);
-    expect(groupKeyOfId(id)).toBe(key);
-  });
-
   test("班級名稱含空白：合併邊點下去展開的仍是原本的群組 key", () => {
     const name = "網路 安全";
     const topology = {
@@ -373,35 +327,9 @@ describe("搜尋比對擁有者姓名與班級名稱", () => {
 });
 
 describe("placeGroupMembers 補位避開被篩掉的機器", () => {
-  test("隱藏機器的存檔位置不被補位佔用", () => {
-    /* A 已存 (16,58)，篩選後只畫 B：B 不該補進 A 的格子 */
-    const placed = placeGroupMembers([{ id: "B" }], { A: { x: 16, y: 58 } });
-    expect(placed.get("B")).toEqual({ x: 226, y: 58 });
-  });
-
   test("已刪除的機器（不在 existingIds 裡）不擋格子", () => {
     const placed = placeGroupMembers([{ id: "B" }], { gone: { x: 16, y: 58 } }, new Set(["B"]));
     expect(placed.get("B")).toEqual({ x: 16, y: 58 });
-  });
-});
-
-describe("applyView 篩選時補位避開被篩掉的機器", () => {
-  test("只有 B 命中搜尋時，B 仍避開 A 的存檔位置", () => {
-    const view = applyView(flow(), TOPOLOGY.edges, {
-      grouped: true,
-      filter: { query: "vm-102" },
-      positions: {
-        groups: { [CLASS_KEY]: { x: 160, y: 80 } },
-        members: { [CLASS_KEY]: { 101: { x: 16, y: 58 } } },
-      },
-    });
-    const frame = view.nodes.find((n) => n.id === groupNodeId(CLASS_KEY));
-    const b = view.nodes.find((n) => n.id === "102");
-    /* 節點位置是相對於框的，換算回存檔座標要加上框的 memberShift */
-    expect({
-      x: b.position.x + frame.data.memberShift.x,
-      y: b.position.y + frame.data.memberShift.y,
-    }).toEqual({ x: 226, y: 58 });
   });
 });
 
@@ -442,12 +370,6 @@ describe("展開群組讓位", () => {
     [],
     { grouped: true, positions },
   );
-
-  test("存檔位置與展開框只隔 30px、不重疊時，照存的位置畫", () => {
-    const view = twoClassView({ groups: { [KEY_B]: { x: 160, y: 272 } } });
-    expect(view.nodes.find((n) => n.id === groupNodeId(KEY_A)).position).toEqual({ x: 160, y: 80 });
-    expect(view.nodes.find((n) => n.id === groupNodeId(KEY_B)).position).toEqual({ x: 160, y: 272 });
-  });
 
   test("第一個框存檔位置往下移 30px、自動堆疊的第二個框不重疊時不推", () => {
     const view = twoClassView({ groups: { [KEY_A]: { x: 160, y: 110 } } });

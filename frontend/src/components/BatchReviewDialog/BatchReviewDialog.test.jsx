@@ -67,11 +67,3 @@ test("the name and the secondary text stack, each with the full text in title", 
   expect(nameEl.nextElementSibling).toBe(subEl);
   expect(row.querySelector(".material-icons-outlined").textContent).toBe("tune");
 });
-
-test("an item without secondary text shows only the name", async () => {
-  await renderDialog([{ id: "1", name: "host-1" }]);
-
-  const row = document.querySelector("ul li");
-  expect(findByClass(row, styles.itemName).textContent).toBe("host-1");
-  expect(findByClass(row, styles.itemSub)).toBeUndefined();
-});

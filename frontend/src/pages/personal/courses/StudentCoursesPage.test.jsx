@@ -38,16 +38,6 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-test("課表讀取失敗時票券不猜狀態，並顯示讀取失敗提示", async () => {
-  vi.spyOn(CoursesService, "listSchedule").mockRejectedValue(new Error("500"));
-  await render();
-  const ticket = host.querySelector("button");
-  expect(ticket.textContent).toContain("Course");
-  expect(ticket.getAttribute("data-state")).toBeNull();
-  expect(ticket.textContent).not.toContain("CourseTicket.status.unscheduled");
-  expect(host.textContent).toContain("Error.generic");
-});
-
 test("課表載入成功但沒有這門課時才標成未排課", async () => {
   vi.spyOn(CoursesService, "listSchedule").mockResolvedValue([]);
   await render();

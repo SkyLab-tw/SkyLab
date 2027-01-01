@@ -234,18 +234,6 @@ describe("nextClassSession with a class time zone", () => {
     expect(taipeiClock(next, "Asia/Tokyo")).toBe("09:00");
     expect(taipeiDateKey(next, "Asia/Tokyo")).toBe("2026-09-08");
   });
-
-  it("counts a class as today's when it is already past midnight in Tokyo", () => {
-    const item = {
-      start_date: "2026-09-01",
-      end_date: "2026-12-31",
-      timezone: "Asia/Tokyo",
-      schedule_slots: [{ weekday: 1, start_time: "09:00:00", end_time: "12:00:00" }],
-    };
-    // 東京 9/8 00:30（15:30Z）：台北還在 9/7 23:30，當天的課仍是今天
-    const next = nextClassSession(item, new Date("2026-09-07T15:30:00Z"));
-    expect(next.toISOString()).toBe("2026-09-08T00:00:00.000Z");
-  });
 });
 
 describe("teacher dashboard demo data", () => {

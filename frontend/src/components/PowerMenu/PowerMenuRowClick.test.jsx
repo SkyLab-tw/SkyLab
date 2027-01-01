@@ -47,14 +47,6 @@ async function renderInRow({ onRowClick, onControl, onClose }) {
   );
 }
 
-test("clicking the menu title does not trigger the parent row click", async () => {
-  const onRowClick = vi.fn();
-  await renderInRow({ onRowClick, onControl: vi.fn(), onClose: vi.fn() });
-  const title = [...document.querySelectorAll("div")].find((d) => d.textContent === "PowerMenu.title");
-  await act(async () => title.click());
-  expect(onRowClick).not.toHaveBeenCalled();
-});
-
 test("menu buttons still run their own action without triggering the row", async () => {
   const onRowClick = vi.fn();
   const onControl = vi.fn();

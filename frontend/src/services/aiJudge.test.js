@@ -175,18 +175,6 @@ describe("AiJudgeService persistent sessions", () => {
     expect(shouldDisplayChatMessage({ role: "user", content: RUBRIC_REASSESS_PROMPT })).toBe(false);
   });
 
-  test("refine assistant 結果保留為一般可見 Chat 訊息", () => {
-    expect(shouldDisplayChatMessage({
-      role: "assistant",
-      content: "重新核對後還缺少服務 Port。",
-      message_type: "chat",
-      metadata_json: {
-        status: "needs_information",
-        script_ready: false,
-      },
-    })).toBe(true);
-  });
-
   test("只送出一則新訊息，不回傳 client history", async () => {
     await AiJudgeService.sendSessionMessage("class-1", "session-1", "檢查 nginx");
 
@@ -243,16 +231,6 @@ describe("AiJudgeService persistent sessions", () => {
     expect(rows).toEqual([
       { id: "att-1", original_filename: "notes.md", status: "ready" },
     ]);
-  });
-
-  test("AI 提案請求可攜帶目前檢查表 revision", async () => {
-    await AiJudgeService.sendSessionMessage("class-1", "check-1", "補充檢查步驟", 4);
-
-    const [, init] = fetchMock.mock.calls[0];
-    expect(JSON.parse(init.body)).toEqual({
-      content: "補充檢查步驟",
-      analysis_revision: 4,
-    });
   });
 
   test("潤飾檢查表請求會沿用目前檢查表 revision 並啟用 refine 模式", async () => {

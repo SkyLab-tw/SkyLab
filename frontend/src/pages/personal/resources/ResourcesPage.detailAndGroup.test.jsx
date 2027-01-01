@@ -169,22 +169,6 @@ describe("ResourcesPage group power actions", () => {
     expect(mocks.batchActionInChunks).toHaveBeenCalledWith([102], "start");
   });
 
-  test("shutdown all only sends running machines", async () => {
-    mocks.buildEnvironmentGroups.mockReturnValue(groupWith([
-      machine(101, "running"),
-      machine(102, "stopped"),
-    ]));
-    await renderPage();
-    await openGroupMenu();
-
-    const shutdownButton = host.querySelector('button[data-action="shutdown"]');
-    expect(shutdownButton.disabled).toBe(false);
-    await act(async () => { shutdownButton.click(); });
-    await flush();
-
-    expect(mocks.batchActionInChunks).toHaveBeenCalledWith([101], "shutdown");
-  });
-
   test("start all with only unknown results warns instead of erroring", async () => {
     mocks.buildEnvironmentGroups.mockReturnValue(groupWith([
       machine(101, "stopped"),

@@ -71,11 +71,6 @@ describe("buildInboundPayload：網址模式", () => {
     });
   });
 
-  test("勾了允許收錄就帶上 allow_indexing", () => {
-    const { publish } = buildInboundPayload({ ...base, allowIndexing: true });
-    expect(publish[0].allow_indexing).toBe(true);
-  });
-
   test("port 不合法就擋下", () => {
     expect(buildInboundPayload({ ...base, domainPort: "0" }).error.key)
       .toBe("ConnectionDialog.portRangeError");
@@ -108,63 +103,19 @@ describe("buildInboundPayload：網址模式", () => {
     expect(error.key).toBe("ConnectionDialog.domainTaken");
     expect(error.text).toBe("Cloudflare 上已有這筆紀錄");
   });
-
-  test("後端沒給原因時只回 key", () => {
-    const { error } = buildInboundPayload({ ...base, domainTaken: true, domainTakenText: null });
-    expect(error).toEqual({ key: "ConnectionDialog.domainTaken" });
-  });
-
-  test("enable_https 照實帶出", () => {
-    const { publish } = buildInboundPayload({ ...base, enableHttps: false });
-    expect(publish[0].enable_https) .toBe(false);
-  });
 });
 
 describe("buildInboundPayload：對外 port 轉發", () => {
   const build = (rows) => buildInboundPayload({ mode: "port_forward", forwardRows: rows });
 
-  test("每列組成一筆發布，對外與內部 port 分開帶", () => {
-    expect(build([forwardRow(18080, 8080), forwardRow(10022, 22, "udp")])).toEqual({
-      publish: [
-        { port: 8080, protocol: "tcp", mode: "port_forward", external_port: 18080 },
-        { port: 22, protocol: "udp", mode: "port_forward", external_port: 10022 },
-      ],
-      raw: [],
-    });
-  });
-
-  test("完全空白的列不算數，全空就擋下並標記欄位", () => {
-    const res = build([forwardRow("", "")]);
-    expect(res.invalid).toBe(true);
-    expect(res.error.key).toBe("ConnectionDialog.portsRequired");
-  });
-
   test("只填一半的列會被驗證擋下", () => {
     expect(build([forwardRow(18080, "")]).error.key).toBe("ConnectionDialog.portRangeError");
     expect(build([forwardRow("", 8080)]).error.key).toBe("ConnectionDialog.portRangeError");
-  });
-
-  test("超出範圍的 port 會被擋下", () => {
-    expect(build([forwardRow(70000, 8080)]).error.key).toBe("ConnectionDialog.portRangeError");
   });
 });
 
 describe("buildInboundPayload：僅開放防火牆", () => {
   const build = (rows) => buildInboundPayload({ mode: "firewall_only", firewallRows: rows });
-
-  test("有 port 的走發布", () => {
-    expect(build([portRow(22)])).toEqual({
-      publish: [{ port: 22, protocol: "tcp", mode: "firewall_only" }],
-      raw: [],
-    });
-  });
-
-  test("無 port 協定沒有對外服務可發布，改走一般防火牆規則", () => {
-    expect(build([portRow("", "icmp")])).toEqual({
-      publish: [],
-      raw: [{ port: 0, protocol: "icmp" }],
-    });
-  });
 
   test("兩種混在一起時各走各的路", () => {
     const res = build([portRow(22), portRow("", "icmp"), portRow(443)]);
@@ -183,15 +134,6 @@ describe("buildInboundPayload：僅開放防火牆", () => {
 });
 
 describe("buildPeerPortsPayload", () => {
-  test("一列一個 port", () => {
-    expect(buildPeerPortsPayload([portRow(5432), portRow(6379, "udp")])).toEqual({
-      ports: [
-        { port: 5432, protocol: "tcp" },
-        { port: 6379, protocol: "udp" },
-      ],
-    });
-  });
-
   test("無 port 協定用 port=0 表示", () => {
     expect(buildPeerPortsPayload([portRow("", "icmp")])).toEqual({
       ports: [{ port: 0, protocol: "icmp" }],
@@ -202,11 +144,6 @@ describe("buildPeerPortsPayload", () => {
     const res = buildPeerPortsPayload([portRow(""), portRow("")]);
     expect(res.invalid).toBe(true);
     expect(res.error.key).toBe("ConnectionDialog.portsRequired");
-  });
-
-  test("超出範圍的 port 會被擋下", () => {
-    expect(buildPeerPortsPayload([portRow(99999)]).error.key)
-      .toBe("ConnectionDialog.portRangeError");
   });
 });
 

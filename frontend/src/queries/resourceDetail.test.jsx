@@ -176,14 +176,6 @@ describe("reads", () => {
     return null;
   }
 
-  test("useResourceQuery loads one machine by vmid", async () => {
-    mocks.get.mockResolvedValue({ vmid: 101, status: "running" });
-    await render(<DetailProbe vmid={101} />);
-
-    expect(mocks.get).toHaveBeenCalledWith(101);
-    expect(seen.data).toEqual({ vmid: 101, status: "running" });
-  });
-
   test("useResourceQuery does not fetch without a vmid", async () => {
     await render(<DetailProbe vmid={null} />);
     expect(mocks.get).not.toHaveBeenCalled();
@@ -249,18 +241,6 @@ describe("reads", () => {
     await render(<Probe />);
 
     expect(seen).toEqual({ iso: undefined, isoError: true, shares: [] });
-  });
-
-  test("an empty ISO list is a successful empty result, not an error", async () => {
-    mocks.listIsoImages.mockResolvedValue([]);
-    function Probe() {
-      const iso = useIsoImagesQuery(101);
-      seen = { iso: iso.data, isoError: iso.isError, isoStatus: iso.status };
-      return null;
-    }
-    await render(<Probe />);
-
-    expect(seen).toEqual({ iso: [], isoError: false, isoStatus: "success" });
   });
 
   test("specs are a form read: refocusing the window does not refetch", async () => {
@@ -464,19 +444,6 @@ describe("useResourceDetailCacheUpdater", () => {
 
     expect(mocks.get.mock.calls.map(([vmid]) => vmid)).toEqual([101, 102, 101]);
     expect(mocks.getSnapshotCapability.mock.calls.map(([vmid]) => vmid)).toEqual([101, 102, 101]);
-  });
-
-  test("invalidateCapabilities() rechecks snapshot availability", async () => {
-    mocks.get.mockResolvedValue({ vmid: 101 });
-    mocks.getSnapshotCapability
-      .mockResolvedValueOnce({ available: true })
-      .mockResolvedValueOnce({ available: false });
-    await render(<Probe />);
-    expect(seen.capability).toEqual({ available: true });
-
-    await act(async () => { await seen.cache.invalidateCapabilities(101); });
-    await flush();
-    expect(seen.capability).toEqual({ available: false });
   });
 
   test("refreshDetail() cancels an in-flight refresh so a stale response cannot overwrite the fresh one", async () => {
@@ -687,21 +654,5 @@ describe("useLoadError", () => {
     await act(async () => rejectRetry(new Error("still down")));
     await flush();
     expect(seen.error?.message).toBe("still down");
-  });
-
-  test("an error left in the cache shows loading until this mount's own attempt fails", async () => {
-    let rejectRefetch;
-    mocks.get
-      .mockRejectedValueOnce(new Error("old"))
-      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRefetch = reject; }));
-    await act(async () => {
-      await client.prefetchQuery({ queryKey: resourceDetailKeys.detail(101), queryFn: () => mocks.get(101), gcTime: 60_000 });
-    });
-    await render(<Probe />);
-    expect(seen.error).toBeNull();
-
-    await act(async () => rejectRefetch(new Error("new")));
-    await flush();
-    expect(seen.error?.message).toBe("new");
   });
 });

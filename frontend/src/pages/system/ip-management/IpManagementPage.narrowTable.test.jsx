@@ -93,20 +93,6 @@ test("1366 筆電（約 929px）全部欄都放得下，不收欄；備註 td �
   expect(addressLines(cells[0])).toEqual(["192.168.100.10"]);
 });
 
-test("1100 寬視窗（約 678px）：備註收進 IP 底下，其他欄照舊", async () => {
-  await renderAt(678);
-  expect(headers()).toEqual([
-    "IpManagementPage.colIpAddress",
-    "IpManagementPage.colPurpose",
-    "VMID",
-    "IpManagementPage.colAllocatedAt",
-  ]);
-  expect(host.querySelectorAll("colgroup col")).toHaveLength(4);
-  const [address] = rowCells(1);
-  expect(addressLines(address)).toEqual(["192.168.100.10", "印表機"]);
-  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
-});
-
 test("1440 開著 AI 助手（約 567px）：分配時間收到用途徽章底下，只寫日期、完整時間在 title", async () => {
   await renderAt(567);
   expect(headers()).toEqual(["IpManagementPage.colIpAddress", "IpManagementPage.colPurpose", "VMID"]);

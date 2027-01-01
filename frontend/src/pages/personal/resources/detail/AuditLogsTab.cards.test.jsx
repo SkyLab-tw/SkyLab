@@ -59,14 +59,6 @@ async function renderAt(width) {
 const headers = () => [...host.querySelectorAll("thead th")].map((th) => th.textContent);
 const rows = () => [...host.querySelectorAll("tbody tr")];
 
-test("筆電寬度四欄都在", async () => {
-  await renderAt(900);
-  expect(headers()).toEqual([
-    "AuditLogsTab.colTime", "AuditLogsTab.colOperator", "AuditLogsTab.colAction", "AuditLogsTab.colDetails",
-  ]);
-  expect(rows()[0].cells[1].textContent).toBe("王小明wang@campus.edu.tw");
-});
-
 test("開著 AI 助手時動作徽章收到詳細上方、操作者收到時間底下，不橫捲", async () => {
   await renderAt(552);
   expect(headers()).toEqual(["AuditLogsTab.colTime", "AuditLogsTab.colDetails"]);

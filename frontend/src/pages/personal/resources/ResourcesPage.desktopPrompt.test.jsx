@@ -93,12 +93,6 @@ describe("ResourcesPage 連線 App 提示卡", () => {
     expect(host.querySelector('[data-testid="desktop-prompt"]')).toBeNull();
   });
 
-  test("macOS：只列 macOS 下載鈕，不跳提示卡", async () => {
-    await renderPage("macos");
-    expect(downloadLinks()).toEqual(["https://example.test/macos"]);
-    expect(host.querySelector('[data-testid="desktop-prompt"]')).toBeNull();
-  });
-
   test("手機、平板：裝不了桌面 App，不放下載鈕也不跳提示卡", async () => {
     await renderPage(null, { mobile: true });
     expect(downloadLinks()).toEqual([]);

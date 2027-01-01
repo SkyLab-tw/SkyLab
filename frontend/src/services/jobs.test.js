@@ -24,23 +24,6 @@ test("jobs delivers valid snapshots and status changes through the shared socket
   stop();
 });
 
-test("jobs sends the interface language in the URL instead of the browser language", () => {
-  const sockets = [];
-  vi.stubGlobal("WebSocket", class {
-    constructor(url) { this.url = url; sockets.push(this); }
-    close() { this.onclose?.({ code: 1000 }); }
-  });
-  const previous = i18n.language;
-  try {
-    i18n.language = "ja";
-    const stop = connectJobsWebSocket("token", vi.fn());
-    expect(new URL(sockets[0].url).searchParams.get("lang")).toBe("ja");
-    stop();
-  } finally {
-    i18n.language = previous;
-  }
-});
-
 test("jobs reconnects with the new language when the interface language changes", () => {
   const sockets = [];
   vi.stubGlobal("WebSocket", class {

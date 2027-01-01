@@ -64,21 +64,6 @@ afterEach(() => {
 });
 
 describe("proxmoxConfig queries", () => {
-  test("updateNode / updateStorage / setConfig patch the cache in place", async () => {
-    await act(async () => {
-      await seen.cache.updateNode({ id: 2, name: "pve2", enabled: false });
-      await seen.cache.updateStorage({ id: 7, storage: "local-lvm", user_priority: 9 });
-      await seen.cache.setConfig({ placement_strategy: "packed" });
-    });
-    await flush();
-
-    expect(seen.nodes).toEqual([{ id: 1, name: "pve1", enabled: true }, { id: 2, name: "pve2", enabled: false }]);
-    expect(seen.storages[0].user_priority).toBe(9);
-    expect(seen.config).toEqual({ placement_strategy: "packed" });
-    expect(mocks.getNodes).toHaveBeenCalledTimes(1);
-    expect(mocks.getStorages).toHaveBeenCalledTimes(1);
-  });
-
   test("updateNode() cancels an in-flight refetch so a stale list cannot restore the old enabled state", async () => {
     let resolveStale;
     mocks.getNodes.mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }));

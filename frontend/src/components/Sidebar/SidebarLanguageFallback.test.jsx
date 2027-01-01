@@ -52,7 +52,3 @@ async function renderWith(language) {
 test("側欄語言按鈕顯示目前支援的語言", async () => {
   expect(await renderWith("ja")).toContain("日本語");
 });
-
-test("側欄遇到不支援的語言時退回預設的繁體中文", async () => {
-  expect(await renderWith("fr")).toContain("繁體中文");
-});

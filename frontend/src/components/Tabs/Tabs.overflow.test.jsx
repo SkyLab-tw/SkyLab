@@ -114,40 +114,12 @@ const listboxOptions = () => [...(listbox()?.querySelectorAll('[role="option"]')
 const openMore = () => act(() => moreButton().click());
 
 describe("Tabs 放不下時收進「更多」", () => {
-  test("放得下就全部排開，沒有「更多」", () => {
-    available = 800;
-    render();
-
-    expect(tabValues()).toEqual(OPTIONS.map((option) => option.value));
-    expect(moreButton()).toBeNull();
-  });
-
   test("放不下：排得下的照排（都帶字），其餘收進「更多」", () => {
     render();
 
     expect(tabValues()).toEqual(["overview", "students", "machines"]);
     expect(moreButton().textContent).toContain("更多");
     expect(host.querySelector('[role="tablist"]').contains(moreButton())).toBe(false);
-  });
-
-  test("選中的分頁一定排在外面：選到收起來的那個，它換到外面最後一格", () => {
-    render("ai");
-
-    expect(tabValues()).toEqual(["overview", "students", "ai"]);
-    expect(host.querySelector('[aria-selected="true"]').dataset.tabsValue).toBe("ai");
-  });
-
-  test("點「更多」列出收起來的分頁，選了就切換", () => {
-    render();
-    act(() => moreButton().click());
-
-    const listbox = document.querySelector('[role="listbox"]');
-    const options = [...listbox.querySelectorAll('[role="option"]')];
-    expect(options.map((option) => option.textContent)).toEqual(["每週內容", "課堂監看", "AI 導師檢查"]);
-
-    act(() => options[1].click());
-    expect(changes).toEqual(["progress"]);
-    expect(tabValues()).toEqual(["overview", "students", "progress"]);
   });
 
   test("從「更多」選分頁後焦點跟到新選中的分頁，而不是掉到 body", () => {

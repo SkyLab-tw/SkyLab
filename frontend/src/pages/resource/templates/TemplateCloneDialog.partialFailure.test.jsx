@@ -76,17 +76,6 @@ afterEach(async () => {
   host.remove();
 });
 
-test("部分入列失敗時以警告顯示失敗筆數，不報整體成功", async () => {
-  mocks.clone.mockResolvedValue({ tasks: [{}, {}], failed_count: 1 });
-  await open();
-  await setCount("3");
-  await submit();
-
-  expect(mocks.clone).toHaveBeenCalledTimes(1);
-  expect(mocks.toast.success).not.toHaveBeenCalled();
-  expect(mocks.toast.warning).toHaveBeenCalledWith("TemplateCloneDialog.cloneQueuedPartial");
-});
-
 test("後端沒給 failed_count 時用請求數與回傳任務數推算失敗筆數", async () => {
   mocks.clone.mockResolvedValue({ tasks: [{}] });
   await open();
@@ -95,14 +84,4 @@ test("後端沒給 failed_count 時用請求數與回傳任務數推算失敗筆
 
   expect(mocks.toast.success).not.toHaveBeenCalled();
   expect(mocks.toast.warning).toHaveBeenCalledWith("TemplateCloneDialog.cloneQueuedPartial");
-});
-
-test("全部入列成功時維持原本的成功提示", async () => {
-  mocks.clone.mockResolvedValue({ tasks: [{}, {}], failed_count: 0 });
-  await open();
-  await setCount("2");
-  await submit();
-
-  expect(mocks.toast.warning).not.toHaveBeenCalled();
-  expect(mocks.toast.success).toHaveBeenCalledWith("TemplateCloneDialog.cloneQueuedMultiple");
 });

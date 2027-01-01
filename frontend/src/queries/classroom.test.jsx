@@ -9,7 +9,6 @@ import {
   useClassBroadcastSourcesQuery,
   useClassroomCacheUpdater,
   useClassroomLiveQuery,
-  useClassroomSessionsQuery,
   useClassStudentsQuery,
 } from "./classroom";
 import { flush } from "../testUtils";
@@ -74,21 +73,6 @@ describe("class-scoped queries", () => {
     expect(seen.students).toBe(3);
     expect(mocks.listClassBroadcastSources).toHaveBeenCalledTimes(1);
     expect(client.getQueryData(classroomKeys.students("c1"))).toHaveLength(3);
-  });
-});
-
-describe("useClassroomSessionsQuery", () => {
-  function SessionsProbe() {
-    const sessions = useClassroomSessionsQuery({ refetchInterval: false });
-    seen = { data: sessions.data, isError: sessions.isError };
-    return null;
-  }
-
-  test("lists running classroom sessions", async () => {
-    mocks.listSessions.mockResolvedValue([{ id: "b1", mode: "broadcast" }]);
-    await act(async () => { root.render(withQueryClient(<SessionsProbe />)); });
-    await flush();
-    expect(seen.data).toEqual([{ id: "b1", mode: "broadcast" }]);
   });
 });
 

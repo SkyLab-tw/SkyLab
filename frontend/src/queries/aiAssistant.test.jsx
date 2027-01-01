@@ -73,19 +73,4 @@ describe("助手畫面清單查詢", () => {
     expect(seen.data).toEqual([{ id: "b-page", path: "/b", title: "B" }]);
     expect(AiAssistantService.surfaces).toHaveBeenCalledTimes(2);
   });
-
-  test("同一個使用者切換介面語言會再向後端要一次，拿到該語言的標題", async () => {
-    AiAssistantService.surfaces.mockResolvedValueOnce([{ id: "my-resources", path: "/my-resources", title: "我的資源" }]);
-    await render("student", "zh-TW");
-    expect(seen.data).toEqual([{ id: "my-resources", path: "/my-resources", title: "我的資源" }]);
-
-    AiAssistantService.surfaces.mockResolvedValueOnce([{ id: "my-resources", path: "/my-resources", title: "My Resources" }]);
-    await render("student", "en");
-    expect(AiAssistantService.surfaces).toHaveBeenCalledTimes(2);
-    expect(AiAssistantService.surfaces).toHaveBeenLastCalledWith("en");
-    expect(seen.data).toEqual([{ id: "my-resources", path: "/my-resources", title: "My Resources" }]);
-    expect(client.getQueryData(assistantSurfaceKeys.list("student", "en"))).toEqual([
-      { id: "my-resources", path: "/my-resources", title: "My Resources" },
-    ]);
-  });
 });

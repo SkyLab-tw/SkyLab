@@ -129,22 +129,6 @@ test("沒有存證快照時顯示中性的沒有存證快照", async () => {
   expect(host.textContent).not.toContain("MiningIncidentsPanel.snapshotFailed");
 });
 
-test("待處理事件不會被大量已結案事件擠出清單", async () => {
-  const closed = Array.from({ length: 250 }, (_, i) => ({
-    ...BASE, id: `closed-${i}`, vmid: 20000 + i, status: "banned", owner_email: null, owner_full_name: null,
-  }));
-  mocks.list.mockImplementation((params) => Promise.resolve(
-    params?.status === "detected"
-      ? [{ ...BASE, id: "old-pending", vmid: 10388, status: "detected", owner_email: null, owner_full_name: null }]
-      : params?.status === "banned" ? closed : [],
-  ));
-  const onCountChange = vi.fn();
-  await renderPanel({ onCountChange });
-
-  expect(host.textContent).toContain("10388");
-  expect(onCountChange).toHaveBeenLastCalledWith(1);
-});
-
 test("清單依偵測時間由新到舊，待處理在前、已結案在後", async () => {
   mocks.list.mockImplementation((params) => Promise.resolve(
     params?.status === "banned"

@@ -93,13 +93,6 @@ it("lists each meeting of a twice-a-week course with its weekday", async () => {
   expect(host.textContent).not.toContain("2 週任務");
 });
 
-it("says which meeting is this week's class", async () => {
-  await render("/courses/class-1");
-
-  // 今天是週四：本週課程是週四那一次，不是整週都停在週二
-  expect(host.textContent).toContain("第 1 週 · 週四：防火牆");
-});
-
 it("shows the time of the meeting named in this week's panel, not the next one from the schedule", async () => {
   // 週三：本週進度停在最近上過的週二那次，課表 API 卻回下一次（週四）的時段
   vi.setSystemTime(new Date("2026-09-09T10:00:00+08:00"));

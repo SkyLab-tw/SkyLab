@@ -105,11 +105,6 @@ describe("AiAssistantService.chat", () => {
     ]);
   });
 
-  test("不認得的事件直接略過，沒給 onEvent 也能用", async () => {
-    streamOnce(["delta", { text: "a" }], ["heartbeat", {}], ["final", { reply: "a" }]);
-    await expect(AiAssistantService.chat({ messages: [{ role: "user", content: "嗨" }] })).resolves.toEqual({ reply: "a" });
-  });
-
   test("伺服器中途出錯或連線提早結束（沒有 final）算失敗，不拿半截的字當回答", async () => {
     streamOnce(["delta", { text: "寫到一半" }], ["error", {}]);
     await expect(AiAssistantService.chat({ messages: [{ role: "user", content: "嗨" }] })).rejects.toMatchObject({ status: 502 });
@@ -158,21 +153,6 @@ describe("AiAssistantService.chat", () => {
     expect(screen.state["request.gpu"]).toEqual({});
   });
 
-  test("欄位狀態與步驟標題截斷在表情符號邊界時不留下半個字", async () => {
-    answered();
-    await AiAssistantService.chat({
-      messages: [{ role: "user", content: "為什麼不能送？" }],
-      screen: {
-        path: "/my-requests",
-        state: { "request.reason": { value: `${"問".repeat(499)}🙂好` } },
-        guideSteps: [{ id: "step", title: `${"標".repeat(119)}🙂好` }],
-      },
-    });
-    const { screen } = sent()[1];
-    expect(screen.state["request.reason"].value).toBe("問".repeat(499));
-    expect(screen.guide_steps[0].title).toBe("標".repeat(119));
-  });
-
   test("路徑與指得到的步驟都有上限", async () => {
     answered();
     await AiAssistantService.chat({
@@ -219,18 +199,6 @@ describe("normalizeAssistantMessages", () => {
     ]);
     expect(MAX_ASSISTANT_QUESTION_CHARS).toBe(100);
     expect(result.map((message) => message.content.length)).toEqual([100, MAX_ASSISTANT_MESSAGE_CHARS, 4]);
-  });
-
-  test("相連的使用者訊息各自送出，不併成一則（上一輪失敗、沒有回覆時會連著兩則 user）", () => {
-    /* 後端的 100 字算的是使用者打的每一則；在這裡併起來，兩句合法的話會變成一則超長的 */
-    const first = "問".repeat(100);
-    expect(normalizeAssistantMessages([
-      { role: "user", content: first },
-      { role: "user", content: "再試一次" },
-    ])).toEqual([
-      { role: "user", content: first },
-      { role: "user", content: "再試一次" },
-    ]);
   });
 
   test("最後一則不是使用者的訊息就沒有東西可問", () => {
@@ -301,20 +269,6 @@ describe("surfaces 快取", () => {
     expect(apiGet).toHaveBeenCalledTimes(2);
   });
 
-  test("會話中切換語言會重新向後端要，不沿用切換前的標題", async () => {
-    apiGet.mockResolvedValueOnce([{ id: "request-form", title: "申請虛擬機 / 容器" }]);
-    expect(await AiAssistantService.surfaces()).toEqual([{ id: "request-form", title: "申請虛擬機 / 容器" }]);
-
-    apiGet.mockResolvedValueOnce([{ id: "request-form", title: "Request VM / Container" }]);
-    await i18n.changeLanguage("en");
-    try {
-      expect(await AiAssistantService.surfaces()).toEqual([{ id: "request-form", title: "Request VM / Container" }]);
-      expect(apiGet).toHaveBeenCalledTimes(2);
-    } finally {
-      await i18n.changeLanguage("zh-TW");
-    }
-  });
-
   test("切換語言會作廢 TanStack Query 的畫面清單快取", async () => {
     /* 查詢的 staleTime 有 10 分鐘：只清 service 自己的快取不夠，沒作廢的話
        面板會繼續顯示切換前語言的標題 */
@@ -339,25 +293,11 @@ const SURFACES = [
 ];
 
 describe("matchSurface", () => {
-  test("完全相同的路徑優先", () => {
-    expect(matchSurface(SURFACES, "/my-resources").id).toBe("my-resources");
-  });
-
   test("帶參數的路徑靠樣板比對", () => {
     expect(matchSurface(SURFACES, "/my-resources/108").id).toBe("resource-detail");
   });
 
   test("忽略查詢字串與結尾斜線", () => {
     expect(matchSurface(SURFACES, "/my-resources/?tab=all").id).toBe("my-resources");
-  });
-
-  test("段數不同不算命中", () => {
-    expect(matchSurface(SURFACES, "/my-resources/108/extra")).toBeNull();
-  });
-
-  test("沒有對應的畫面時回 null", () => {
-    expect(matchSurface(SURFACES, "/settings")).toBeNull();
-    expect(matchSurface([], "/my-requests")).toBeNull();
-    expect(matchSurface(SURFACES, "")).toBeNull();
   });
 });

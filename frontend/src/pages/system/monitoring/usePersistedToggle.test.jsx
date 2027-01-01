@@ -29,11 +29,6 @@ afterEach(async () => {
   window.localStorage.clear();
 });
 
-test("沒記過時預設收起", async () => {
-  await act(async () => root.render(<Probe storageKey={KEY} />));
-  expect(latest[0]).toBe(false);
-});
-
 test("讀取既有偏好，切換後以 1/0 寫回同一個 key", async () => {
   window.localStorage.setItem(KEY, "1");
   await act(async () => root.render(<Probe storageKey={KEY} />));

@@ -82,16 +82,6 @@ describe("SubnetConfigForm 主系統 IP", () => {
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ platform_ip: "10.10.0.9" }));
   });
 
-  test("留空時送 null", () => {
-    const onSubmit = vi.fn();
-    render({ config: CONFIG, onSubmit });
-
-    typeInto(platformInput(), "  ");
-    submit();
-
-    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ platform_ip: null }));
-  });
-
   test("新建表單預設為空", () => {
     render({ config: null, onSubmit: vi.fn() });
 

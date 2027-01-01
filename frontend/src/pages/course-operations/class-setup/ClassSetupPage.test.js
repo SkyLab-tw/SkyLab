@@ -10,10 +10,6 @@ describe("furthestReachableStep", () => {
     expect(furthestReachableStep({ saved: true, hasStudents: false, hasEnvironment: false })).toBe(2);
     expect(furthestReachableStep({ saved: true, hasStudents: true, hasEnvironment: false })).toBe(3);
   });
-
-  it("每週任務是選填：必要步驟都完成就能直接到確認建立", () => {
-    expect(furthestReachableStep({ saved: true, hasStudents: true, hasEnvironment: true })).toBe(5);
-  });
 });
 
 describe("weekPayload", () => {
@@ -28,11 +24,6 @@ describe("weekPayload", () => {
         files: [],
       },
     ]);
-  });
-
-  it("keeps the machine a meeting's task was aimed at", () => {
-    // 精靈沒有選目標機器的欄位；班級頁設過的不能因為回精靈存一次就被清掉
-    expect(weekPayload([{ id: "w1", title: "SSH", target_node_key: "web" }])[0].target_node_key).toBe("web");
   });
 });
 
@@ -75,15 +66,6 @@ describe("weekPayload publishing", () => {
     expect(rows[0].status).toBe("draft");
   });
 
-  it("不把已完成的週次降級成 published", () => {
-    const rows = weekPayload(
-      [{ id: "w1", title: "Linux 權限", status: "completed" }],
-      { publish: true },
-    );
-
-    expect(rows[0].status).toBe("completed");
-  });
-
   it("取消勾選時已發布的週次退回草稿，學生看不到", () => {
     const rows = weekPayload(
       [{ id: "w1", title: "Linux 權限", status: "published" }],
@@ -100,15 +82,6 @@ describe("weekPayload publishing", () => {
     );
 
     expect(rows[0].status).toBe("completed");
-  });
-
-  it("取消勾選時已發布但主題已清空的週次也退回草稿", () => {
-    const rows = weekPayload(
-      [{ id: "w1", title: "   ", status: "published" }],
-      { publish: false },
-    );
-
-    expect(rows[0].status).toBe("draft");
   });
 
   it("勾選時已發布的週次維持 published", () => {

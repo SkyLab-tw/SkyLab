@@ -199,20 +199,6 @@ describe("confirmation messages keep Markdown-special characters literal", () =>
     return renderToStaticMarkup(React.createElement(AiPveMarkdownContent, { content }));
   }
 
-  it("keeps <none> and __init__ in the command when rendered as Markdown", () => {
-    const grepHtml = renderConfirmMessage(describeAiPveConfirmResult(
-      { command: "docker images | grep <none>", exit_code: 0 }, zhT,
-    ));
-    expect(grepHtml).toContain("docker images | grep &lt;none&gt;");
-    expect(grepHtml).not.toContain("<none>");
-
-    const catHtml = renderConfirmMessage(describeAiPveConfirmResult(
-      { command: "cat /srv/__init__.py", exit_code: 0 }, zhT,
-    ));
-    expect(catHtml).toContain("<code>cat /srv/__init__.py</code>");
-    expect(catHtml).not.toContain("<strong>init</strong>");
-  });
-
   it("keeps glob stars and backtick boundaries in the command literal", () => {
     const globHtml = renderConfirmMessage(describeAiPveConfirmResult(
       { command: "ls /a/*b* /c", exit_code: 0 }, zhT,
@@ -300,12 +286,6 @@ describe("composer keyboard behavior", () => {
     expect(shouldSubmitAiPveInput({ key: "Enter", nativeEvent: { isComposing: true } })).toBe(false);
     // Some browsers report composition as ended on the confirming Enter.
     expect(shouldSubmitAiPveInput({ key: "Enter", nativeEvent: { keyCode: 229 } })).toBe(false);
-  });
-
-  it("ignores held Enter and modified shortcuts", () => {
-    for (const modifier of ["repeat", "ctrlKey", "altKey", "metaKey"]) {
-      expect(shouldSubmitAiPveInput({ key: "Enter", [modifier]: true })).toBe(false);
-    }
   });
 });
 

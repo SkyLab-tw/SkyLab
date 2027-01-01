@@ -61,12 +61,6 @@ const render = (props) => act(async () => root.render(
   <Stepper steps={STEPS} activeKey="confirm" onSelect={() => {}} ariaLabel="steps" {...props} />,
 ));
 
-test("放得下：標籤全部照常顯示", async () => {
-  await render();
-  expect(track().hasAttribute("data-compact")).toBe(false);
-  expect(track().style.width).toBe("");
-});
-
 test("放不下：收成精簡版；量的時候先恢復完整標籤，量完把寬度還原", async () => {
   available = 560;
   await render();

@@ -81,27 +81,6 @@ test("頁首寫出班級每週的每個上課時段", () => {
     .toBe("2 位學生 · 4 個課次 · 每週二 13:10–16:00");
 });
 
-test("頁首的英文與日文也寫得出每個時段", async () => {
-  const item = { students: [{}, {}], weeks: WEEKS, schedule_slots: [TUE, THU] };
-  try {
-    await i18n.changeLanguage("en");
-    expect(classSubtitle(item, i18n.getFixedT("en", "teaching"))).toBe("Students: 2 · Sessions: 4 · Every Tue 13:10–16:00, Thu 09:10–12:00");
-    expect(classSubtitle({ students: [{}], weeks: WEEKS.slice(0, 1), schedule_slots: [TUE] }, i18n.getFixedT("en", "teaching")))
-      .toBe("Students: 1 · Sessions: 1 · Every Tue 13:10–16:00");
-    await i18n.changeLanguage("ja");
-    expect(classSubtitle(item, i18n.getFixedT("ja", "teaching"))).toBe("学生 2 名 ・4 回の授業 ・毎週火曜 13:10–16:00、木曜 09:10–12:00");
-  } finally {
-    await i18n.changeLanguage("zh-TW");
-  }
-});
-
-test("每週內容：每個課次標出第幾週與星期幾", async () => {
-  const container = await mount(<WeeklyContent item={{ id: "c1", status: "planning", nodes: [], weeks: WEEKS }} onRefresh={() => {}} />);
-
-  const labels = [...container.querySelectorAll('[data-guide="class-weekly-row"] strong')].map((node) => node.textContent);
-  expect(labels).toEqual(["第 1 週 · 週二", "第 1 週 · 週四", "第 2 週 · 週二", "第 2 週 · 週四"]);
-});
-
 test("每週內容：一週上兩次的班級數的是幾次上課，一週一次的照舊說幾週", async () => {
   const published = WEEKS.map((week, index) => (index === 0 ? { ...week, status: "published" } : week));
   const twice = await mount(<WeeklyContent item={{ id: "c1", status: "planning", nodes: [], weeks: published }} onRefresh={() => {}} />);

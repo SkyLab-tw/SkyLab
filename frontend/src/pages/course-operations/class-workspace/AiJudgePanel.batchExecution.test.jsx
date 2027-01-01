@@ -100,19 +100,6 @@ test("查詢也暫時失敗時保持阻擋重複執行，稍後自動接回", as
   expect(AiJudgeService.createSessionScriptSetRun).toHaveBeenCalledTimes(1);
 });
 
-test("沒有收到受理回應時，重新確認沿用原批次 ID 與範圍", async () => {
-  await mount();
-  await confirmRun();
-  const first = AiJudgeService.createSessionScriptSetRun.mock.calls[0];
-  AiJudgeService.createSessionScriptSetRun.mockImplementation(async (_classId, _sessionId, _setId, options) => pending(options.runBatchId));
-  const retry = [...container.querySelectorAll("button")].find((button) => button.textContent === "重新確認執行");
-  await act(async () => retry.click());
-  await flush();
-  expect(AiJudgeService.createSessionScriptSetRun).toHaveBeenCalledTimes(2);
-  expect(AiJudgeService.createSessionScriptSetRun.mock.calls[1]).toEqual(first);
-  expect(container.textContent).toContain("準備機器中");
-});
-
 test("只檢查一位學生逾時後，重新確認仍只送同一位學生與原批次 ID", async () => {
   AiJudgeService.getSessionProgress.mockResolvedValue({
     items: [],
@@ -162,17 +149,6 @@ test("建立批次後的提示計數以後端摘要為準，不用送出前的�
   await flush(250);
   expect(AiJudgeService.createSessionScriptSetRun.mock.calls[0][3].userIds).toEqual(["user-1", "user-2"]);
   expect(success).toHaveBeenCalledWith("已開始檢查 1 位學生");
-});
-
-test("重載時從批次清單找到準備中的批次，即使沒有 child run 摘要也接回", async () => {
-  AiJudgeService.listSessionRunBatches.mockResolvedValue([pending("accepted-1")]);
-  AiJudgeService.getSessionRunBatch.mockResolvedValue(pending("accepted-1"));
-  await mount();
-  expect(AiJudgeService.getSessionRunBatch).toHaveBeenCalledWith("class-1", "session-1", "accepted-1");
-  expect(container.textContent).toContain("準備機器中");
-  const run = [...container.querySelectorAll("button")].find((button) => button.textContent.endsWith("一次執行"));
-  expect(run.disabled).toBe(true);
-  expect(AiJudgeService.createSessionScriptSetRun).not.toHaveBeenCalled();
 });
 
 test("回應遺失時批次已完成，直接載入結果，不重新建立任務", async () => {

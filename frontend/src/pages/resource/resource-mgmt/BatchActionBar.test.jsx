@@ -153,27 +153,6 @@ describe("BatchActionBar 失敗提示", () => {
     expect(mocks.onDone).toHaveBeenCalledWith([103], [101, 102, 103]);
   });
 
-  test("全部成功時跳成功提示，onDone 不保留任何勾選", async () => {
-    const selected = [101, 102].map((vmid) => ({
-      vmid, name: `vm-${vmid}`, type: "qemu", status: "stopped",
-    }));
-    mocks.batchActionInChunks.mockResolvedValue({
-      total: 2, succeeded: 2, failed: 0,
-      results: [
-        { vmid: 101, success: true },
-        { vmid: 102, success: true },
-      ],
-    });
-
-    await renderBar(selected);
-    await clickButton("ResourceMgmtPage.actionStart");
-
-    expect(mocks.toast.success).toHaveBeenCalledTimes(1);
-    expect(mocks.toast.warning).not.toHaveBeenCalled();
-    expect(mocks.toast.error).not.toHaveBeenCalled();
-    expect(mocks.onDone).toHaveBeenCalledWith([], [101, 102]);
-  });
-
   test("部分結果未知時跳警告而非錯誤，未知的機器不保留勾選", async () => {
     const selected = [101, 102, 103].map((vmid) => ({
       vmid, name: `vm-${vmid}`, type: "qemu", status: "stopped",

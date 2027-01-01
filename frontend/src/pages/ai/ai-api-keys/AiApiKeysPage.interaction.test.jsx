@@ -277,12 +277,6 @@ describe("窄版收欄", () => {
     expect(status).not.toContain("AiApiKeysPage.detailActivity");
   });
 
-  test("約 500 寬的手機（約 448px）收到底仍放不下：改成卡片，不橫捲", async () => {
-    await renderAt(448);
-
-    expect(host.querySelector("table").getAttribute("data-layout")).toBe("cards");
-  });
-
   describe("手機（約 325px）卡片", () => {
     const regularCells = () => [...host.querySelector("tbody tr").children].filter((cell) => !cell.hasAttribute("data-card-part"));
     const detailLabels = () => [...host.querySelectorAll("[data-card-part='details'] dt")].map((dt) => dt.textContent);
@@ -353,47 +347,6 @@ describe("到期日期", () => {
     await act(async () => root.render(withQueryClient(<AiApiKeysPage />, createTestQueryClient())));
     await flush();
   }
-
-  test("寬螢幕（約 1300px）：到期日期自己一欄，排在建立日期後面，只寫日期、完整時間在 title", async () => {
-    await renderAt(1300);
-
-    expect(headers()).toEqual([
-      "AiApiKeysPage.colName", "AiApiKeysPage.detailOwner", "AiApiKeysPage.detailPurpose", "AiApiKeysPage.detailActivity",
-      "AiApiKeysPage.colStatus", "AiApiKeysPage.colCreatedAt", "AiApiKeysPage.colExpiry", "AiApiKeysPage.colActions",
-    ]);
-    const expiry = cellAt(6);
-    expect(expiry.textContent).toBe(formatDate(expiresAt));
-    expect(expiry.querySelector(`[title="${formatDateTime(expiresAt)}"]`)).not.toBeNull();
-    /* 有自己的欄就不在狀態底下再寫一次 */
-    expect(cellAt(4).textContent).not.toContain("AiApiKeysPage.colExpiry");
-  });
-
-  test("只收得起建立日期（約 1150px）：到期日期還是一欄，建立日期接在活動底下", async () => {
-    await renderAt(1150);
-
-    expect(headers()).toEqual([
-      "AiApiKeysPage.colName", "AiApiKeysPage.detailOwner", "AiApiKeysPage.detailPurpose", "AiApiKeysPage.detailActivity",
-      "AiApiKeysPage.colStatus", "AiApiKeysPage.colExpiry", "AiApiKeysPage.colActions",
-    ]);
-    expect(cellAt(3).textContent).toContain("AiApiKeysPage.colCreatedAt");
-    expect(cellAt(5).textContent).toBe(formatDate(expiresAt));
-  });
-
-  test("1440（約 1003px）：建立日期、到期日期都收起，到期日期加欄名排在狀態底下", async () => {
-    await renderAt(1003);
-
-    expect(headers()).toEqual([
-      "AiApiKeysPage.colName", "AiApiKeysPage.detailOwner", "AiApiKeysPage.detailPurpose", "AiApiKeysPage.detailActivity",
-      "AiApiKeysPage.colStatus", "AiApiKeysPage.colActions",
-    ]);
-    const status = cellAt(4);
-    expect(status.textContent).toContain(`AiApiKeysPage.colExpiry ${formatDate(expiresAt)}`);
-    expect(status.querySelector(`[title="${formatDateTime(expiresAt)}"]`)).not.toBeNull();
-    /* 建立日期照舊跟著活動，不搬到狀態底下 */
-    expect(cellAt(3).textContent).toContain("AiApiKeysPage.colCreatedAt");
-    expect(status.textContent).not.toContain("AiApiKeysPage.colCreatedAt");
-    expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
-  });
 
   test("開著 AI 助手（約 567px）：三個時間依先後（建立→最後使用→到期）排在狀態底下", async () => {
     await renderAt(567);

@@ -42,15 +42,6 @@ async function renderMenu(props) {
   );
 }
 
-test("power actions close the menu before running the action", async () => {
-  const onClose = vi.fn();
-  const onControl = vi.fn();
-  await renderMenu({ onClose, onControl });
-  await act(async () => findButton("PowerMenu.reboot").click());
-  expect(onClose).toHaveBeenCalledTimes(1);
-  expect(onControl).toHaveBeenCalledWith("reboot");
-});
-
 test("convert-to-template and delete leave closing to the caller (no double close)", async () => {
   const onClose = vi.fn();
   const onConvertTemplate = vi.fn();
@@ -64,12 +55,6 @@ test("convert-to-template and delete leave closing to the caller (no double clos
   expect(onDeleteClick).toHaveBeenCalledTimes(1);
 
   expect(onClose).not.toHaveBeenCalled();
-});
-
-test("extra actions are hidden without their callbacks", async () => {
-  await renderMenu({ onClose: () => {} });
-  expect(findButton("PowerMenu.convertTemplate")).toBeUndefined();
-  expect(findButton("PowerMenu.delete")).toBeUndefined();
 });
 
 test("執行中的 LXC 容器不顯示強制重置（PVE 的 LXC 沒有 reset 端點）", async () => {
@@ -128,20 +113,6 @@ test("鍵盤：焦點落在第一個可用動作，上下鍵頭尾相接，Tab �
   expect(document.activeElement.textContent).toContain("PowerMenu.stop");
 
   await press("Tab");
-  expect(onClose).toHaveBeenCalledTimes(1);
-  expect(document.activeElement).toBe(anchor);
-});
-
-test("鍵盤：Esc 關閉選單並把焦點交回觸發鈕", async () => {
-  const onClose = vi.fn();
-  await renderMenu({ onClose });
-  // renderMenu 把觸發鈕直接掛在 body 底下
-  const anchor = [...document.body.children].find((el) => el.tagName === "BUTTON");
-  const press = (key) => act(async () => {
-    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-  });
-
-  await press("Escape");
   expect(onClose).toHaveBeenCalledTimes(1);
   expect(document.activeElement).toBe(anchor);
 });

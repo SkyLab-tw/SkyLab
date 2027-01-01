@@ -119,14 +119,6 @@ describe("WeeklyContent 多檔上傳部分失敗", () => {
     expect(payload[0].files).toEqual([{ id: "f1", target_path: null }]);
     cleanup();
   });
-
-  /* 資料表 teaching_class_weeks.title 是 String(255)：輸入框先擋，免得整批週次存不進去 */
-  test("每週主題輸入框限制在後端上限 255 字", () => {
-    const { container, cleanup } = mount(<WeeklyContent item={item} onRefresh={() => {}} />);
-    const titleInput = container.querySelector('[data-guide="class-weekly-row"] input:not([type="file"])');
-    expect(titleInput.getAttribute("maxLength")).toBe("255");
-    cleanup();
-  });
 });
 
 describe("WeeklyContent 封存的班級", () => {

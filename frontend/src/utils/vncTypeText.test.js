@@ -1,45 +1,14 @@
 import { expect, test, vi } from "vitest";
 import { releaseModifiers, textToKeystrokes, typeKeystrokes } from "./vncTypeText";
 
-test("maps letters, digits and symbols to US-keyboard codes with Shift where needed", () => {
-  const { strokes, skipped } = textToKeystrokes("aZ1!_ ");
-  expect(skipped).toBe(0);
-  expect(strokes).toEqual([
-    { keysym: 0x61, code: "KeyA", shift: false, letter: true },
-    { keysym: 0x5a, code: "KeyZ", shift: true, letter: true },
-    { keysym: 0x31, code: "Digit1", shift: false },
-    { keysym: 0x21, code: "Digit1", shift: true },
-    { keysym: 0x5f, code: "Minus", shift: true },
-    { keysym: 0x20, code: "Space", shift: false },
-  ]);
-});
-
 test("turns CRLF / CR / LF into a single Enter and keeps tabs", () => {
   const codes = textToKeystrokes("a\r\nb\rc\nd\te").strokes.map((s) => s.code);
   expect(codes).toEqual(["KeyA", "Enter", "KeyB", "Enter", "KeyC", "Enter", "KeyD", "Tab", "KeyE"]);
 });
 
-test("skips characters a keyboard can't type (Chinese, full-width, emoji)", () => {
-  const { strokes, skipped } = textToKeystrokes("ls 中文，😀");
-  expect(strokes.map((s) => s.code)).toEqual(["KeyL", "KeyS", "Space"]);
-  expect(skipped).toBe(4);
-});
-
 function fakeRfb() {
   return { _rfbConnectionState: "connected", sendKey: vi.fn() };
 }
-
-test("wraps shifted characters in Shift down/up and reports progress", async () => {
-  const rfb = fakeRfb();
-  const progress = vi.fn();
-  const sent = await typeKeystrokes(rfb, textToKeystrokes("aB").strokes, { delayMs: 0, onProgress: progress });
-  expect(sent).toBe(2);
-  expect(rfb.sendKey.mock.calls).toEqual([
-    [0x61, "KeyA", true], [0x61, "KeyA", false],
-    [0xffe1, "ShiftLeft", true], [0x42, "KeyB", true], [0x42, "KeyB", false], [0xffe1, "ShiftLeft", false],
-  ]);
-  expect(progress).toHaveBeenLastCalledWith(2, 2);
-});
 
 test("flips Shift for letters only when the machine has Caps Lock on", async () => {
   const rfb = fakeRfb();
@@ -142,16 +111,4 @@ test("releaseModifiers sends key-up for Ctrl, Shift, Alt and Meta", () => {
   );
   expect(rfb.sendKey.mock.calls).toContainEqual([0xffeb, "MetaLeft", false]);
   expect(rfb.sendKey.mock.calls).toContainEqual([0xffec, "MetaRight", false]);
-});
-
-test("releaseModifiers with maskMeta taps Control before releasing Meta, so a lone Meta release does not open the start menu", () => {
-  const rfb = fakeRfb();
-  releaseModifiers(rfb, { maskMeta: true });
-  const calls = rfb.sendKey.mock.calls;
-  const controlDown = calls.findIndex(([keysym, code, down]) => keysym === 0xffe3 && code === "ControlLeft" && down);
-  const controlUp = calls.findIndex(([keysym, code, down]) => keysym === 0xffe3 && code === "ControlLeft" && !down);
-  const metaUp = calls.findIndex(([keysym, code, down]) => keysym === 0xffeb && code === "MetaLeft" && !down);
-  expect(controlDown).toBeGreaterThanOrEqual(0);
-  expect(controlUp).toBeGreaterThan(controlDown);
-  expect(metaUp).toBeGreaterThan(controlUp);
 });

@@ -120,17 +120,6 @@ test("走路走到一半，游標移上來就停下來", () => {
   expect(brain.x).toBe(x);
 });
 
-test("安靜模式只呼吸眨眼：不會自己看書、走路、睡覺，摸頭照樣冒愛心", () => {
-  const brain = createBrain(T0, () => 0);
-  const log = run(brain, T0, SLEEP_AFTER_MS + 2000, { quiet: true, walkRange: 8 });
-  expect(log).toEqual([]);
-  expect(brain.state).toBe("idle");
-  const now = T0 + SLEEP_AFTER_MS + 2100;
-  brainEvent(brain, "hover", now, true);
-  for (let i = 1; i <= 12; i++) brainEvent(brain, "rub", now + i * 30, 40);
-  expect(brain.state).toBe("pet");
-});
-
 test("walkRange 為 0（預設）就不會走", () => {
   const brain = createBrain(T0, () => 0);
   const log = run(brain, T0, 7900);

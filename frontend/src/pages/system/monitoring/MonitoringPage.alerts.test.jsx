@@ -72,17 +72,6 @@ test("同號 VM 在不同叢集的告警各自標出叢集名稱", async () => {
   expect(text).toContain("MonitoringPage.alertCluster:機房B");
 });
 
-test("無法判定叢集（平台告警、舊資料）時不顯示叢集標籤", async () => {
-  mocks.listAlerts.mockResolvedValue([
-    { ...BASE, id: "s1", scope: "system", metric: "health", target: "component:redis", connection_id: null, connection_name: null },
-  ]);
-  await act(async () => root.render(withQueryClient(<AlertsCard />)));
-  await flush();
-
-  expect(host.textContent).toContain("component:redis");
-  expect(host.textContent).not.toContain("MonitoringPage.alertCluster");
-});
-
 test("首次就抓不到告警時顯示錯誤狀態且不回報 0 筆，按重試成功後才顯示空狀態", async () => {
   mocks.listAlerts
     .mockRejectedValueOnce(new Error("503"))

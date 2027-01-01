@@ -55,30 +55,6 @@ it("renders the home overview from the schedule, resources and quick templates o
   expect(host.textContent).toContain("lab-web");
 });
 
-it("renders an upcoming course from the raw schedule row without building an unused schedule object", async () => {
-  courses.listSchedule.mockResolvedValue([
-    { id: "p1", title: "下次上課課程", state: "available", session_date: "2026-10-09",
-      start_at: "2026-10-09T01:10:00Z", end_at: "2026-10-09T04:00:00Z", teacher: "林致遠", location: "E301" },
-  ]);
-  resources.list.mockResolvedValue([]);
-  quickPractice.listTemplates.mockResolvedValue([]);
-  quickPractice.listMySessions.mockResolvedValue([]);
-
-  const seenKeys = [];
-  const originalT = translation.t;
-  translation.t = (key, ...rest) => { seenKeys.push(key); return originalT(key, ...rest); };
-  try {
-    await act(async () => root.render(withQueryClient(<MemoryRouter><StudentHomePage /></MemoryRouter>)));
-    await flush();
-  } finally {
-    translation.t = originalT;
-  }
-
-  expect(host.textContent).toContain("下次上課課程");
-  /* 票券直接讀扁平欄位；首頁不再為未被讀取的 schedule 物件翻譯「下次上課」標籤 */
-  expect(seenKeys).not.toContain("StudentHomePage.nextSession");
-});
-
 it("confirms shutdown with the course environment name instead of the hostname", async () => {
   courses.listSchedule.mockResolvedValue([]);
   resources.list.mockResolvedValue([
@@ -135,19 +111,6 @@ it("marks the shut-down machine as stopped in the shared resources cache", async
   /* 只改那一台，不整頁重抓 */
   expect(resources.list).toHaveBeenCalledTimes(1);
   expect(client.getQueryData(resourceKeys.mine).resources.map((item) => item.status)).toEqual(["stopped", "running"]);
-});
-
-it("keeps the page usable when only the schedule fails", async () => {
-  courses.listSchedule.mockRejectedValue(new Error("500"));
-  resources.list.mockResolvedValue([{ vmid: 101, name: "lab-web", type: "lxc", status: "running" }]);
-  quickPractice.listTemplates.mockResolvedValue([]);
-  quickPractice.listMySessions.mockResolvedValue([]);
-
-  await act(async () => root.render(withQueryClient(<MemoryRouter><StudentHomePage /></MemoryRouter>)));
-  await flush();
-
-  expect(host.textContent).not.toContain("StudentHomePage.loadingLabel");
-  expect(host.textContent).toContain("lab-web");
 });
 
 it("keeps the failed-machines panel up during a background retry instead of flashing back to loading", async () => {

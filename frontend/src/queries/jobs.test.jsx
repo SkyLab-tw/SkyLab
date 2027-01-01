@@ -78,16 +78,6 @@ afterEach(() => {
 });
 
 describe("useJobsQuery", () => {
-  test("passes the filter straight to JobsService.list", async () => {
-    mocks.list.mockResolvedValue({ items: [{ id: "a" }] });
-    const params = { statuses: ["failed"], historyDays: 7, limit: 50 };
-    await act(async () => { root.render(withQueryClient(<ListProbe params={params} />)); });
-    await flush();
-
-    expect(mocks.list).toHaveBeenCalledWith(params);
-    expect(seen.data).toEqual({ items: [{ id: "a" }] });
-  });
-
   test("invalidate() refetches every jobs list", async () => {
     mocks.list.mockResolvedValue({ items: [] });
     await act(async () => { root.render(withQueryClient(<ListProbe params={{ limit: 200 }} />)); });

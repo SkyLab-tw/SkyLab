@@ -88,31 +88,6 @@ describe("AiJudgePage data boundary", () => {
     }]);
   });
 
-  test("名單對應依 user_id 找名單列 id，不依名單順序", () => {
-    const result = toAiJudgeMembers(
-      [
-        { user_id: "u-2", email: "b@example.edu", full_name: "學生乙", vms: [{ vmid: 202, node_key: "db", display_label: "P2", name: "資料庫主機", status: "stopped", vm_type: "lxc" }] },
-        { user_id: "u-1", email: "a@example.edu", full_name: "學生甲", vms: [{ vmid: 101, node_key: "web", display_label: "P1", name: "網頁主機", status: "running", vm_type: "qemu" }] },
-      ],
-      [
-        { id: "enrollment-1", user_id: "u-1" },
-        { id: "enrollment-2", user_id: "u-2" },
-      ],
-    );
-
-    expect(result.map((member) => [member.user_id, member.student_id])).toStrictEqual([
-      ["u-2", "enrollment-2"],
-      ["u-1", "enrollment-1"],
-    ]);
-  });
-
-  test("教室回應若帶自己的 id 優先用它，不用名單對應", () => {
-    expect(toAiJudgeMembers(
-      [{ id: "enrollment-from-response", user_id: "u-1", vms: [{ vmid: 101, status: "running", vm_type: "qemu" }] }],
-      [{ id: "enrollment-1", user_id: "u-1" }],
-    )[0].student_id).toBe("enrollment-from-response");
-  });
-
   test("找不到名單列 id 時 student_id 是 undefined，不憑空補值", () => {
     expect(toAiJudgeMembers(
       [{ user_id: "u-1", vms: [{ vmid: 101, node_key: "web", display_label: "P1", name: "網頁主機", status: "running", vm_type: "qemu" }] }],

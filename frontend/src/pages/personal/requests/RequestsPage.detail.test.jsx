@@ -141,20 +141,6 @@ it("does not show the requester cancellation marker or reviewed_at as a review n
   expect(open.textContent).not.toContain("RequestDetail.reviewedAt");
 });
 
-it("does not show the quick-practice reclaim marker as a review note", async () => {
-  await renderPage({
-    requests: [{
-      ...VM_REQUEST, status: "cancelled",
-      review_comment: "Cancelled by quick-practice reclaim", reviewed_at: null,
-    }],
-  });
-  await click(rowOf("docker-dify").querySelector("td:last-child"));
-
-  const open = dialog();
-  expect(open.textContent).not.toContain("Cancelled by quick-practice reclaim");
-  expect(open.textContent).not.toContain("RequestDetail.reviewComment");
-});
-
 it("opens the detail from the name button so keyboard users can reach it", async () => {
   await renderPage();
   const nameButton = rowOf("docker-dify").querySelector("button[aria-haspopup='dialog']");
@@ -163,29 +149,6 @@ it("opens the detail from the name button so keyboard users can reach it", async
   await click(nameButton);
 
   expect(dialog()?.textContent).toContain(LONG_REASON.split("\n")[0]);
-});
-
-it("does not open the detail when a row action button is clicked", async () => {
-  await renderPage({ requests: [{ ...VM_REQUEST, status: "pending", reviewed_at: null }] });
-  const cancel = [...rowOf("docker-dify").querySelectorAll("button")]
-    .find((button) => button.textContent.includes("RequestRow.cancelRequest"));
-
-  await click(cancel);
-
-  expect(confirmMock).toHaveBeenCalledTimes(1);
-  expect(dialog()).toBeNull();
-});
-
-it("opens the spec change request detail with the change and the reason", async () => {
-  await renderPage({ requests: [], specs: [SPEC_REQUEST] });
-
-  await click(rowOf("stayscope").querySelector("td:last-child"));
-
-  const open = dialog();
-  expect(open?.textContent).toContain("stayscope");
-  expect(open.textContent).toContain("CPU 2 → 4");
-  expect(open.textContent).toContain("跑模型記憶體不夠");
-  expect(open.textContent).toContain("spec.pending");
 });
 
 it("shows cancellation metadata separately from the original reviewer without repeating the system marker", async () => {

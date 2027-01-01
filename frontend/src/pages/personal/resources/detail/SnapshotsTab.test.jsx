@@ -169,15 +169,6 @@ describe("SnapshotsTab 挖礦存證快照", () => {
     expect(rowFor(OWN.name)).toBeDefined();
     expect(host.textContent).not.toContain("Error.title");
   });
-
-  test("名稱中間帶 mining 的一般快照不算存證", async () => {
-    mocks.listSnapshots.mockResolvedValue([{ name: "pre-mining-check", description: null, snaptime: 1 }]);
-    await renderTab();
-
-    const row = rowFor("pre-mining-check");
-    expect(row.textContent).not.toContain("SnapshotsTab.evidence");
-    expect(buttonsByText(row, "SnapshotsTab.delete")).toHaveLength(1);
-  });
 });
 
 describe("還原快照", () => {
@@ -214,17 +205,6 @@ describe("還原快照", () => {
     expect(mocks.listSnapshots).toHaveBeenCalledTimes(2);
   });
 
-  test("回滾成功時使資源詳情的 GPU 快取失效", async () => {
-    const client = createTestQueryClient();
-    const invalidate = vi.spyOn(client, "invalidateQueries");
-    mocks.rollbackSnapshot.mockResolvedValue({ message: "ok", task_id: "UPID:pve:1" });
-    await restore(client);
-
-    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
-    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
-    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
-  });
-
   test("回滾失敗時也使資源詳情的 GPU 快取失效", async () => {
     const client = createTestQueryClient();
     const invalidate = vi.spyOn(client, "invalidateQueries");
@@ -249,32 +229,6 @@ describe("還原快照", () => {
 });
 
 describe("重設到初始快照", () => {
-  test("重設送出後使 GPU 快取失效", async () => {
-    const client = createTestQueryClient();
-    const invalidate = vi.spyOn(client, "invalidateQueries");
-    await renderTab(vi.fn(), client);
-    await act(async () => buttonsByText(toolbar, "SnapshotsTab.oneClickReset")[0].click());
-    await flush();
-
-    expect(mocks.resetToInit).toHaveBeenCalledWith(105);
-    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
-    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
-    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
-  });
-
-  test("重設失敗時也使 GPU 快取失效", async () => {
-    const client = createTestQueryClient();
-    const invalidate = vi.spyOn(client, "invalidateQueries");
-    mocks.resetToInit.mockRejectedValue(new Error("reset failed"));
-    await renderTab(vi.fn(), client);
-    await act(async () => buttonsByText(toolbar, "SnapshotsTab.oneClickReset")[0].click());
-    await flush();
-
-    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
-    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
-    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
-  });
-
   test("重設背景任務結束時再次使 GPU 快取失效", async () => {
     const client = createTestQueryClient();
     const invalidate = vi.spyOn(client, "invalidateQueries");

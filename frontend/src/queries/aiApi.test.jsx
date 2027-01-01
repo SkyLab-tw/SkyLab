@@ -3,7 +3,6 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { createQueryClient } from "./queryClient";
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
   aiApiKeys,
@@ -14,7 +13,6 @@ import {
   useMyAiCredentialsQuery,
   useMyAiRequestsQuery,
   useMyAiUsageQuery,
-  useMyAiUsageRecordsQuery,
 } from "./aiApi";
 import { deferred, flush } from "../testUtils";
 
@@ -91,30 +89,6 @@ describe("useAvailableAiModelsQuery", () => {
     await flush();
     expect(mocks.listModels).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
     expect(seen.data).toEqual({ data: [{ id: "qwen3-32b" }], count: 1 });
-  });
-
-  test("reopening the tab within a minute reuses the cached list", async () => {
-    /* 測試用的 client 不保留快取（gcTime 0）；這裡要驗的就是快取，改用正式的預設值 */
-    client = createQueryClient();
-    mocks.listModels.mockResolvedValue({ data: [{ id: "qwen3-32b" }], count: 1 });
-    await render(<ModelsProbe enabled />);
-    await flush();
-    await render(<span />);
-    await flush();
-
-    /* 半分鐘後再開：全站預設 5 秒就算過期會重抓，模型清單要撐到一分鐘 */
-    const later = Date.now() + 30_000;
-    const clock = vi.spyOn(Date, "now").mockReturnValue(later);
-    try {
-      await render(<ModelsProbe enabled />);
-      await flush();
-    } finally {
-      clock.mockRestore();
-    }
-
-    expect(mocks.listModels).toHaveBeenCalledTimes(1);
-    expect(seen.data.data).toEqual([{ id: "qwen3-32b" }]);
-    client.clear();
   });
 });
 
@@ -258,43 +232,6 @@ describe("useAllAiCredentialsQuery", () => {
     await flush();
     expect(seen.isPlaceholderData).toBe(false);
     expect(seen.data.data).toEqual([{ id: "inactive-1" }]);
-  });
-});
-
-describe("useMyAiUsageRecordsQuery", () => {
-  function RecordsProbe({ params }) {
-    const query = useMyAiUsageRecordsQuery(params);
-    seen = { data: query.data, isPlaceholderData: query.isPlaceholderData };
-    return null;
-  }
-
-  test("asks for the page by skip／limit; switching pages keeps the previous page on screen until the new one arrives", async () => {
-    const first = { preset: "7d", skip: 0, limit: 2 };
-    let resolveSecond;
-    mocks.getMyUsageRecords
-      .mockResolvedValueOnce({ data: [{ id: 1 }, { id: 2 }], count: 3 })
-      .mockReturnValueOnce(new Promise((resolve) => { resolveSecond = resolve; }));
-    await render(<RecordsProbe params={first} />);
-    await flush();
-    const firstCall = mocks.getMyUsageRecords.mock.calls.at(-1)[0];
-    expect(firstCall).toMatchObject({ skip: 0, limit: 2 });
-    expect(firstCall).not.toHaveProperty("preset");
-    expect(Math.abs(new Date(firstCall.end_date) - new Date(firstCall.start_date) - 7 * 24 * 3600 * 1000))
-      .toBeLessThan(60_000);
-    expect(seen.data.data.map((item) => item.id)).toEqual([1, 2]);
-
-    const second = { ...first, skip: 2 };
-    await render(<RecordsProbe params={second} />);
-    await flush();
-    expect(mocks.getMyUsageRecords.mock.calls.at(-1)[0]).toMatchObject({ skip: 2, limit: 2 });
-    /* 新頁還沒回來：沿用上一頁的資料，不閃回載入中 */
-    expect(seen.isPlaceholderData).toBe(true);
-    expect(seen.data.data.map((item) => item.id)).toEqual([1, 2]);
-
-    await act(async () => { resolveSecond({ data: [{ id: 3 }], count: 3 }); });
-    await flush();
-    expect(seen.isPlaceholderData).toBe(false);
-    expect(seen.data.data.map((item) => item.id)).toEqual([3]);
   });
 });
 

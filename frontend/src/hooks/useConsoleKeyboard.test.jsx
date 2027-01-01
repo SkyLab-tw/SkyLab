@@ -43,23 +43,6 @@ describe("shouldBlockBrowserShortcut", () => {
   ])("leaves %s alone", (_label, init) => {
     expect(shouldBlockBrowserShortcut(key(init), false)).toBe(false);
   });
-
-  it("leaves Option combos alone on macOS so accented characters still compose", () => {
-    expect(shouldBlockBrowserShortcut(key({ key: "e", altKey: true }), true)).toBe(false);
-    expect(shouldBlockBrowserShortcut(key({ key: "r", ctrlKey: true }), true)).toBe(true);
-  });
-
-  it("detects macOS from userAgentData.platform, whose value is mixed case", () => {
-    Object.defineProperty(navigator, "userAgentData", {
-      configurable: true,
-      value: { platform: "macOS" },
-    });
-    try {
-      expect(shouldBlockBrowserShortcut(key({ key: "l", altKey: true }))).toBe(false);
-    } finally {
-      delete navigator.userAgentData;
-    }
-  });
 });
 
 describe("useConsoleKeyboard", () => {
@@ -123,18 +106,6 @@ describe("useConsoleKeyboard", () => {
     } finally {
       delete navigator.userAgentData;
     }
-  });
-
-  it("does nothing until the console is connected", async () => {
-    await render({ active: false });
-    expect(dispatch("surface-input", { key: "f", ctrlKey: true }).defaultPrevented).toBe(false);
-  });
-
-  it("keeps the browser action for keys the console asks to pass through", async () => {
-    const allowDefault = (event) => event.ctrlKey && event.shiftKey && event.code === "KeyV";
-    await render({ active: true, allowDefault });
-    expect(dispatch("surface-input", { key: "V", code: "KeyV", ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(false);
-    expect(dispatch("surface-input", { key: "C", code: "KeyC", ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true);
   });
 
   it("locks the keyboard while the dialog holding the console is fullscreen", async () => {

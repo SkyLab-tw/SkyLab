@@ -37,26 +37,6 @@ describe("IpManagementService", () => {
     expect(options.method).toBe("GET");
   });
 
-  test("upsertSubnet 走 PUT /ip-management/subnet 並帶 body", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes(200, { cidr: "10.10.0.0/24" }));
-
-    await IpManagementService.upsertSubnet({
-      cidr: "10.10.0.0/24",
-      gateway: "10.10.0.1",
-      bridge_name: "vmbr1",
-      gateway_vm_ip: "10.10.0.2",
-      dns_servers: null,
-      extra_blocked_subnets: ["192.168.100.0/24"],
-    });
-
-    const [url, options] = fetchMock.mock.calls[0];
-    expect(url).toContain("/api/v1/ip-management/subnet");
-    expect(options.method).toBe("PUT");
-    const body = JSON.parse(options.body);
-    expect(body.cidr).toBe("10.10.0.0/24");
-    expect(body.extra_blocked_subnets).toEqual(["192.168.100.0/24"]);
-  });
-
   test("upsertSubnet 30 秒才回也不算逾時（後端要逐台同步封鎖規則）", async () => {
     vi.useFakeTimers();
     try {

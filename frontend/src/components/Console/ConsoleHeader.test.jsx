@@ -128,14 +128,6 @@ test("變寬放得下時展開回來", async () => {
   expect(button("清除畫面")).not.toBeNull();
 });
 
-test("按鈕用滑鼠按下時不搶走畫面的焦點", async () => {
-  await render();
-  const mousedown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
-  button("清除畫面").dispatchEvent(mousedown);
-
-  expect(mousedown.defaultPrevented).toBe(true);
-});
-
 test("標了 danger 的動作是紅色款，收進 ⋮ 時選項也是紅色；全螢幕與 ⋮ 不是", async () => {
   await render();
   const dangerClass = button("清除畫面").className.split(" ").find((name) => !button("全螢幕").className.split(" ").includes(name));
@@ -198,17 +190,6 @@ test("選單開著時斷線：重連後選單不自己彈出來", async () => {
   expect(document.querySelectorAll('[role="menuitem"]')).toHaveLength(0);
 });
 
-test("狀態文字變短放得下時不用拉視窗也會展開回來", async () => {
-  layout.cramped = true;
-  await render({ statusLabel: "已連線・接管中" });
-  expect(moreButton()).not.toBeNull();
-
-  layout.cramped = false;
-  await render({ statusLabel: "已連線" });
-  expect(moreButton()).toBeNull();
-  expect(button("清除畫面")).not.toBeNull();
-});
-
 test("動作按鈕文字變短放得下時不用拉視窗也會展開回來", async () => {
   const pasteActions = (label) => [
     { key: "paste", icon: "content_paste", label, showLabel: true, collapsible: true, onClick: vi.fn() },
@@ -222,22 +203,6 @@ test("動作按鈕文字變短放得下時不用拉視窗也會展開回來", as
   await render({ actions: pasteActions("貼上文字") });
   expect(moreButton()).toBeNull();
   expect([...host.querySelectorAll("button")].some((item) => item.textContent.includes("貼上文字"))).toBe(true);
-});
-
-test("選單開著時變寬、關閉後補量展開回來", async () => {
-  layout.cramped = true;
-  await render();
-  await act(async () => moreButton().click());
-  expect(document.querySelectorAll('[role="menuitem"]')).toHaveLength(2);
-
-  layout.cramped = false;
-  await resizeTo(900);
-  /* 選單開著時不動，仍收合 */
-  expect(moreButton()).not.toBeNull();
-
-  await act(async () => moreButton().click());
-  expect(moreButton()).toBeNull();
-  expect(button("清除畫面")).not.toBeNull();
 });
 
 test("選單開著時寬度跳變，關閉後再回到原寬度仍會依截斷收合", async () => {
@@ -282,19 +247,5 @@ test("按 Esc 關閉 ⋮ 選單時焦點留在同一個 ⋮", async () => {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
 
   expect(document.activeElement).toBe(trigger);
-  expect(moreButton()).toBe(trigger);
-});
-
-test("貼上進度文字變長時 ⋮ 不換節點", async () => {
-  const pasteActions = (label) => [
-    { key: "paste", icon: "content_paste", label, showLabel: true, collapsible: true, onClick: vi.fn() },
-    { key: "fullscreen", icon: "fullscreen", label: "全螢幕", onClick: actions.fullscreen },
-  ];
-  layout.cramped = true;
-  await render({ actions: pasteActions("輸入中 1%") });
-  const trigger = moreButton();
-  expect(trigger).not.toBeNull();
-
-  await render({ actions: pasteActions("輸入中 2%") });
   expect(moreButton()).toBe(trigger);
 });

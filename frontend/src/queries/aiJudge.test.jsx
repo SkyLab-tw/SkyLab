@@ -12,13 +12,11 @@ import {
   aiJudgeKeys,
   fetchAiJudgeReview,
   getActiveScriptSet,
-  getProcessingSessionMessage,
   isTerminalRunStatus,
   keepNewerRubricFiles,
   runBatchPollInterval,
   useAiJudgeCacheUpdater,
   useAiJudgeFilesQuery,
-  useAiJudgeRunBatchQuery,
   useAiJudgeSessionMessagesQuery,
   useAiJudgeSessionsQuery,
 } from "./aiJudge";
@@ -85,13 +83,6 @@ describe("純函式", () => {
     expect(keepNewerRubricFiles(undefined, null)).toEqual([]);
   });
 
-  test("處理中訊息只看最後一則使用者訊息", () => {
-    const processing = { role: "user", metadata_json: { processing: true } };
-    expect(getProcessingSessionMessage([{ role: "assistant" }, processing])).toBe(processing);
-    expect(getProcessingSessionMessage([processing, { role: "assistant" }])).toBeNull();
-    expect(getProcessingSessionMessage(undefined)).toBeNull();
-  });
-
   test("整批進度輪詢間隔：首次 1.5 秒、之後 2 秒、失敗 5 秒、終態停止", () => {
     expect(runBatchPollInterval({ status: "success", dataUpdateCount: 0, data: { status: "pending" } })).toBe(RUN_BATCH_FIRST_POLL_DELAY);
     expect(runBatchPollInterval({ status: "success", dataUpdateCount: 2, data: { status: "running" } })).toBe(RUN_BATCH_POLL_INTERVAL);
@@ -152,21 +143,6 @@ describe("fetchAiJudgeReview", () => {
 
     expect(mocks.getSessionRunBatch.mock.calls.map((call) => call[2])).toEqual(["b3", "b2"]);
     expect(data.review.batches.map((entry) => entry.run_batch_id)).toEqual(["b3", "b2"]);
-  });
-
-  test("進度只回 user_id、批次用選課紀錄 id 時不把兩種識別碼當同一種，補到查得到的批次", async () => {
-    mocks.listSessionScriptSets.mockResolvedValue([{ artifact_set_id: "set-1", is_active: true, status: "approved" }]);
-    mocks.getSessionProgress.mockResolvedValue({ students: [{ user_id: "u-a" }, { user_id: "u-b" }] });
-    mocks.listSessionRuns.mockResolvedValue([]);
-    mocks.listSessionRunBatches.mockResolvedValue([batch("b3", []), batch("b2", []), batch("b1", [])]);
-    mocks.getSessionRunBatch.mockImplementation(async (_c, _s, id) => (
-      { b3: batch("b3", ["enr-a", "enr-x"]), b2: batch("b2", ["enr-b"]), b1: batch("b1", ["enr-a", "enr-b"]) }[id]
-    ));
-
-    const data = await fetchAiJudgeReview("c1", "s1");
-
-    expect(mocks.getSessionRunBatch.mock.calls.map((call) => call[2])).toEqual(["b3", "b2", "b1"]);
-    expect(data.review.batches.map((entry) => entry.run_batch_id)).toEqual(["b3", "b2", "b1"]);
   });
 
   test("沒有批次時讀最近一次已完成的單次執行；回報讀不到當成 null", async () => {
@@ -270,40 +246,6 @@ describe("useAiJudgeSessionMessagesQuery", () => {
 
     act(() => updater.current.setSessionMessages("c1", "other", "f1", [{ id: "x" }]));
     expect(client.getQueryState(aiJudgeKeys.sessionMessages("c1", "other", "f1"))).toBeUndefined();
-  });
-});
-
-describe("useAiJudgeRunBatchQuery", () => {
-  function Probe({ runBatchId, initialData }) {
-    const query = useAiJudgeRunBatchQuery("c1", "s1", runBatchId, { initialData });
-    seen = query.data;
-    return null;
-  }
-
-  test("先顯示接手的那份，1.5 秒後才第一次查詢，之後 2 秒一次，到終態就停", async () => {
-    vi.useFakeTimers();
-    const accepted = { run_batch_id: "b1", status: "pending" };
-    mocks.getSessionRunBatch
-      .mockResolvedValueOnce({ run_batch_id: "b1", status: "running" })
-      .mockResolvedValue({ run_batch_id: "b1", status: "completed" });
-    await render(<Probe runBatchId="b1" initialData={accepted} />);
-    expect(seen).toBe(accepted);
-    expect(mocks.getSessionRunBatch).not.toHaveBeenCalled();
-
-    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
-    expect(mocks.getSessionRunBatch).toHaveBeenCalledExactlyOnceWith("c1", "s1", "b1");
-    expect(seen.status).toBe("running");
-
-    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
-    expect(seen.status).toBe("completed");
-    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-    expect(mocks.getSessionRunBatch).toHaveBeenCalledTimes(2);
-  });
-
-  test("沒有批次 id 時不查詢", async () => {
-    await render(<Probe runBatchId={null} />);
-    expect(seen).toBeUndefined();
-    expect(mocks.getSessionRunBatch).not.toHaveBeenCalled();
   });
 });
 

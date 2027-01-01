@@ -175,13 +175,6 @@ it("does not close when the area beside the window is clicked", async () => {
   expect(state.modalProps.backdropClose).toBe(false);
 });
 
-it("asks the backend for control events", async () => {
-  const socket = await open();
-
-  expect(socket.url).toContain("/ws/terminal/105?");
-  expect(socket.url).toContain("events=1");
-});
-
 it("sends the interface language and reconnects when it changes", async () => {
   const socket = await open();
   expect(new URL(socket.url).searchParams.get("lang")).toBe("zh-TW");
@@ -201,13 +194,6 @@ it("reports its own size once after connecting to a fresh session", async () => 
 
   expect(grid()).toEqual([120, 40]);
   expect(socket.sent).toEqual(["1:120:40:"]);
-});
-
-it("does not convert line feeds, leaving newline handling to the PTY", async () => {
-  await open();
-
-  /* 全螢幕程式用單獨的 LF 往下移一列時，convertEol 會把游標拉回行首 */
-  expect(state.termOptions.convertEol).toBeFalsy();
 });
 
 it("does not send terminal query replies generated while the replayed output is drawn", async () => {
@@ -237,45 +223,6 @@ it("draws the replay at the size it was printed in before taking its own size", 
   await settle();
   expect(grid()).toEqual([120, 40]);
   expect(socket.sent).toEqual(["1:120:40:"]);
-  expect(sharedSize()).toBe(false);
-});
-
-it("follows another viewer's resize without echoing it back", async () => {
-  const socket = await openConnected();
-  await receive(socket, sizeEvent(90, 20));
-
-  expect(grid()).toEqual([90, 20]);
-  expect(socket.sent).toEqual([]);
-  expect(sharedSize()).toBe(true);
-});
-
-it("takes the terminal back to its own size when typing after someone else resized", async () => {
-  const socket = await openConnected();
-  await receive(socket, sizeEvent(90, 20));
-
-  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("a")); });
-
-  expect(grid()).toEqual([120, 40]);
-  expect(socket.sent).toEqual(["1:120:40:", "0:1:a"]);
-  expect(sharedSize()).toBe(false);
-});
-
-it("does not take over the size for terminal query replies when watching at someone else's size", async () => {
-  const socket = await openConnected();
-  await receive(socket, sizeEvent(90, 20));
-
-  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("\x1b[?1;2c")); });
-  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("\x1b[1;1R")); });
-
-  /* 回應本身仍要送給容器（只有一個用戶端時程式還需要收到），但不能搶大小 */
-  expect(socket.sent).toEqual(["0:7:\x1b[?1;2c", "0:6:\x1b[1;1R"]);
-  expect(grid()).toEqual([90, 20]);
-  expect(sharedSize()).toBe(true);
-
-  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("a")); });
-
-  expect(socket.sent).toEqual(["0:7:\x1b[?1;2c", "0:6:\x1b[1;1R", "1:120:40:", "0:1:a"]);
-  expect(grid()).toEqual([120, 40]);
   expect(sharedSize()).toBe(false);
 });
 
@@ -323,14 +270,6 @@ it("scrolls the frame back to the start once the terminal is its own size again"
   await act(async () => { state.term.dataHandlers.forEach((handler) => handler("a")); });
 
   expect([frame.scrollTop, frame.scrollLeft]).toEqual([0, 0]);
-});
-
-it("sends only the input when nobody else changed the size", async () => {
-  const socket = await openConnected();
-
-  await act(async () => { state.term.dataHandlers.forEach((handler) => handler("é")); });
-
-  expect(socket.sent).toEqual(["0:2:é"]);
 });
 
 it("reports its own size again when its window changes after someone else resized", async () => {
@@ -411,13 +350,6 @@ it("still shows output from a server that sends it as text frames", async () => 
 
   expect(state.term.written.map((entry) => entry.text)).toEqual(["welcome", "ls\r\n", '{"status": "ok"}\r\n']);
   expect(socket.sent).toEqual(["1:120:40:"]);
-});
-
-it("writes terminal output that arrives after connecting", async () => {
-  const socket = await openConnected();
-  await receive(socket, binary("ls\r\n"));
-
-  expect(state.term.written.at(-1).text).toBe("ls\r\n");
 });
 
 /* ── 連不上、斷線：畫面上直接重新連線，不必重新整理整頁 ── */

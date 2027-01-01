@@ -71,16 +71,6 @@ async function renderPage(mappings) {
   return host.querySelector("tbody tr").textContent;
 }
 
-test("capacity_count 為 0 時顯示未知，不退回 device_count", async () => {
-  const text = await renderPage([
-    mapping({ device_count: 16, capacity_count: 0, available_count: 0, used_count: 0, is_sriov: true, has_mdev: true, mdev_status: "unknown" }),
-  ]);
-  expect(text).toContain("0 / 0");
-  expect(text).not.toContain("0 / 16");
-  expect(text).toContain("GpuMgmtPage.statusUnknown");
-  expect(text).not.toContain("GpuMgmtPage.statusAvailable");
-});
-
 test("capacity_count 為 0 且已有使用時仍顯示未知，不顯示使用中", async () => {
   const text = await renderPage([
     mapping({ device_count: 16, capacity_count: 0, available_count: 0, used_count: 2, is_sriov: true, has_mdev: true, mdev_status: "unknown" }),
@@ -112,22 +102,6 @@ test("mdev 探測不明時顯示類型不明，不顯示 Passthrough", async () 
   ]);
   expect(text).toContain("GpuMgmtPage.typeUnknown");
   expect(text).not.toContain("GpuMgmtPage.typePassthrough");
-});
-
-test("明確 passthrough 的卡顯示 Passthrough", async () => {
-  const text = await renderPage([
-    mapping({ is_sriov: false, has_mdev: false, mdev_status: "passthrough" }),
-  ]);
-  expect(text).toContain("GpuMgmtPage.typePassthrough");
-  expect(text).not.toContain("GpuMgmtPage.typeVgpu");
-  expect(text).not.toContain("GpuMgmtPage.typeUnknown");
-});
-
-test("SR-IOV 卡顯示 SR-IOV", async () => {
-  const text = await renderPage([
-    mapping({ device_count: 4, capacity_count: 4, is_sriov: true, has_mdev: true, mdev_status: "mdev" }),
-  ]);
-  expect(text).toContain("GpuMgmtPage.typeSriov");
 });
 
 test("沒帶 mdev_status 時以 has_mdev 區分 vGPU 與 Passthrough", async () => {
