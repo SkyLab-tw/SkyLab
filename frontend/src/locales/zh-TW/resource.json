@@ -363,6 +363,7 @@
   "TemplateFormDialog.visibilityLabel": "可見範圍",
   "TemplateFormDialog.visibilityPrivateTitle": "私人",
   "TemplateFormDialog.visibilityGlobalTitle": "全部可見",
+  "TemplateFormDialog.visibilityPrivateNote": "改成私人後，申請表單與其他老師都看不到這個範本；已經發布的教學環境仍可用它開班與快速練習，已開出的機器不受影響。",
   "TemplateFormDialog.passwordUnsettableNote": "密碼無法由平台設定：這個範本沒有 cloud-init，開出來的機器沿用範本原本的帳號密碼。用更新循環在範本裡裝好 cloud-init，完成更新後會自動解除。",
   "TemplateFormDialog.gpuNotSupportedTitle": "LXC 範本無法使用 GPU",
   "TemplateFormDialog.requiresGpuLabel": "這個範本需要 GPU",

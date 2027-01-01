@@ -22,6 +22,7 @@ import { canTeachUser, isAdminUser } from "../../../../../utils/roles";
 import { browserTimeZone } from "../../../../../utils/timeZone";
 import { codePointLength } from "../../../../../utils/passwordChars";
 import { AUTO_STOP_REASON_KEYS, effectiveExpiryIso, formatDate, formatDateTime, isExpiryFromWindow, localDateIso } from "../lifecycleFormat";
+import { formatExpiryDate } from "../../../../../utils/formatDate";
 
 /* 延長申請的下限要同時晚於當地的今天與 UTC 的今天：
    後端以 UTC 的今天比較，只取當地明天會在 UTC 以西被拒絕；
@@ -67,6 +68,9 @@ function ExtendModal({ resource, allowNoExpiry, closing, loading, onClose, onSub
   const [reason, setReason] = useState("");
   const [reasonInvalid, setReasonInvalid] = useState(false);
   const reasonRef = useRef(null);
+  /* 期限來自核准使用時段時截止在當地那天結束，不適用到期日 00:00 UTC 的時刻；
+     日期清空時 formatExpiryDate 回 null，也不顯示 */
+  const cutoffTitle = isExpiryFromWindow(resource) ? null : formatExpiryDate(date)?.title ?? null;
 
   function submit(e) {
     e.preventDefault();
@@ -114,6 +118,7 @@ function ExtendModal({ resource, allowNoExpiry, closing, loading, onClose, onSub
           <label htmlFor="ext-date">{t("LifecycleCard.newExpiryLabel")}</label>
           <input id="ext-date" type="date" min={minDate} max={effectiveMax} value={date} onChange={(e) => setDate(e.target.value)} required />
           <span className={styles.fieldHint}>{t("LifecycleCard.newExpiryHint")}</span>
+          {cutoffTitle && <span className={styles.fieldHint}>{cutoffTitle}</span>}
         </div>
       )}
       <div className={`${styles.field} ${reasonInvalid ? styles.fieldInvalid : ""}`}>
@@ -144,6 +149,9 @@ function AdjustExpiryModal({ resource, closing, loading, onClose, onSubmit }) {
   const [date, setDate] = useState(currentExpiry ?? minDate);
   const [noExpiry, setNoExpiry] = useState(!currentExpiry);
   const dirty = noExpiry ? Boolean(currentExpiry) : date !== currentExpiry;
+  /* 期限來自核准使用時段時截止在當地那天結束，不適用到期日 00:00 UTC 的時刻；
+     日期清空時 formatExpiryDate 回 null，也不顯示 */
+  const cutoffTitle = isExpiryFromWindow(resource) ? null : formatExpiryDate(date)?.title ?? null;
 
   function submit(e) {
     e.preventDefault();
@@ -182,6 +190,7 @@ function AdjustExpiryModal({ resource, closing, loading, onClose, onSubmit }) {
           <label htmlFor="adj-date">{t("LifecycleCard.expiryLabel")}</label>
           <input id="adj-date" type="date" min={minDate} value={date} onChange={(e) => setDate(e.target.value)} required />
           <span className={styles.fieldHint}>{t("LifecycleCard.adjustDateHint")}</span>
+          {cutoffTitle && <span className={styles.fieldHint}>{cutoffTitle}</span>}
         </div>
       )}
     </Modal>

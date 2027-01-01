@@ -1997,6 +1997,8 @@ export function RubricsTab({
   /* 伺服器還原進行中，老師上傳或移除附件時標記：還原結果較舊，不要蓋掉畫面上的新狀態。
      以 ref 判斷、不再讀瀏覽器儲存比對，儲存讀取拋錯時伺服器清單仍可套用 */
   const pendingAttachmentsChangedRef = useRef(false);
+  /* 伺服器還原讀取期間被移除或已隨訊息送出的附件 id：清單晚到合併時不可把這些加回來 */
+  const pendingAttachmentsExcludedRef = useRef(new Set());
   /* 成功回來時要用最新清單計算：請求進行中伺服器還原可能已套用較新的清單，
      舊閉包的 pendingAttachments 不能蓋掉它 */
   const pendingAttachmentsRef = useRef(pendingAttachments);
@@ -2241,6 +2243,7 @@ export function RubricsTab({
   useEffect(() => {
     const contextKey = `${classId}:${sessionId}`;
     pendingAttachmentsChangedRef.current = false;
+    pendingAttachmentsExcludedRef.current = new Set();
     if (pendingAttachmentsRestoredRef.current !== contextKey) {
       pendingAttachmentsRestoredRef.current = contextKey;
       const storedAttachments = readStoredPendingAttachments(classId, sessionId);
@@ -2251,13 +2254,28 @@ export function RubricsTab({
     let cancelled = false;
     AiJudgeService.listPendingAttachments(classId, sessionId)
       .then((rows) => {
-        if (cancelled || !mountedRef.current || pendingAttachmentsChangedRef.current) return;
-        const restored = (Array.isArray(rows) ? rows : [])
+        if (cancelled || !mountedRef.current) return;
+        const serverAttachments = (Array.isArray(rows) ? rows : [])
           .filter((attachment) => attachment?.id && attachment?.original_filename)
           .slice(0, 5);
-        pendingAttachmentsRef.current = restored;
-        setPendingAttachments(restored);
-        writeStoredPendingAttachments(classId, sessionId, restored);
+        if (!pendingAttachmentsChangedRef.current) {
+          pendingAttachmentsRef.current = serverAttachments;
+          setPendingAttachments(serverAttachments);
+          writeStoredPendingAttachments(classId, sessionId, serverAttachments);
+          return;
+        }
+        /* 畫面已經改過時保留現有附件，只把伺服器上畫面沒有、且這段期間
+           沒有被移除也沒有已送出的附件補在前面；總數以 5 個為上限，
+           畫面上現有的優先保留 */
+        const currentAttachments = Array.isArray(pendingAttachmentsRef.current)
+          ? pendingAttachmentsRef.current
+          : [];
+        const currentIds = new Set(currentAttachments.map((attachment) => attachment?.id).filter(Boolean));
+        const extras = serverAttachments
+          .filter((attachment) => !currentIds.has(attachment.id)
+            && !pendingAttachmentsExcludedRef.current.has(attachment.id))
+          .slice(0, Math.max(0, 5 - currentAttachments.length));
+        updatePendingAttachments([...extras, ...currentAttachments].slice(0, 5));
       })
       .catch(() => {
         /* 讀取失敗就維持瀏覽器備援的還原結果，不影響進頁 */
@@ -2454,6 +2472,7 @@ export function RubricsTab({
         judgeSession.id,
         attachment.id,
       );
+      pendingAttachmentsExcludedRef.current.add(attachment.id);
       const latestAttachments = Array.isArray(pendingAttachmentsRef.current)
         ? pendingAttachmentsRef.current
         : [];
@@ -2512,7 +2531,20 @@ export function RubricsTab({
         if (hadNoMessagesData) {
           await refreshSessionMessages({ silent: true });
         }
-        updatePendingAttachments([]);
+        attachments.forEach((attachment) => {
+          if (attachment?.id) pendingAttachmentsExcludedRef.current.add(attachment.id);
+        });
+        /* 送出途中伺服器清單可能已換成較新的清單，裡面還有這次沒送出的附件：
+           只拿掉這次送出的那幾個，其餘留著 */
+        const sentAttachmentIds = new Set(
+          attachments.map((attachment) => attachment?.id).filter(Boolean),
+        );
+        const latestAttachments = Array.isArray(pendingAttachmentsRef.current)
+          ? pendingAttachmentsRef.current
+          : [];
+        updatePendingAttachments(
+          latestAttachments.filter((attachment) => !sentAttachmentIds.has(attachment?.id)),
+        );
         const proposal = buildProposalDiff(analysis?.items ?? [], response.rubric_proposal);
         const itemResults = response.assistant_message?.metadata_json?.item_results;
         setPendingItemResults(Array.isArray(itemResults) && itemResults.length ? itemResults : null);
@@ -2536,6 +2568,12 @@ export function RubricsTab({
                後端尚未受理的失敗不會出現在訊息裡，附件繼續保留待送 */
             const remaining = pruneBoundPendingAttachments(attachments, rows);
             if (remaining.length !== attachments.length) {
+              const remainingIds = new Set(remaining.map((attachment) => attachment?.id));
+              attachments.forEach((attachment) => {
+                if (attachment?.id && !remainingIds.has(attachment.id)) {
+                  pendingAttachmentsExcludedRef.current.add(attachment.id);
+                }
+              });
               updatePendingAttachments(remaining);
             }
           },
@@ -2688,6 +2726,10 @@ export function RubricsTab({
         onSessionUpdated?.(updated);
       }
       setMessages([]);
+      (Array.isArray(pendingAttachmentsRef.current) ? pendingAttachmentsRef.current : [])
+        .forEach((attachment) => {
+          if (attachment?.id) pendingAttachmentsExcludedRef.current.add(attachment.id);
+        });
       updatePendingAttachments([]);
       clearPendingProposal();
       setScriptGenerationNotice(null);

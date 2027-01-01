@@ -449,6 +449,13 @@ function TemplateFormDialogBody({
         </div>
       </div>
 
+      {isEdit && template?.visibility === "global" && visibility !== "global" && (
+        <div className={styles.policyNote}>
+          <MIcon name="info" size={15} />
+          {t("TemplateFormDialog.visibilityPrivateNote")}
+        </div>
+      )}
+
       {/* 平台設不設得了密碼是轉範本時偵測出來的，不是選項；設不了才提示 */}
       {isEdit && template?.password_settable === false && (
         <div className={styles.policyNote}>

@@ -368,6 +368,7 @@
   "TemplateFormDialog.visibilityLabel": "Visibility",
   "TemplateFormDialog.visibilityPrivateTitle": "Private",
   "TemplateFormDialog.visibilityGlobalTitle": "Visible to Everyone",
+  "TemplateFormDialog.visibilityPrivateNote": "Switching to Private hides this template from the request form and other teachers; already-published teaching environments can still use it for classes and quick practice, and machines already created from it are unaffected.",
   "TemplateFormDialog.passwordUnsettableNote": "The platform cannot set a password: this template has no cloud-init, so new machines keep the template's own account and password. Install cloud-init through an update cycle; this is lifted automatically once the update is finished.",
   "TemplateFormDialog.gpuNotSupportedTitle": "LXC templates cannot use a GPU",
   "TemplateFormDialog.requiresGpuLabel": "This template needs a GPU",

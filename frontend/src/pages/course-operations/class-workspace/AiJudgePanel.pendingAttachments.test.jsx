@@ -82,6 +82,25 @@ async function uploadFile(container, name) {
   });
 }
 
+function setTextareaValue(element, value) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(element, value);
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+async function pressEnter(element) {
+  await act(async () => {
+    element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+function storedPendingAttachments(sessionId) {
+  const raw = window.localStorage.getItem(`aiJudge.pendingAttachments.class-1.${sessionId}`);
+  return raw ? JSON.parse(raw) : null;
+}
+
 describe("RubricsTab 從伺服器還原未送出的附件", () => {
   test("進頁時向伺服器讀取未送出附件並顯示，可移除釋放名額", async () => {
     const listPending = vi.spyOn(AiJudgeService, "listPendingAttachments")
@@ -177,6 +196,185 @@ describe("RubricsTab 從伺服器還原未送出的附件", () => {
     });
 
     expect(container.textContent).toContain("new.md");
+    cleanup();
+  });
+
+  test("上傳後清單才到時，伺服器上先前未送出的附件補在新附件前面", async () => {
+    let resolveList;
+    const listPromise = new Promise((resolve) => { resolveList = resolve; });
+    vi.spyOn(AiJudgeService, "listPendingAttachments").mockReturnValue(listPromise);
+    vi.spyOn(AiJudgeService, "uploadSessionAttachment").mockResolvedValue({
+      attachment: { id: "att-new", original_filename: "new.md", status: "ready" },
+    });
+
+    const { container, cleanup } = await mountRubricsTab("session-upload-then-list");
+
+    await uploadFile(container, "new.md");
+    expect(container.textContent).toContain("new.md");
+    await act(async () => {
+      resolveList([{ id: "att-server", original_filename: "server-notes.md", status: "ready" }]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(container.textContent).toContain("new.md");
+    expect(container.textContent).toContain("server-notes.md");
+    expect(storedPendingAttachments("session-upload-then-list")).toEqual([
+      { id: "att-server", original_filename: "server-notes.md", status: "ready" },
+      { id: "att-new", original_filename: "new.md", status: "ready" },
+    ]);
+    cleanup();
+  });
+
+  test("移除後清單才到時，被移除的附件不回來，伺服器上其他未送出的附件仍補回", async () => {
+    window.localStorage.setItem(
+      "aiJudge.pendingAttachments.class-1.session-remove-then-list",
+      JSON.stringify([{ id: "att-server", original_filename: "server-notes.md", status: "ready" }]),
+    );
+    let resolveList;
+    const listPromise = new Promise((resolve) => { resolveList = resolve; });
+    vi.spyOn(AiJudgeService, "listPendingAttachments").mockReturnValue(listPromise);
+    vi.spyOn(AiJudgeService, "deleteSessionAttachment").mockResolvedValue({});
+
+    const { container, cleanup } = await mountRubricsTab("session-remove-then-list");
+    expect(container.textContent).toContain("server-notes.md");
+
+    const removeButton = container.querySelector(
+      'button[aria-label="移除附件 server-notes.md"]',
+    );
+    expect(removeButton).toBeTruthy();
+    await act(async () => removeButton.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    expect(container.textContent).not.toContain("server-notes.md");
+
+    await act(async () => {
+      resolveList([
+        { id: "att-server", original_filename: "server-notes.md", status: "ready" },
+        { id: "att-other", original_filename: "other-notes.md", status: "ready" },
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(container.textContent).not.toContain("server-notes.md");
+    expect(container.textContent).toContain("other-notes.md");
+    expect(storedPendingAttachments("session-remove-then-list")).toEqual([
+      { id: "att-other", original_filename: "other-notes.md", status: "ready" },
+    ]);
+    cleanup();
+  });
+
+  test("送出後清單才到時，已隨訊息送出的附件不回來，伺服器上其他未送出的附件仍補回", async () => {
+    window.localStorage.setItem(
+      "aiJudge.pendingAttachments.class-1.session-send-then-list",
+      JSON.stringify([{ id: "att-sent", original_filename: "sent.md", status: "ready" }]),
+    );
+    let resolveList;
+    const listPromise = new Promise((resolve) => { resolveList = resolve; });
+    vi.spyOn(AiJudgeService, "listPendingAttachments").mockReturnValue(listPromise);
+    const send = vi.spyOn(AiJudgeService, "sendSessionMessage").mockResolvedValue({
+      user_message: { id: "user-1", role: "user", content: "幫我檢查" },
+      assistant_message: { id: "assistant-1", role: "assistant", content: "已收到" },
+    });
+
+    const { container, cleanup } = await mountRubricsTab("session-send-then-list");
+    expect(container.textContent).toContain("sent.md");
+
+    const chat = container.querySelector('textarea[aria-label="與 AI 對話輸入框"]');
+    expect(chat).toBeTruthy();
+    setTextareaValue(chat, "幫我檢查");
+    await pressEnter(chat);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(container.textContent).not.toContain("sent.md");
+
+    await act(async () => {
+      resolveList([
+        { id: "att-sent", original_filename: "sent.md", status: "ready" },
+        { id: "att-other", original_filename: "other-notes.md", status: "ready" },
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(container.textContent).not.toContain("sent.md");
+    expect(container.textContent).toContain("other-notes.md");
+    expect(storedPendingAttachments("session-send-then-list")).toEqual([
+      { id: "att-other", original_filename: "other-notes.md", status: "ready" },
+    ]);
+    cleanup();
+  });
+
+  test("送出途中清單才到時，成功後只拿掉已送出的附件，沒送出的仍保留", async () => {
+    window.localStorage.setItem(
+      "aiJudge.pendingAttachments.class-1.session-send-during-list",
+      JSON.stringify([{ id: "att-sent", original_filename: "sent.md", status: "ready" }]),
+    );
+    let resolveList;
+    const listPromise = new Promise((resolve) => { resolveList = resolve; });
+    vi.spyOn(AiJudgeService, "listPendingAttachments").mockReturnValue(listPromise);
+    let resolveSend;
+    const sendPromise = new Promise((resolve) => { resolveSend = resolve; });
+    const send = vi.spyOn(AiJudgeService, "sendSessionMessage").mockReturnValue(sendPromise);
+
+    const { container, cleanup } = await mountRubricsTab("session-send-during-list");
+    expect(container.textContent).toContain("sent.md");
+
+    const chat = container.querySelector('textarea[aria-label="與 AI 對話輸入框"]');
+    expect(chat).toBeTruthy();
+    setTextareaValue(chat, "幫我檢查");
+    await pressEnter(chat);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(send).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveList([
+        { id: "att-sent", original_filename: "sent.md", status: "ready" },
+        { id: "att-other", original_filename: "other-notes.md", status: "ready" },
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(container.textContent).toContain("sent.md");
+    expect(container.textContent).toContain("other-notes.md");
+
+    await act(async () => {
+      resolveSend({
+        user_message: { id: "user-1", role: "user", content: "幫我檢查" },
+        assistant_message: { id: "assistant-1", role: "assistant", content: "已收到" },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(container.textContent).not.toContain("sent.md");
+    expect(container.textContent).toContain("other-notes.md");
+    expect(storedPendingAttachments("session-send-during-list")).toEqual([
+      { id: "att-other", original_filename: "other-notes.md", status: "ready" },
+    ]);
+    cleanup();
+  });
+
+  test("合併時總數以 5 個為上限，畫面上現有的附件優先保留", async () => {
+    let resolveList;
+    const listPromise = new Promise((resolve) => { resolveList = resolve; });
+    vi.spyOn(AiJudgeService, "listPendingAttachments").mockReturnValue(listPromise);
+    vi.spyOn(AiJudgeService, "uploadSessionAttachment").mockResolvedValue({
+      attachment: { id: "att-new", original_filename: "new.md", status: "ready" },
+    });
+
+    const { container, cleanup } = await mountRubricsTab("session-merge-cap");
+
+    await uploadFile(container, "new.md");
+    await act(async () => {
+      resolveList([1, 2, 3, 4, 5].map((index) => ({
+        id: `att-server-${index}`,
+        original_filename: `server-${index}.md`,
+        status: "ready",
+      })));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(container.textContent).toContain("new.md");
+    expect(container.textContent).toContain("server-1.md");
+    expect(container.textContent).toContain("server-4.md");
+    expect(container.textContent).not.toContain("server-5.md");
+    expect(storedPendingAttachments("session-merge-cap")).toHaveLength(5);
     cleanup();
   });
 });

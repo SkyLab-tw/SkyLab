@@ -560,3 +560,43 @@ describe("TemplateFormDialog 來源機器清單", () => {
     );
   });
 });
+
+describe("TemplateFormDialog 改成私人提示", () => {
+  const buttonByText = (text) =>
+    [...document.body.querySelectorAll("button")].find((b) => b.textContent === text);
+  const noteText = dict["TemplateFormDialog.visibilityPrivateNote"];
+
+  test("編輯全部可見的範本：選私人時顯示提示，改回全部可見時消失", async () => {
+    mocks.listAttachments.mockResolvedValue({ data: [] });
+    await render({ ...TEMPLATE, visibility: "global" });
+
+    expect(document.body.textContent).not.toContain(noteText);
+
+    await act(async () => {
+      buttonByText(dict["TemplateFormDialog.visibilityPrivateTitle"]).click();
+    });
+    expect(document.body.textContent).toContain(noteText);
+
+    await act(async () => {
+      buttonByText(dict["TemplateFormDialog.visibilityGlobalTitle"]).click();
+    });
+    expect(document.body.textContent).not.toContain(noteText);
+  });
+
+  test("編輯原本就是私人的範本：選私人時不顯示提示", async () => {
+    mocks.listAttachments.mockResolvedValue({ data: [] });
+    await render(TEMPLATE);
+
+    expect(document.body.textContent).not.toContain(noteText);
+
+    await act(async () => {
+      buttonByText(dict["TemplateFormDialog.visibilityPrivateTitle"]).click();
+    });
+    expect(document.body.textContent).not.toContain(noteText);
+  });
+
+  test("建立範本時不顯示提示", async () => {
+    await render(undefined);
+    expect(document.body.textContent).not.toContain(noteText);
+  });
+});

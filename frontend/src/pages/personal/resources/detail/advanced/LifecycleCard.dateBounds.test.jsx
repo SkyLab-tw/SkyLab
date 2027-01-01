@@ -69,6 +69,14 @@ async function click(element) {
   await flush();
 }
 
+async function setDateInput(input, value) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await flush();
+}
+
 describe("the extension date input is capped at today plus 366 days", () => {
   const previousTz = process.env.TZ;
   beforeEach(() => { process.env.TZ = "Asia/Taipei"; });
@@ -106,5 +114,68 @@ describe("the extension date input is capped at today plus 366 days", () => {
 
     await click(buttonWith("LifecycleCard.adjustExpiry"));
     expect(document.querySelector("#adj-date").max).toBe("");
+  });
+});
+
+describe("the expiry date fields state the actual cutoff time", () => {
+  const previousTz = process.env.TZ;
+  beforeEach(() => { process.env.TZ = "Asia/Taipei"; });
+  afterEach(() => {
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+  });
+
+  /* Intl 的日期與時間之間可能是不可換行空格，先正規化再比對 */
+  const bodyText = () => document.body.textContent.replace(/\s+/g, " ");
+
+  it("the extension field shows the 00:00 UTC cutoff in local time and follows the selected date", async () => {
+    await renderTab(machine(), { id: "u1", role: "student" });
+
+    await click(buttonWith("LifecycleCard.requestExtension"));
+    const input = document.querySelector("#ext-date");
+    expect(bodyText()).toContain("2099/01/02 08:00");
+
+    await setDateInput(input, "2099-01-10");
+    expect(bodyText()).toContain("2099/01/10 08:00");
+    expect(bodyText()).not.toContain("2099/01/02 08:00");
+
+    await setDateInput(input, "");
+    expect(document.body.textContent).not.toContain("實際到期時間");
+  });
+
+  it("the extension field omits the cutoff when the expiry comes from an approved window", async () => {
+    await renderTab(
+      machine({ expiry_date: null, window_end_at: "2099-06-01T00:00:00Z" }),
+      { id: "u1", role: "student" },
+    );
+
+    await click(buttonWith("LifecycleCard.requestExtension"));
+    expect(document.querySelector("#ext-date").value).toBe("2099-06-02");
+    expect(document.body.textContent).not.toContain("實際到期時間");
+  });
+
+  it("the admin adjust field shows the cutoff and hides it when the date is cleared", async () => {
+    await renderTab(machine(), { id: "a1", role: "admin" });
+
+    await click(buttonWith("LifecycleCard.adjustExpiry"));
+    const input = document.querySelector("#adj-date");
+    expect(bodyText()).toContain("2099/01/01 08:00");
+
+    await setDateInput(input, "");
+    expect(document.body.textContent).not.toContain("實際到期時間");
+
+    await setDateInput(input, "2099-02-03");
+    expect(bodyText()).toContain("2099/02/03 08:00");
+  });
+
+  it("the admin adjust field omits the cutoff when the expiry comes from an approved window", async () => {
+    await renderTab(
+      machine({ expiry_date: null, window_end_at: "2099-06-01T00:00:00Z" }),
+      { id: "a1", role: "admin" },
+    );
+
+    await click(buttonWith("LifecycleCard.adjustExpiry"));
+    expect(document.querySelector("#adj-date").value).toBe("2099-06-01");
+    expect(document.body.textContent).not.toContain("實際到期時間");
   });
 });

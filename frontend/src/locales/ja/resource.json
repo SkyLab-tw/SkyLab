@@ -363,6 +363,7 @@
   "TemplateFormDialog.visibilityLabel": "公開範囲",
   "TemplateFormDialog.visibilityPrivateTitle": "プライベート",
   "TemplateFormDialog.visibilityGlobalTitle": "全員に公開",
+  "TemplateFormDialog.visibilityPrivateNote": "プライベートに変更すると、申請フォームと他の教員には表示されなくなります。公開済みの受講環境では、引き続き開講とクイック練習に使え、作成済みのマシンにも影響はありません。",
   "TemplateFormDialog.passwordUnsettableNote": "パスワードはプラットフォームから設定できません。このテンプレートには cloud-init がないため、作成したマシンはテンプレート内蔵のアカウントとパスワードをそのまま使います。更新サイクルでテンプレートに cloud-init を入れ、更新を完了すると自動的に解除されます。",
   "TemplateFormDialog.gpuNotSupportedTitle": "LXC テンプレートは GPU を利用できません",
   "TemplateFormDialog.requiresGpuLabel": "このテンプレートには GPU が必要",
