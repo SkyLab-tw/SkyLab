@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import uuid
@@ -406,8 +407,17 @@ def test_nginx_and_backend_agree_on_every_route_with_a_body() -> None:
 
 
 def test_ai_proxy_ceiling_leaves_room_for_the_configured_limit() -> None:
+    """超過預設上限時由 AI API 自己回 OpenAI 格式的 413，不是先被共用上限擋下。"""
     default = AIAPIEnvSettings.model_fields["ai_api_max_request_body_bytes"].default
-    assert default <= body_limit("/api/v1/ai-proxy/chat/completions", None)[0]
+    assert default < body_limit("/api/v1/ai-proxy/chat/completions", None)[0]
+
+
+def test_ai_proxy_default_limit_takes_a_photo_and_matches_the_env_example() -> None:
+    default = AIAPIEnvSettings.model_fields["ai_api_max_request_body_bytes"].default
+    photo = base64.b64encode(bytes(5 * 1024 * 1024))
+    assert len(photo) < default
+    example = (Path(__file__).parents[2] / ".env.example").read_text(encoding="utf-8")
+    assert f"\nAI_API_MAX_REQUEST_BODY_BYTES={default}\n" in example
 
 
 def test_nginx_answers_413_in_json_with_the_backend_wording() -> None:

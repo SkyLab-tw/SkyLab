@@ -385,8 +385,9 @@ curl --fail --silent --show-error \
 `content` 為空且 `finish_reason=length`，先增加 token 預算並核對模型 parser，不能僅據此判定連線故障。
 
 embedding 可以批次送：`input` 填字串陣列，一次請求回傳同樣筆數的向量（`data` 依 `index` 對應），
-額度只算**一次呼叫**；embedding 沒有另外的額度。一次請求的內容上限是 1 MiB
-（`AI_API_MAX_REQUEST_BODY_BYTES`，超過回 413），資料量大時請分批，每批不超過這個大小：
+額度只算**一次呼叫**；embedding 沒有另外的額度。一次請求的內容上限預設是 8 MiB
+（`AI_API_MAX_REQUEST_BODY_BYTES`，超過回 413），所有請求都一樣；圖片轉成 base64 後大約是原檔的 4/3。
+資料量大時請分批，每批不超過這個上限：
 
 ```bash
 curl --fail --silent --show-error \

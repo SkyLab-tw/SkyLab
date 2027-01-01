@@ -408,7 +408,7 @@ and pass `--no-buffer` to curl to receive `data:` events line by line. Reasoning
 reasoning tokens first; if `content` comes back empty with `finish_reason=length`, increase the token
 budget and check the model parser first rather than concluding that the connection is broken.
 
-Embeddings can be sent in batches: pass an array of strings as `input` and one request returns the same number of vectors (match them by `index` in `data`), counted as **one call** against the quota; embeddings have no separate quota. A request body is limited to 1 MiB (`AI_API_MAX_REQUEST_BODY_BYTES`; larger bodies get 413), so split large data into batches below that size:
+Embeddings can be sent in batches: pass an array of strings as `input` and one request returns the same number of vectors (match them by `index` in `data`), counted as **one call** against the quota; embeddings have no separate quota. A request body is limited to 8 MiB by default (`AI_API_MAX_REQUEST_BODY_BYTES`; larger bodies get 413). This applies to every kind of request, and an image sent as base64 takes about 4/3 of its file size. Split large data into batches below the limit:
 
 ```bash
 curl --fail --silent --show-error \
