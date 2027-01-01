@@ -11,6 +11,8 @@ on:
       - "monitoring/**"
       - "gateway/**"
       - "nginx/**"
+      - "website/**"
+      - "!website/public/**"
       - "docker-compose.yml"
       - ".env.example"
       - ".github/workflows/backend-tests.yml"

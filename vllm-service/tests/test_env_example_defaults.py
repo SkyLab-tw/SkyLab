@@ -1,9 +1,8 @@
 """`.env.example` 的預設值與說明回歸測試。
 
 範本會被複製成 `.env.API`／`.env.interface`，models.json 沒寫的欄位會沿用
-`.env.API` 的值，所以範本預設不能寫死某個模型的工具解析器（L-875、L-1637），
-調優指南也不能把停用 CUDA graph 的 `ENFORCE_EAGER` 列為提高吞吐量的解法
-（L-876）。
+`.env.API` 的值，所以範本預設不能寫死某個模型的工具解析器，
+調優指南也不能把停用 CUDA graph 的 `ENFORCE_EAGER` 列為提高吞吐量的解法。
 """
 
 from __future__ import annotations

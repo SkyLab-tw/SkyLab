@@ -407,7 +407,7 @@ def test_interrupted_download_does_not_leave_a_dataset_behind(monkeypatch, tmp_p
     assert list(target.parent.iterdir()) == []
 
 
-# --- L-1638：連線在 getresponse()/read() 階段被切斷，也要退回 models.json ---
+# --- 連線在 getresponse()/read() 階段被切斷，也要退回 models.json ---
 
 
 @pytest.mark.parametrize(
@@ -437,7 +437,7 @@ def test_litellm_models_fall_back_when_connection_drops_mid_response(
     assert sharegpt_bench._list_litellm_models(target) == ["chat-model"]
 
 
-# --- L-877：不要選到 embedding / 非聊天模型 ---
+# --- 不要選到 embedding / 非聊天模型 ---
 
 
 def test_models_json_aliases_exclude_embedding_and_non_chat(tmp_path: Path) -> None:
@@ -605,7 +605,7 @@ def test_list_litellm_models_propagates_models_json_format_error(
         sharegpt_bench._list_litellm_models(target)
 
 
-# --- L-1639：空清單不能落回 .env 的本機模型路徑 ---
+# --- 空清單不能落回 .env 的本機模型路徑 ---
 
 
 def test_litellm_empty_models_list_raises(monkeypatch, no_litellm_env) -> None:
@@ -652,7 +652,7 @@ def test_resolve_noninteractive_target_propagates_list_error(monkeypatch, no_lit
         sharegpt_bench._resolve_noninteractive_target("litellm", None, None)
 
 
-# --- L-1640 / L-878：_send_sharegpt_request 的延遲與錯誤分類 ---
+# --- _send_sharegpt_request 的延遲與錯誤分類 ---
 
 
 def _conversation() -> sharegpt_dataset.ShareGPTConversation:
@@ -873,7 +873,7 @@ def test_count_error_types_uses_error_kind_not_message_text() -> None:
     assert sharegpt_bench._count_error_types(results) == {"Timeout": 1, "Other Error": 1}
 
 
-# --- M-378 / L-1641：SDK 重試關閉、loopback 不走代理、嘗試與 429 統計 ---
+# --- SDK 重試關閉、loopback 不走代理、嘗試與 429 統計 ---
 
 
 @pytest.mark.parametrize(
@@ -1071,7 +1071,7 @@ def test_send_request_records_attempts_and_429_on_final_failure(monkeypatch) -> 
     assert result.rate_limited_attempts == 2
 
 
-# --- L-1642：要求樣本數大於資料集時，報告寫實際採用的筆數 ---
+# --- 要求樣本數大於資料集時，報告寫實際採用的筆數 ---
 
 
 def test_run_sharegpt_benchmark_reports_actual_sample_size_when_request_exceeds_dataset(
@@ -1160,7 +1160,7 @@ def test_save_json_includes_attempt_and_rate_limit_counts(tmp_path: Path) -> Non
     assert data["details"][0]["rate_limited_attempts"] == 1
 
 
-# --- L-1643 / L-879：main() 的參數判斷與全部失敗的退出碼 ---
+# --- main() 的參數判斷與全部失敗的退出碼 ---
 
 
 def _stub_main_run(monkeypatch, captured, successful_tests=1, failed_tests=0):

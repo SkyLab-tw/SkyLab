@@ -10,6 +10,10 @@ on:
       - "website/scripts/**"
       - "website/manual/**"
       - "website/zh-TW/manual/**"
+      # and compare these with the interface text
+      - "website/guides/**"
+      - "backend/config/assistant/screens/**"
+      - "backend/app/locales/**"
       - ".github/workflows/frontend-tests.yml"
 
 concurrency:

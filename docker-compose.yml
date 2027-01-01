@@ -580,13 +580,13 @@ services:
           *)
             case "$${DOCKER_INFLUXDB_INIT_PASSWORD:-}" in
               ""|change-this-influxdb-password|changethis-influxdb|changethis)
-                echo "Refusing to start InfluxDB bound to $${INFLUXDB_BIND_ADDRESS} with a default or empty admin password; set a unique INFLUXDB_ADMIN_PASSWORD. An already-initialized influxdb-data volume keeps the password and token from first setup, so changing .env alone does not replace them: while bound to 127.0.0.1, use the influx CLI to create a new operator token, delete the old token and reset the admin password, or delete the volume and reinitialize (existing metrics are lost). See website/guides/monitoring.md." >&2
+                echo "Refusing to start InfluxDB bound to $${INFLUXDB_BIND_ADDRESS} with a default or empty admin password; set a unique INFLUXDB_ADMIN_PASSWORD. An already-initialized influxdb-data volume keeps the password and token from first setup, so changing .env alone does not replace them: while bound to 127.0.0.1, use the influx CLI to create a new operator token, switch the CLI to the new token, reset the admin password and finally delete the old token, or delete both the influxdb-data and influxdb-config volumes and reinitialize (existing metrics are lost). See website/guides/monitoring.md." >&2
                 exit 1
                 ;;
             esac
             case "$${DOCKER_INFLUXDB_INIT_ADMIN_TOKEN:-}" in
               ""|change-this-influxdb-token|changethis-influxdb-token|changethis)
-                echo "Refusing to start InfluxDB bound to $${INFLUXDB_BIND_ADDRESS} with a default or empty admin token; set a unique INFLUXDB_ADMIN_TOKEN. An already-initialized influxdb-data volume keeps the password and token from first setup, so changing .env alone does not replace them: while bound to 127.0.0.1, use the influx CLI to create a new operator token, delete the old token and reset the admin password, or delete the volume and reinitialize (existing metrics are lost). See website/guides/monitoring.md." >&2
+                echo "Refusing to start InfluxDB bound to $${INFLUXDB_BIND_ADDRESS} with a default or empty admin token; set a unique INFLUXDB_ADMIN_TOKEN. An already-initialized influxdb-data volume keeps the password and token from first setup, so changing .env alone does not replace them: while bound to 127.0.0.1, use the influx CLI to create a new operator token, switch the CLI to the new token, reset the admin password and finally delete the old token, or delete both the influxdb-data and influxdb-config volumes and reinitialize (existing metrics are lost). See website/guides/monitoring.md." >&2
                 exit 1
                 ;;
             esac

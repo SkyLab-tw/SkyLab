@@ -1,4 +1,4 @@
-"""`models.json.example` 的模型專屬工具解析器回歸測試（M-386）。
+"""`models.json.example` 的模型專屬工具解析器回歸測試。
 
 Qwen3-14B 的內建 chat template 以 Hermes 格式（``<tool_call>`` 內是
 JSON）輸出工具呼叫，對應解析器是 ``hermes``；``qwen3_coder`` 解析的是

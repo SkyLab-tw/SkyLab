@@ -1,4 +1,4 @@
-"""`run_sharegpt_benchmark.sh` 的相對資料集路徑回歸測試（L-1652）。
+"""`run_sharegpt_benchmark.sh` 的相對資料集路徑回歸測試。
 
 腳本開頭先 ``cd "$SCRIPT_DIR"``，若 -d 的相對路徑不依呼叫時的工作
 目錄轉成絕對路徑，就會去 SCRIPT_DIR 底下找檔案。

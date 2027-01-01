@@ -959,12 +959,17 @@ def test_write_env_values_backup_message_reminds_to_delete_after_confirming(
     tmp_path, monkeypatch, capsys
 ):
     import re
+    import tempfile
 
     import prepare_ai_stack
     from prepare_ai_stack import _write_env_values
 
     path = tmp_path / ".env"
     path.write_text("SECRET_KEY=keep-me\nAI_API_API_KEY=old\n")
+
+    backup_dir = tmp_path / "system temp"
+    backup_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(backup_dir))
 
     def access(target, mode):
         # The file itself is writable, but its directory is not.
@@ -976,9 +981,11 @@ def test_write_env_values_backup_message_reminds_to_delete_after_confirming(
     assert "AI_API_API_KEY=sk-new-service" in path.read_text()
     out = capsys.readouterr().out
     assert "確認" in out and "刪除" in out
-    match = re.search(r"備份 ([^\s]+) 含有原設定內容", out)
+    match = re.search(r"備份 (.+?) 含有原設定內容", out)
     assert match, out
-    assert Path(match.group(1)).exists()
+    backup_path = Path(match.group(1))
+    assert backup_path.exists()
+    assert backup_path.parent == backup_dir
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
