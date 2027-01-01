@@ -421,9 +421,7 @@ async def test_csv_import_over_member_limit_is_bad_request_not_500(
     db: Session,
 ) -> None:
     group = _group(db)
-    raw = (
-        "email\n" + "\n".join(f"s{i}@x.edu" for i in range(5001)) + "\n"
-    ).encode()
+    raw = ("email\n" + "\n".join(f"s{i}@x.edu" for i in range(5001)) + "\n").encode()
 
     with pytest.raises(BadRequestError) as caught:
         await group_routes.import_user_group_members(
@@ -437,9 +435,7 @@ async def test_csv_import_over_member_limit_is_bad_request_not_500(
 @pytest.mark.asyncio
 async def test_csv_import_at_member_limit_is_accepted(db: Session) -> None:
     group = _group(db)
-    raw = (
-        "email\n" + "\n".join(f"s{i}@x.edu" for i in range(5000)) + "\n"
-    ).encode()
+    raw = ("email\n" + "\n".join(f"s{i}@x.edu" for i in range(5000)) + "\n").encode()
 
     result = await group_routes.import_user_group_members(
         group.id, db, ADMIN, UploadFile(file=io.BytesIO(raw), filename="g.csv")

@@ -207,9 +207,7 @@ def test_authenticate_user_search_rejected_result_is_upstream_error(
 ) -> None:
     _FakeConnection.search_result = False
     _FakeConnection.search_result_info = {"result": code, "description": description}
-    with caplog.at_level(
-        logging.WARNING, logger="app.infrastructure.ldap.client"
-    ):
+    with caplog.at_level(logging.WARNING, logger="app.infrastructure.ldap.client"):
         with pytest.raises(UpstreamServiceError) as exc_info:
             ldap_client.authenticate_user(_config(), "alice", "pw")
     assert exc_info.value.message == t("ldap.serverUnavailable")
@@ -229,7 +227,9 @@ def test_authenticate_user_search_referral_is_upstream_error(
     assert "referral" in caplog.text.lower()
 
 
-def test_authenticate_user_search_success_without_entries_is_invalid_credentials() -> None:
+def test_authenticate_user_search_success_without_entries_is_invalid_credentials() -> (
+    None
+):
     _FakeConnection.search_result = False
     _FakeConnection.search_result_info = {"result": 0, "description": "success"}
     _FakeConnection.entries_attrs = []

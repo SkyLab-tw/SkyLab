@@ -49,7 +49,9 @@ async def runner(
     )
     monkeypatch.setattr(provision_pool, "_provisioning_failure", lambda _rid: None)
     # 上限改由 worker 每次執行重讀 GovernanceConfig；壓測無 DB，stub 成固定值
-    monkeypatch.setattr(provision_pool, "_current_provision_concurrency", lambda: CONCURRENCY)
+    monkeypatch.setattr(
+        provision_pool, "_current_provision_concurrency", lambda: CONCURRENCY
+    )
     # 壓測不等 15 秒重排
     monkeypatch.setattr(provision_pool, "PROVISION_RETRY_DEFER_SECONDS", 0.005)
     yield r
@@ -80,9 +82,7 @@ async def test_200_requests_fanout_throughput(
     # 名額滿時 handler 拋 Retry，registry 會呼叫 _mark_requeued 退回
     # queued 等重排：計數下來，證明重排路徑真的被走過（fixture 預設
     # stub 成 no-op，這裡換成計數版）。
-    monkeypatch.setattr(
-        registry, "_mark_requeued", lambda tid: requeued.append(tid)
-    )
+    monkeypatch.setattr(registry, "_mark_requeued", lambda tid: requeued.append(tid))
 
     async def fake_execute(request_id: uuid.UUID) -> bool:
         nonlocal in_flight, peak

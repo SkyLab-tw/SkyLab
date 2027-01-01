@@ -414,8 +414,16 @@ def test_create_rejects_unregistered_machine(
 @pytest.mark.parametrize(
     "fields",
     [
-        {"change_type": SpecChangeType.cpu, "requested_cpu": 4, "requested_memory": 4096},
-        {"change_type": SpecChangeType.memory, "requested_memory": 4096, "requested_disk": 40},
+        {
+            "change_type": SpecChangeType.cpu,
+            "requested_cpu": 4,
+            "requested_memory": 4096,
+        },
+        {
+            "change_type": SpecChangeType.memory,
+            "requested_memory": 4096,
+            "requested_disk": 40,
+        },
         {"change_type": SpecChangeType.disk, "requested_disk": 40, "requested_cpu": 4},
     ],
 )
@@ -474,9 +482,7 @@ def test_review_not_found(db: Session) -> None:
         )
 
 
-def test_review_already_reviewed(
-    db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_review_already_reviewed(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
     user = _user(db)
     reviewer = _user(db, admin=True)
     vmid = _vmid()

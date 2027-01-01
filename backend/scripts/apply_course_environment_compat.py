@@ -73,7 +73,9 @@ def _type_sql(column: sa.Column[Any]) -> str:
         enum_class = getattr(column.type, "enum_class", None)
         if enum_class is not None:
             width = max(
-                len(str(member.value)) if isinstance(member, enum.Enum) else len(str(member))
+                len(str(member.value))
+                if isinstance(member, enum.Enum)
+                else len(str(member))
                 for member in enum_class
             )
         else:
@@ -114,9 +116,7 @@ def _column_definition(column: sa.Column[Any]) -> str:
         parts.append("NOT NULL")
     for foreign_key in column.foreign_keys:
         referenced = foreign_key.column
-        part = (
-            f'REFERENCES "{referenced.table.name}"("{referenced.name}")'
-        )
+        part = f'REFERENCES "{referenced.table.name}"("{referenced.name}")'
         if foreign_key.ondelete:
             part += f" ON DELETE {foreign_key.ondelete}"
         parts.append(part)
@@ -162,9 +162,7 @@ def _drop_not_null(table: str, name: str) -> None:
 
 
 def apply() -> None:
-    managed_tables = [
-        SQLModel.metadata.tables[name] for name in MANAGED_TABLE_NAMES
-    ]
+    managed_tables = [SQLModel.metadata.tables[name] for name in MANAGED_TABLE_NAMES]
     SQLModel.metadata.create_all(engine, tables=managed_tables, checkfirst=True)
     for table_name in MANAGED_TABLE_NAMES:
         _sync_missing_columns(table_name)

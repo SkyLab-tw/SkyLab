@@ -64,9 +64,7 @@ def test_directory_zone_name_falls_back_to_utc(
 
     monkeypatch.setattr(ai_gateway_service, "ZoneInfo", fake_zoneinfo)
 
-    assert (
-        ai_gateway_service._usage_timezone(_FakeSession(), "Asia") is timezone.utc
-    )
+    assert ai_gateway_service._usage_timezone(_FakeSession(), "Asia") is timezone.utc
 
 
 def test_invalid_and_missing_zone_names_fall_back_to_utc() -> None:
@@ -87,22 +85,17 @@ def test_postgres_known_zone_name_is_used() -> None:
     session = _FakeSession(
         dialect_name="postgresql", pg_names=["UTC", "Asia/Taipei", "Asia/Kolkata"]
     )
-    assert ai_gateway_service._usage_timezone(
-        session, "Asia/Taipei"
-    ) == ZoneInfo("Asia/Taipei")
+    assert ai_gateway_service._usage_timezone(session, "Asia/Taipei") == ZoneInfo(
+        "Asia/Taipei"
+    )
     assert session.pg_queries == 1
 
 
 def test_postgres_legacy_zone_name_falls_back_to_utc() -> None:
     # Python 的 tzdata 認得 Asia/Calcutta，但 PostgreSQL 的 pg_timezone_names
     # 只有現代名稱（Asia/Kolkata），送進 timezone() 會被拒絕 → 退回 UTC
-    session = _FakeSession(
-        dialect_name="postgresql", pg_names=["UTC", "Asia/Kolkata"]
-    )
-    assert (
-        ai_gateway_service._usage_timezone(session, "Asia/Calcutta")
-        is timezone.utc
-    )
+    session = _FakeSession(dialect_name="postgresql", pg_names=["UTC", "Asia/Kolkata"])
+    assert ai_gateway_service._usage_timezone(session, "Asia/Calcutta") is timezone.utc
     # pg_queries == 1 證明真的走 pg_timezone_names 檢查，不是 ZoneInfo 載入失敗
     assert session.pg_queries == 1
 

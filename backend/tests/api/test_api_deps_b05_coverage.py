@@ -92,7 +92,9 @@ def test_check_firewall_access_rejects_quick_practice(monkeypatch) -> None:
 
     monkeypatch.setattr(proxmox_deps, "require_firewall_management", _deny)
     with pytest.raises(PermissionDeniedError):
-        proxmox_deps.check_firewall_access(105, SimpleNamespace(id=uuid.uuid4()), object())
+        proxmox_deps.check_firewall_access(
+            105, SimpleNamespace(id=uuid.uuid4()), object()
+        )
 
 
 def test_proxmox_deps_release_before_pve_lookup(monkeypatch) -> None:
@@ -113,7 +115,9 @@ def test_proxmox_deps_release_before_pve_lookup(monkeypatch) -> None:
     ):
         monkeypatch.setattr(proxmox_deps, name, access(name))
     monkeypatch.setattr(
-        proxmox_deps, "end_read_transaction", lambda _session: events.append(("release", -1))
+        proxmox_deps,
+        "end_read_transaction",
+        lambda _session: events.append(("release", -1)),
     )
     monkeypatch.setattr(
         proxmox_deps.proxmox_service,
@@ -131,14 +135,18 @@ def test_proxmox_deps_release_before_pve_lookup(monkeypatch) -> None:
     monkeypatch.setattr(
         teaching_access,
         "require_vm_teaching_access",
-        lambda _session, _user, vmid: events.append(("require_vm_teaching_access", vmid)),
+        lambda _session, _user, vmid: events.append(
+            ("require_vm_teaching_access", vmid)
+        ),
     )
 
     user = SimpleNamespace(id=uuid.uuid4())
     session = object()
 
     assert proxmox_deps.get_resource_info(201, user, session)["vmid"] == 201
-    assert proxmox_deps.get_resource_info_controllable(202, user, session)["vmid"] == 202
+    assert (
+        proxmox_deps.get_resource_info_controllable(202, user, session)["vmid"] == 202
+    )
     assert proxmox_deps.get_vm_info_controllable(203, user, session)["vmid"] == 203
     assert proxmox_deps.get_lxc_info_controllable(204, user, session)["vmid"] == 204
     assert proxmox_deps.get_resource_info_teaching(205, user, session)["vmid"] == 205
@@ -199,7 +207,9 @@ def test_ai_api_key_rejects_non_bearer_and_empty() -> None:
 
 def test_ai_api_key_non_ascii_key_returns_401_not_type_error(monkeypatch) -> None:
     """前綴對得上候選金鑰、尾端夾非 ASCII 字元時應回 401，不可拋 TypeError。"""
-    monkeypatch.setattr(ai_api_key, "decrypt_value", lambda _value: "ccai_abcdefghij1234")
+    monkeypatch.setattr(
+        ai_api_key, "decrypt_value", lambda _value: "ccai_abcdefghij1234"
+    )
     with pytest.raises(HTTPException) as caught:
         ai_api_key.get_current_user_by_ai_api_key(
             _FakeSession([_credential()]), "Bearer ccai_abcdefghij1234é"

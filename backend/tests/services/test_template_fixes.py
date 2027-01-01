@@ -326,9 +326,7 @@ async def test_finish_propagates_when_pve_listing_is_unavailable(
     _resource(db, vmid=TEMP_VMID, user_id=teacher.id)
     _pve(monkeypatch, {}, listing_down=True)
 
-    with pytest.raises(
-        template_service.proxmox_ops.ProxmoxConnectionUnavailableError
-    ):
+    with pytest.raises(template_service.proxmox_ops.ProxmoxConnectionUnavailableError):
         await template_service.finish_update_cycle(
             session=db, user=teacher, template_id=template.id
         )
@@ -350,12 +348,8 @@ def test_cancel_task_keeps_updating_when_pve_listing_is_unavailable(
     _resource(db, vmid=TEMP_VMID, user_id=teacher_id)
     _pve(monkeypatch, {}, listing_down=True)
 
-    with pytest.raises(
-        template_service.proxmox_ops.ProxmoxConnectionUnavailableError
-    ):
-        template_service.run_update_cancel_task(
-            uuid.uuid4(), _cancel_payload(template)
-        )
+    with pytest.raises(template_service.proxmox_ops.ProxmoxConnectionUnavailableError):
+        template_service.run_update_cancel_task(uuid.uuid4(), _cancel_payload(template))
 
     assert pve_ops == []
     db.expire_all()

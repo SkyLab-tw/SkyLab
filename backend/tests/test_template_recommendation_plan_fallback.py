@@ -260,7 +260,9 @@ def test_not_using_a_gpu_still_turns_gpu_off() -> None:
         ("不會使用到 GPU", "requires_gpu"),
     ],
 )
-def test_same_group_keywords_separated_by_space_still_negate(text: str, flag: str) -> None:
+def test_same_group_keywords_separated_by_space_still_negate(
+    text: str, flag: str
+) -> None:
     # 同一組關鍵字之間只有空白（「GPU 加速卡」「MySQL 資料庫」）時，
     # 否定仍算在這組需求上；「不會有」「不會使用到」也是明確的不需要
     intent = svc.infer_intent_from_chat(_chat(text))
@@ -288,9 +290,7 @@ def test_form_gpu_kept_when_goal_wants_gpu_but_not_windows() -> None:
             selected_gpu_mapping_id="gpu-a",
         ),
     )
-    result = svc.normalize_ai_result(
-        {}, request, [], resource_options=_RESOURCES
-    )
+    result = svc.normalize_ai_result({}, request, [], resource_options=_RESOURCES)
     prefill = result["final_plan"]["form_prefill"]
     assert prefill["resource_type"] == "vm"
     assert prefill["gpu_mapping_id"] == "gpu-a"
@@ -437,9 +437,7 @@ def test_service_name_falls_back_to_purpose_before_goal() -> None:
     result = svc.normalize_ai_result(
         {}, request, [], resource_options=_RESOURCES, fallback=True
     )
-    assert (
-        result["final_plan"]["application_target"]["service_name"] == "架設網站"
-    )
+    assert result["final_plan"]["application_target"]["service_name"] == "架設網站"
     assert "架設網站" in result["final_plan"]["form_prefill"]["reason"]
 
 
@@ -999,7 +997,9 @@ def test_upstream_error_converts_truncated_or_empty_model_responses() -> None:
         with pytest.raises(HTTPException) as exc_info:
             route._raise_if_upstream_error(exc)
         assert exc_info.value.status_code == 502
-        assert exc_info.value.detail == route.t("aiTemplateRecommendation.upstreamError")
+        assert exc_info.value.detail == route.t(
+            "aiTemplateRecommendation.upstreamError"
+        )
 
 
 def test_upstream_error_leaves_other_value_errors_alone() -> None:
@@ -1101,9 +1101,8 @@ def test_gpu_lookup_failed_keeps_vm_and_reports_unknown_not_unavailable() -> Non
     assert prefill["resource_type"] == "vm"
     assert svc.t("recommendation.summary.gpuLookupFailed") in result["summary"]
     assert svc.t("recommendation.summary.gpuUnavailable") not in result["summary"]
-    assert (
-        result["final_plan"]["gpu_recommendation"]["reason"]
-        == svc.t("recommendation.gpuReasonLookupFailed")
+    assert result["final_plan"]["gpu_recommendation"]["reason"] == svc.t(
+        "recommendation.gpuReasonLookupFailed"
     )
 
 
@@ -1259,9 +1258,7 @@ def test_gpu_lookup_failed_does_not_warn_for_non_gpu_lxc() -> None:
             "lxc_os_images": [
                 {"value": "local:vztmpl/debian-12.tar.zst", "label": "debian-12"}
             ],
-            "vm_operating_systems": [
-                {"template_id": 9001, "label": "Ubuntu 24.04"}
-            ],
+            "vm_operating_systems": [{"template_id": 9001, "label": "Ubuntu 24.04"}],
             "application_templates": [],
             "gpu_options": [],
             "gpu_lookup_failed": True,

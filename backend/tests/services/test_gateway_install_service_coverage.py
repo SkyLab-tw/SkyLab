@@ -223,7 +223,10 @@ def test_start_install_maps_remote_outcomes(start_env, result, error) -> None:
 
 @pytest.mark.parametrize("status_failure", ["exception", "nonzero"])
 def test_start_install_returns_running_when_status_read_fails_after_start(
-    start_env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, status_failure
+    start_env,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status_failure,
 ) -> None:
     """啟動已確認後讀狀態失敗（SSH 斷線或狀態指令非 0）不應回報啟動失敗。
 

@@ -35,19 +35,13 @@ def _run_regpolicy03_upgrade(
         "CREATE TABLE registration_policy (id INTEGER PRIMARY KEY)"
     )
     connection.exec_driver_sql('CREATE TABLE "user" (id INTEGER PRIMARY KEY)')
-    connection.exec_driver_sql(
-        "CREATE TABLE teaching_classes (id INTEGER PRIMARY KEY)"
-    )
+    connection.exec_driver_sql("CREATE TABLE teaching_classes (id INTEGER PRIMARY KEY)")
     for row_id in range(1, policy_rows + 1):
-        connection.exec_driver_sql(
-            f"INSERT INTO registration_policy VALUES ({row_id})"
-        )
+        connection.exec_driver_sql(f"INSERT INTO registration_policy VALUES ({row_id})")
     for row_id in range(1, user_rows + 1):
         connection.exec_driver_sql(f'INSERT INTO "user" VALUES ({row_id})')
     for row_id in range(1, class_rows + 1):
-        connection.exec_driver_sql(
-            f"INSERT INTO teaching_classes VALUES ({row_id})"
-        )
+        connection.exec_driver_sql(f"INSERT INTO teaching_classes VALUES ({row_id})")
     connection.commit()
     monkeypatch.setattr(
         regpolicy03, "op", Operations(MigrationContext.configure(connection))
@@ -76,12 +70,8 @@ def test_regpolicy03_upgrade_sets_default_domain_for_existing_policy(
 def test_regpolicy03_upgrade_warns_when_no_policy_row_but_users_exist(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    with caplog.at_level(
-        logging.WARNING, logger="alembic.runtime.migration"
-    ):
-        _run_regpolicy03_upgrade(
-            monkeypatch, policy_rows=0, user_rows=1, class_rows=0
-        )
+    with caplog.at_level(logging.WARNING, logger="alembic.runtime.migration"):
+        _run_regpolicy03_upgrade(monkeypatch, policy_rows=0, user_rows=1, class_rows=0)
     warnings = [
         record.getMessage()
         for record in caplog.records
@@ -94,12 +84,8 @@ def test_regpolicy03_upgrade_warns_when_no_policy_row_but_users_exist(
 def test_regpolicy03_upgrade_warns_when_only_classes_exist(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    with caplog.at_level(
-        logging.WARNING, logger="alembic.runtime.migration"
-    ):
-        _run_regpolicy03_upgrade(
-            monkeypatch, policy_rows=0, user_rows=0, class_rows=1
-        )
+    with caplog.at_level(logging.WARNING, logger="alembic.runtime.migration"):
+        _run_regpolicy03_upgrade(monkeypatch, policy_rows=0, user_rows=0, class_rows=1)
     assert any(
         record.levelno == logging.WARNING and "註冊設定" in record.getMessage()
         for record in caplog.records
@@ -109,32 +95,20 @@ def test_regpolicy03_upgrade_warns_when_only_classes_exist(
 def test_regpolicy03_upgrade_no_warning_on_fresh_install(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    with caplog.at_level(
-        logging.WARNING, logger="alembic.runtime.migration"
-    ):
-        _run_regpolicy03_upgrade(
-            monkeypatch, policy_rows=0, user_rows=0, class_rows=0
-        )
+    with caplog.at_level(logging.WARNING, logger="alembic.runtime.migration"):
+        _run_regpolicy03_upgrade(monkeypatch, policy_rows=0, user_rows=0, class_rows=0)
     assert not [
-        record
-        for record in caplog.records
-        if record.levelno == logging.WARNING
+        record for record in caplog.records if record.levelno == logging.WARNING
     ]
 
 
 def test_regpolicy03_upgrade_no_warning_when_policy_row_exists(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    with caplog.at_level(
-        logging.WARNING, logger="alembic.runtime.migration"
-    ):
-        _run_regpolicy03_upgrade(
-            monkeypatch, policy_rows=1, user_rows=3, class_rows=2
-        )
+    with caplog.at_level(logging.WARNING, logger="alembic.runtime.migration"):
+        _run_regpolicy03_upgrade(monkeypatch, policy_rows=1, user_rows=3, class_rows=2)
     assert not [
-        record
-        for record in caplog.records
-        if record.levelno == logging.WARNING
+        record for record in caplog.records if record.levelno == logging.WARNING
     ]
 
 
@@ -150,10 +124,7 @@ def test_regpolicy03_upgrade_offline_sql_skips_database_checks(
     regpolicy03.upgrade()
     sql = output.getvalue()
     assert "ADD COLUMN student_email_domain" in sql
-    assert (
-        "UPDATE registration_policy SET student_email_domain = 'ntub.edu.tw'"
-        in sql
-    )
+    assert "UPDATE registration_policy SET student_email_domain = 'ntub.edu.tw'" in sql
 
 
 def test_ret01_downgrade_recreates_jobs_with_named_fk_and_all_indexes(
@@ -169,8 +140,7 @@ def test_ret01_downgrade_recreates_jobs_with_named_fk_and_all_indexes(
     sql = output.getvalue()
     assert (
         "CONSTRAINT fk_vm_migration_jobs_resource_vmid FOREIGN KEY"
-        "(resource_vmid) REFERENCES resources (vmid) ON DELETE SET NULL"
-        in sql
+        "(resource_vmid) REFERENCES resources (vmid) ON DELETE SET NULL" in sql
     )
     for index_name, column in (
         ("ix_vm_migration_jobs_request_id", "request_id"),
@@ -181,6 +151,6 @@ def test_ret01_downgrade_recreates_jobs_with_named_fk_and_all_indexes(
         ("ix_vm_migration_jobs_claim_expires_at", "claim_expires_at"),
         ("ix_vm_migration_jobs_resource_vmid", "resource_vmid"),
     ):
-        assert (
-            f"CREATE INDEX {index_name} ON vm_migration_jobs ({column})" in sql
-        ), index_name
+        assert f"CREATE INDEX {index_name} ON vm_migration_jobs ({column})" in sql, (
+            index_name
+        )

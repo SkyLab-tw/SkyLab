@@ -45,7 +45,9 @@ def test_check_port_available_enforces_the_configured_pool(
     monkeypatch.setattr(
         ip_management_service,
         "get_subnet_config",
-        lambda _session: SimpleNamespace(forward_port_start=30000, forward_port_end=30004),
+        lambda _session: SimpleNamespace(
+            forward_port_start=30000, forward_port_end=30004
+        ),
     )
     monkeypatch.setattr(nat_repo, "is_external_port_taken", lambda *_a: False)
     session = SimpleNamespace(get=lambda *_a, **_k: None)
@@ -136,7 +138,12 @@ def test_unique_violation_detection_uses_driver_constraint_name(
     constraint_name: str, expected: bool
 ) -> None:
     orig = SimpleNamespace(diag=SimpleNamespace(constraint_name=constraint_name))
-    assert nat_service._is_external_port_unique_violation(IntegrityError("INSERT", {}, orig)) is expected
+    assert (
+        nat_service._is_external_port_unique_violation(
+            IntegrityError("INSERT", {}, orig)
+        )
+        is expected
+    )
 
 
 # ─── 鎖用獨立連線，寫完就釋放 ──────────────────────────────────────
@@ -162,7 +169,9 @@ def _patch_gateway(monkeypatch: pytest.MonkeyPatch, events: list[Any]) -> None:
     monkeypatch.setattr(
         nginx, "lock_config_writes", lambda session: events.append(("lock", session))
     )
-    monkeypatch.setattr(nat_repo, "list_rules", lambda _session: events.append("list") or [])
+    monkeypatch.setattr(
+        nat_repo, "list_rules", lambda _session: events.append("list") or []
+    )
     monkeypatch.setattr(ssh_pkg, "create_key_client", lambda *_a: _Client())
     monkeypatch.setattr(
         nginx,
@@ -231,12 +240,20 @@ def test_sync_then_delete_holds_one_lock_across_sync_and_delete(
     fake_session = _fake_session_class(events)
     monkeypatch.setattr(nat_service, "Session", fake_session)
     doomed = SimpleNamespace(
-        id="a", vmid=150, vm_ip="10.0.0.5", external_port=30010,
-        internal_port=80, protocol="tcp",
+        id="a",
+        vmid=150,
+        vm_ip="10.0.0.5",
+        external_port=30010,
+        internal_port=80,
+        protocol="tcp",
     )
     kept = SimpleNamespace(
-        id="b", vmid=151, vm_ip="10.0.0.6", external_port=30011,
-        internal_port=80, protocol="tcp",
+        id="b",
+        vmid=151,
+        vm_ip="10.0.0.6",
+        external_port=30011,
+        internal_port=80,
+        protocol="tcp",
     )
     monkeypatch.setattr(
         nat_repo,
@@ -244,20 +261,24 @@ def test_sync_then_delete_holds_one_lock_across_sync_and_delete(
         lambda _session: events.append("list") or [doomed, kept],
     )
     monkeypatch.setattr(
-        nat_repo, "delete_rules", lambda _session, rules: events.append(("delete", list(rules)))
+        nat_repo,
+        "delete_rules",
+        lambda _session, rules: events.append(("delete", list(rules))),
     )
 
     caller = fake_session()
     nat_service._sync_then_delete(caller, [doomed])
 
     lock_targets = [
-        event[1]
-        for event in events
-        if isinstance(event, tuple) and event[0] == "lock"
+        event[1] for event in events if isinstance(event, tuple) and event[0] == "lock"
     ]
     assert len(lock_targets) == 1  # 內層同步沿用外層的鎖，不另開第二把
-    delete_index = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "delete")
-    unlock_index = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "unlock")
+    delete_index = next(
+        i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "delete"
+    )
+    unlock_index = next(
+        i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "unlock"
+    )
     assert delete_index < unlock_index
     assert lock_targets[0].committed is True
     assert caller.committed is False
@@ -272,7 +293,9 @@ def test_check_port_available_enforce_pool_false_allows_outside_pool(
     monkeypatch.setattr(
         ip_management_service,
         "get_subnet_config",
-        lambda _session: SimpleNamespace(forward_port_start=30000, forward_port_end=39999),
+        lambda _session: SimpleNamespace(
+            forward_port_start=30000, forward_port_end=39999
+        ),
     )
     monkeypatch.setattr(nat_repo, "is_external_port_taken", lambda *_a: False)
     session = SimpleNamespace(get=lambda *_a, **_k: None)
@@ -295,12 +318,12 @@ def test_apply_nat_rule_enforce_pool_false_uses_real_port_check(
     monkeypatch.setattr(
         ip_management_service,
         "get_subnet_config",
-        lambda _session: SimpleNamespace(forward_port_start=30000, forward_port_end=39999),
+        lambda _session: SimpleNamespace(
+            forward_port_start=30000, forward_port_end=39999
+        ),
     )
     monkeypatch.setattr(nat_repo, "is_external_port_taken", lambda *_a: False)
-    monkeypatch.setattr(
-        nat_repo, "create_rule", lambda _session, rule: rule
-    )
+    monkeypatch.setattr(nat_repo, "create_rule", lambda _session, rule: rule)
     monkeypatch.setattr(nat_service, "_sync_nginx_stream", lambda _session: None)
     monkeypatch.setattr(nat_service, "assert_publishable_vm_ip", lambda *a, **k: None)
     session = SimpleNamespace(get=lambda *_a, **_k: SimpleNamespace(vmid=150))

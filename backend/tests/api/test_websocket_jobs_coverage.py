@@ -139,9 +139,7 @@ async def test_wait_for_client_returns_immediately_when_interval_elapsed(
     wait_for_calls: list[float | None] = []
     real_wait_for = asyncio.wait_for
 
-    async def spy_wait_for(
-        awaitable: Any, timeout: float | None = None
-    ) -> Any:
+    async def spy_wait_for(awaitable: Any, timeout: float | None = None) -> Any:
         wait_for_calls.append(timeout)
         return await real_wait_for(awaitable, timeout)
 

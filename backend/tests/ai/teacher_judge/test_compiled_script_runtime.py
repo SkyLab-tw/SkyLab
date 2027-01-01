@@ -78,13 +78,21 @@ def _execute(script: str, tmp_path: Path) -> tuple[dict[str, object], float]:
 
 
 def _run_command_payload(
-    tmp_path: Path, student_source: str, assertion: dict[str, object], *, timeout_seconds: int = 30
+    tmp_path: Path,
+    student_source: str,
+    assertion: dict[str, object],
+    *,
+    timeout_seconds: int = 30,
 ) -> tuple[dict[str, object], float]:
     student = tmp_path / "student.py"
     student.write_text(student_source, encoding="utf-8")
     script, _, _, _ = compile_check_plan(
         _analysis(
-            {"type": "command", "argv": [sys.executable, str(student)], "timeout_seconds": timeout_seconds},
+            {
+                "type": "command",
+                "argv": [sys.executable, str(student)],
+                "timeout_seconds": timeout_seconds,
+            },
             assertion,
         ),
         target_node_key="web",
@@ -93,13 +101,21 @@ def _run_command_payload(
 
 
 def _run_command_check(
-    tmp_path: Path, student_source: str, assertion: dict[str, object], *, timeout_seconds: int = 30
+    tmp_path: Path,
+    student_source: str,
+    assertion: dict[str, object],
+    *,
+    timeout_seconds: int = 30,
 ) -> tuple[dict[str, object], dict[str, object]]:
     student = tmp_path / "student.py"
     student.write_text(student_source, encoding="utf-8")
     script, _, _, _ = compile_check_plan(
         _analysis(
-            {"type": "command", "argv": [sys.executable, str(student)], "timeout_seconds": timeout_seconds},
+            {
+                "type": "command",
+                "argv": [sys.executable, str(student)],
+                "timeout_seconds": timeout_seconds,
+            },
             assertion,
         ),
         target_node_key="web",
@@ -147,7 +163,9 @@ def test_render_script_percent_encodes_chinese_localhost_url() -> None:
     }
     script = _render_script(plan)
     # PLAN 本體保留原始網址；送出請求的那一行必須是百分號編碼。
-    request_line = next(line for line in script.splitlines() if "urllib.request.Request" in line)
+    request_line = next(
+        line for line in script.splitlines() if "urllib.request.Request" in line
+    )
     assert "%E9%A6%96%E9%A0%81" in request_line  # 首頁
     assert "首頁" not in request_line
     assert "中文" not in request_line
@@ -210,7 +228,11 @@ def test_command_stdin_is_closed_so_input_gets_eof_immediately(tmp_path: Path) -
     )
     script, _, _, _ = compile_check_plan(
         _analysis(
-            {"type": "command", "argv": [sys.executable, str(student)], "timeout_seconds": 3},
+            {
+                "type": "command",
+                "argv": [sys.executable, str(student)],
+                "timeout_seconds": 3,
+            },
             {"type": "returncode_equals", "expected": 0},
         ),
         target_node_key="web",
@@ -232,7 +254,9 @@ def test_command_stdin_is_closed_so_input_gets_eof_immediately(tmp_path: Path) -
     finally:
         if process.stdin is not None:
             process.stdin.close()
-    assert process.returncode == 0, (process.stderr.read() if process.stderr is not None else b"")
+    assert process.returncode == 0, (
+        process.stderr.read() if process.stderr is not None else b""
+    )
     payload = json.loads(stdout.decode("utf-8"))
     check = payload["checks"][0]
     assert check["status"] == "pass", check["evidence"]
@@ -269,7 +293,9 @@ def test_command_output_over_limit_is_truncated_and_unknown(tmp_path: Path) -> N
     assert "超過收集上限" in check["evidence"]
 
 
-def test_command_output_over_limit_returncode_equals_still_passes(tmp_path: Path) -> None:
+def test_command_output_over_limit_returncode_equals_still_passes(
+    tmp_path: Path,
+) -> None:
     payload, _ = _run_command_payload(
         tmp_path,
         "print('x' * 200000)\n",
@@ -352,7 +378,11 @@ def test_command_timeout_kills_grandchild(tmp_path: Path) -> None:
     )
     script, _, _, _ = compile_check_plan(
         _analysis(
-            {"type": "command", "argv": [sys.executable, str(parent)], "timeout_seconds": 1},
+            {
+                "type": "command",
+                "argv": [sys.executable, str(parent)],
+                "timeout_seconds": 1,
+            },
             {"type": "returncode_equals", "expected": 0},
         ),
         target_node_key="web",
@@ -383,7 +413,11 @@ def test_command_detached_child_holding_stdout_does_not_block(tmp_path: Path) ->
 def test_run_command_exec_failure_reports_command_exception(tmp_path: Path) -> None:
     script, _, _, _ = compile_check_plan(
         _analysis(
-            {"type": "command", "argv": ["python3", "/srv/student/main.py"], "timeout_seconds": 5},
+            {
+                "type": "command",
+                "argv": ["python3", "/srv/student/main.py"],
+                "timeout_seconds": 5,
+            },
             {"type": "returncode_equals", "expected": 0},
         ),
         target_node_key="web",
@@ -402,7 +436,11 @@ def test_compiled_script_does_not_use_waitstatus_to_exitcode() -> None:
     ``os.waitstatus_to_exitcode``，否則每個 POSIX 指令步驟都會變成 unknown。"""
     script, _, _, _ = compile_check_plan(
         _analysis(
-            {"type": "command", "argv": ["python3", "/srv/student/main.py"], "timeout_seconds": 5},
+            {
+                "type": "command",
+                "argv": ["python3", "/srv/student/main.py"],
+                "timeout_seconds": 5,
+            },
             {"type": "returncode_equals", "expected": 0},
         ),
         target_node_key="web",
@@ -418,7 +456,11 @@ def test_run_command_returncode_without_waitstatus_to_exitcode(
     正確換算正常結束、非零結束與被訊號結束的 returncode。"""
     script, _, _, _ = compile_check_plan(
         _analysis(
-            {"type": "command", "argv": ["python3", "/srv/student/main.py"], "timeout_seconds": 5},
+            {
+                "type": "command",
+                "argv": ["python3", "/srv/student/main.py"],
+                "timeout_seconds": 5,
+            },
             {"type": "returncode_equals", "expected": 0},
         ),
         target_node_key="web",
@@ -430,7 +472,8 @@ def test_run_command_returncode_without_waitstatus_to_exitcode(
     monkeypatch.delattr(os, "waitstatus_to_exitcode", raising=False)
     assert run_command([sys.executable, "-c", "pass"], 5)["returncode"] == 0
     assert (
-        run_command([sys.executable, "-c", "import sys; sys.exit(3)"], 5)["returncode"] == 3
+        run_command([sys.executable, "-c", "import sys; sys.exit(3)"], 5)["returncode"]
+        == 3
     )
     assert (
         run_command(

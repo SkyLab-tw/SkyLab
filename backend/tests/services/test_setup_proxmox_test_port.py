@@ -79,10 +79,10 @@ def test_test_proxmox_rejects_anonymous_after_admin_created(
 
 def _stub_connection(monkeypatch: pytest.MonkeyPatch, nodes: list[dict]) -> None:
     monkeypatch.setattr(setup_service, "resolve_verify", lambda *a, **kw: True)
+    monkeypatch.setattr(setup_service, "fetch_cluster_nodes", lambda **kw: nodes)
     monkeypatch.setattr(
-        setup_service, "fetch_cluster_nodes", lambda **kw: nodes
+        setup_service, "open_client", lambda *a, **kw: SimpleNamespace()
     )
-    monkeypatch.setattr(setup_service, "open_client", lambda *a, **kw: SimpleNamespace())
 
 
 def test_test_proxmox_fails_when_all_nodes_storage_unreadable(
@@ -99,9 +99,7 @@ def test_test_proxmox_fails_when_all_nodes_storage_unreadable(
         setup_service, "_collect_storages", lambda _c, _n: ([], ["pve1", "pve2"])
     )
     result = setup_service.test_proxmox(
-        data=SetupProxmoxTestRequest(
-            host="pve.example", user="root@pam", password="pw"
-        )
+        data=SetupProxmoxTestRequest(host="pve.example", user="root@pam", password="pw")
     )
     assert result.success is False
     assert result.error
@@ -124,9 +122,7 @@ def test_test_proxmox_still_succeeds_when_only_some_nodes_storage_unreadable(
         setup_service, "_collect_storages", lambda _c, _n: ([], ["pve1"])
     )
     result = setup_service.test_proxmox(
-        data=SetupProxmoxTestRequest(
-            host="pve.example", user="root@pam", password="pw"
-        )
+        data=SetupProxmoxTestRequest(host="pve.example", user="root@pam", password="pw")
     )
     assert result.success is True
     assert [n.name for n in result.nodes] == ["pve1", "pve2"]

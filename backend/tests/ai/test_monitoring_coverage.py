@@ -65,7 +65,11 @@ def test_token_count_and_duration_fallbacks() -> None:
             {"prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 12},
         ),
         (
-            {"prompt_tokens": [1], "completion_tokens": {"a": 1}, "total_tokens": "12.5"},
+            {
+                "prompt_tokens": [1],
+                "completion_tokens": {"a": 1},
+                "total_tokens": "12.5",
+            },
             {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         ),
     ],
@@ -73,9 +77,7 @@ def test_token_count_and_duration_fallbacks() -> None:
 def test_usage_metrics_tolerates_non_numeric_token_counts(
     usage: dict[str, Any], expected: dict[str, int]
 ) -> None:
-    metrics = monitoring.usage_metrics(
-        {"model": "served-model", "usage": usage}, 0.5
-    )
+    metrics = monitoring.usage_metrics({"model": "served-model", "usage": usage}, 0.5)
     assert metrics["prompt_tokens"] == expected["prompt_tokens"]
     assert metrics["completion_tokens"] == expected["completion_tokens"]
     assert metrics["total_tokens"] == expected["total_tokens"]

@@ -47,7 +47,9 @@ def test_reaper_marks_each_stale_run_failed(monkeypatch: pytest.MonkeyPatch) -> 
     stale_ids = [uuid.uuid4(), uuid.uuid4()]
     marked: list[tuple[uuid.UUID, str, datetime | None]] = []
 
-    def record_mark(run_id: uuid.UUID, msg: str, *, stale_before: datetime | None = None) -> None:
+    def record_mark(
+        run_id: uuid.UUID, msg: str, *, stale_before: datetime | None = None
+    ) -> None:
         marked.append((run_id, msg, stale_before))
 
     monkeypatch.setattr(svc, "mark_run_executor_failed", record_mark)
@@ -115,27 +117,39 @@ def test_reaper_only_reaps_pending_and_running_before_cutoff(
     db.refresh(artifact)
 
     stale_pending = _make_run(
-        db, artifact, status=TeacherJudgeScriptRunStatus.pending,
+        db,
+        artifact,
+        status=TeacherJudgeScriptRunStatus.pending,
         updated_at=cutoff - timedelta(hours=1),
     )
     stale_running = _make_run(
-        db, artifact, status=TeacherJudgeScriptRunStatus.running,
+        db,
+        artifact,
+        status=TeacherJudgeScriptRunStatus.running,
         updated_at=cutoff - timedelta(minutes=1),
     )
     at_cutoff = _make_run(
-        db, artifact, status=TeacherJudgeScriptRunStatus.pending,
+        db,
+        artifact,
+        status=TeacherJudgeScriptRunStatus.pending,
         updated_at=cutoff,
     )
     recent_running = _make_run(
-        db, artifact, status=TeacherJudgeScriptRunStatus.running,
+        db,
+        artifact,
+        status=TeacherJudgeScriptRunStatus.running,
         updated_at=cutoff + timedelta(minutes=10),
     )
     recent_pending = _make_run(
-        db, artifact, status=TeacherJudgeScriptRunStatus.pending,
+        db,
+        artifact,
+        status=TeacherJudgeScriptRunStatus.pending,
         updated_at=now - timedelta(minutes=10),
     )
     finished_old = _make_run(
-        db, artifact, status=TeacherJudgeScriptRunStatus.completed,
+        db,
+        artifact,
+        status=TeacherJudgeScriptRunStatus.completed,
         updated_at=cutoff - timedelta(hours=1),
     )
 

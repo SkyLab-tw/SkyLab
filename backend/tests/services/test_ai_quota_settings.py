@@ -450,9 +450,7 @@ def test_loaders_read_database(db) -> None:
         db.rollback()
         db.exec(delete(AIModelLimit))
         for model, user_rpm, updated_by in original_limits:
-            db.add(
-                AIModelLimit(model=model, user_rpm=user_rpm, updated_by=updated_by)
-            )
+            db.add(AIModelLimit(model=model, user_rpm=user_rpm, updated_by=updated_by))
         config = db.get(QuotaConfig, 1)
         if snapshot is not None:
             if config is None:

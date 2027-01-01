@@ -198,8 +198,8 @@ def _guest_remove_key_script(username: str, key_line: str) -> str:
     return (
         f"USER={q(username)}; "
         f"LINE={q(key_line)}; "
-        f"HOME_DIR=$(getent passwd \"$USER\" | cut -d: -f6); "
-        f"[ -n \"$HOME_DIR\" ] || exit 1; "
+        f'HOME_DIR=$(getent passwd "$USER" | cut -d: -f6); '
+        f'[ -n "$HOME_DIR" ] || exit 1; '
         f'FILE="$HOME_DIR/.ssh/authorized_keys"; '
         f'[ -f "$FILE" ] || exit 0; '
         f'TMP="$FILE.skylab-tmp"; '
@@ -233,12 +233,12 @@ def _guest_remove_key_by_base64_script(username: str, base64_value: str) -> str:
     return (
         f"USER={q(username)}; "
         f"KEY_B64={q(base64_value)}; "
-        f"HOME_DIR=$(getent passwd \"$USER\" | cut -d: -f6); "
-        f"[ -n \"$HOME_DIR\" ] || exit 1; "
+        f'HOME_DIR=$(getent passwd "$USER" | cut -d: -f6); '
+        f'[ -n "$HOME_DIR" ] || exit 1; '
         f'FILE="$HOME_DIR/.ssh/authorized_keys"; '
         f'[ -f "$FILE" ] || exit 0; '
         f'TMP="$FILE.skylab-tmp"; '
-        f"awk -v b64=\"$KEY_B64\" '{awk_program}' \"$FILE\" > \"$TMP\"; status=$?; "
+        f'awk -v b64="$KEY_B64" \'{awk_program}\' "$FILE" > "$TMP"; status=$?; '
         f'if [ "$status" -ne 0 ]; then rm -f "$TMP"; exit 1; fi; '
         f'chmod 600 "$TMP" && chown "$USER" "$TMP" && mv "$TMP" "$FILE" '
         f'|| {{ rm -f "$TMP"; exit 1; }}'
@@ -300,12 +300,16 @@ def _qemu_remove_guest_keys(
         return False
     ciuser = config.get("ciuser")
     if not ciuser:
-        logger.warning("VM %s has no ciuser; guest authorized_keys cleanup skipped", vmid)
+        logger.warning(
+            "VM %s has no ciuser; guest authorized_keys cleanup skipped", vmid
+        )
         return False
     node = resource_info["node"]
     try:
         if not guest.ping_qemu_agent(node, vmid):
-            logger.warning("VM %s guest agent not responding; key cleanup skipped", vmid)
+            logger.warning(
+                "VM %s guest agent not responding; key cleanup skipped", vmid
+            )
             return False
     except Exception as exc:
         logger.error("VM %s guest agent ping failed: %s", vmid, exc)
@@ -592,12 +596,14 @@ def reset_password(
         node = resource_info["node"]
         config = _qemu_config(resource_info, vmid)
         if _qemu_password_reset_blocked(session, db_resource, config):
-            raise BadRequestError(
-                t("resource_settings.passwordResetUnsupported")
-            )
+            raise BadRequestError(t("resource_settings.passwordResetUnsupported"))
         # 系統產生的密碼本來就符合 Windows 複雜度；自訂的不合規時才查 ostype，
         # 讀不到 config 直接失敗，不能當成 Linux 放行
-        if password and windows_password_issues(password) and _is_windows_config(config):
+        if (
+            password
+            and windows_password_issues(password)
+            and _is_windows_config(config)
+        ):
             password_policy.require_windows_password(password)
         try:
             operation_lease_service.ensure_current_owner(session, vmid)
@@ -824,10 +830,9 @@ def remove_authorized_key(
     # 平台金鑰以「類型 + base64」擋下（任何寫法都不能刪），但實際刪除只比對
     # 整行：同一把金鑰帶不同選項或註解是不同的行，刪其中一行不能連帶刪掉
     # 別的行；清單上帶選項前綴的非平台行也只刪送來的那一行。
-    if (
+    if db_resource.ssh_public_key and _key_identity(
         db_resource.ssh_public_key
-        and _key_identity(db_resource.ssh_public_key) == _key_identity(public_key)
-    ):
+    ) == _key_identity(public_key):
         raise BadRequestError(t("resource_settings.cannotRemovePlatformKey"))
     target = public_key.strip()
     keys = _current_keys(resource_info, vmid, rtype)

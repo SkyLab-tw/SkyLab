@@ -52,7 +52,6 @@ NET_CFG = {"bridge_name": "vmbr1", "prefix_len": 24, "gateway": "10.0.0.1"}
 CLOUD_INIT_DRIVE = "local-lvm:vm-101-cloudinit,media=cdrom,size=4M"
 
 
-
 def _vm_config(ip: str = IP, **changes: Any) -> dict[str, Any]:
     config = {
         "scsi0": "local-lvm:vm-101-disk-0,size=20G",
@@ -262,13 +261,17 @@ def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Lab]:
 
     def client(_node: str) -> SimpleNamespace:
         guest = lambda vmid: SimpleNamespace(firewall=lab.firewalls[vmid])  # noqa: E731
-        return SimpleNamespace(nodes=lambda _name: SimpleNamespace(qemu=guest, lxc=guest))
+        return SimpleNamespace(
+            nodes=lambda _name: SimpleNamespace(qemu=guest, lxc=guest)
+        )
 
     def get_config(_node: str, vmid: int, _resource_type: str) -> dict[str, Any]:
         lab.config_reads += 1
         return dict(lab.configs[vmid])
 
-    def update_config(_node: str, vmid: int, _resource_type: str, **values: Any) -> None:
+    def update_config(
+        _node: str, vmid: int, _resource_type: str, **values: Any
+    ) -> None:
         lab.configs[vmid].update(values)
 
     monkeypatch.setattr(firewall_service, "get_proxmox_api_for_node", client)
@@ -298,7 +301,10 @@ def _create(
     ``told`` 是建機流程說的「來源有沒有 cloud-init」。
     """
     firewall_service.setup_default_rules(
-        "pve1", vmid, resource_type, applies_cloud_init=told  # type: ignore[arg-type]
+        "pve1",
+        vmid,
+        resource_type,
+        applies_cloud_init=told,  # type: ignore[arg-type]
     )
 
 
@@ -358,14 +364,28 @@ def test_new_machine_cannot_use_the_address_of_someone_else(
     ("resource_type", "config", "ip"),
     [
         pytest.param("qemu", _vm_config(ide2=None), IP, id="no-cloud-init-drive"),
-        pytest.param("qemu", _vm_config(cipassword=None), IP, id="template-without-cloud-init"),
+        pytest.param(
+            "qemu", _vm_config(cipassword=None), IP, id="template-without-cloud-init"
+        ),
         pytest.param("qemu", _vm_config(ipconfig0="ip=dhcp"), IP, id="vm-dhcp"),
         pytest.param("qemu", _vm_config(ipconfig0=None), IP, id="nothing-written"),
         pytest.param("qemu", _vm_config(NEW_IP), IP, id="another-ip-written"),
         pytest.param("qemu", _vm_config(), None, id="no-allocation"),
-        pytest.param("lxc", _lxc_config(ostype="unmanaged"), IP, id="unmanaged-container"),
-        pytest.param("lxc", _lxc_config(net0="name=eth0,bridge=vmbr1,ip=dhcp"), IP, id="container-dhcp"),
-        pytest.param("lxc", _lxc_config(net0="name=eth0,bridge=vmbr1,ip=manual"), IP, id="container-manual"),
+        pytest.param(
+            "lxc", _lxc_config(ostype="unmanaged"), IP, id="unmanaged-container"
+        ),
+        pytest.param(
+            "lxc",
+            _lxc_config(net0="name=eth0,bridge=vmbr1,ip=dhcp"),
+            IP,
+            id="container-dhcp",
+        ),
+        pytest.param(
+            "lxc",
+            _lxc_config(net0="name=eth0,bridge=vmbr1,ip=manual"),
+            IP,
+            id="container-manual",
+        ),
         pytest.param("lxc", _lxc_config(NEW_IP), IP, id="container-another-ip"),
     ],
 )
@@ -399,7 +419,9 @@ def test_clone_that_cannot_be_limited_is_not_cut_off_either(
     lab: Lab, enabled: bool, comment_vmid: int | None
 ) -> None:
     clone = lab.add(
-        VM, _vm_config(cipassword=None), firewall=_filtered(comment_vmid, SOURCE_IP).clone()
+        VM,
+        _vm_config(cipassword=None),
+        firewall=_filtered(comment_vmid, SOURCE_IP).clone(),
     )
 
     _create()
@@ -563,7 +585,10 @@ def test_turning_the_setting_off_keeps_existing_limits(
     limited = lab.add(VM, _vm_config(), firewall=_filtered(VM, IP))
     # 就算條件不再符合，關閉時也不去動它
     changed = lab.add(
-        OTHER, _vm_config(NEW_IP, ide2=None), ip=NEW_IP, firewall=_filtered(OTHER, NEW_IP)
+        OTHER,
+        _vm_config(NEW_IP, ide2=None),
+        ip=NEW_IP,
+        firewall=_filtered(OTHER, NEW_IP),
     )
 
     _start(VM)

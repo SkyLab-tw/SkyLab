@@ -581,9 +581,7 @@ def _remove_leftovers(
             removed += _remove_from(bind, guest, scan)
         except Exception as exc:
             scan.note_failure(guest.node, exc)
-            logger.exception(
-                "刪除機器 %s 上指向已刪除機器的防火牆規則失敗", guest.vmid
-            )
+            logger.exception("刪除機器 %s 上指向已刪除機器的防火牆規則失敗", guest.vmid)
             problems.append(f"{guest.vmid}: {exc}")
         else:
             scan.settled.add(guest.vmid)

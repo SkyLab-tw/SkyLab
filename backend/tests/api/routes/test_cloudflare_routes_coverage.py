@@ -57,9 +57,7 @@ def test_update_config(
         assert token not in audits[0]["details"]
 
 
-def test_reapply_dns_target(
-    monkeypatch: pytest.MonkeyPatch, audits: list
-) -> None:
+def test_reapply_dns_target(monkeypatch: pytest.MonkeyPatch, audits: list) -> None:
     result = SimpleNamespace(total_count=3, updated_count=2, failed_count=1)
     monkeypatch.setattr(
         cf.cloudflare_service, "reapply_default_dns_target", lambda s: result

@@ -956,9 +956,7 @@ def test_request_is_marked_failed_even_when_its_ip_cannot_be_released(
         session.flush()
 
     with monkeypatch.context() as failing:
-        failing.setattr(
-            coordinator.ip_management_service, "release_ip", broken_release
-        )
+        failing.setattr(coordinator.ip_management_service, "release_ip", broken_release)
         request_id = request_creation(ResourceException)
     assert _provisioning_status(engine, request_id) == VMProvisioningStatus.failed
     assert _ip_vmid(engine) == VMID

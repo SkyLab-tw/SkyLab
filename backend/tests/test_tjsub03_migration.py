@@ -45,9 +45,7 @@ def _make_engine() -> sa.Engine:
         sa.Column(
             "submission_id",
             sa.Uuid(),
-            sa.ForeignKey(
-                "teacher_judge_student_submissions.id", ondelete="CASCADE"
-            ),
+            sa.ForeignKey("teacher_judge_student_submissions.id", ondelete="CASCADE"),
             primary_key=True,
         ),
         sa.Column("item_id", sa.String(), primary_key=True),
@@ -62,8 +60,17 @@ def _make_engine() -> sa.Engine:
     return engine
 
 
-def _add(engine, submission_id, *, session_id, student_id, items, ready_at,
-         updated_at, artifact_id=None):
+def _add(
+    engine,
+    submission_id,
+    *,
+    session_id,
+    student_id,
+    items,
+    ready_at,
+    updated_at,
+    artifact_id=None,
+):
     with engine.begin() as connection:
         connection.execute(
             sa.text(
@@ -103,16 +110,12 @@ def _rows(engine):
         submissions = {
             row[0]: datetime.fromisoformat(row[1]) if row[1] else None
             for row in connection.execute(
-                sa.text(
-                    "SELECT id, ready_at FROM teacher_judge_student_submissions"
-                )
+                sa.text("SELECT id, ready_at FROM teacher_judge_student_submissions")
             )
         }
         items = {}
         for submission_id, item_id in connection.execute(
-            sa.text(
-                "SELECT submission_id, item_id FROM teacher_judge_submission_items"
-            )
+            sa.text("SELECT submission_id, item_id FROM teacher_judge_submission_items")
         ):
             items.setdefault(submission_id, set()).add(item_id)
     return submissions, items
@@ -123,12 +126,22 @@ def test_merge_restores_ready_at_when_older_row_was_complete() -> None:
     session_id, student_id = uuid.uuid4(), uuid.uuid4()
     older, newer = uuid.uuid4(), uuid.uuid4()
     _add(
-        engine, older, session_id=session_id, student_id=student_id,
-        items=["a", "b"], ready_at=_T1, updated_at=_T0,
+        engine,
+        older,
+        session_id=session_id,
+        student_id=student_id,
+        items=["a", "b"],
+        ready_at=_T1,
+        updated_at=_T0,
     )
     _add(
-        engine, newer, session_id=session_id, student_id=student_id,
-        items=["a"], ready_at=None, updated_at=_T2,
+        engine,
+        newer,
+        session_id=session_id,
+        student_id=student_id,
+        items=["a"],
+        ready_at=None,
+        updated_at=_T2,
     )
     _run_merge(engine)
 
@@ -143,12 +156,22 @@ def test_merge_keeps_existing_ready_at_on_kept_row() -> None:
     session_id, student_id = uuid.uuid4(), uuid.uuid4()
     older, newer = uuid.uuid4(), uuid.uuid4()
     _add(
-        engine, older, session_id=session_id, student_id=student_id,
-        items=["a", "b"], ready_at=_T2, updated_at=_T0,
+        engine,
+        older,
+        session_id=session_id,
+        student_id=student_id,
+        items=["a", "b"],
+        ready_at=_T2,
+        updated_at=_T0,
     )
     _add(
-        engine, newer, session_id=session_id, student_id=student_id,
-        items=["a", "b"], ready_at=_T1, updated_at=_T2,
+        engine,
+        newer,
+        session_id=session_id,
+        student_id=student_id,
+        items=["a", "b"],
+        ready_at=_T1,
+        updated_at=_T2,
     )
     _run_merge(engine)
 
@@ -163,12 +186,22 @@ def test_merge_leaves_ready_at_null_when_no_row_was_ready() -> None:
     session_id, student_id = uuid.uuid4(), uuid.uuid4()
     older, newer = uuid.uuid4(), uuid.uuid4()
     _add(
-        engine, older, session_id=session_id, student_id=student_id,
-        items=["a"], ready_at=None, updated_at=_T0,
+        engine,
+        older,
+        session_id=session_id,
+        student_id=student_id,
+        items=["a"],
+        ready_at=None,
+        updated_at=_T0,
     )
     _add(
-        engine, newer, session_id=session_id, student_id=student_id,
-        items=["b"], ready_at=None, updated_at=_T2,
+        engine,
+        newer,
+        session_id=session_id,
+        student_id=student_id,
+        items=["b"],
+        ready_at=None,
+        updated_at=_T2,
     )
     _run_merge(engine)
 
@@ -183,12 +216,22 @@ def test_merge_ignores_rows_without_session() -> None:
     student_id = uuid.uuid4()
     first, second = uuid.uuid4(), uuid.uuid4()
     _add(
-        engine, first, session_id=None, student_id=student_id,
-        items=["a"], ready_at=_T1, updated_at=_T0,
+        engine,
+        first,
+        session_id=None,
+        student_id=student_id,
+        items=["a"],
+        ready_at=_T1,
+        updated_at=_T0,
     )
     _add(
-        engine, second, session_id=None, student_id=student_id,
-        items=["b"], ready_at=None, updated_at=_T2,
+        engine,
+        second,
+        session_id=None,
+        student_id=student_id,
+        items=["b"],
+        ready_at=None,
+        updated_at=_T2,
     )
     _run_merge(engine)
 

@@ -95,7 +95,9 @@ def move_blockers(
         return reasons
     # 共用備份儲存要確認目標節點看得到：放在容量確認之後，目標節點不在
     # 叢集清單或不是 online 時不對它發任何 PVE 請求。
-    if _shared_backup_storage_unusable(session, backups=backups, target_node=target_node):
+    if _shared_backup_storage_unusable(
+        session, backups=backups, target_node=target_node
+    ):
         reasons.append(t("gpu_change.move_blocked_local_backups"))
     footprint = gpu_assignment_service.machine_footprint(
         source_node, vmid, session=session
@@ -160,7 +162,9 @@ def _is_shared_storage(session: Session, *, node: str, storage: str) -> bool:
     )
 
 
-def _pool_visibility(session: Session) -> tuple[dict[str, int | None], set[tuple[str, str]]]:
+def _pool_visibility(
+    session: Session,
+) -> tuple[dict[str, int | None], set[tuple[str, str]]]:
     """(節點 → 連線 id, 標成共用的 (節點, 儲存) 集合)，帳本過濾共用。"""
     connection_ids = {
         name: conn_id
@@ -243,22 +247,23 @@ def _machines_touching_target_pool(
         if machine.node == target_node:
             if machine.target_storage is None or machine.target_storage == storage:
                 kept.append(machine)
-        elif _same_connection(
-            connection_ids, node_a=machine.node, node_b=target_node
-        ) and (
-            machine.target_storage == storage
-            or machine.target_storage is None
-        ) and _shared_on_both(
-            shared_keys,
-            node_a=machine.node,
-            node_b=target_node,
-            storage=storage,
+        elif (
+            _same_connection(connection_ids, node_a=machine.node, node_b=target_node)
+            and (machine.target_storage == storage or machine.target_storage is None)
+            and _shared_on_both(
+                shared_keys,
+                node_a=machine.node,
+                node_b=target_node,
+                storage=storage,
+            )
         ):
             kept.append(machine)
     return kept
 
 
-def _has_local_cdrom(session: Session, *, source_node: str, config: Mapping[str, Any]) -> bool:
+def _has_local_cdrom(
+    session: Session, *, source_node: str, config: Mapping[str, Any]
+) -> bool:
     """設定裡掛在本機儲存的光碟映像（非 cloud-init 磁碟）。
 
     PVE 離線搬移（``with-local-disks``）只搬磁碟，不搬掛在節點本機 ISO
@@ -518,9 +523,7 @@ def _live_storage_room_gb(
         None,
     )
     if entry is None or entry.get("avail") is None or entry.get("total") is None:
-        raise BadRequestError(
-            t("gpu_change.move_blocked_storage", node=target_node)
-        )
+        raise BadRequestError(t("gpu_change.move_blocked_storage", node=target_node))
     try:
         total_bytes = float(entry["total"])
         avail_bytes = float(entry["avail"])
@@ -528,15 +531,11 @@ def _live_storage_room_gb(
         raise BadRequestError(
             t("gpu_change.move_blocked_storage", node=target_node)
         ) from None
-    room = (
-        max(
-            total_bytes * max(disk_overcommit_ratio, 1.0)
-            - (total_bytes - avail_bytes),
-            max(avail_bytes, 0.0),
-            0.0,
-        )
-        / (1024**3)
-    )
+    room = max(
+        total_bytes * max(disk_overcommit_ratio, 1.0) - (total_bytes - avail_bytes),
+        max(avail_bytes, 0.0),
+        0.0,
+    ) / (1024**3)
     for machine in machines:
         if machine.target_storage != storage:
             continue
@@ -732,6 +731,7 @@ def _pick_from_preplaced_pools(
         disk_overcommit_ratio=disk_ratio,
         tuning=placement_service.get_placement_tuning(session=session),
     )
+
     def _select(pools: list) -> str | None:
         selection = placement_storage.select_best_storage_for_request(
             storage_pools=pools,
@@ -812,9 +812,7 @@ def _pve_precheck_detail(
     if result.get("running") in (1, "1", True):
         not_allowed = result.get("not_allowed_nodes")
         entry = (
-            not_allowed.get(target_node)
-            if isinstance(not_allowed, Mapping)
-            else None
+            not_allowed.get(target_node) if isinstance(not_allowed, Mapping) else None
         )
         if not isinstance(entry, Mapping):
             shared_detail = _unavailable_shared_storages_detail(

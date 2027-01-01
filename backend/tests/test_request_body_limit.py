@@ -39,7 +39,9 @@ MIB = 1024 * 1024
 CHUNK = b" " * 65536
 MULTIPART = "multipart/form-data; boundary=x"
 # 寫死的 id：測試名稱要固定，xdist 各行程收集到的才會一致
-WEEK_FILES = f"/api/v1/teaching-classes/{uuid.UUID(int=1)}/weeks/{uuid.UUID(int=2)}/files"
+WEEK_FILES = (
+    f"/api/v1/teaching-classes/{uuid.UUID(int=1)}/weeks/{uuid.UUID(int=2)}/files"
+)
 LOCALES = Path(__file__).parents[1] / "app" / "locales"
 
 # 每個收檔案的端點，以及它在程式裡允許的檔案大小。新增上傳端點時要加在這裡，
@@ -361,9 +363,7 @@ def _nginx_limit(path: str) -> int:
         re.MULTILINE | re.DOTALL,
     )
     prefixes = [
-        item
-        for item in locations
-        if item[0] in ("", "^~") and path.startswith(item[1])
+        item for item in locations if item[0] in ("", "^~") and path.startswith(item[1])
     ]
     exact = [item for item in locations if item[0] == "=" and item[1] == path]
     regexes = [

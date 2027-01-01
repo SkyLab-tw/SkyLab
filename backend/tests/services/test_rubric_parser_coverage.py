@@ -185,7 +185,9 @@ def _docx_bytes_with_nested_sdt() -> bytes:
     """控制項裡再包一層控制項，內容仍要依順序出現。"""
     doc = Document()
     doc.add_paragraph("BeforeNested")
-    doc.element.body.append(_wrap_in_sdt(_wrap_in_sdt(_make_paragraph("NestedSdtText"))))
+    doc.element.body.append(
+        _wrap_in_sdt(_wrap_in_sdt(_make_paragraph("NestedSdtText")))
+    )
     doc.element.body.append(_make_paragraph("AfterNested"))
     return _save_doc(doc)
 
@@ -349,8 +351,10 @@ def test_parse_docx_includes_hyperlink_text() -> None:
 def test_parse_docx_includes_nested_sdt() -> None:
     text = parse_document("rubric.docx", _docx_bytes_with_nested_sdt())
     assert "NestedSdtText" in text
-    assert text.index("BeforeNested") < text.index("NestedSdtText") < text.index(
-        "AfterNested"
+    assert (
+        text.index("BeforeNested")
+        < text.index("NestedSdtText")
+        < text.index("AfterNested")
     )
 
 
@@ -417,9 +421,7 @@ def test_parse_text_error_uses_current_language() -> None:
             set_request_context(RequestContext(language=lang))
             with pytest.raises(ValueError) as exc_info:
                 parse_text(b"\xff\xfe\xfa")
-            assert str(exc_info.value) == translate(
-                "rubric_parser.text_not_utf8", lang
-            )
+            assert str(exc_info.value) == translate("rubric_parser.text_not_utf8", lang)
             # 缺翻譯時 translate() 會退回預設語系，這裡要確認真的有翻
             assert str(exc_info.value) != "文字文件必須使用 UTF-8 編碼。"
     finally:
@@ -514,9 +516,33 @@ def test_parse_pdf_groups_words_within_top_tolerance(
                 [],
                 [
                     # 右邊的字 top 較小，仍要依 x0 排在左邊的字後面。
-                    {"text": "Score", "x0": 200, "x1": 250, "top": 100.6, "bottom": 112, "height": 12, "width": 50},
-                    {"text": "ten", "x0": 260, "x1": 300, "top": 100.4, "bottom": 112, "height": 12, "width": 40},
-                    {"text": "Next", "x0": 200, "x1": 240, "top": 120, "bottom": 132, "height": 12, "width": 40},
+                    {
+                        "text": "Score",
+                        "x0": 200,
+                        "x1": 250,
+                        "top": 100.6,
+                        "bottom": 112,
+                        "height": 12,
+                        "width": 50,
+                    },
+                    {
+                        "text": "ten",
+                        "x0": 260,
+                        "x1": 300,
+                        "top": 100.4,
+                        "bottom": 112,
+                        "height": 12,
+                        "width": 40,
+                    },
+                    {
+                        "text": "Next",
+                        "x0": 200,
+                        "x1": 240,
+                        "top": 120,
+                        "bottom": 132,
+                        "height": 12,
+                        "width": 40,
+                    },
                 ],
             )
         ],

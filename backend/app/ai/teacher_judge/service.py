@@ -195,7 +195,7 @@ def _prior_conversation_facts(
             break
     if latest_index <= 0:
         return None
-    prior = messages[:latest_index][-_PRIOR_CONVERSATION_MESSAGE_LIMIT :]
+    prior = messages[:latest_index][-_PRIOR_CONVERSATION_MESSAGE_LIMIT:]
     entries = [
         {
             "role": message.role,
@@ -543,8 +543,7 @@ def _reply_refers_to_prior_proposal(
     still treated as a current-turn claim by the caller.
     """
     if not any(
-        marker in _latest_teacher_request(messages)
-        for marker in _PRIOR_TURN_MARKERS
+        marker in _latest_teacher_request(messages) for marker in _PRIOR_TURN_MARKERS
     ):
         return False
     return any(
@@ -635,9 +634,7 @@ def _missing_location_focus(
     that rewrite; otherwise they are derived from ``tool_outcomes``.
     """
     staged_title_set = {
-        entry["item"].title
-        for entry in staged_ops
-        if entry["operation"] == "add"
+        entry["item"].title for entry in staged_ops if entry["operation"] == "add"
     }
     staged_id_set = {str(entry["item"].id or "").strip() for entry in staged_ops}
     if resolved_ids is None:

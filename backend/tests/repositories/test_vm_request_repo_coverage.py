@@ -270,7 +270,9 @@ def test_get_latest_approved_by_vmid_skips_closed_newer_request(
         resource_warning=RESOURCE_DELETED_BY_USER_MARKER,
         reviewed_at=NOW,
     )
-    assert repo.get_latest_approved_vm_request_by_vmid(session=session, vmid=106) is None
+    assert (
+        repo.get_latest_approved_vm_request_by_vmid(session=session, vmid=106) is None
+    )
 
 
 @pytest.mark.parametrize(

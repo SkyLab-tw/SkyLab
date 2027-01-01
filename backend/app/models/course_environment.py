@@ -45,9 +45,7 @@ class CourseEnvironment(Trashable, table=True):
             postgresql_where=sa.text(
                 "draft_request_id IS NOT NULL AND trashed_at IS NULL"
             ),
-            sqlite_where=sa.text(
-                "draft_request_id IS NOT NULL AND trashed_at IS NULL"
-            ),
+            sqlite_where=sa.text("draft_request_id IS NOT NULL AND trashed_at IS NULL"),
         ),
     )
 

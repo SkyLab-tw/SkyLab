@@ -179,7 +179,9 @@ class AIIngressMiddleware:
         return None
 
     @staticmethod
-    async def _send_busy(scope: Scope, receive: Receive, send: Send, message: str) -> None:
+    async def _send_busy(
+        scope: Scope, receive: Receive, send: Send, message: str
+    ) -> None:
         metrics.AI_INGRESS_REJECTED.inc()
         await JSONResponse(
             {
@@ -208,7 +210,8 @@ class AIIngressMiddleware:
         credential_key = self._credential_key(scope)
         if (
             credential_key is not None
-            and self._per_credential.get(credential_key, 0) >= MAX_INGRESS_PER_CREDENTIAL
+            and self._per_credential.get(credential_key, 0)
+            >= MAX_INGRESS_PER_CREDENTIAL
         ):
             await self._send_busy(
                 scope,
@@ -255,6 +258,8 @@ class AIIngressMiddleware:
         try:
             await self.app(scope, receive_tracked, send)
         except AIIngressBusy:
-            await self._send_busy(scope, receive, send, "Public AI authentication is busy")
+            await self._send_busy(
+                scope, receive, send, "Public AI authentication is busy"
+            )
         finally:
             leave()

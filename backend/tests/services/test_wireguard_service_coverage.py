@@ -40,7 +40,9 @@ def _default_wireguard_db_helpers(monkeypatch) -> None:
         lambda *args, **kwargs: False,
     )
     monkeypatch.setattr(wireguard_service, "_list_peers_by_user", lambda **_: [])
-    monkeypatch.setattr(wireguard_service, "_ensure_pve_listing_available", lambda: None)
+    monkeypatch.setattr(
+        wireguard_service, "_ensure_pve_listing_available", lambda: None
+    )
 
 
 def _public_key(seed: int = 1) -> str:
@@ -568,9 +570,7 @@ def test_reconcile_replays_when_only_nft_handle_changes(monkeypatch) -> None:
         "_sync_gateway_peer",
         lambda **kwargs: sync_calls.append(kwargs) or _public_key(9),
     )
-    monkeypatch.setattr(
-        wireguard_service.peer_repo, "save", lambda **kw: kw["peer"]
-    )
+    monkeypatch.setattr(wireguard_service.peer_repo, "save", lambda **kw: kw["peer"])
 
     wireguard_service.reconcile_once()
 
@@ -610,9 +610,7 @@ def _patch_reconcile(monkeypatch, *, expired, revoked, active) -> _FakeSession:
 
 def test_reconcile_expires_and_purges_peers(monkeypatch) -> None:
     expired_peer = _peer(expires_at=datetime.now(UTC) - timedelta(minutes=1))
-    revoked_ok = _peer(
-        active=False, revoked_at=datetime.now(UTC) - timedelta(days=31)
-    )
+    revoked_ok = _peer(active=False, revoked_at=datetime.now(UTC) - timedelta(days=31))
     revoked_fail = _peer(
         active=False, revoked_at=datetime.now(UTC) - timedelta(days=31)
     )

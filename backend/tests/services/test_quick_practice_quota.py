@@ -142,9 +142,7 @@ class _Lab:
         return practice
 
     def owned(self, user: User | None = None) -> list[int]:
-        return sorted(
-            quota_service._owned_vmids(self.session, (user or self.user).id)
-        )
+        return sorted(quota_service._owned_vmids(self.session, (user or self.user).id))
 
     def usage(self) -> QuotaUsage:
         return quota_service.get_usage(self.session, self.user.id)

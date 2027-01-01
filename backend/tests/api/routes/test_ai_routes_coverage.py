@@ -619,9 +619,7 @@ def test_assistant_surfaces_localize_title(monkeypatch: pytest.MonkeyPatch) -> N
     for lang, title in expected.items():
         set_request_context(RequestContext(language=lang))
         try:
-            listed = assistant_route.list_surfaces(
-                session=object(), current_user=_USER
-            )
+            listed = assistant_route.list_surfaces(session=object(), current_user=_USER)
         finally:
             set_request_context(RequestContext())
         assert listed[0].title == title

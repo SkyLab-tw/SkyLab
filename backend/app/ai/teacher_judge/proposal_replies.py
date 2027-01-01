@@ -444,9 +444,9 @@ def proposal_summary_reply(
         if identity in staged_identities:
             continue
         staged_identities.append(identity)
-        (updated_identities if entry["operation"] == "update" else created_identities).add(
-            identity
-        )
+        (
+            updated_identities if entry["operation"] == "update" else created_identities
+        ).add(identity)
         if item_id:
             staged_ids.add(item_id)
         if title_key:

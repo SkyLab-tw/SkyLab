@@ -87,9 +87,9 @@ def rule_content(rule: Mapping[str, Any]) -> dict[str, Any]:
 
 def same_rule(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
     """是不是同一條規則：只比寫得進去的內容，不比位置、digest 與 PVE 推算的欄位。"""
-    return {
-        k: str(v) for k, v in rule_content(left).items()
-    } == {k: str(v) for k, v in rule_content(right).items()}
+    return {k: str(v) for k, v in rule_content(left).items()} == {
+        k: str(v) for k, v in rule_content(right).items()
+    }
 
 
 def _networks(value: str | None) -> list[_Network] | None:

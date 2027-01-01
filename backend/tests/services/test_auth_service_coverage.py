@@ -361,9 +361,7 @@ async def test_refresh_reuse_writes_audit_log(
     with pytest.raises(AuthenticationError):
         await svc.refresh_access_token(session=session, refresh_token=refresh_token)
 
-    logs = db.exec(
-        select(AuditLog).where(AuditLog.user_id == user.id)
-    ).all()
+    logs = db.exec(select(AuditLog).where(AuditLog.user_id == user.id)).all()
     reuse_logs = [log for log in logs if "Refresh token reuse detected" in log.details]
     assert len(reuse_logs) == 1
     assert "family=fam-audit" in reuse_logs[0].details
@@ -419,9 +417,7 @@ async def test_refresh_reuse_audit_failure_still_rejects_and_invalidates(
             exp=datetime.now(timezone.utc) + timedelta(days=1),
         )
         with pytest.raises(AuthenticationError):
-            await svc.refresh_access_token(
-                session=session, refresh_token=refresh_token
-            )
+            await svc.refresh_access_token(session=session, refresh_token=refresh_token)
 
         stored = db.exec(select(User).where(User.id == user_id)).one()
         assert stored.token_version == 1
@@ -473,14 +469,20 @@ async def test_refresh_reuse_deletes_push_subscriptions(
     with pytest.raises(AuthenticationError):
         await svc.refresh_access_token(session=session, refresh_token=refresh_token)
 
-    assert db.exec(
-        select(PushSubscription).where(PushSubscription.user_id == user.id)
-    ).all() == []
-    assert len(
+    assert (
         db.exec(
-            select(PushSubscription).where(PushSubscription.user_id == other.id)
+            select(PushSubscription).where(PushSubscription.user_id == user.id)
         ).all()
-    ) == 1
+        == []
+    )
+    assert (
+        len(
+            db.exec(
+                select(PushSubscription).where(PushSubscription.user_id == other.id)
+            ).all()
+        )
+        == 1
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +515,9 @@ def test_reset_password_deletes_push_subscriptions(db: Session) -> None:
 
     db.refresh(user)
     assert user.token_version == 1
-    assert db.exec(
-        select(PushSubscription).where(PushSubscription.user_id == user.id)
-    ).all() == []
+    assert (
+        db.exec(
+            select(PushSubscription).where(PushSubscription.user_id == user.id)
+        ).all()
+        == []
+    )

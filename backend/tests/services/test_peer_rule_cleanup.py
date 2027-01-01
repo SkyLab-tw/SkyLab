@@ -299,9 +299,7 @@ def platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Platfo
             task_check_interval=2,
             is_default=True,
         )
-        session.add(
-            User(email=OWNER, hashed_password="x", role=UserRole.student)
-        )
+        session.add(User(email=OWNER, hashed_password="x", role=UserRole.student))
         ip_management_service.upsert_subnet_config(
             session,
             cidr="10.10.0.0/24",
@@ -313,12 +311,16 @@ def platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Platfo
 
     def firewall_client(_node: str) -> SimpleNamespace:
         guest = lambda vmid: SimpleNamespace(firewall=platform.firewalls[vmid])  # noqa: E731
-        return SimpleNamespace(nodes=lambda _name: SimpleNamespace(qemu=guest, lxc=guest))
+        return SimpleNamespace(
+            nodes=lambda _name: SimpleNamespace(qemu=guest, lxc=guest)
+        )
 
     monkeypatch.setattr(
         operations,
         "get_proxmox_api",
-        lambda connection_id=None: platform.pve[connection_id or platform.connection_id],
+        lambda connection_id=None: platform.pve[
+            connection_id or platform.connection_id
+        ],
     )
     monkeypatch.setattr(firewall_service, "get_proxmox_api_for_node", firewall_client)
     monkeypatch.setattr(ip_management_service, "_forget_ssh_host_key", lambda _ip: None)
@@ -449,11 +451,25 @@ def test_topology_rules_and_every_direction_are_cleaned(platform: Platform) -> N
         "comment": "SkyLab:gateway:full-access",
     }
     platform.firewalls[B].rule_list = [
-        {**alive, "source": ip_of_a, "comment": "SkyLab:class-net:0a1b2c3d:100>200:any"},
+        {
+            **alive,
+            "source": ip_of_a,
+            "comment": "SkyLab:class-net:0a1b2c3d:100>200:any",
+        },
         gateway,
-        {**alive, "source": ip_of_a, "comment": "SkyLab:practice-net:0a1b2c3d:100>200:tcp/80"},
+        {
+            **alive,
+            "source": ip_of_a,
+            "comment": "SkyLab:practice-net:0a1b2c3d:100>200:tcp/80",
+        },
         alive,
-        {**alive, "type": "out", "source": None, "dest": ip_of_a, "comment": "SkyLab:200->100:icmp"},
+        {
+            **alive,
+            "type": "out",
+            "source": None,
+            "dest": ip_of_a,
+            "comment": "SkyLab:200->100:icmp",
+        },
         custom,
     ]
     # 從 B 克隆出來的機器會帶著 B 的規則，comment 裡沒有它自己的 VMID
@@ -1515,7 +1531,9 @@ def test_connection_made_right_after_the_restore_is_kept(
 
     assert restore_task.at_boot is not None
     # 等稽核寫完才認定不是剛建立的連線，規則留著；Gateway 規則照樣補回
-    assert _leftover(ip_of_a, "SkyLab:100->200:443/tcp") in restore_task.at_boot.rule_list
+    assert (
+        _leftover(ip_of_a, "SkyLab:100->200:443/tcp") in restore_task.at_boot.rule_list
+    )
     assert restore_task.at_boot.rule_list == [
         *_gateway_rules(),
         _leftover(ip_of_a, "SkyLab:100->200:443/tcp"),
@@ -1556,9 +1574,7 @@ def test_restore_succeeds_with_a_warning_when_the_rules_cannot_be_cleaned(
     )
     assert endpoint not in clean_line
     # 原始錯誤仍然寫進 ERROR 日誌，附上機器編號與端點
-    assert any(
-        "200" in message and endpoint in message for message in _errors(caplog)
-    )
+    assert any("200" in message and endpoint in message for message in _errors(caplog))
 
     # 工作結束後的定期掃描會再清
     platform.firewalls[B].broken = set()
@@ -1574,7 +1590,9 @@ def test_restore_succeeds_with_a_warning_when_the_rules_cannot_be_cleaned(
         )
         session.commit()
     platform.tick(minutes=1)
-    assert all(rule.get("source") != ip_of_a for rule in platform.firewalls[B].rule_list)
+    assert all(
+        rule.get("source") != ip_of_a for rule in platform.firewalls[B].rule_list
+    )
     if endpoint == "rules.delete":
         # 還原收尾讀得到規則表，Gateway 規則已經補回；掃描只清舊 IP 的放行
         assert platform.firewalls[B].rule_list == _gateway_rules()

@@ -59,9 +59,7 @@ def _run_upgrade(
 ) -> _RecordingOp:
     fake = _RecordingOp(dialect_name)
     monkeypatch.setattr(migration, "op", fake)
-    monkeypatch.setattr(
-        migration, "_has_table", lambda name: name in existing_tables
-    )
+    monkeypatch.setattr(migration, "_has_table", lambda name: name in existing_tables)
     monkeypatch.setattr(
         migration,
         "_has_column",
@@ -102,9 +100,7 @@ def test_upgrade_adds_every_audit_value_on_postgresql(monkeypatch) -> None:
     fake = _run_upgrade(monkeypatch, set(), set())
 
     assert [
-        statement
-        for statement in _executed(fake)
-        if statement.startswith("ALTER TYPE")
+        statement for statement in _executed(fake) if statement.startswith("ALTER TYPE")
     ] == [
         f"ALTER TYPE auditaction ADD VALUE IF NOT EXISTS '{value}'"
         for value in migration.AUDIT_VALUES
@@ -161,8 +157,10 @@ def test_downgrade_drops_only_existing_objects(monkeypatch) -> None:
     monkeypatch.setattr(
         migration,
         "_has_column",
-        lambda table, column: (table, column)
-        in {("user", "totp_secret_encrypted"), ("user", "totp_last_used_step")},
+        lambda table, column: (
+            (table, column)
+            in {("user", "totp_secret_encrypted"), ("user", "totp_last_used_step")}
+        ),
     )
 
     migration.downgrade()

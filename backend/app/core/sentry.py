@@ -51,9 +51,7 @@ _PROJECT_DENYLIST = [
     "refresh_token",
 ]
 
-_SENSITIVE_EXACT = {
-    key.lower() for key in [*DEFAULT_DENYLIST, *_PROJECT_DENYLIST]
-}
+_SENSITIVE_EXACT = {key.lower() for key in [*DEFAULT_DENYLIST, *_PROJECT_DENYLIST]}
 
 # query string 裡即使鍵名不含上面片段，也要遮掉的參數（/ws/* 的 token 與
 # vnc_ticket、OAuth 的 code）。
@@ -136,13 +134,15 @@ def _scrub_event(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _before_send(
-    event: dict[str, Any], hint: dict[str, Any] | None = None  # noqa: ARG001
+    event: dict[str, Any],
+    hint: dict[str, Any] | None = None,  # noqa: ARG001
 ) -> dict[str, Any] | None:
     return _scrub_event(event)
 
 
 def _before_send_transaction(
-    event: dict[str, Any], hint: dict[str, Any] | None = None  # noqa: ARG001
+    event: dict[str, Any],
+    hint: dict[str, Any] | None = None,  # noqa: ARG001
 ) -> dict[str, Any] | None:
     return _scrub_event(event)
 

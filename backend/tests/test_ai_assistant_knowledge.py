@@ -242,7 +242,11 @@ def test_a_page_the_user_cannot_open_is_never_matched_as_the_current_screen(
     """就算把看不到的頁面的路徑與 id 送上來，也拿不到那一頁的說明。"""
     visible = get_surfaces_for_user(user)
     visible_ids = {surface.id for surface in visible}
-    hidden = [surface for surface in get_surfaces_for_user(_ADMIN) if surface.id not in visible_ids]
+    hidden = [
+        surface
+        for surface in get_surfaces_for_user(_ADMIN)
+        if surface.id not in visible_ids
+    ]
     assert hidden, "測試前提：這個身分有看不到的畫面"
     for surface in hidden:
         path = "/".join(
@@ -441,7 +445,9 @@ def test_live_state_works_on_every_real_page() -> None:
 
 def test_every_surface_defines_at_least_one_element() -> None:
     """只有頁面級說明的畫面，問按鈕就答不出來——那正是這個助手最該接的問題。"""
-    empty = [surface.id for surface in get_surfaces_for_user(_ADMIN) if not surface.elements]
+    empty = [
+        surface.id for surface in get_surfaces_for_user(_ADMIN) if not surface.elements
+    ]
     assert empty == []
 
 
@@ -541,7 +547,11 @@ def test_derived_labels_list_has_no_leftovers() -> None:
 
 def test_derived_labels_are_all_still_in_use() -> None:
     """畫面不再用的 label 要從豁免清單拿掉，免得之後有人照著加回一個對不上的字。"""
-    used = {element.label for surface in get_surfaces_for_user(_ADMIN) for element in surface.elements}
+    used = {
+        element.label
+        for surface in get_surfaces_for_user(_ADMIN)
+        for element in surface.elements
+    }
     assert sorted(_DERIVED_LABELS - used) == []
 
 
@@ -645,7 +655,8 @@ def test_dialog_field_labels_match_the_interface() -> None:
             for surface in get_surfaces_for_user(_ADMIN)
             for dialog in surface.dialogs
             for field in dialog.fields
-            if field.label not in blob and field.label not in _DERIVED_DIALOG_FIELD_LABELS
+            if field.label not in blob
+            and field.label not in _DERIVED_DIALOG_FIELD_LABELS
         }
     )
     assert stale == []
@@ -656,10 +667,7 @@ def test_derived_dialog_field_labels_have_no_leftovers() -> None:
     if blob is None:
         pytest.skip("frontend locales not available in this checkout")
     assert (
-        sorted(
-            label for label in _DERIVED_DIALOG_FIELD_LABELS if label in blob
-        )
-        == []
+        sorted(label for label in _DERIVED_DIALOG_FIELD_LABELS if label in blob) == []
     )
 
 
@@ -772,7 +780,9 @@ def test_catalog_keeps_one_entry_per_distinct_explanation() -> None:
     assert len(ids) == len(set(ids))
     keys = [(s.title, s.purpose, s.when_to_use) for s in real]
     assert len(keys) == len(set(keys))
-    assert set(keys) == {(s.title, s.purpose, s.when_to_use) for s in get_surfaces_for_user(_ADMIN)}
+    assert set(keys) == {
+        (s.title, s.purpose, s.when_to_use) for s in get_surfaces_for_user(_ADMIN)
+    }
     assert {"my-requests", "request-form"} <= set(ids)
 
 
@@ -975,7 +985,9 @@ def test_connection_dialog_hostname_prefix_must_be_a_single_segment() -> None:
             assert "不能有「.」" in help_text
             assert "my-app" in help_text
             assert "不能送出" in help_text
-        rendered = render_help(surface, role=UserRole.admin, routes=get_routes_for_user(_ADMIN))
+        rendered = render_help(
+            surface, role=UserRole.admin, routes=get_routes_for_user(_ADMIN)
+        )
         assert "不能有「.」" in rendered, surface_id
 
 
@@ -1129,7 +1141,11 @@ def test_force_reset_is_vm_only_in_assistant_and_manuals() -> None:
         ),
         (
             "website/zh-TW/manual/resource-management.md",
-            ["LXC 容器沒有「強制重置」", "請改用「重新啟動」", "批量強制重置會略過容器"],
+            [
+                "LXC 容器沒有「強制重置」",
+                "請改用「重新啟動」",
+                "批量強制重置會略過容器",
+            ],
         ),
         (
             "website/manual/my-resources.md",
@@ -1206,9 +1222,7 @@ def test_jobs_status_list_includes_rejected_and_blocked_means_interrupted() -> N
     """狀態清單要含「已駁回」；「受阻」只指套用中斷，已核准等套用是「等待中」。"""
     surface = _surface("jobs")
     status_features = [
-        feature
-        for feature in surface.features
-        if "「狀態」篩選" in feature
+        feature for feature in surface.features if "「狀態」篩選" in feature
     ]
     assert status_features
     joined = "\n".join(status_features)
@@ -1248,9 +1262,7 @@ def test_my_resources_vnc_paste_shortcut_mentions_macos() -> None:
     """VNC 貼上快捷鍵在 macOS 是 Cmd+V，不是 Ctrl+Shift+V。"""
     surface = _surface("my-resources")
     paste_features = [
-        feature
-        for feature in surface.features
-        if "Ctrl+Shift+V" in feature
+        feature for feature in surface.features if "Ctrl+Shift+V" in feature
     ]
     assert paste_features
     assert any("macOS 按 Cmd+V" in feature for feature in paste_features)

@@ -30,16 +30,16 @@ def test_new_login_gets_fresh_family_with_absolute_expiry() -> None:
     assert isinstance(payload["fam"], str) and len(payload["fam"]) == 32
     now = int(time.time())
     assert payload["fam_exp"] > now + settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600
-    assert payload["fam_exp"] <= now + tokens.REFRESH_FAMILY_ABSOLUTE_DAYS * 24 * 3600 + 60
+    assert (
+        payload["fam_exp"] <= now + tokens.REFRESH_FAMILY_ABSOLUTE_DAYS * 24 * 3600 + 60
+    )
     # access token 不帶 family
     assert "fam" not in _decode(pair.access_token)
 
 
 def test_rotation_preserves_family_and_caps_refresh_expiry() -> None:
     family_exp = int(time.time()) + 3600
-    pair = tokens.create_token_pair(
-        _user(), family_id="fam-1", family_exp=family_exp
-    )
+    pair = tokens.create_token_pair(_user(), family_id="fam-1", family_exp=family_exp)
 
     payload = _decode(pair.refresh_token)
     assert payload["fam"] == "fam-1"

@@ -189,9 +189,7 @@ def _lock_setup_user(session: Session, user: User) -> User:
     兩個請求仍可同時通過檢查）序列化 ``begin_setup`` 與 ``confirm_setup``，
     並用 ``populate_existing`` 蓋掉 session 裡的舊值。
     """
-    locked = session.get(
-        User, user.id, populate_existing=True, with_for_update=True
-    )
+    locked = session.get(User, user.id, populate_existing=True, with_for_update=True)
     if locked is None:
         raise NotFoundError(t("user.notFound"))
     return locked

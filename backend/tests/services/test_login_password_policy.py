@@ -330,10 +330,7 @@ def test_provision_unapplied_password_is_stored_as_pending(monkeypatch) -> None:
     assert captured["login_password_encrypted"] is None
     assert captured["login_password_hash"] is None
     # 沒寫進機器時，系統代發密碼要存成待套用，供下次開機補設
-    assert (
-        decrypt_value(captured["login_password_pending_encrypted"])
-        == "Abc23456789x"
-    )
+    assert decrypt_value(captured["login_password_pending_encrypted"]) == "Abc23456789x"
     assert captured["login_password_pending_hash"] is None
     assert req.password is None
     assert req.provisioning_status == VMProvisioningStatus.completed

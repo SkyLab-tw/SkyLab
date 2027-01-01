@@ -282,9 +282,7 @@ def test_waiting_caller_returns_client_published_by_probe_owner(
     fake = object()
     state = client._get_state(3)
     settings_obj = _settings(connection_id=3)
-    monkeypatch.setattr(
-        client, "get_proxmox_settings", lambda _cid=None: settings_obj
-    )
+    monkeypatch.setattr(client, "get_proxmox_settings", lambda _cid=None: settings_obj)
 
     class _Event(threading.Event):
         def wait(self, timeout: float | None = None) -> bool:

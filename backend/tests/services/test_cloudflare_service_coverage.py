@@ -227,9 +227,7 @@ def test_upsert_uses_exact_name(client_env) -> None:
     cf.upsert_reverse_proxy_dns_record(
         session=object(), zone_id=ZONE, domain="app.example.com", vmid=101
     )
-    list_call = next(
-        call for call in _client().calls if call[0] == "list_dns_records"
-    )
+    list_call = next(call for call in _client().calls if call[0] == "list_dns_records")
     assert list_call[1]["exact_name"] == "app.example.com"
     assert list_call[1]["search"] is None
 
@@ -382,9 +380,7 @@ def test_update_config_reports_stale_records_when_target_changes(
     update_env.existing = _config(
         default_dns_target_type="A", default_dns_target_value="203.0.113.1"
     )
-    monkeypatch.setattr(
-        cf, "count_outdated_managed_dns_records", lambda _s: 2
-    )
+    monkeypatch.setattr(cf, "count_outdated_managed_dns_records", lambda _s: 2)
     result = cf.update_config(
         session=object(),
         data=CloudflareConfigUpdate(
@@ -476,7 +472,9 @@ def test_reapply_default_dns_target_updates_rules_and_platform(monkeypatch) -> N
     updated_rules: list[object] = []
     platform_tracking: list[tuple] = []
     monkeypatch.setattr(rp_repo, "list_rules", lambda _s: rules)
-    monkeypatch.setattr(rp_repo, "update_rule", lambda _s, rule: updated_rules.append(rule))
+    monkeypatch.setattr(
+        rp_repo, "update_rule", lambda _s, rule: updated_rules.append(rule)
+    )
     monkeypatch.setattr(platform_repo, "get_platform_entry_config", lambda _s: platform)
     monkeypatch.setattr(
         platform_repo,
@@ -560,9 +558,7 @@ class _StatefulClient:
         self.records[new_record["id"]] = new_record
         return dict(new_record)
 
-    def update_dns_record(
-        self, *, zone_id: str, record_id: str, record: dict
-    ) -> dict:
+    def update_dns_record(self, *, zone_id: str, record_id: str, record: dict) -> dict:
         if record_id not in self.records:
             raise NotFoundError("record not found")
         updated = {"id": record_id, **record}
@@ -580,7 +576,9 @@ def _stateful_env(monkeypatch, *, target_type: str, target_value: str):
     from app.repositories import reverse_proxy as rp_repo
 
     client = _StatefulClient()
-    config = _config(default_dns_target_type=target_type, default_dns_target_value=target_value)
+    config = _config(
+        default_dns_target_type=target_type, default_dns_target_value=target_value
+    )
     env = SimpleNamespace(
         client=client,
         config=config,
@@ -600,10 +598,10 @@ def _stateful_env(monkeypatch, *, target_type: str, target_value: str):
     return env
 
 
-def test_reapply_default_dns_target_replaces_managed_record_of_other_type(monkeypatch) -> None:
-    env = _stateful_env(
-        monkeypatch, target_type="CNAME", target_value="gw.example.com"
-    )
+def test_reapply_default_dns_target_replaces_managed_record_of_other_type(
+    monkeypatch,
+) -> None:
+    env = _stateful_env(monkeypatch, target_type="CNAME", target_value="gw.example.com")
     old_id = "1" * 32
     env.client.seed(
         old_id,
@@ -636,10 +634,10 @@ def test_reapply_default_dns_target_replaces_managed_record_of_other_type(monkey
     assert env.updated_rules == [rule]
 
 
-def test_reapply_default_dns_target_restores_managed_record_when_create_fails(monkeypatch) -> None:
-    env = _stateful_env(
-        monkeypatch, target_type="CNAME", target_value="gw.example.com"
-    )
+def test_reapply_default_dns_target_restores_managed_record_when_create_fails(
+    monkeypatch,
+) -> None:
+    env = _stateful_env(monkeypatch, target_type="CNAME", target_value="gw.example.com")
     old_id = "1" * 32
     env.client.seed(
         old_id,
@@ -673,14 +671,19 @@ def test_reapply_default_dns_target_restores_managed_record_when_create_fails(mo
     assert env.updated_rules == [rule]
 
 
-def test_upsert_reverse_proxy_updates_managed_record_when_same_type_duplicates(monkeypatch) -> None:
-    env = _stateful_env(
-        monkeypatch, target_type="A", target_value="203.0.113.20"
-    )
+def test_upsert_reverse_proxy_updates_managed_record_when_same_type_duplicates(
+    monkeypatch,
+) -> None:
+    env = _stateful_env(monkeypatch, target_type="A", target_value="203.0.113.20")
     first_id = "2" * 32
     managed_id = "3" * 32
     env.client.seed(
-        first_id, type="A", name="app.example.com", content="198.51.100.7", ttl=1, proxied=True
+        first_id,
+        type="A",
+        name="app.example.com",
+        content="198.51.100.7",
+        ttl=1,
+        proxied=True,
     )
     env.client.seed(
         managed_id,

@@ -62,7 +62,9 @@ async def _presence_watchdog(
                 _presence_still_authorized, user_id, token_version
             )
         except Exception:
-            logger.exception("Classroom presence revalidation failed for user %s", user_id)
+            logger.exception(
+                "Classroom presence revalidation failed for user %s", user_id
+            )
             continue
         if not authorized:
             logger.info(
@@ -93,9 +95,7 @@ def _watch_access_reason(session: Any, user: User, db: Session) -> str | None:
             return "Session not found"
         if session.mode is SessionMode.monitor:
             if not is_admin(user):
-                require_classroom_monitor(
-                    user, detail=t("classroom.monitor_forbidden")
-                )
+                require_classroom_monitor(user, detail=t("classroom.monitor_forbidden"))
             if session.started_by != user.id and not is_admin(user):
                 classroom_service.require_can_watch_class(
                     db, user, session.class_id, session.vmid

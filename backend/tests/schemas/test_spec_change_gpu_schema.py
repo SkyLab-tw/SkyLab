@@ -87,7 +87,9 @@ def test_schema_expiry_cannot_carry_spec_fields() -> None:
         {"requested_disk": 100},
     ):
         with pytest.raises(ValidationError):
-            _create(change_type="expiry", requested_expiry_date=date(2027, 1, 31), **extra)
+            _create(
+                change_type="expiry", requested_expiry_date=date(2027, 1, 31), **extra
+            )
         with pytest.raises(ValidationError):
             _create(change_type="expiry", requested_no_expiry=True, **extra)
     created = _create(change_type="expiry", requested_expiry_date=date(2027, 1, 31))

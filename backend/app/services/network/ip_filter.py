@@ -97,8 +97,7 @@ def _sync(
     ours = comments.get(IPSET) == own_comment
 
     if exists and (
-        just_created
-        or (comments[IPSET].startswith(_SET_COMMENT_PREFIX) and not ours)
+        just_created or (comments[IPSET].startswith(_SET_COMMENT_PREFIX) and not ours)
     ):
         # 裡面是來源機器的 IP，留著這台會完全沒有網路
         firewall.ipset(IPSET).delete(force=1)

@@ -63,7 +63,9 @@ def _strip_types(source: str) -> str:
     # 物件型別參數：page: { filePath?: string; relativePath: string }
     source = re.sub(r":\s*\{[^}]*\}", "", source)
     # : string[] / : string / : void / : number / : boolean
-    return re.sub(r":\s*(?:string\[\]|string|void|number|boolean)(?=[\s)=,])", "", source)
+    return re.sub(
+        r":\s*(?:string\[\]|string|void|number|boolean)(?=[\s)=,])", "", source
+    )
 
 
 def _run_js(source: str) -> object:
@@ -238,7 +240,7 @@ export async function resolve(specifier, context, next) {
     )
     (tmp_path / "check.mjs").write_text(
         f"""
-import config from {json.dumps((ROOT / 'website' / '.vitepress' / 'config.mts').as_uri())}
+import config from {json.dumps((ROOT / "website" / ".vitepress" / "config.mts").as_uri())}
 const assert = (cond, msg) => {{ if (!cond) throw new Error(msg) }}
 const tokenize = config.themeConfig.search.options.miniSearch.options.tokenize
 assert(typeof tokenize === 'function', 'tokenize 沒有接上')
@@ -299,7 +301,11 @@ def _source_pages() -> list[str]:
     pages: list[str] = []
     for path in sorted(site.rglob("*.md")):
         rel = path.relative_to(site).as_posix()
-        if rel.startswith(".") or "node_modules/" in rel or rel.startswith("node_modules/"):
+        if (
+            rel.startswith(".")
+            or "node_modules/" in rel
+            or rel.startswith("node_modules/")
+        ):
             continue
         if path.name in {"README.md", "README.zh-TW.md"}:
             continue

@@ -201,17 +201,13 @@ def test_active_add_students_takes_no_row_lock_before_late_join_service(
         return len(users)
 
     monkeypatch.setattr(Session, "refresh", recording_refresh)
-    monkeypatch.setattr(
-        class_late_join_service, "add_students", fake_add_students
-    )
+    monkeypatch.setattr(class_late_join_service, "add_students", fake_add_students)
 
     result = _add(db, active, ["amy@example.com"])
 
     assert result["added"] == 1
     assert len(seen_before_service) == 1
-    assert not any(
-        "with_for_update" in call for call in seen_before_service[0]
-    )
+    assert not any("with_for_update" in call for call in seen_before_service[0])
 
 
 def test_added_count_comes_from_the_service(db: Session, spy, monkeypatch) -> None:

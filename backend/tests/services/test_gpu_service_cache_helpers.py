@@ -224,9 +224,7 @@ def test_cached_usage_scan_fresh_shares_scan_started_after_both_wait(
 
     assert calls == 2
     assert len(results) == 2
-    assert all(
-        {item.vmid for item in result["gpu0"]} == {101, 7} for result in results
-    )
+    assert all({item.vmid for item in result["gpu0"]} == {101, 7} for result in results)
 
 
 def test_get_mdev_types_single_flight(monkeypatch: pytest.MonkeyPatch) -> None:

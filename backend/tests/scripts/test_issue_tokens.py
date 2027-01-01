@@ -17,7 +17,9 @@ from types import SimpleNamespace
 import jwt
 import pytest
 
-SCRIPT_PATH = Path(__file__).resolve().parents[3] / "scripts/class-event/issue-tokens.py"
+SCRIPT_PATH = (
+    Path(__file__).resolve().parents[3] / "scripts/class-event/issue-tokens.py"
+)
 _spec = importlib.util.spec_from_file_location("issue_tokens", SCRIPT_PATH)
 assert _spec is not None and _spec.loader is not None
 mod = importlib.util.module_from_spec(_spec)
@@ -123,8 +125,10 @@ def test_main_issues_both_tokens_with_correct_claims(monkeypatch, capsys):
         assert payload["ver"] == user.token_version
         assert payload["type"] == "access"
         # exp 約等於簽發後 TTL 分鐘（容忍簽發與解碼之間的幾秒誤差）
-        assert before.timestamp() + 180 * 60 - 10 <= payload["exp"] <= (
-            after.timestamp() + 180 * 60 + 10
+        assert (
+            before.timestamp() + 180 * 60 - 10
+            <= payload["exp"]
+            <= (after.timestamp() + 180 * 60 + 10)
         )
         assert values[key] not in captured.err
 
@@ -197,9 +201,7 @@ def test_main_non_dry_run_rejects_missing_teacher(monkeypatch, capsys):
 
 def test_main_dry_run_rejects_existing_but_inactive_teacher(monkeypatch, capsys):
     accounts = _normal_accounts()
-    accounts["teacher@example.com"] = _fake_user(
-        UserRole.teacher, is_active=False
-    )
+    accounts["teacher@example.com"] = _fake_user(UserRole.teacher, is_active=False)
     code = _run_main(monkeypatch, accounts, dry_run=True)
     captured = capsys.readouterr()
     assert code != 0
@@ -235,6 +237,8 @@ def test_main_uses_default_ttl_when_unset(monkeypatch, capsys):
     assert code == 0
     _lines, values = _parse_stdout(captured)
     payload = _decode(values["SKYLAB_ADMIN_TOKEN"])
-    assert before.timestamp() + 180 * 60 - 10 <= payload["exp"] <= (
-        after.timestamp() + 180 * 60 + 10
+    assert (
+        before.timestamp() + 180 * 60 - 10
+        <= payload["exp"]
+        <= (after.timestamp() + 180 * 60 + 10)
     )

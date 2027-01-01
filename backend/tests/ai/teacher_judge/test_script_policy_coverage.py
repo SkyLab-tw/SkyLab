@@ -235,7 +235,9 @@ def _collect_1():
 """.strip()
 
 
-def test_peer_policy_allows_listcomp_ping_argv_and_plain_command_in_other_function() -> None:
+def test_peer_policy_allows_listcomp_ping_argv_and_plain_command_in_other_function() -> (
+    None
+):
     """舊版編譯器用 json.loads＋ListComp 產生 ping argv，政策應認得第一個
     元素仍是 ping；另一個函式的一般 command 不應被同名 argv 汙染。"""
     result = check_peer_runtime_policy(_LISTCOMP_PEER_SCRIPT, _peer_snapshot())
@@ -271,7 +273,9 @@ def _collect_0():
 def test_peer_policy_blocks_listcomp_that_rewrites_the_command() -> None:
     """ListComp 的元素運算式改掉第一個元素時，不能沿用來源 argv 的
     ping 登記；只接受把 {{peer.ip}} 換成 ip_address 的形狀。"""
-    result = check_peer_runtime_policy(_REWRITING_LISTCOMP_PEER_SCRIPT, _peer_snapshot())
+    result = check_peer_runtime_policy(
+        _REWRITING_LISTCOMP_PEER_SCRIPT, _peer_snapshot()
+    )
 
     assert result["approved"] is False
     assert "peer IP 只能流入 ping argv，不得流向其他命令" in result["issues"]

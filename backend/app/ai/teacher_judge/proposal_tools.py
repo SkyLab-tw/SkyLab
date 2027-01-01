@@ -239,11 +239,7 @@ def build_proposal_tools(
                     **field,
                     "enum": [*node_keys, None],
                     **(
-                        {
-                            "description": (
-                                f"{field.get('description', '')}；{aliases}"
-                            )
-                        }
+                        {"description": (f"{field.get('description', '')}；{aliases}")}
                         if aliases
                         else {}
                     ),

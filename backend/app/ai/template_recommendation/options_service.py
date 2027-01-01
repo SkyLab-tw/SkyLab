@@ -134,9 +134,9 @@ def get_application_templates_cached(session: Session) -> list[dict[str, Any]]:
             # name／description 由老師自由輸入，會原樣進每位使用者的 prompt：
             # 先清控制 token，description 再壓成一行並截短
             "name": " ".join(clean_prompt_text(item.name or "").split()),
-            "description": " ".join(
-                clean_prompt_text(item.description or "").split()
-            )[:200],
+            "description": " ".join(clean_prompt_text(item.description or "").split())[
+                :200
+            ],
             "resource_type": item.resource_type,
             # 來源所在節點：GPU 只能掛在同一連線，挑來源與挑卡都要用得上
             "node": item.node,
@@ -188,9 +188,7 @@ def _enrich_client_vm_options(
     try:
         base = get_base_resource_options_cached()
     except Exception as exc:
-        logger.warning(
-            "Unable to enrich client VM options from server bundle: %s", exc
-        )
+        logger.warning("Unable to enrich client VM options from server bundle: %s", exc)
         return client_vm_options
     server_by_id = {
         int(item.get("template_id") or 0): item
@@ -238,9 +236,7 @@ def _node_connections_for_candidates(
         try:
             connection_id = get_connection_id_for_node(node)
         except Exception as exc:
-            logger.error(
-                "Unable to resolve the connection for node %s: %s", node, exc
-            )
+            logger.error("Unable to resolve the connection for node %s: %s", node, exc)
             continue
         if connection_id is not None:
             mapping[node] = connection_id
@@ -424,7 +420,9 @@ def _any_vm_candidate_needs_gpu(request: ChatRequest, session: Session) -> bool:
     if form_context and form_context.vm_os_options:
         if any(
             _label_needs_gpu(
-                item.get("label") if isinstance(item, dict) else getattr(item, "label", None)
+                item.get("label")
+                if isinstance(item, dict)
+                else getattr(item, "label", None)
             )
             for item in form_context.vm_os_options
         ):
@@ -475,4 +473,3 @@ def resolve_recommend_gpu_options(
     except Exception as exc:
         logger.error("Unable to load GPU options for AI recommendation: %s", exc)
         return None
-

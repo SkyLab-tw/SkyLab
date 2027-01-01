@@ -352,9 +352,7 @@ async def test_presence_watchdog_refreshes_class_ids_while_authorized(
         updates.append((user_id, set(class_ids)))
         return original_update(user_id, class_ids)
 
-    monkeypatch.setattr(
-        classroom_ws, "get_ws_current_user", fake_get_ws_current_user
-    )
+    monkeypatch.setattr(classroom_ws, "get_ws_current_user", fake_get_ws_current_user)
     monkeypatch.setattr(
         classroom_ws.classroom_service,
         "get_class_ids_of_user",
@@ -363,7 +361,9 @@ async def test_presence_watchdog_refreshes_class_ids_while_authorized(
     monkeypatch.setattr(classroom_ws, "classroom_presence_hub", hub)
     monkeypatch.setattr(hub, "update_class_ids", recording_update)
     monkeypatch.setattr(classroom_ws, "_REVALIDATION_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr(classroom_ws, "_presence_still_authorized", lambda *a, **k: True)
+    monkeypatch.setattr(
+        classroom_ws, "_presence_still_authorized", lambda *a, **k: True
+    )
     monkeypatch.setattr(
         classroom_ws, "_refresh_presence_class_ids", lambda user_id: fresh
     )
@@ -416,9 +416,7 @@ async def test_presence_revoked_user_is_disconnected_by_revalidation(
     async def fake_get_ws_current_user(websocket: Any, token: str) -> Any:
         return user, db
 
-    monkeypatch.setattr(
-        classroom_ws, "get_ws_current_user", fake_get_ws_current_user
-    )
+    monkeypatch.setattr(classroom_ws, "get_ws_current_user", fake_get_ws_current_user)
     monkeypatch.setattr(
         classroom_ws.classroom_service,
         "get_class_ids_of_user",
@@ -426,7 +424,9 @@ async def test_presence_revoked_user_is_disconnected_by_revalidation(
     )
     monkeypatch.setattr(classroom_ws, "classroom_presence_hub", ClassroomPresenceHub())
     monkeypatch.setattr(classroom_ws, "_REVALIDATION_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr(classroom_ws, "_presence_still_authorized", lambda *a, **k: False)
+    monkeypatch.setattr(
+        classroom_ws, "_presence_still_authorized", lambda *a, **k: False
+    )
     ws = PresenceWs()
 
     await classroom_ws.classroom_presence_proxy(cast(WebSocket, ws), token="t")

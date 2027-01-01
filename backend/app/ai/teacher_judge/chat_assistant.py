@@ -68,7 +68,9 @@ def validate_proposal_machine_nodes(
     # unique node for auto items the model left blank instead of discarding
     # the whole turn. With several machines the missing node is a real
     # teacher decision and is still reported below.
-    only_node_key = next(iter(valid_node_keys), None) if len(valid_node_keys) == 1 else None
+    only_node_key = (
+        next(iter(valid_node_keys), None) if len(valid_node_keys) == 1 else None
+    )
     invalid_node_keys: set[str] = set()
     missing_target_item_ids: list[str] = []
     machine_contract_issues: dict[str, list[str]] = {}

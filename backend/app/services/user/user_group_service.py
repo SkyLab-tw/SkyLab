@@ -305,11 +305,7 @@ def add_members(
             session=session, emails=list(wanted)
         )
         for email in wanted:
-            live = [
-                user
-                for user in accounts.get(email, [])
-                if user.deleted_at is None
-            ]
+            live = [user for user in accounts.get(email, []) if user.deleted_at is None]
             if len(live) > 1:
                 not_found.append(email)
             elif live:

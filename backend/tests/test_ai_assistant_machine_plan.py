@@ -318,9 +318,7 @@ def test_proceed_unsure_display_keeps_requirements_from_the_purpose(
     intent = recommendation_service.infer_intent_from_chat(
         ChatRequest(
             messages=[ChatMessage(role="user", content=purpose)],
-            intake_facts=IntakeFactsContext.model_validate(
-                plan.facts.model_dump()
-            ),
+            intake_facts=IntakeFactsContext.model_validate(plan.facts.model_dump()),
         )
     )
     assert (intent.needs_windows, intent.needs_desktop) == (windows, desktop)

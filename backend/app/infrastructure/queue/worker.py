@@ -38,9 +38,7 @@ async def _clear_stale_in_progress_keys(pool: Any) -> int:
     是上一個行程留下的殘留，清掉後佇列裡的 job 才能立刻被接手。若改成
     多個 worker 共用同一條佇列，這裡不可清——會刪到別個行程正在跑的任務。
     """
-    keys = [
-        key async for key in pool.scan_iter(match=f"{in_progress_key_prefix}*")
-    ]
+    keys = [key async for key in pool.scan_iter(match=f"{in_progress_key_prefix}*")]
     if not keys:
         return 0
     await pool.delete(*keys)

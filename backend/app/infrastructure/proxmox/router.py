@@ -111,9 +111,7 @@ def _nodes_endpoint_entries(client: ProxmoxAPI) -> list[dict] | None:
     try:
         raw_nodes = client.nodes.get()
     except Exception as exc:
-        logger.error(
-            "Failed to read /nodes from Proxmox: %s", exc, exc_info=True
-        )
+        logger.error("Failed to read /nodes from Proxmox: %s", exc, exc_info=True)
         return None
     entries = []
     for item in raw_nodes or []:

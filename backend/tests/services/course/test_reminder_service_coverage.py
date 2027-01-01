@@ -280,7 +280,9 @@ def test_teaching_class_machines_get_one_reminder_per_class(session: Session) ->
     assert "申請延長" not in class_rows[0].description
     assert any(row.id == f"resource-expiry:404:{expiry.isoformat()}" for row in rows)
     assert not any(
-        row.id.startswith(f"resource-expiry:{vmid}:") for row in rows for vmid in (401, 402, 403)
+        row.id.startswith(f"resource-expiry:{vmid}:")
+        for row in rows
+        for vmid in (401, 402, 403)
     )
 
 
@@ -350,7 +352,9 @@ def test_class_machine_expiry_uses_last_class_end_not_utc_midnight(
     assert after.occurred_at == datetime(2026, 8, 25, 12, 0, tzinfo=UTC)
 
 
-def test_class_zone_logs_error_for_invalid_timezone(caplog: pytest.LogCaptureFixture) -> None:
+def test_class_zone_logs_error_for_invalid_timezone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     with caplog.at_level("ERROR", logger="app.services.course.reminder_service"):
         zone = reminder_service._class_zone("Not/AZone")
     assert str(zone) == "Asia/Taipei"
@@ -573,9 +577,7 @@ def test_upcoming_reminders_sort_before_reviews_and_survive_cap(
         reviewed_ids.append(request.id)
     session.commit()
 
-    rows = reminder_service.list_student_reminders(
-        session, user_id=student_id, now=now
-    )
+    rows = reminder_service.list_student_reminders(session, user_id=student_id, now=now)
     assert len(rows) == 12
     assert rows[0].kind == "resource_expiry"
     assert rows[1].kind == "class_task"

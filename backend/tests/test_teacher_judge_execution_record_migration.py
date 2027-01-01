@@ -25,13 +25,13 @@ def _require_test_database_url() -> str:
             "TEACHER_JUDGE_TEST_DATABASE_URL is not set in CI; set it to an "
             "isolated PostgreSQL test DB so these tests actually run"
         )
-    pytest.skip(
-        "Set TEACHER_JUDGE_TEST_DATABASE_URL to an isolated PostgreSQL test DB"
-    )
+    pytest.skip("Set TEACHER_JUDGE_TEST_DATABASE_URL to an isolated PostgreSQL test DB")
     raise AssertionError("pytest.skip should have raised")
 
 
-def test_test_database_url_fails_in_ci_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_test_database_url_fails_in_ci_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("TEACHER_JUDGE_TEST_DATABASE_URL", raising=False)
     monkeypatch.setenv("CI", "true")
     with pytest.raises(pytest.fail.Exception) as excinfo:
@@ -39,7 +39,9 @@ def test_test_database_url_fails_in_ci_when_missing(monkeypatch: pytest.MonkeyPa
     assert "TEACHER_JUDGE_TEST_DATABASE_URL" in str(excinfo.value)
 
 
-def test_test_database_url_skips_locally_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_test_database_url_skips_locally_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("TEACHER_JUDGE_TEST_DATABASE_URL", raising=False)
     monkeypatch.delenv("CI", raising=False)
     with pytest.raises(pytest.skip.Exception) as excinfo:
@@ -550,7 +552,6 @@ def test_batch_composite_fk_created_after_single_column_fk(
     add_index = next(
         index
         for index, statement in enumerate(statements)
-        if "ADD CONSTRAINT fk_teacher_judge_batches_session_same_class"
-        in statement
+        if "ADD CONSTRAINT fk_teacher_judge_batches_session_same_class" in statement
     )
     assert add_index > create_index

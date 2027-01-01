@@ -240,7 +240,9 @@ def test_check_pve_hung_connection_times_out_without_blocking_others(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(shs, "PVE_PROBE_TIMEOUT_SECONDS", 0.15)
-    monkeypatch.setattr(shs, "_list_pve_connections", lambda: [(1, "fast"), (2, "hung")])
+    monkeypatch.setattr(
+        shs, "_list_pve_connections", lambda: [(1, "fast"), (2, "hung")]
+    )
 
     def probe(connection_id: int) -> None:
         if connection_id == 2:
@@ -345,9 +347,7 @@ def test_send_system_alert_emails_sends_each_alert_and_survives_failures(
     import app.utils as app_utils
 
     sent: list[tuple[str, str, str]] = []
-    monkeypatch.setattr(
-        shs, "settings", SimpleNamespace(emails_enabled=True)
-    )
+    monkeypatch.setattr(shs, "settings", SimpleNamespace(emails_enabled=True))
 
     def fake_send(*, email_to: str, subject: str, html_content: str) -> None:
         if email_to == "bad@example.com":
@@ -726,7 +726,9 @@ def test_collect_metrics_clears_stale_series_when_redis_goes_down(
     )
     shs.collect_metrics()
     assert _sample("skylab_dependency_up", component="worker") == 1.0
-    assert _sample("skylab_dependency_latency_seconds", component="worker") == pytest.approx(0.008)
+    assert _sample(
+        "skylab_dependency_latency_seconds", component="worker"
+    ) == pytest.approx(0.008)
     assert _sample("skylab_queue_jobs", queue=shs.QUEUE_NAME) == 2.0
 
     # Redis 掛掉：worker 查不到（unknown），redis 本身 down 沒有延遲

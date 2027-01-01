@@ -147,9 +147,7 @@ def verify_password(
     if BcryptHasher.identify(hashed_password):
         encoded = plain_password.encode("utf-8")
         if len(encoded) > _BCRYPT_MAX_BYTES:
-            if not BcryptHasher().verify(
-                encoded[:_BCRYPT_MAX_BYTES], hashed_password
-            ):
+            if not BcryptHasher().verify(encoded[:_BCRYPT_MAX_BYTES], hashed_password):
                 return False, None
             return True, password_hash.hash(plain_password)
     return password_hash.verify_and_update(plain_password, hashed_password)

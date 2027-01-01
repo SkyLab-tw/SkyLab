@@ -81,7 +81,8 @@ async def test_invalid_sub_never_queries_the_database() -> None:
 
     session = _CountingSession()
     headers = await grafana_service.resolve_proxy_headers(
-        session, _token(_user(), sub="not-a-uuid")  # type: ignore[arg-type]
+        session,
+        _token(_user(), sub="not-a-uuid"),  # type: ignore[arg-type]
     )
     assert headers == {}
     assert session.gets == 0
@@ -102,7 +103,8 @@ async def test_database_failure_propagates_and_logs_error(
     )
     with pytest.raises(RuntimeError, match="connection pool exhausted"):
         await grafana_service.resolve_proxy_headers(
-            _FailingSession(), _token(_user())  # type: ignore[arg-type]
+            _FailingSession(),
+            _token(_user()),  # type: ignore[arg-type]
         )
     assert errors
     assert grafana_service._AuthCache.entries == {}

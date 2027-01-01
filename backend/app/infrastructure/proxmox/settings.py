@@ -163,9 +163,7 @@ def list_enabled_connection_ids() -> list[int]:
     except Exception as exc:
         # 讀取失敗不快取，下一次呼叫再試；往外拋，不回空清單偽裝成
         # 「沒有連線資料」，讓呼叫端知道清單未知而不是只剩預設連線。
-        logger.error(
-            "Unable to list Proxmox connections: %s", exc, exc_info=True
-        )
+        logger.error("Unable to list Proxmox connections: %s", exc, exc_info=True)
         raise RuntimeError("Unable to list Proxmox connections") from exc
     with _cache_lock:
         _enabled_ids_cache.entry = (time.monotonic(), ids)

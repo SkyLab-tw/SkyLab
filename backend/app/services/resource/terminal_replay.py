@@ -127,9 +127,7 @@ class ReplayBuffer:
                 self._head_modes.clear()
                 continue
             mode, enabled = change
-            group = next(
-                (group for group in _MODE_GROUPS if mode in group), None
-            )
+            group = next((group for group in _MODE_GROUPS if mode in group), None)
             if group is None:
                 self._head_modes[mode] = enabled
             elif enabled:
@@ -161,9 +159,7 @@ def _changes_of(match: re.Match[bytes]) -> list[_Change]:
     if numbers is None:
         if match.group(0) == b"\x1b[!p":
             # 軟重設只把這些模式設回預設；替代畫面與滑鼠模式不受影響
-            return [
-                (mode, mode in _ON_BY_DEFAULT) for mode in _SOFT_RESET_MODES
-            ]
+            return [(mode, mode in _ON_BY_DEFAULT) for mode in _SOFT_RESET_MODES]
         return [None]
     enabled = action == b"h"
     return [

@@ -257,10 +257,14 @@ def _classify_pending_errors(state: LoopState) -> None:
             "同標題" in text or "未建立重複" in text
         ):
             error["reason_code"] = "duplicate_title"
-        elif error.get("tool") in {
-            GET_CHECKLIST_ITEM_TOOL_NAME,
-            EDIT_CHECKLIST_ITEM_TOOL_NAME,
-        } and "找不到檢查項目" in text:
+        elif (
+            error.get("tool")
+            in {
+                GET_CHECKLIST_ITEM_TOOL_NAME,
+                EDIT_CHECKLIST_ITEM_TOOL_NAME,
+            }
+            and "找不到檢查項目" in text
+        ):
             error["reason_code"] = "item_not_found"
 
 
@@ -414,8 +418,7 @@ def _repair_finalizer_candidate(state: LoopState) -> bool:
         and (
             blocker.get("reason_code") == "check_plan_contract_invalid"
             or (
-                blocker.get("reason_code")
-                == "automatic_detection_information_missing"
+                blocker.get("reason_code") == "automatic_detection_information_missing"
                 and "target_node_key" in (blocker.get("missing_information") or [])
             )
         )
@@ -438,8 +441,7 @@ def _repair_finalizer_candidate(state: LoopState) -> bool:
         "Finalizer 候選內容仍未通過 typed Check Plan 驗證，"
         "上一則文字回覆不算完成。下一步：尚未讀過的項目先呼叫 "
         "get_checklist_item，再依下列問題呼叫 edit_checklist_item "
-        "修正對應欄位，已有效的步驟與已知路徑照留。"
-        + TYPED_STEP_REPAIR_HINT
+        "修正對應欄位，已有效的步驟與已知路徑照留。" + TYPED_STEP_REPAIR_HINT
     )
     if has_target_gap:
         instruction += (
@@ -529,13 +531,14 @@ def _staged_reply_content(state: LoopState) -> str:
     """Neutral reply naming the staged proposals, for a failed final round."""
     titles = "、".join(
         f"「{title}」"
-        for title in dict.fromkeys(entry["item"].title for entry in state.turn.staged_ops)
+        for title in dict.fromkeys(
+            entry["item"].title for entry in state.turn.staged_ops
+        )
     )
     text = f"我已把{titles}整理成提案。請先查看提案內容，確認後再套用。"
     if state.truncated_abort:
         text += (
-            "另外，模型輸出超過上限，可能還有其餘需求尚未處理；"
-            "請把其餘需求分批送出。"
+            "另外，模型輸出超過上限，可能還有其餘需求尚未處理；請把其餘需求分批送出。"
         )
     if state.reply_format:
         return json.dumps(

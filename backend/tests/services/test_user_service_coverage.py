@@ -130,9 +130,7 @@ def test_create_user_rolls_back_when_audit_fails(
         )
     # 稽核失敗時交易必須回滾：例外傳出不代表建立沒有落地
     db.expire_all()
-    assert (
-        db.exec(select(User).where(User.email == "new@example.com")).first() is None
-    )
+    assert db.exec(select(User).where(User.email == "new@example.com")).first() is None
 
 
 def test_register_user_requires_email_delivery(
@@ -378,9 +376,7 @@ def test_request_email_change_requires_current_password(
 ) -> None:
     me = _user(db, hashed_password=get_password_hash(STRONG))
     with pytest.raises(BadRequestError):
-        svc.request_email_change(
-            session=db, current_user=me, email="fresh@example.com"
-        )
+        svc.request_email_change(session=db, current_user=me, email="fresh@example.com")
     with pytest.raises(BadRequestError):
         svc.request_email_change(
             session=db,
@@ -440,7 +436,10 @@ def test_request_email_change_with_valid_totp_code_sends_and_consumes_code(
         current_password=STRONG,
         totp_code=code,
     )
-    assert [mail["email_to"] for mail in emails] == [str(me.email), "fresh-totp@example.com"]
+    assert [mail["email_to"] for mail in emails] == [
+        str(me.email),
+        "fresh-totp@example.com",
+    ]
     with pytest.raises(BadRequestError):
         svc.request_email_change(
             session=db,
@@ -521,9 +520,7 @@ def test_confirm_email_change_other_integrity_error_is_reraised(
     from sqlalchemy.exc import IntegrityError
 
     me = _user(db)
-    monkeypatch.setattr(
-        svc.user_repo, "get_user_by_email", lambda **_kw: None
-    )
+    monkeypatch.setattr(svc.user_repo, "get_user_by_email", lambda **_kw: None)
 
     def boom(_session: Session, _user: User) -> User:
         raise IntegrityError("UPDATE", {}, Exception("other constraint"))
@@ -704,9 +701,7 @@ def test_delete_user_refuses_provisioning_in_flight(db: Session) -> None:
 def test_delete_user_refuses_approved_request_with_vmid(db: Session) -> None:
     admin = _user(db, role=UserRole.admin)
     owner = _user(db)
-    db.add(
-        _vm_request(owner.id, status=VMRequestStatus.approved, vmid=12345)
-    )
+    db.add(_vm_request(owner.id, status=VMRequestStatus.approved, vmid=12345))
     db.commit()
 
     with pytest.raises(BadRequestError):
@@ -880,9 +875,7 @@ def test_register_user_commits_account_before_sending_mail(
         )
     # 寄信失敗不該把已提交的 pending_email 帳號一起 rollback 掉
     db.expire_all()
-    stored = db.exec(
-        select(User).where(User.email == "kept@example.com")
-    ).first()
+    stored = db.exec(select(User).where(User.email == "kept@example.com")).first()
     assert stored is not None
     assert stored.registration_status == "pending_email"
 
@@ -898,9 +891,7 @@ def test_request_email_change_ends_read_transaction_before_sending(
     monkeypatch.setattr(
         svc.user_repo, "get_user_by_email", lambda *, session, email: None
     )
-    monkeypatch.setattr(
-        svc, "send_email", lambda **kw: calls.append("send")
-    )
+    monkeypatch.setattr(svc, "send_email", lambda **kw: calls.append("send"))
     monkeypatch.setattr(settings, "SMTP_HOST", "smtp.example.com")
     monkeypatch.setattr(settings, "EMAILS_FROM_EMAIL", "noreply@example.com")
 

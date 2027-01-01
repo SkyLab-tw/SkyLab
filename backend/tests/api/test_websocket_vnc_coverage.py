@@ -728,7 +728,9 @@ def test_console_still_authorized_rejects_invalid_users(
         (_db_user(totp_required=True), 2),
         (None, 2),
     ]:
-        monkeypatch.setattr(vnc, "Session", lambda engine, user=user: _FakeDbSession(user))
+        monkeypatch.setattr(
+            vnc, "Session", lambda engine, user=user: _FakeDbSession(user)
+        )
         assert vnc._console_still_authorized(USER_ID, token_version, VMID) is False
 
 

@@ -196,9 +196,7 @@ def test_sequence_expansion_within_limit_relays(monkeypatch) -> None:
     monkeypatch.setattr(ai_proxy, "get_redis", no_redis)
     monkeypatch.setattr(relay_service, "relay_generation", fake_relay)
     request = _request(
-        body=json.dumps(
-            {"model": "m", "prompt": ["x"] * 4, "n": 4}
-        ).encode(),
+        body=json.dumps({"model": "m", "prompt": ["x"] * 4, "n": 4}).encode(),
         headers=[(b"content-type", b"application/json")],
     )
     credential = SimpleNamespace(id="credential-1", request_id="request-1")

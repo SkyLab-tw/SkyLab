@@ -275,9 +275,10 @@ async def test_keepalive_does_not_split_an_event_split_across_chunks(
     assert body == first + rest
     # 用戶端逐事件解析時，JSON 仍然完整。
     events = [part for part in body.split(b"\n\n") if part]
-    assert json.loads(events[0][len(b"data: ") :])["choices"][0]["delta"][
-        "content"
-    ] == "ok"
+    assert (
+        json.loads(events[0][len(b"data: ") :])["choices"][0]["delta"]["content"]
+        == "ok"
+    )
     assert records[0]["record_status"] == "success"
 
 

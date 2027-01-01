@@ -47,9 +47,7 @@ def test_invalid_target_skips_holder_check_and_is_rejected(
         lambda session, ip: lookups.append(ip),
     )
     # PVE 連線／節點查詢回空清單，讓檢查走到格式驗證
-    session = SimpleNamespace(
-        exec=lambda _stmt: SimpleNamespace(all=lambda: [])
-    )
+    session = SimpleNamespace(exec=lambda _stmt: SimpleNamespace(all=lambda: []))
 
     with pytest.raises(BadRequestError):
         publish_target_policy.assert_publishable_vm_ip(session, "garbage", vmid=101)

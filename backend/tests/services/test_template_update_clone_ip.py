@@ -71,7 +71,9 @@ class FakePve:
 
     def _clone(self, vmid: int, newid: int, name: str) -> None:
         if newid in self.machines:
-            raise ProxmoxError(f"unable to create VM {newid}: VM {newid} already exists")
+            raise ProxmoxError(
+                f"unable to create VM {newid}: VM {newid} already exists"
+            )
         source = self.machines[vmid]
         self.machines[newid] = {
             "type": source["type"],
@@ -82,7 +84,9 @@ class FakePve:
         self.on_clone(newid)
         self.config(newid).pop("protection", None)
 
-    def clone_vm(self, _node: str, vmid: int, *, newid: int, name: str, **_: Any) -> None:
+    def clone_vm(
+        self, _node: str, vmid: int, *, newid: int, name: str, **_: Any
+    ) -> None:
         self._clone(vmid, newid, name)
 
     def clone_lxc(
@@ -607,7 +611,10 @@ def test_cancel_returns_the_ip_and_withdraws_routes(
 
 
 def test_finish_returns_the_ip_and_next_cycle_rewrites_it_again(
-    sess: Session, pve: FakePve, gateway: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    sess: Session,
+    pve: FakePve,
+    gateway: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     case = _scenario(sess, pve)
     _clone(case)

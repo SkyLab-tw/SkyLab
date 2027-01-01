@@ -140,7 +140,9 @@ def test_push_save_subscription_prunes_oldest_over_limit(
         session=MagicMock(), current_user=_USER, body=_subscription_body()
     )
 
-    deleted = [call.kwargs["subscription"] for call in repo.delete_subscription.call_args_list]
+    deleted = [
+        call.kwargs["subscription"] for call in repo.delete_subscription.call_args_list
+    ]
     assert len(deleted) == 1
     assert deleted[0].id == subs[0].id  # 最舊的一筆
     assert new_id not in [sub.id for sub in deleted]
@@ -533,9 +535,7 @@ async def test_logout_revokes_tokens_and_clears_grafana_cookie(
     response = Response()
     body = SimpleNamespace(refresh_token="rt") if with_body else None
 
-    result = await login_route.logout(
-        token="access", response=response, body=body
-    )
+    result = await login_route.logout(token="access", response=response, body=body)
 
     assert result.message == "Logged out"
     logout.assert_awaited_once_with("access", "rt" if with_body else None)
@@ -563,9 +563,7 @@ async def test_logout_does_not_require_a_validated_user(
     )
 
     assert result.message == "Logged out"
-    logout.assert_awaited_once_with(
-        "expired-access-token", "expired-refresh-token"
-    )
+    logout.assert_awaited_once_with("expired-access-token", "expired-refresh-token")
 
 
 # ─── users ───────────────────────────────────────────────────────────────────

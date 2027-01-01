@@ -62,7 +62,9 @@ class Lab:
         self.told: list[bool | None] = []
         # 母機以前也被限制過，那份 ipset 會跟著克隆過來
         source = FakeGuestFirewall()
-        source.ipsets[FILTER] = [{"cidr": "10.0.0.90", "comment": "SkyLab:allocated-ip"}]
+        source.ipsets[FILTER] = [
+            {"cidr": "10.0.0.90", "comment": "SkyLab:allocated-ip"}
+        ]
         source.ipset_comments[FILTER] = f"SkyLab:ipfilter:{TEMPLATE}"
         self.firewalls = {TEMPLATE: source}
 
@@ -185,9 +187,7 @@ def lab(engine: Engine, pve: FakePve, monkeypatch: pytest.MonkeyPatch) -> Lab:
     for module in (clone_service, coordinator):
         monkeypatch.setattr(module, "engine", engine)
     monkeypatch.setattr(clone_service, "report_progress", lambda *_: None)
-    monkeypatch.setattr(
-        svc.guest_ssh_login, "schedule_after_start", lambda *_: None
-    )
+    monkeypatch.setattr(svc.guest_ssh_login, "schedule_after_start", lambda *_: None)
     monkeypatch.setattr(svc, "initial_guest_os_identity", lambda **_: None)
     monkeypatch.setattr(svc, "_resolve_managed_storage", lambda **_: "local-lvm")
     monkeypatch.setattr(svc, "_resize_clone_disk_if_needed", lambda *_: None)
@@ -291,7 +291,9 @@ def test_machine_from_a_template_with_cloud_init_is_limited_to_its_ip(
 
 
 @pytest.mark.parametrize("path", ["create_directly", "create_from_request"])
-@pytest.mark.parametrize("leftover", [None, True, False], ids=["none", "had", "had-not"])
+@pytest.mark.parametrize(
+    "leftover", [None, True, False], ids=["none", "had", "had-not"]
+)
 def test_unregistered_source_is_reported_as_unknown(
     lab: Lab, caplog: pytest.LogCaptureFixture, path: str, leftover: bool | None
 ) -> None:

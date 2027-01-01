@@ -54,7 +54,9 @@ def sampling_extras() -> dict[str, Any]:
     extras: dict[str, Any] = {}
     min_p = getattr(settings, "VLLM_MIN_P", None)
     if min_p is None:
-        min_p = getattr(getattr(getattr(settings, "section", None), "vllm", None), "min_p", None)
+        min_p = getattr(
+            getattr(getattr(settings, "section", None), "vllm", None), "min_p", None
+        )
     if min_p is not None:
         extras["min_p"] = float(min_p)
     presence_penalty = getattr(settings, "VLLM_PRESENCE_PENALTY", None)

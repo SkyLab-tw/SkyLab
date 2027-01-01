@@ -233,7 +233,9 @@ def test_create_attachment_rejects_doc_and_uses_translated_messages() -> None:
             assert ".doc" not in str(exc_info.value).replace(".docx", "")
             # 解析後文字過長也走目前語系，不要寫死中文
             with pytest.raises(ValueError) as too_long:
-                _create(db, filename="notes.md", data=b"x" * (svc.MAX_EXTRACTED_CHARS + 1))
+                _create(
+                    db, filename="notes.md", data=b"x" * (svc.MAX_EXTRACTED_CHARS + 1)
+                )
             assert str(too_long.value) == translate(
                 "attachment.extracted_text_too_large",
                 lang,

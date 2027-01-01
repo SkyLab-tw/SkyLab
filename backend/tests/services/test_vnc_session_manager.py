@@ -263,8 +263,10 @@ class TestSessionLifecycle:
 
         ws_b.disconnect()
         await eventually(
-            lambda: manager.get_session(session.id).subscriber_user_ids  # type: ignore[union-attr]
-            == frozenset({USER_A})
+            lambda: (
+                manager.get_session(session.id).subscriber_user_ids  # type: ignore[union-attr]
+                == frozenset({USER_A})
+            )
         )
         await eventually(t_b.done)
         await manager.stop_session(session.id)
@@ -309,7 +311,9 @@ class TestStopSessionsForClass:
             [(broadcast.id, "class_archived"), (monitor.id, "class_archived")]
         )
         # 示範機停掉後可以再開新的直播
-        await _start(manager, mode=SessionMode.broadcast, vmid=100, class_id=other_class)
+        await _start(
+            manager, mode=SessionMode.broadcast, vmid=100, class_id=other_class
+        )
         await manager.stop_session(other.id)
 
     async def test_stop_sessions_for_class_with_none_returns_empty(

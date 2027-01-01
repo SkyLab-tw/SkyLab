@@ -319,7 +319,9 @@ def test_gateway_not_configured_message_uses_gateway_vm_page(
         ("ja", ("ライフサイクル", "有効期限の延長", "再申請")),
     ],
 )
-def test_start_window_ended_mentions_expiry_extension(lang: str, markers: tuple[str, ...]) -> None:
+def test_start_window_ended_mentions_expiry_extension(
+    lang: str, markers: tuple[str, ...]
+) -> None:
     """時段結束後開機被擋時，要先提到申請延長到期日，再提到重新申請。"""
     message = _locale_file(lang, "proxmox_resource.json")["resource.start_window_ended"]
     for marker in markers:
@@ -334,7 +336,9 @@ def test_start_window_ended_mentions_expiry_extension(lang: str, markers: tuple[
         ("ja", ("CPU", "メモリ", "ディスク")),
     ],
 )
-def test_snapshot_spec_restore_failed_mentions_disk(lang: str, markers: tuple[str, ...]) -> None:
+def test_snapshot_spec_restore_failed_mentions_disk(
+    lang: str, markers: tuple[str, ...]
+) -> None:
     """快照回滾也會把磁碟大小寫回回滾前，寫不回去的警告要提到磁碟，不只 CPU 與記憶體。"""
     message = _locale_file(lang, "network.json")["snapshot.specRestoreFailed"]
     for marker in markers:

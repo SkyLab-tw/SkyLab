@@ -63,7 +63,9 @@ def db(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Session]:
     from app.services.resource import reset_service
 
     monkeypatch.setattr(reset_service, "ensure_init_snapshot", lambda _vmid: None)
-    monkeypatch.setattr(batch_provision_service, "_class_target_node", lambda **_k: None)
+    monkeypatch.setattr(
+        batch_provision_service, "_class_target_node", lambda **_k: None
+    )
     monkeypatch.setattr(
         batch_provision_service, "enqueue_approved_job", lambda **_k: None
     )

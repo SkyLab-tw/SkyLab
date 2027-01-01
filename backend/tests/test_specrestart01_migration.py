@@ -26,9 +26,9 @@ def _run(monkeypatch, existing: bool, func) -> _RecordingOp:
     monkeypatch.setattr(
         migration,
         "_has_column",
-        lambda table, column: existing
-        and (table, column)
-        == (migration._TABLE, migration._COLUMN),
+        lambda table, column: (
+            existing and (table, column) == (migration._TABLE, migration._COLUMN)
+        ),
     )
     func()
     return fake

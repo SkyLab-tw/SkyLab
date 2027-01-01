@@ -121,9 +121,9 @@ def test_runtime_upload_directories_are_under_the_scanned_roots() -> None:
         avatar_service.AVATAR_DIR,
     ):
         in_image = _image_path(directory)
-        assert any(
-            in_image.is_relative_to(target) for target in mounts
-        ), f"{in_image} 不在任何具名 volume 底下，重建容器就會消失"
+        assert any(in_image.is_relative_to(target) for target in mounts), (
+            f"{in_image} 不在任何具名 volume 底下，重建容器就會消失"
+        )
 
 
 def test_file_services_mount_the_same_named_volume_for_every_data_root() -> None:

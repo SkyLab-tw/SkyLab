@@ -168,9 +168,7 @@ def sync_connection_inventory(
     # 不符一直失敗（節點重灌但位址不變時靠管理員手動重設）
     previous_hosts = {
         node.name: node.host
-        for node in proxmox_node_repo.get_all_nodes(
-            session, connection_id=conn.id
-        )
+        for node in proxmox_node_repo.get_all_nodes(session, connection_id=conn.id)
     }
     saved_nodes = proxmox_node_repo.upsert_nodes(
         session, node_dicts, connection_id=conn.id

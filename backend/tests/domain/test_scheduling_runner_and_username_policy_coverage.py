@@ -159,7 +159,9 @@ def _op_error_with_sqlstate(sqlstate: str) -> OperationalError:
 def test_is_database_unavailable_only_for_connection_errors(
     sqlstate: str, expected: bool
 ) -> None:
-    assert runner._is_database_unavailable(_op_error_with_sqlstate(sqlstate)) is expected
+    assert (
+        runner._is_database_unavailable(_op_error_with_sqlstate(sqlstate)) is expected
+    )
 
 
 def test_is_database_unavailable_for_invalidated_or_unknown_errors() -> None:

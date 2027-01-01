@@ -65,9 +65,7 @@ async def _check(
 async def test_sliding_window_uses_generic_key_limiter() -> None:
     redis = _FakeRedis()
 
-    allowed, info = await _check(
-        redis, "ip:login:203.0.113.10", limit=2, scope="login"
-    )
+    allowed, info = await _check(redis, "ip:login:203.0.113.10", limit=2, scope="login")
 
     assert allowed is True
     assert info["current"] == 1
@@ -158,7 +156,9 @@ async def _consume_points(redis, user_id: str, *, cost: int, budget: int = 2000)
     )
 
 
-async def test_ai_points_window_is_shared_per_account_and_independent_between_accounts() -> None:
+async def test_ai_points_window_is_shared_per_account_and_independent_between_accounts() -> (
+    None
+):
     """同一帳號不分模型共用一個扣點視窗，不同帳號互不影響。
 
     扣點視窗的 key 只由帳號決定：同一帳號連續扣兩次（不論呼叫端代表哪個

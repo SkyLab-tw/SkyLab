@@ -422,9 +422,7 @@ def test_release_ip_after_failure_logs_error_and_leaves_ip_to_reconciliation(
     with caplog.at_level(logging.ERROR, logger=svc.__name__):
         svc._release_ip_after_failure(None, 105, "key", label="VM")
 
-    records = [
-        r for r in caplog.records if "Failed to release IP" in r.getMessage()
-    ]
+    records = [r for r in caplog.records if "Failed to release IP" in r.getMessage()]
     assert len(records) == 1
     assert records[0].levelno == logging.ERROR
     assert records[0].exc_info is not None
@@ -447,9 +445,7 @@ def test_undo_failed_creation_keeps_ip_when_gone_check_raises(
 
     monkeypatch.setattr(svc, "_creation_left_nothing", _boom)
     assert (
-        svc.undo_failed_creation(
-            "pve1", 106, "qemu", name="vm-x", created=False
-        )
+        svc.undo_failed_creation("pve1", 106, "qemu", name="vm-x", created=False)
         is False
     )
 
@@ -511,9 +507,7 @@ def test_gpu_hostpci_for_vm_keeps_vgpu_profile_with_pcie(
     )
     _patch_gpu(
         monkeypatch,
-        lambda _m: _gpu_detail(
-            profiles=[profile], mdev_status="mdev", has_mdev=True
-        ),
+        lambda _m: _gpu_detail(profiles=[profile], mdev_status="mdev", has_mdev=True),
     )
     _patch_gpu_quota(monkeypatch, remaining={"pve1": 1})
     pm.get_config.return_value = {"machine": "pc-q35-9.0+pve1"}
@@ -531,23 +525,27 @@ def test_build_gpu_hostpci_vgpu_success_uses_profile_aware_quota(
     # 不能落回 available_count 減預留的直通卡路徑
     profiles = [
         GPUProfileOption(
-            mdev_type="nvidia-1436", name="NVIDIA H200-4C", vram_mb=4096,
+            mdev_type="nvidia-1436",
+            name="NVIDIA H200-4C",
+            vram_mb=4096,
             creatable=True,
         ),
         GPUProfileOption(
-            mdev_type="nvidia-4096", name="NVIDIA H200-8C", vram_mb=8192,
+            mdev_type="nvidia-4096",
+            name="NVIDIA H200-8C",
+            vram_mb=8192,
             creatable=True,
         ),
         GPUProfileOption(
-            mdev_type="nvidia-512", name="NVIDIA H200-1C", vram_mb=1024,
+            mdev_type="nvidia-512",
+            name="NVIDIA H200-1C",
+            vram_mb=1024,
             creatable=False,
         ),
     ]
     _patch_gpu(
         monkeypatch,
-        lambda _m: _gpu_detail(
-            profiles=profiles, mdev_status="mdev", has_mdev=True
-        ),
+        lambda _m: _gpu_detail(profiles=profiles, mdev_status="mdev", has_mdev=True),
     )
     calls = _patch_gpu_quota(monkeypatch, remaining={"pve1": 1})
     reserved: list[tuple] = []
@@ -589,9 +587,7 @@ def test_build_gpu_hostpci_vgpu_rejects_when_no_free_slot(
     )
     _patch_gpu(
         monkeypatch,
-        lambda _m: _gpu_detail(
-            profiles=[profile], mdev_status="mdev", has_mdev=True
-        ),
+        lambda _m: _gpu_detail(profiles=[profile], mdev_status="mdev", has_mdev=True),
     )
     _patch_gpu_quota(monkeypatch, remaining={"pve1": -1})
 
@@ -780,9 +776,7 @@ def test_resolve_managed_storage_without_candidates(
         "vm_request_placement_service",
         SimpleNamespace(select_best_storage_name=lambda **_: None),
     )
-    with pytest.raises(
-        svc._NoSuitableStorageError, match="No enabled managed storage"
-    ):
+    with pytest.raises(svc._NoSuitableStorageError, match="No enabled managed storage"):
         svc._resolve_managed_storage(
             session=MagicMock(),
             node="pve1",
@@ -813,9 +807,7 @@ def _patch_storage_resolution(
     monkeypatch.setattr(
         svc,
         "placement_support",
-        SimpleNamespace(
-            build_storage_pool_state=lambda **_: ({}, has_managed)
-        ),
+        SimpleNamespace(build_storage_pool_state=lambda **_: ({}, has_managed)),
     )
 
 
@@ -881,15 +873,11 @@ def test_resolve_managed_storage_accepts_the_preferred_storage(
 # ── _cross_node_template_storage ───────────────────────────
 
 
-def _patch_cross_node(
-    monkeypatch: pytest.MonkeyPatch, *, has_managed: bool
-) -> None:
+def _patch_cross_node(monkeypatch: pytest.MonkeyPatch, *, has_managed: bool) -> None:
     monkeypatch.setattr(
         svc,
         "placement_support",
-        SimpleNamespace(
-            build_storage_pool_state=lambda **_: ({}, has_managed)
-        ),
+        SimpleNamespace(build_storage_pool_state=lambda **_: ({}, has_managed)),
     )
 
 
@@ -1235,9 +1223,7 @@ def _patch_clone_failure(
     monkeypatch.setattr(
         svc.operation_lease_service, "has_unresolved_tasks", lambda: False
     )
-    monkeypatch.setattr(
-        svc, "_creation_left_nothing", lambda *a, **k: left_nothing
-    )
+    monkeypatch.setattr(svc, "_creation_left_nothing", lambda *a, **k: left_nothing)
     real_undo = svc.undo_failed_creation
 
     def _undo(*args: Any, **kwargs: Any) -> bool:
@@ -1824,7 +1810,9 @@ def test_execute_provision_qemu_cross_node_collision_raises_without_fallback(
     # PVE 回 VMID 已存在時不能用同一個 VMID 再 clone 一次，也不能清掉別人的機器
     monkeypatch.setattr(svc, "undo_failed_creation", lambda *_a, **_k: True)
     discarded: list[int] = []
-    monkeypatch.setattr(svc, "discard_failed_attempt", lambda vmid: discarded.append(vmid))
+    monkeypatch.setattr(
+        svc, "discard_failed_attempt", lambda vmid: discarded.append(vmid)
+    )
     stack.pm.clone_vm.side_effect = ProxmoxError("VM 900 already exists")
     plan = _vm_plan(
         target_node="pve2",
@@ -1852,7 +1840,9 @@ def test_execute_provision_qemu_cross_node_fallback_cleans_leftover_first(
         return "UPID"
 
     stack.pm.clone_vm.side_effect = fake_clone
-    monkeypatch.setattr(svc, "discard_failed_attempt", lambda _v: events.append("discard"))
+    monkeypatch.setattr(
+        svc, "discard_failed_attempt", lambda _v: events.append("discard")
+    )
     plan = _vm_plan(
         target_node="pve2",
         fallback_storage="fallback-store",
@@ -1869,7 +1859,9 @@ def test_execute_provision_qemu_cross_node_fallback_rejects_disabled_template_no
     # 跨節點 clone 失敗、要退回範本節點時，範本節點被停用就不能退回
     monkeypatch.setattr(svc, "undo_failed_creation", lambda *_a, **_k: True)
     discarded: list[int] = []
-    monkeypatch.setattr(svc, "discard_failed_attempt", lambda vmid: discarded.append(vmid))
+    monkeypatch.setattr(
+        svc, "discard_failed_attempt", lambda vmid: discarded.append(vmid)
+    )
     stack.pm.admin_disabled_node_names.return_value = {"pve1"}
     stack.pm.clone_vm.side_effect = [RuntimeError("cross-node failed"), "UPID"]
     plan = _vm_plan(

@@ -241,9 +241,7 @@ def test_teacher_emails_excludes_archived_classes():
         student = User(email="student@example.com", hashed_password="x")
         session.add_all([active_teacher, archived_teacher, student])
         session.flush()
-        _make_class(
-            session, active_teacher, student, "ACT", TeachingClassStatus.active
-        )
+        _make_class(session, active_teacher, student, "ACT", TeachingClassStatus.active)
         _make_class(
             session,
             archived_teacher,
@@ -275,15 +273,11 @@ def test_teacher_emails_restricts_to_given_class():
 
 
 def test_notify_incident_survives_email_failure(monkeypatch):
-    monkeypatch.setattr(
-        svc, "settings", SimpleNamespace(emails_enabled=True)
-    )
+    monkeypatch.setattr(svc, "settings", SimpleNamespace(emails_enabled=True))
     monkeypatch.setattr(
         alert_service, "list_active_admin_emails", lambda _s: ["admin@example.com"]
     )
-    monkeypatch.setattr(
-        svc, "_teacher_emails", lambda _s, _u, **_kw: ["t@example.com"]
-    )
+    monkeypatch.setattr(svc, "_teacher_emails", lambda _s, _u, **_kw: ["t@example.com"])
     attempts: list[str] = []
     exceptions: list[tuple] = []
 
@@ -309,15 +303,11 @@ def test_notify_incident_survives_email_failure(monkeypatch):
 
 
 def test_notify_incident_skips_when_email_not_configured(monkeypatch):
-    monkeypatch.setattr(
-        svc, "settings", SimpleNamespace(emails_enabled=False)
-    )
+    monkeypatch.setattr(svc, "settings", SimpleNamespace(emails_enabled=False))
     monkeypatch.setattr(
         alert_service, "list_active_admin_emails", lambda _s: ["admin@example.com"]
     )
-    monkeypatch.setattr(
-        svc, "_teacher_emails", lambda _s, _u, **_kw: []
-    )
+    monkeypatch.setattr(svc, "_teacher_emails", lambda _s, _u, **_kw: [])
     sent: list = []
     errors: list[tuple] = []
     monkeypatch.setattr(svc, "send_email", lambda **kw: sent.append(kw))

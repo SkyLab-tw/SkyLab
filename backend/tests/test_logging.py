@@ -185,7 +185,7 @@ def test_websocket_noise_filter_strips_query_at_warning_level() -> None:
     record = _make_record(
         name="uvicorn.error",
         level=logging.WARNING,
-        msg='WebSocket /ws/jobs?token=abc 403',
+        msg="WebSocket /ws/jobs?token=abc 403",
     )
 
     assert filter_.filter(record) is True
@@ -247,9 +247,7 @@ def test_configure_logging_is_idempotent(preserved_logging_state) -> None:
     assert root.handlers == handlers_after_first
     assert all(
         installed is original
-        for installed, original in zip(
-            root.handlers, handlers_after_first, strict=True
-        )
+        for installed, original in zip(root.handlers, handlers_after_first, strict=True)
     )
     assert root.level == logging.WARNING
     assert len(error_logger.filters) == filters_after_first

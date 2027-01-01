@@ -285,9 +285,7 @@ def test_purge_session_data_rolls_back_on_failure(
     db = make_session()
     class_id = uuid.uuid4()
     source_file = make_teacher_judge_file(db, class_id)
-    item = _add_session(
-        db, teaching_class_id=class_id, selected_file_id=source_file.id
-    )
+    item = _add_session(db, teaching_class_id=class_id, selected_file_id=source_file.id)
     _add_messages(db, item.id, 1)
     original_commit = db.commit
     original_rollback = db.rollback
@@ -304,6 +302,7 @@ def test_purge_session_data_rolls_back_on_failure(
     def tracking_rollback(*args: object, **kwargs: object) -> None:
         rollback_calls.append(True)
         original_rollback(*args, **kwargs)
+
     monkeypatch.setattr(session_service, "stage_file_delete", fake_stage)
     monkeypatch.setattr(session_service, "restore_file_delete", restored.append)
     monkeypatch.setattr(db, "rollback", tracking_rollback)
@@ -351,9 +350,7 @@ def test_finalize_cleared_attachments_logs_error_on_os_error(
 
     monkeypatch.setattr(session_service, "storage_path", lambda row: _BrokenPath())
     with caplog.at_level("ERROR", logger=session_service.logger.name):
-        session_service.finalize_cleared_attachments(
-            [SimpleNamespace(storage_key="k")]
-        )
+        session_service.finalize_cleared_attachments([SimpleNamespace(storage_key="k")])
     assert "data/teacher-judge/attachments/k.txt" in caplog.text
     assert "Failed to remove cleared Teacher Judge attachment file" in caplog.text
 
@@ -460,7 +457,9 @@ def test_purge_session_data_removes_run_batches() -> None:
 def test_fork_session_data_week_conflict_returns_409() -> None:
     db = make_session()
     week_id = uuid.uuid4()
-    item = _add_session(db, teaching_class_id=uuid.uuid4(), teaching_class_week_id=week_id)
+    item = _add_session(
+        db, teaching_class_id=uuid.uuid4(), teaching_class_week_id=week_id
+    )
     with pytest.raises(HTTPException) as exc:
         session_service.fork_session_data(
             db, item, title=None, created_by=None, week_id=week_id
@@ -476,7 +475,7 @@ def _integrity(message: str) -> IntegrityError:
     ("message", "is_conflict", "is_fk_violation"),
     [
         (
-            'duplicate key value violates unique constraint '
+            "duplicate key value violates unique constraint "
             '"uq_teacher_judge_sessions_week"',
             True,
             False,
@@ -653,7 +652,9 @@ def test_summary_history_prefix_branch_does_not_cover_truncated_assistant() -> N
     assert len(messages[-1].content) == 221
 
 
-def test_summary_history_prefix_branch_uses_truncated_first_assistant_as_boundary() -> None:
+def test_summary_history_prefix_branch_uses_truncated_first_assistant_as_boundary() -> (
+    None
+):
     # 前 79 則都是老師訊息（每則 301 字，79*301=23779），第 80 則
     # （index 79）是第一則助理回覆，只剩 221 字被截斷。前面沒有任何
     # 完整納入的助理回覆時，不可回 None 卡住摘要：退回用被截斷的
@@ -798,7 +799,9 @@ def test_persist_summary_logs_when_update_misses(
         previous_summary="",
     )
     with caplog.at_level("WARNING", logger=session_service.logger.name):
-        assert session_service._persist_summary_if_current(db, snapshot, "摘要") is False
+        assert (
+            session_service._persist_summary_if_current(db, snapshot, "摘要") is False
+        )
     assert "summary not persisted" in caplog.text
 
 

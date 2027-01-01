@@ -645,7 +645,9 @@ async def _check_reply(
         # 檢查器正常判定不通過（離題等）是模型呼叫成功，不是平台錯誤；
         # 只有檢查本身失敗（CHECK_FAILED）才記 error。阻擋原因由呼叫端的
         # 觀測 terminal_reason 與日誌記錄。
-        status="error" if result.reason_code is AdherenceReason.CHECK_FAILED else "success",
+        status="error"
+        if result.reason_code is AdherenceReason.CHECK_FAILED
+        else "success",
         error_message=(
             result.reason_code.value
             if result.reason_code is AdherenceReason.CHECK_FAILED

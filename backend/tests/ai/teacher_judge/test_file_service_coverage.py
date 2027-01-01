@@ -369,7 +369,10 @@ def test_clone_and_download_success(data_root: Path) -> None:
 
 
 def _attach_session(
-    db: Session, class_id: uuid.UUID, file_id: uuid.UUID, status: TeacherJudgeSessionStatus
+    db: Session,
+    class_id: uuid.UUID,
+    file_id: uuid.UUID,
+    status: TeacherJudgeSessionStatus,
 ) -> None:
     db.add(
         TeacherJudgeSession(

@@ -100,9 +100,7 @@ def test_assign_to_teaching_class(session: Session, commit: bool) -> None:
     assert r.control_policy == "class_member"
 
 
-def _teaching_class(
-    session: Session, **overrides
-) -> TeachingClass:
+def _teaching_class(session: Session, **overrides) -> TeachingClass:
     from datetime import date
 
     values = {
@@ -272,8 +270,7 @@ def test_sync_ip_cache_persists_via_independent_transaction(session: Session) ->
     """
     _res(session, 160)
     assert (
-        repo.sync_ip_cache(session=session, vmid=160, live_ip="10.2.0.1")
-        == "10.2.0.1"
+        repo.sync_ip_cache(session=session, vmid=160, live_ip="10.2.0.1") == "10.2.0.1"
     )
     session.rollback()
     session.expire_all()

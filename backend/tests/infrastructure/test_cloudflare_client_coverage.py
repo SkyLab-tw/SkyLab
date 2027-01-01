@@ -142,7 +142,9 @@ def test_request_success_false_with_message(monkeypatch: pytest.MonkeyPatch) -> 
         CloudflareAPIClient(api_token="t")._request("GET", "/x")
 
 
-def test_request_non_ascii_api_token_is_bad_request(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_request_non_ascii_api_token_is_bad_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # Token 尾端夾帶零寬空白（U+200B）時，httpx 以 ASCII 編碼
     # Authorization 標頭會拋 UnicodeEncodeError；要轉成 400 而不是 500。
     _install(monkeypatch, _json(200, {"success": True, "result": []}))
@@ -421,6 +423,8 @@ async def test_siteverify_non_json_200(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def test_siteverify_non_object_json_200(monkeypatch: pytest.MonkeyPatch) -> None:
-    _install_async(monkeypatch, lambda _r: httpx.Response(200, json=["not", "an", "object"]))
+    _install_async(
+        monkeypatch, lambda _r: httpx.Response(200, json=["not", "an", "object"])
+    )
     with pytest.raises(turnstile.TurnstileNetworkError, match="non-object"):
         await turnstile.siteverify(secret="s", token="tk")

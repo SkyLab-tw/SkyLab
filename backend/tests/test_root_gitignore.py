@@ -77,9 +77,7 @@ def _matches(pattern: str, path: str) -> bool:
     regex = _pattern_regex(body)
     components = path.split("/")
     if "/" in body:
-        candidates = [
-            "/".join(components[:i]) for i in range(1, len(components) + 1)
-        ]
+        candidates = ["/".join(components[:i]) for i in range(1, len(components) + 1)]
         if directory_only:
             candidates = candidates[:-1]
         return any(regex.fullmatch(candidate) for candidate in candidates)
@@ -143,6 +141,4 @@ def test_source_files_are_not_ignored() -> None:
         "backend/.env.example",
     ]
     for source in sources:
-        assert not _is_ignored(source, patterns), (
-            f"原始碼被誤忽略：{source}"
-        )
+        assert not _is_ignored(source, patterns), f"原始碼被誤忽略：{source}"

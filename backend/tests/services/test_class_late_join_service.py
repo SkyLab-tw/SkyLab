@@ -401,7 +401,9 @@ def _distinct_reviewed_ats(monkeypatch: pytest.MonkeyPatch) -> None:
     real_create = bp_repo.create_job
     counter = itertools.count()
 
-    def create_with_distinct_reviewed_at(*args: Any, **kwargs: Any) -> BatchProvisionJob:
+    def create_with_distinct_reviewed_at(
+        *args: Any, **kwargs: Any
+    ) -> BatchProvisionJob:
         job = real_create(*args, **kwargs)
         job.reviewed_at = datetime(2026, 9, 1, tzinfo=UTC) + timedelta(
             seconds=next(counter)
@@ -413,7 +415,10 @@ def _distinct_reviewed_ats(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_add_gives_every_node_the_same_reviewed_at(
-    db: Session, world: SimpleNamespace, stubs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    db: Session,
+    world: SimpleNamespace,
+    stubs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """同一次補加是同一個核准動作：各節點的工作共用同一個審核時間。"""
     _distinct_reviewed_ats(monkeypatch)
@@ -427,7 +432,10 @@ def test_add_gives_every_node_the_same_reviewed_at(
 
 
 def test_retry_gives_every_resubmitted_node_the_same_reviewed_at(
-    db: Session, world: SimpleNamespace, stubs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    db: Session,
+    world: SimpleNamespace,
+    stubs: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """重試重新送出多台時，這次送出也共用同一個審核時間。"""
     joined = _late_joined(db, world, world.student, statuses=(FAILED, FAILED))
@@ -1527,9 +1535,9 @@ def test_apply_topology_keeps_an_earlier_students_error_when_a_later_apply_rolls
 
     monkeypatch.setattr(class_network_service, "apply_class_topology", topology)
 
-    assert svc._apply_topology(
-        db, class_id=world.item.id, enrollments=[bad, good]
-    ) == [TOPOLOGY_ERROR]
+    assert svc._apply_topology(db, class_id=world.item.id, enrollments=[bad, good]) == [
+        TOPOLOGY_ERROR
+    ]
 
     db.expire_all()
     assert db.get(TeachingClassStudent, bad.id).late_join_error == TOPOLOGY_ERROR
@@ -1568,9 +1576,7 @@ def test_apply_topology_holds_its_lock_across_a_downstream_commit(
     monkeypatch.setattr(class_network_service, "apply_class_topology", topology)
 
     assert (
-        svc._apply_topology(
-            db, class_id=world.item.id, enrollments=[joined.enrollment]
-        )
+        svc._apply_topology(db, class_id=world.item.id, enrollments=[joined.enrollment])
         == []
     )
     assert events == ["acquire", "apply", ("release", True)]
@@ -1601,9 +1607,7 @@ def test_topology_lock_uses_a_separate_session_on_postgresql(
     )
     class_id = uuid.uuid4()
     main = SimpleNamespace(
-        get_bind=lambda: SimpleNamespace(
-            dialect=SimpleNamespace(name="postgresql")
-        )
+        get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
     )
 
     lock_session = svc._acquire_topology_lock(main, class_id)

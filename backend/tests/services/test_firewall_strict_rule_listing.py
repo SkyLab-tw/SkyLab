@@ -63,9 +63,7 @@ def test_connections_from_rules_raises_when_rules_unreadable(
     monkeypatch.setattr(
         fw,
         "proxmox_service",
-        SimpleNamespace(
-            find_resource=lambda vmid: {"node": "pve1", "type": "qemu"}
-        ),
+        SimpleNamespace(find_resource=lambda vmid: {"node": "pve1", "type": "qemu"}),
     )
 
     def boom(node: str, vmid: int, resource_type: str) -> list[dict]:

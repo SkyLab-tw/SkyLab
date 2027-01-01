@@ -753,9 +753,7 @@ def test_review_approval_for_deleted_applicant_is_actionable() -> None:
                 svc.review_request(
                     session=session,
                     request_id=request.id,
-                    review_data=AIAPIRequestReview(
-                        status=AIAPIRequestStatus.approved
-                    ),
+                    review_data=AIAPIRequestReview(status=AIAPIRequestStatus.approved),
                     reviewer=reviewer,
                 )
             session.rollback()
@@ -767,9 +765,7 @@ def test_review_approval_for_deleted_applicant_is_actionable() -> None:
             rejected = svc.review_request(
                 session=session,
                 request_id=request.id,
-                review_data=AIAPIRequestReview(
-                    status=AIAPIRequestStatus.rejected
-                ),
+                review_data=AIAPIRequestReview(status=AIAPIRequestStatus.rejected),
                 reviewer=reviewer,
             )
             assert rejected.status == AIAPIRequestStatus.rejected
@@ -871,7 +867,13 @@ def test_list_proxy_calls_model_search_treats_like_wildcards_as_literals() -> No
                 created_at=datetime(2026, 9, 9, 12, tzinfo=UTC),
             )
             session.commit()
-            for model_name in ("model_1", "model-1", "modelA1", "100%model", "100model"):
+            for model_name in (
+                "model_1",
+                "model-1",
+                "modelA1",
+                "100%model",
+                "100model",
+            ):
                 session.add(
                     AIAPIUsage(
                         user_id=user.id,
@@ -951,13 +953,22 @@ def test_list_calls_failed_includes_cancelled_and_excludes_success() -> None:
             assert succeeded["count"] == 1
             assert succeeded["data"][0]["status"] == "success"
 
-            assert svc.list_proxy_calls(session=session, call_status="error")["count"] == 1
+            assert (
+                svc.list_proxy_calls(session=session, call_status="error")["count"] == 1
+            )
 
-            template_failed = svc.list_template_calls(session=session, call_status="failed")
+            template_failed = svc.list_template_calls(
+                session=session, call_status="failed"
+            )
             assert template_failed["count"] == 2
-            assert {row["status"] for row in template_failed["data"]} == {"error", "cancelled"}
+            assert {row["status"] for row in template_failed["data"]} == {
+                "error",
+                "cancelled",
+            }
 
-            by_model = svc.list_template_calls(session=session, model_name="template-failed")
+            by_model = svc.list_template_calls(
+                session=session, model_name="template-failed"
+            )
             assert by_model["count"] == 3
 
             literal = svc.list_template_calls(session=session, model_name="tmpl_1")
@@ -1059,9 +1070,7 @@ def test_list_all_credentials_last_used_scoped_to_page() -> None:
 
             statements: list[str] = []
 
-            def _capture(
-                conn, cursor, statement, parameters, context, executemany
-            ):
+            def _capture(conn, cursor, statement, parameters, context, executemany):
                 statements.append(statement)
                 return statement, parameters
 
@@ -1211,6 +1220,4 @@ def test_monitoring_overview_buckets_by_browser_timezone() -> None:
     assert len(overview["series"]) == 1
     assert overview["series"][0]["total_calls"] == 1
     # 桶是「台北時間 9/10 午夜」這個瞬間，換回 UTC 是 9/9 16:00
-    assert overview["series"][0]["bucket_start"] == datetime(
-        2026, 9, 9, 16, tzinfo=UTC
-    )
+    assert overview["series"][0]["bucket_start"] == datetime(2026, 9, 9, 16, tzinfo=UTC)

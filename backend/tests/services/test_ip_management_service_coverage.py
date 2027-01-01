@@ -357,9 +357,12 @@ def test_released_ip_is_not_handed_out_until_it_is_freed(
     assert svc.release_reservations_by_prefix(db, "c:") == 0
     other_ip = svc.allocate_ip(db, 901, "vm")
     assert other_ip != ip
-    assert ip not in svc.reserve_ips(
-        db, teaching_class_id=None, reservation_keys=["quick:s:a", "quick:s:b"]
-    ).values()
+    assert (
+        ip
+        not in svc.reserve_ips(
+            db, teaching_class_id=None, reservation_keys=["quick:s:a", "quick:s:b"]
+        ).values()
+    )
     # 也不能拿來當系統位址，錯誤訊息要說得出是誰還佔著
     with pytest.raises(ConflictError) as conflict:
         svc.upsert_subnet_config(db, **{**BASE, "platform_ip": ip})
@@ -486,7 +489,9 @@ def _compiled_statements(monkeypatch: pytest.MonkeyPatch):
     real_exec = Session.exec
 
     def spy(self: Session, statement, *args, **kwargs):
-        seen.append(" ".join(str(statement.compile(dialect=postgresql.dialect())).split()))
+        seen.append(
+            " ".join(str(statement.compile(dialect=postgresql.dialect())).split())
+        )
         return real_exec(self, statement, *args, **kwargs)
 
     monkeypatch.setattr(Session, "exec", spy)
@@ -498,15 +503,11 @@ def test_upsert_and_delete_lock_the_subnet_config_row(
 ) -> None:
     statements = _compiled_statements(monkeypatch)
     svc.upsert_subnet_config(db, **BASE)
-    assert any(
-        "FROM subnet_config" in s and "FOR UPDATE" in s for s in statements
-    )
+    assert any("FROM subnet_config" in s and "FOR UPDATE" in s for s in statements)
 
     statements.clear()
     svc.delete_subnet_config(db)
-    assert any(
-        "FROM subnet_config" in s and "FOR UPDATE" in s for s in statements
-    )
+    assert any("FROM subnet_config" in s and "FOR UPDATE" in s for s in statements)
 
 
 # ---------------------------------------------------------------- DNS 伺服器位址的分配與重複設定檢查

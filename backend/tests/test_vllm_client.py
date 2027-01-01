@@ -1050,9 +1050,7 @@ async def test_stream_keeps_unicode_line_separators_inside_json() -> None:
     def respond(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
-            content=_sse(
-                _delta({"content": text}, finish="stop"), "data: [DONE]"
-            ),
+            content=_sse(_delta({"content": text}, finish="stop"), "data: [DONE]"),
         )
 
     result, pieces = await _collect(_stream_client(respond), _text_payload())
@@ -1086,7 +1084,9 @@ async def test_stream_ending_mid_multibyte_character_is_incomplete() -> None:
     def respond(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=body)
 
-    with pytest.raises(VLLMProfileError, match="ended before the response was complete"):
+    with pytest.raises(
+        VLLMProfileError, match="ended before the response was complete"
+    ):
         await _collect(_stream_client(respond), _text_payload())
 
 

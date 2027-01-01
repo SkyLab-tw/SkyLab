@@ -596,16 +596,16 @@ class TestSlowViewers:
 
         student.say("1:80:24:")
         student.say("1:120:40:")
-        await eventually(
-            lambda: h.upstreams[0].typed() == ["1:80:24:", "1:120:40:"]
-        )
+        await eventually(lambda: h.upstreams[0].typed() == ["1:80:24:", "1:120:40:"])
         await asyncio.sleep(0.05)
         assert not teacher_task.done()
 
         teacher.unfreeze()
         await eventually(
-            lambda: teacher.output == b"OK0123"
-            and teacher.events == [{"type": "size", "cols": 120, "rows": 40}]
+            lambda: (
+                teacher.output == b"OK0123"
+                and teacher.events == [{"type": "size", "cols": 120, "rows": 40}]
+            )
         )
         assert not teacher_task.done()
         assert h.manager.has_session(VMID)
@@ -628,17 +628,17 @@ class TestSlowViewers:
         h.upstreams[0].feed(b"1")
         await asyncio.sleep(0.05)
         student.say("1:120:40:")
-        await eventually(
-            lambda: h.upstreams[0].typed() == ["1:80:24:", "1:120:40:"]
-        )
+        await eventually(lambda: h.upstreams[0].typed() == ["1:80:24:", "1:120:40:"])
         await asyncio.sleep(0.05)
         assert not teacher_task.done()
 
         teacher.unfreeze()
         await eventually(
-            lambda: teacher.output == b"OK01"
-            and bool(teacher.events)
-            and teacher.events[-1] == {"type": "size", "cols": 120, "rows": 40}
+            lambda: (
+                teacher.output == b"OK01"
+                and bool(teacher.events)
+                and teacher.events[-1] == {"type": "size", "cols": 120, "rows": 40}
+            )
         )
         assert not teacher_task.done()
         assert h.manager.has_session(VMID)

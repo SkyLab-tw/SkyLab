@@ -552,9 +552,7 @@ def reject_pending_requests_for_permanently_deleted_account(
     蓋掉已核准或已駁回的決定。只是移進回收桶時不可呼叫（還能還原，申請要留著）。
     不 commit，隨呼叫端的交易一起提交。
     """
-    comment = t(
-        "ai_gateway.pending_request_rejected_account_permanently_deleted"
-    )
+    comment = t("ai_gateway.pending_request_rejected_account_permanently_deleted")
     result = session.execute(
         update(AIAPIRequest)
         .where(
@@ -576,8 +574,7 @@ def reject_pending_requests_for_permanently_deleted_account(
             user_id=actor_id,
             action="ai_api_request_review",
             details=(
-                f"Reviewed AI API request {request_id}: rejected. "
-                f"Comment: {comment}"
+                f"Reviewed AI API request {request_id}: rejected. Comment: {comment}"
             ),
             commit=False,
         )
@@ -646,9 +643,7 @@ def list_all_credentials(
                 col(User.email).icontains(keyword, autoescape=True),
                 col(User.full_name).icontains(keyword, autoescape=True),
                 col(AIAPICredential.api_key_name).icontains(keyword, autoescape=True),
-                col(AIAPICredential.api_key_prefix).icontains(
-                    keyword, autoescape=True
-                ),
+                col(AIAPICredential.api_key_prefix).icontains(keyword, autoescape=True),
             )
         )
     if user_roles:
@@ -1829,7 +1824,9 @@ def list_proxy_calls(
         filters.append(AIAPIUsage.user_id == user_id)
     if model_name:
         # autoescape：底線與百分號要當字面字元，不能當 LIKE 萬用字元
-        filters.append(col(AIAPIUsage.model_name).icontains(model_name, autoescape=True))
+        filters.append(
+            col(AIAPIUsage.model_name).icontains(model_name, autoescape=True)
+        )
     if call_status == "success":
         filters.append(col(AIAPIUsage.status).in_(MONITORING_SUCCESS_STATUSES))
     elif call_status == "failed":
@@ -1898,7 +1895,9 @@ def list_template_calls(
         filters.append(AIAPIUsage.preset == preset)
     if model_name:
         # autoescape：底線與百分號要當字面字元，不能當 LIKE 萬用字元
-        filters.append(col(AIAPIUsage.model_name).icontains(model_name, autoescape=True))
+        filters.append(
+            col(AIAPIUsage.model_name).icontains(model_name, autoescape=True)
+        )
     if call_status == "success":
         filters.append(col(AIAPIUsage.status).in_(MONITORING_SUCCESS_STATUSES))
     elif call_status == "failed":

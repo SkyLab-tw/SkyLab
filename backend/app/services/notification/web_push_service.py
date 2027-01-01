@@ -472,9 +472,7 @@ def _process_user(
             lang=language,
         )
         own_jobs = [job for job in snapshot.items if job.user_id == user.id]
-        transitions, next_baseline = push_policy.diff_job_snapshot(
-            own_jobs, baseline
-        )
+        transitions, next_baseline = push_policy.diff_job_snapshot(own_jobs, baseline)
         transitions_by_language[language] = transitions
     state.jobs = next_baseline
     transition_ids: list[str] = []
@@ -485,9 +483,7 @@ def _process_user(
     for job_id in transition_ids:
         messages: dict[str, PushMessage] = {}
         for language, transitions in transitions_by_language.items():
-            localized = next(
-                (job for job in transitions if job.id == job_id), None
-            )
+            localized = next((job for job in transitions if job.id == job_id), None)
             if localized is None:
                 continue
             message = push_policy.job_message(localized, language)
@@ -623,9 +619,7 @@ async def run_push_notifier(stop_event: asyncio.Event) -> None:
                 )
             ],
             leader_gate=push_notifier_leader_gate,
-            observer=HeartbeatObserver(
-                "web_push", interval_seconds=PUSH_POLL_SECONDS
-            ),
+            observer=HeartbeatObserver("web_push", interval_seconds=PUSH_POLL_SECONDS),
         )
     finally:
         # 正常關機就釋放自己持有的租約，別的副本不必等期限到期才能接手。

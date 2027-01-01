@@ -142,7 +142,9 @@ def test_redis_lease_blocks_other_process_between_ticks(monkeypatch) -> None:
         leader.PUSH_NOTIFIER_LEADER_LOCK_KEY, use_lease=True
     ) as got:
         assert got is True
-    first_expiry = redis.store[f"skylab:leader:{leader.PUSH_NOTIFIER_LEADER_LOCK_KEY}"][1]
+    first_expiry = redis.store[f"skylab:leader:{leader.PUSH_NOTIFIER_LEADER_LOCK_KEY}"][
+        1
+    ]
 
     # 睡眠期間 DB 鎖已空著，B 進來仍應被租約擋下
     monkeypatch.setattr(leader, "_PROCESS_ID", "process-b")
@@ -157,7 +159,10 @@ def test_redis_lease_blocks_other_process_between_ticks(monkeypatch) -> None:
         leader.PUSH_NOTIFIER_LEADER_LOCK_KEY, use_lease=True
     ) as got:
         assert got is True
-    assert redis.store[f"skylab:leader:{leader.PUSH_NOTIFIER_LEADER_LOCK_KEY}"][1] >= first_expiry
+    assert (
+        redis.store[f"skylab:leader:{leader.PUSH_NOTIFIER_LEADER_LOCK_KEY}"][1]
+        >= first_expiry
+    )
 
 
 def test_expired_lease_can_be_taken_over(monkeypatch) -> None:
@@ -269,9 +274,7 @@ def test_release_leader_lease_only_deletes_own_lease(monkeypatch) -> None:
     assert key not in redis.store
 
 
-def test_release_leader_lease_failure_is_logged_not_raised(
-    monkeypatch, caplog
-) -> None:
+def test_release_leader_lease_failure_is_logged_not_raised(monkeypatch, caplog) -> None:
     monkeypatch.setattr(leader.settings, "REDIS_ENABLED", True)
     monkeypatch.setattr(leader, "get_sync_redis", lambda: _FakeRedis(broken=True))
 

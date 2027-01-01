@@ -140,7 +140,9 @@ def test_prepare_clone_not_ready_uses_translated_status(
     monkeypatch.setattr(
         clone_service.template_service, "require_view", lambda *_a, **_k: None
     )
-    monkeypatch.setattr(clone_service, "require_template_manage", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        clone_service, "require_template_manage", lambda *_a, **_k: None
+    )
     with pytest.raises(ConflictError) as excinfo:
         clone_service._prepare_clone(
             None,  # type: ignore[arg-type]
@@ -152,7 +154,9 @@ def test_prepare_clone_not_ready_uses_translated_status(
     assert "creating" not in excinfo.value.message
 
 
-def test_recheck_clone_quota_propagates_exceeded(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_recheck_clone_quota_propagates_exceeded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def exceeded(*_args: Any, **_kwargs: Any) -> None:
         raise ConflictError("quota exceeded")
 

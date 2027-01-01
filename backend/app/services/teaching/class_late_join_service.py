@@ -131,9 +131,7 @@ def _ensure_student_usable(
     裡的最新值，不沿用 session 裡先前讀到的舊物件。
     """
     user = session.exec(
-        select(User)
-        .where(User.id == user_id)
-        .execution_options(populate_existing=True)
+        select(User).where(User.id == user_id).execution_options(populate_existing=True)
     ).first()
     if user is None or roster_refusal(item, user, unregistered_ok=False) is not None:
         raise BadRequestError(t("teachingClasses.lateJoinStudentUnavailable"))

@@ -101,15 +101,17 @@ def firewall(monkeypatch):
         unpublish_vm_service=lambda vmid, ref, session: calls.append(
             ("unpublish", vmid, ref.port)
         ),
-        move_vm_service=lambda old_vmid, old_spec, new_vmid, replacement, session: calls.append(
-            (
-                "move",
-                old_vmid,
-                new_vmid,
-                old_spec.port,
-                old_spec.domain,
-                replacement.port,
-                replacement.domain,
+        move_vm_service=lambda old_vmid, old_spec, new_vmid, replacement, session: (
+            calls.append(
+                (
+                    "move",
+                    old_vmid,
+                    new_vmid,
+                    old_spec.port,
+                    old_spec.domain,
+                    replacement.port,
+                    replacement.domain,
+                )
             )
         ),
         list_vm_published_services=lambda vmid, session: [],
@@ -326,11 +328,9 @@ def test_setup_context_and_domain_availability(monkeypatch) -> None:
         "203.0.113.10"
     )
     assert routes.get_domain_availability("a.example.com", SESSION, STUDENT).available
-    assert (
-        routes.get_domain_availability(
-            "a.example.com", SESSION, STUDENT, exclude_rule_id=str(rule_id)
-        ).available
-    )
+    assert routes.get_domain_availability(
+        "a.example.com", SESSION, STUDENT, exclude_rule_id=str(rule_id)
+    ).available
     assert seen == [None, rule_id]
 
     with pytest.raises(HTTPException) as exc:
@@ -372,9 +372,7 @@ def test_setup_context_cache_is_per_language(monkeypatch) -> None:
 
     def fetch(*, session):
         setup_calls.append(routes.get_current_language())
-        return _setup_context(
-            reasons=[routes.t("reverseProxy.gatewayNotConfigured")]
-        )
+        return _setup_context(reasons=[routes.t("reverseProxy.gatewayNotConfigured")])
 
     monkeypatch.setattr(
         routes.reverse_proxy_service, "get_reverse_proxy_setup_context", fetch
@@ -440,8 +438,7 @@ def test_domain_availability_cache_normalizes_domain_and_evicts(monkeypatch) -> 
         routes.reverse_proxy_service,
         "check_domain_availability",
         lambda session, domain, *, exclude_rule_id: (
-            calls.append(domain)
-            or DomainAvailability(domain=domain, available=True)
+            calls.append(domain) or DomainAvailability(domain=domain, available=True)
         ),
     )
 
@@ -580,10 +577,8 @@ def test_rule_routes_carry_allow_indexing(monkeypatch, access_calls, firewall) -
     specs: list = []
     fake.publish_vm_service = lambda vmid, spec, session: specs.append(spec)
     fake.replace_vm_service = lambda vmid, current, spec, session: specs.append(spec)
-    fake.move_vm_service = (
-        lambda old_vmid, old_spec, new_vmid, replacement, session: specs.append(
-            replacement
-        )
+    fake.move_vm_service = lambda old_vmid, old_spec, new_vmid, replacement, session: (
+        specs.append(replacement)
     )
     rule = _rule(101, port=80)
     rule.allow_indexing = True
@@ -643,9 +638,7 @@ def test_update_rule_moves_to_other_vm(access_calls, firewall, existing) -> None
     )
 
     assert access_calls == [101, 202]
-    assert calls == [
-        ("move", 101, 202, 80, "a.example.com", 8080, "app.example.com")
-    ]
+    assert calls == [("move", 101, 202, 80, "a.example.com", 8080, "app.example.com")]
 
 
 def test_update_rule_other_vm_port_already_published(

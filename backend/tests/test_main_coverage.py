@@ -163,13 +163,17 @@ async def test_lifespan_shutdown_continues_when_a_step_fails_and_default_executo
     monkeypatch.setattr(main, "warm_up_ai_model", _async("warm_up_ai_model"))
     monkeypatch.setattr(main, "_observe_runtime", _observe)
     monkeypatch.setattr(
-        main.terminal_session_manager, "shutdown", _async("terminal_shutdown", fail=True)
+        main.terminal_session_manager,
+        "shutdown",
+        _async("terminal_shutdown", fail=True),
     )
     monkeypatch.setattr(
         main, "shutdown_background_runner", _async("shutdown_runner", fail=True)
     )
     monkeypatch.setattr(
-        main, "shutdown_script_executor", lambda: calls.append("shutdown_script_executor")
+        main,
+        "shutdown_script_executor",
+        lambda: calls.append("shutdown_script_executor"),
     )
     monkeypatch.setattr(
         main, "close_ai_capacity", _async("close_ai_capacity", fail=True)

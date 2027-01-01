@@ -458,9 +458,10 @@ async def test_stream_drops_oversized_unterminated_line(
     # 超過 1 MiB 的未換行 data 行帶著 usage：若緩衝上限被拿掉，換行到達時
     # 這一行會被解析、usage_reported 變成 True；上限存在時它應被丟棄，
     # 後面的 [DONE] 仍要能被正確解析（record_status 變成 success）。
-    oversized = b"data: " + json.dumps(
-        {"usage": {"prompt_tokens": 99, "completion_tokens": 88}}
-    ).encode()
+    oversized = (
+        b"data: "
+        + json.dumps({"usage": {"prompt_tokens": 99, "completion_tokens": 88}}).encode()
+    )
     oversized += b" " * (1_048_577 - len(oversized))
     upstream = _FakeStream([oversized, b"\n\ndata: [DONE]\n\n"])
 
@@ -807,9 +808,7 @@ async def test_non_stream_usage_handles_recursion_from_usage_details(
 
 def test_payload_utf8_encodability_detects_lone_surrogates() -> None:
     assert relay._payload_is_utf8_encodable({"model": "A", "text": "😀"})
-    assert not relay._payload_is_utf8_encodable(
-        {"model": "A", "text": "\ud83d"}
-    )
+    assert not relay._payload_is_utf8_encodable({"model": "A", "text": "\ud83d"})
     assert not relay._payload_is_utf8_encodable(
         {"model": "A", "nested": [{"text": "\ud800"}]}
     )
@@ -964,9 +963,7 @@ async def test_probe_with_non_429_4xx_is_treated_as_recovered(
         def build_request(self, method: str, url: str, **kwargs: Any) -> httpx.Request:
             return httpx.Request(method, url, **kwargs)
 
-        async def send(
-            self, request: httpx.Request, *, stream: bool
-        ) -> httpx.Response:
+        async def send(self, request: httpx.Request, *, stream: bool) -> httpx.Response:
             return httpx.Response(
                 400, request=request, json={"error": {"message": "bad request"}}
             )
@@ -1003,9 +1000,7 @@ async def test_relay_attempts_logs_upstream_error_with_exception(
         def build_request(self, method: str, url: str, **kwargs: Any) -> httpx.Request:
             return httpx.Request(method, url, **kwargs)
 
-        async def send(
-            self, request: httpx.Request, *, stream: bool
-        ) -> httpx.Response:
+        async def send(self, request: httpx.Request, *, stream: bool) -> httpx.Response:
             raise httpx.ConnectError("connection refused", request=request)
 
     async def catalogue() -> set[str]:
@@ -1095,12 +1090,14 @@ async def test_list_models_filters_offline_models_for_non_admins(
         return _fake_models_response()
 
     monkeypatch.setattr(relay, "_models_response", fake_models_response)
-    monkeypatch.setattr(
-        relay.quota_service.ai_model_limits_cache, "get", _fake_limits
-    )
+    monkeypatch.setattr(relay.quota_service.ai_model_limits_cache, "get", _fake_limits)
 
-    student = await relay.list_models(_request(), user=SimpleNamespace(id="u1", role="student"))
-    admin = await relay.list_models(_request(), user=SimpleNamespace(id="u2", role="admin"))
+    student = await relay.list_models(
+        _request(), user=SimpleNamespace(id="u1", role="student")
+    )
+    admin = await relay.list_models(
+        _request(), user=SimpleNamespace(id="u2", role="admin")
+    )
 
     assert [item["id"] for item in json.loads(student.body)["data"]] == ["online"]
     assert [item["id"] for item in json.loads(admin.body)["data"]] == [
@@ -1116,9 +1113,7 @@ async def test_available_model_ids_filters_offline_models(
         return _fake_models_response()
 
     monkeypatch.setattr(relay, "_models_response", fake_models_response)
-    monkeypatch.setattr(
-        relay.quota_service.ai_model_limits_cache, "get", _fake_limits
-    )
+    monkeypatch.setattr(relay.quota_service.ai_model_limits_cache, "get", _fake_limits)
 
     assert await relay.available_model_ids() == ["online"]
 

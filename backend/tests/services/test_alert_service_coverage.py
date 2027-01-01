@@ -101,9 +101,7 @@ def _node_alert(connection_id: int | None = None) -> AlertEvent:
 
 
 def test_send_alert_emails_logs_failed_email(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        alert_service, "settings", SimpleNamespace(emails_enabled=True)
-    )
+    monkeypatch.setattr(alert_service, "settings", SimpleNamespace(emails_enabled=True))
     sent: list[tuple[str, str]] = []
 
     def fake_send(*, email_to: str, subject: str, html_content: str) -> None:
@@ -127,7 +125,10 @@ def test_send_alert_emails_logs_failed_email(monkeypatch: pytest.MonkeyPatch) ->
     )
     assert sent == [("ok@example.com", "[SkyLab 警告] 100 cpu 95%（lab）")]
     assert exceptions == [
-        ("Failed to send alert email to %s for %s/%s", ("bad@example.com", "100", "cpu"))
+        (
+            "Failed to send alert email to %s for %s/%s",
+            ("bad@example.com", "100", "cpu"),
+        )
     ]
 
 
@@ -153,9 +154,7 @@ def test_send_alert_emails_skips_when_email_not_configured(
 
 
 def test_send_alert_emails_escapes_html(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        alert_service, "settings", SimpleNamespace(emails_enabled=True)
-    )
+    monkeypatch.setattr(alert_service, "settings", SimpleNamespace(emails_enabled=True))
     sent: list[dict[str, Any]] = []
     monkeypatch.setattr(alert_service, "send_email", lambda **kw: sent.append(kw))
     alert = AlertEvent(
@@ -272,9 +271,7 @@ def _stub_tick_io(
         state["open_at_collect"] = state["open"]
         if snapshot_error is not None:
             raise snapshot_error
-        return SimpleNamespace(
-            nodes=[], resources=resources, failed_connections=0
-        )
+        return SimpleNamespace(nodes=[], resources=resources, failed_connections=0)
 
     monkeypatch.setattr(
         alert_service.proxmox_service, "collect_monitoring_snapshot", fake_snapshot
@@ -337,9 +334,7 @@ def test_process_resource_alerts_releases_session_before_pve_and_email(
         sent.append(kw)
 
     monkeypatch.setattr(alert_service, "send_email", fake_send)
-    monkeypatch.setattr(
-        alert_service, "settings", SimpleNamespace(emails_enabled=True)
-    )
+    monkeypatch.setattr(alert_service, "settings", SimpleNamespace(emails_enabled=True))
     _stub_tick_io(
         monkeypatch,
         state,

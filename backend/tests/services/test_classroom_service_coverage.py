@@ -577,7 +577,9 @@ async def test_start_broadcast_in_same_class_lets_manager_conflict(
 # --- DB 檢查移出 event loop ---------------------------------------------------
 
 
-def _watchable_machine(db: Session, teacher: User, student: User, vmid: int) -> TeachingClass:
+def _watchable_machine(
+    db: Session, teacher: User, student: User, vmid: int
+) -> TeachingClass:
     teaching_class = _class(db, teacher, student)
     node = _node(db, teaching_class)
     add_student_machine(
@@ -606,7 +608,9 @@ async def test_start_class_watch_checks_off_the_event_loop(
     monkeypatch.setattr(classroom_service, "require_can_watch_class", recording)
     loop_thread = threading.get_ident()
 
-    live = await classroom_service.start_class_watch(db, teacher, 801, teaching_class.id)
+    live = await classroom_service.start_class_watch(
+        db, teacher, 801, teaching_class.id
+    )
 
     assert live.mode is SessionMode.monitor
     assert checked_on and checked_on[0] != loop_thread
@@ -720,7 +724,9 @@ async def test_start_class_watch_does_not_reuse_busy_monitor_session(
     )
     manager.sessions = [existing]
 
-    live = await classroom_service.start_class_watch(db, teacher, 805, teaching_class.id)
+    live = await classroom_service.start_class_watch(
+        db, teacher, 805, teaching_class.id
+    )
 
     assert live.id != existing.id
     assert len(manager.started) == 1
@@ -922,9 +928,7 @@ async def _attach_real(
     task = asyncio.create_task(
         manager.attach_subscriber(session_id, user_id=user_id, websocket=ws)
     )
-    await _wait_until(
-        lambda: b"".join(ws.sent).startswith(_REAL_HANDSHAKE_PREFIX)
-    )
+    await _wait_until(lambda: b"".join(ws.sent).startswith(_REAL_HANDSHAKE_PREFIX))
     return ws, task
 
 
@@ -948,14 +952,18 @@ async def test_stop_session_keeps_session_when_caller_disconnected_first(
     _ws_a, task_a = await _attach_real(real_manager, live.id, teacher.id)
     ws_b, task_b = await _attach_real(real_manager, live.id, other_teacher.id)
     await _wait_until(
-        lambda: real_manager.get_session(live.id).subscriber_user_ids  # type: ignore[union-attr]
-        == frozenset({teacher.id, other_teacher.id})
+        lambda: (
+            real_manager.get_session(live.id).subscriber_user_ids  # type: ignore[union-attr]
+            == frozenset({teacher.id, other_teacher.id})
+        )
     )
 
     _ws_a.disconnect()
     await _wait_until(
-        lambda: real_manager.get_session(live.id).subscriber_user_ids  # type: ignore[union-attr]
-        == frozenset({other_teacher.id})
+        lambda: (
+            real_manager.get_session(live.id).subscriber_user_ids  # type: ignore[union-attr]
+            == frozenset({other_teacher.id})
+        )
     )
     await _wait_until(task_a.done)
 
@@ -1026,8 +1034,10 @@ async def test_stop_session_releases_control_when_other_still_watching(
 
     _ws_a.disconnect()
     await _wait_until(
-        lambda: real_manager.get_session(live.id).subscriber_user_ids  # type: ignore[union-attr]
-        == frozenset({other_teacher.id})
+        lambda: (
+            real_manager.get_session(live.id).subscriber_user_ids  # type: ignore[union-attr]
+            == frozenset({other_teacher.id})
+        )
     )
     await _wait_until(task_a.done)
 

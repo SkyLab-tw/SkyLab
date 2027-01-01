@@ -217,7 +217,9 @@ def test_guard_blocks_wrapped_and_cron_file_writes(command: str) -> None:
         "sed -n 's/a/b/p' /etc/crontab",
     ],
 )
-def test_guard_allows_hyphenated_filenames_and_readonly_cron_reads(command: str) -> None:
+def test_guard_allows_hyphenated_filenames_and_readonly_cron_reads(
+    command: str,
+) -> None:
     assert check_command(command).allowed is True
 
 
@@ -265,11 +267,13 @@ def test_guard_sudo_flag_storm_does_not_backtrack() -> None:
         "bash -c time\\ reboot",
         # 分頁與手冊程式可以執行外部程式
         "man -P reboot ls",
-        "less /x \"+!reboot\"",
-        "more /x \"+!reboot\"",
+        'less /x "+!reboot"',
+        'more /x "+!reboot"',
     ],
 )
-def test_guard_blocks_readonly_bypasses_via_pipeline_and_redirection(command: str) -> None:
+def test_guard_blocks_readonly_bypasses_via_pipeline_and_redirection(
+    command: str,
+) -> None:
     assert check_command(command).allowed is False
 
 
@@ -312,6 +316,6 @@ def test_guard_shutdown_long_sudo_storm_is_fast() -> None:
 
 def test_guard_unterminated_quotes_long_input_is_fast() -> None:
     start = time.monotonic()
-    result = check_command('"reboot \'' * 3000)
+    result = check_command("\"reboot '" * 3000)
     assert result.allowed is False
     assert time.monotonic() - start < 1.0

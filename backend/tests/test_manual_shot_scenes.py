@@ -33,7 +33,11 @@ def _scene(name: str) -> str:
 
 
 def _manual_text(lang: str, name: str) -> str:
-    folder = ROOT / "website" / "manual" if lang == "en" else ROOT / "website" / "zh-TW" / "manual"
+    folder = (
+        ROOT / "website" / "manual"
+        if lang == "en"
+        else ROOT / "website" / "zh-TW" / "manual"
+    )
     return (folder / name).read_text(encoding="utf-8")
 
 
@@ -64,9 +68,9 @@ def test_monitoring_tasks_match_coordinator_registration() -> None:
     assert match, "monitoring.mjs 找不到 TASKS 清單"
     tasks = re.findall(r'"([^"]+)"', match.group(1))
 
-    coordinator = (ROOT / "backend" / "app" / "services" / "scheduling" / "coordinator.py").read_text(
-        encoding="utf-8"
-    )
+    coordinator = (
+        ROOT / "backend" / "app" / "services" / "scheduling" / "coordinator.py"
+    ).read_text(encoding="utf-8")
     start = coordinator.index("async def run_scheduler")
     end = coordinator.index("\ndef reap_stale_batch_jobs_task", start)
     registered = re.findall(r'name="([^"]+)"', coordinator[start:end])
@@ -106,19 +110,110 @@ def test_my_requests_expiry_change_uses_backend_enum_value() -> None:
 # 英文值以場景英開頭的情況是欄位標籤：field() 以 hasText 子字串比對，
 # 語系值可以比場景用的字串長，例如 "API Timeout (seconds)"。
 LOCALIZED_SCENE_TEXTS = [
-    ("my-resources.mjs", "Launch", "啟動並進入", "personal.json", "ResourceRow.launchStartAndEnter", False),
-    ("my-resources.mjs", "Clear screen", "清除畫面", "personal.json", "TerminalDialog.clear", False),
-    ("my-resources.mjs", "Reset terminal", "重設終端機", "personal.json", "TerminalDialog.reset", False),
-    ("pve-connections.mjs", "Host *", "主機位址 *", "system.json", "SettingsPage.connectionHost", False),
-    ("pve-connections.mjs", "Port", "連接埠", "system.json", "SettingsPage.port", False),
-    ("pve-connections.mjs", "API Timeout", "API 逾時（秒）", "system.json", "SettingsPage.apiTimeoutSeconds", True),
-    ("pve-connections.mjs", "Backup Storage", "備份 Storage", "system.json", "SettingsPage.backupStorage", False),
-    ("pve-connections.mjs", "Gateway IP", "閘道 IP", "system.json", "SettingsPage.gatewayIp", False),
-    ("pve-connections.mjs", "Priority", "優先度", "system.json", "SettingsPage.nodePriorityLabel", False),
-    ("domain.mjs", "Reapply default DNS target", "重新套用預設 DNS 目標", "system.json", "DomainPage.reapplyDns", False),
-    ("firewall.mjs", "Edit service", "編輯服務", "network.json", "ConnectionPanel.editService", False),
-    ("firewall.mjs", "Save changes", "儲存變更", "components.json", "ConnectionDialog.saveChanges", False),
-    ("ai-monitoring.mjs", "Export CSV", "匯出 CSV", "ai.json", "AiMonitoringPage.exportCsv", False),
+    (
+        "my-resources.mjs",
+        "Launch",
+        "啟動並進入",
+        "personal.json",
+        "ResourceRow.launchStartAndEnter",
+        False,
+    ),
+    (
+        "my-resources.mjs",
+        "Clear screen",
+        "清除畫面",
+        "personal.json",
+        "TerminalDialog.clear",
+        False,
+    ),
+    (
+        "my-resources.mjs",
+        "Reset terminal",
+        "重設終端機",
+        "personal.json",
+        "TerminalDialog.reset",
+        False,
+    ),
+    (
+        "pve-connections.mjs",
+        "Host *",
+        "主機位址 *",
+        "system.json",
+        "SettingsPage.connectionHost",
+        False,
+    ),
+    (
+        "pve-connections.mjs",
+        "Port",
+        "連接埠",
+        "system.json",
+        "SettingsPage.port",
+        False,
+    ),
+    (
+        "pve-connections.mjs",
+        "API Timeout",
+        "API 逾時（秒）",
+        "system.json",
+        "SettingsPage.apiTimeoutSeconds",
+        True,
+    ),
+    (
+        "pve-connections.mjs",
+        "Backup Storage",
+        "備份 Storage",
+        "system.json",
+        "SettingsPage.backupStorage",
+        False,
+    ),
+    (
+        "pve-connections.mjs",
+        "Gateway IP",
+        "閘道 IP",
+        "system.json",
+        "SettingsPage.gatewayIp",
+        False,
+    ),
+    (
+        "pve-connections.mjs",
+        "Priority",
+        "優先度",
+        "system.json",
+        "SettingsPage.nodePriorityLabel",
+        False,
+    ),
+    (
+        "domain.mjs",
+        "Reapply default DNS target",
+        "重新套用預設 DNS 目標",
+        "system.json",
+        "DomainPage.reapplyDns",
+        False,
+    ),
+    (
+        "firewall.mjs",
+        "Edit service",
+        "編輯服務",
+        "network.json",
+        "ConnectionPanel.editService",
+        False,
+    ),
+    (
+        "firewall.mjs",
+        "Save changes",
+        "儲存變更",
+        "components.json",
+        "ConnectionDialog.saveChanges",
+        False,
+    ),
+    (
+        "ai-monitoring.mjs",
+        "Export CSV",
+        "匯出 CSV",
+        "ai.json",
+        "AiMonitoringPage.exportCsv",
+        False,
+    ),
     (
         "ai-judge.mjs",
         "Discard unsaved reviews or replies and load",
@@ -127,7 +222,14 @@ LOCALIZED_SCENE_TEXTS = [
         "AiJudgePanel.discardReviewsBtn",
         False,
     ),
-    ("class-setup.mjs", "Term", "學期", "teaching.json", "ClassSetupPage.fieldTerm", False),
+    (
+        "class-setup.mjs",
+        "Term",
+        "學期",
+        "teaching.json",
+        "ClassSetupPage.fieldTerm",
+        False,
+    ),
 ]
 
 
@@ -139,7 +241,9 @@ def test_scene_localized_text_matches_locale(
     scene: str, english: str, zh_tw: str, locale_name: str, key: str, en_is_prefix: bool
 ) -> None:
     text = _scene(scene)
-    assert f'"{english}", "{zh_tw}"' in text, f"{scene} 找不到 {english!r} / {zh_tw!r} 這組文字"
+    assert f'"{english}", "{zh_tw}"' in text, (
+        f"{scene} 找不到 {english!r} / {zh_tw!r} 這組文字"
+    )
     en_value = _locale("en", locale_name)[key]
     if en_is_prefix:
         assert en_value.startswith(english), f"en {key}={en_value!r} 不含 {english!r}"
@@ -151,8 +255,13 @@ def test_scene_localized_text_matches_locale(
 
 
 def test_domain_stale_dns_notice_keeps_count_placeholder() -> None:
-    assert "{{count}}" in _locale("en", "system.json")["DomainPage.staleDnsRecordsNotice"]
-    assert "{{count}}" in _locale("zh-TW", "system.json")["DomainPage.staleDnsRecordsNotice"]
+    assert (
+        "{{count}}" in _locale("en", "system.json")["DomainPage.staleDnsRecordsNotice"]
+    )
+    assert (
+        "{{count}}"
+        in _locale("zh-TW", "system.json")["DomainPage.staleDnsRecordsNotice"]
+    )
 
 
 # ── 手冊週次標籤與套用結果文字與語系一致 ──────────────────────────────────────
@@ -162,7 +271,10 @@ def test_manual_week_and_apply_result_labels_match_locales() -> None:
     en_workspace = _manual_text("en", "class-workspace.md")
     assert "**Final week**" in en_workspace
     assert "**Last week**" not in en_workspace
-    assert _locale("en", "teaching.json")["ClassWorkspacePage.weekLabelLastWeek"] == "Final week"
+    assert (
+        _locale("en", "teaching.json")["ClassWorkspacePage.weekLabelLastWeek"]
+        == "Final week"
+    )
 
     en_review = _manual_text("en", "request-review.md")
     assert "**Applied**" in en_review
@@ -187,9 +299,14 @@ def test_manual_week_and_apply_result_labels_match_locales() -> None:
     assert zh_resource["RequestReviewPage.applyResultApplied"] == "已套用"
     assert zh_resource["RequestReviewPage.applyResultLabel"] == "套用結果"
     assert "**套用結果**" in zh_review
-    assert zh_resource["RequestReviewPage.applyResultApplying"] == "套用中（關機 → 改規格 → 開機）"
+    assert (
+        zh_resource["RequestReviewPage.applyResultApplying"]
+        == "套用中（關機 → 改規格 → 開機）"
+    )
     assert "**套用中（關機 → 改規格 → 開機）**" in zh_review
-    assert zh_resource["RequestReviewPage.applyResultAwaiting"] == "等待申請人按「套用」"
+    assert (
+        zh_resource["RequestReviewPage.applyResultAwaiting"] == "等待申請人按「套用」"
+    )
     assert "**等待申請人按「套用」**" in zh_review
 
 
@@ -212,8 +329,8 @@ def test_domain_config_save_reports_stale_dns_only_when_target_changes() -> None
     # 實際呼叫 domain.mjs 的假後端：預設目標沒變時 stale_dns_record_count
     # 是 0，真的變動時才算受管紀錄筆數，首次設定不能誤報。
     script = (
-        f'import scene from {json.dumps((SCENES / "domain.mjs").as_uri())}\n'
-        f'import {{ GATEWAY_PUBLIC_IP }} from {json.dumps((ROOT / "website" / "scripts" / "manual-shots" / "mocks" / "network.mjs").as_uri())}\n'
+        f"import scene from {json.dumps((SCENES / 'domain.mjs').as_uri())}\n"
+        f"import {{ GATEWAY_PUBLIC_IP }} from {json.dumps((ROOT / 'website' / 'scripts' / 'manual-shots' / 'mocks' / 'network.mjs').as_uri())}\n"
         "const routes = [];\n"
         "const m = { lang: 'en', state: {}, L: (en) => en, use(list) { routes.push(...list); } };\n"
         "scene.mocks(m);\n"
@@ -236,7 +353,7 @@ def test_domain_config_save_reports_stale_dns_only_when_target_changes() -> None
 def test_ai_judge_pending_attachments_mock_returns_empty_list() -> None:
     # 實際呼叫 ai-judge.mjs 第一個小節的 mocks：尚未送出的附件回空清單。
     script = (
-        f'import scene from {json.dumps((SCENES / "ai-judge.mjs").as_uri())}\n'
+        f"import scene from {json.dumps((SCENES / 'ai-judge.mjs').as_uri())}\n"
         "const routes = [];\n"
         "const user = (id) => ({ id, email: `${id}@example`, full_name: id });\n"
         "const m = { lang: 'en', state: {}, L: (en) => en, users: { student: user('student'), teacher: user('teacher'), admin: user('admin') }, use(list) { routes.push(...list); } };\n"
@@ -246,9 +363,9 @@ def test_ai_judge_pending_attachments_mock_returns_empty_list() -> None:
     )
     assert json.loads(_run_node(script)) == []
 
-    route = (ROOT / "backend" / "app" / "api" / "routes" / "teacher_judge_sessions.py").read_text(
-        encoding="utf-8"
-    )
+    route = (
+        ROOT / "backend" / "app" / "api" / "routes" / "teacher_judge_sessions.py"
+    ).read_text(encoding="utf-8")
     assert '"/{session_id}/attachments"' in route
     assert "response_model=list[TeacherJudgeSessionAttachmentPublic]" in route
 
@@ -259,8 +376,8 @@ def test_ai_judge_pending_attachments_mock_returns_empty_list() -> None:
 def test_gateway_setup_context_mock_is_ready() -> None:
     # 實際呼叫 gateway.mjs 的假後端：設定情境已就緒、只列啟用的 zone。
     script = (
-        f'import scene from {json.dumps((SCENES / "gateway.mjs").as_uri())}\n'
-        f'import {{ GATEWAY_PUBLIC_IP }} from {json.dumps((ROOT / "website" / "scripts" / "manual-shots" / "mocks" / "network.mjs").as_uri())}\n'
+        f"import scene from {json.dumps((SCENES / 'gateway.mjs').as_uri())}\n"
+        f"import {{ GATEWAY_PUBLIC_IP }} from {json.dumps((ROOT / 'website' / 'scripts' / 'manual-shots' / 'mocks' / 'network.mjs').as_uri())}\n"
         "const routes = [];\n"
         "const m = { lang: 'en', state: {}, L: (en) => en, use(list) { routes.push(...list); } };\n"
         "scene.mocks(m);\n"
@@ -277,7 +394,9 @@ def test_gateway_setup_context_mock_is_ready() -> None:
     assert result["default_dns_target_type"] == "A"
     assert result["default_dns_target_value"] == result["expected_ip"]
 
-    schema = (ROOT / "backend" / "app" / "schemas" / "reverse_proxy.py").read_text(encoding="utf-8")
+    schema = (ROOT / "backend" / "app" / "schemas" / "reverse_proxy.py").read_text(
+        encoding="utf-8"
+    )
     assert "class ReverseProxySetupContext" in schema
     assert "gateway_ready: bool" in schema
     assert "cloudflare_ready: bool" in schema
@@ -290,7 +409,7 @@ def test_gateway_setup_context_mock_is_ready() -> None:
 def test_mining_exemptions_mock_returns_empty_list() -> None:
     # 實際呼叫 monitoring.mjs 的假後端：沒有機器在豁免名單裡。
     script = (
-        f'import scene from {json.dumps((SCENES / "monitoring.mjs").as_uri())}\n'
+        f"import scene from {json.dumps((SCENES / 'monitoring.mjs').as_uri())}\n"
         "const routes = [];\n"
         "const m = { lang: 'en', state: {}, L: (en) => en, use(list) { routes.push(...list); } };\n"
         "scene.mocks(m);\n"
@@ -307,7 +426,7 @@ def test_monitoring_overview_series_covers_start_and_end_buckets() -> None:
     # 實際呼叫 mocks/ai.mjs 的 overview 假後端：第一格要落在 start_date
     # 所在的格子、最後一格落在 end_date 所在的格子，首尾都不能是 0。
     script = (
-        f'import {{ monitoringMocks }} from {json.dumps((ROOT / "website" / "scripts" / "manual-shots" / "mocks" / "ai.mjs").as_uri())}\n'
+        f"import {{ monitoringMocks }} from {json.dumps((ROOT / 'website' / 'scripts' / 'manual-shots' / 'mocks' / 'ai.mjs').as_uri())}\n"
         "const routes = [];\n"
         "const m = { lang: 'en', state: {}, L: (en) => en, use(list) { routes.push(...list); } };\n"
         "monitoringMocks(m);\n"
@@ -338,8 +457,8 @@ def test_batch_jobs_specs_carry_template_name_and_localized_machine_names() -> N
     # os_info（那是老師取的機器名），只看 template_name 等欄位；spec 沒給
     # template_name 時作業系統欄會顯示未設定。
     script = (
-        f'import {{ batchJobs }} from {json.dumps((ROOT / "website" / "scripts" / "manual-shots" / "mocks" / "resadmin.mjs").as_uri())}\n'
-        f'import {{ createMock }} from {json.dumps((ROOT / "website" / "scripts" / "manual-shots" / "lib" / "mock.mjs").as_uri())}\n'
+        f"import {{ batchJobs }} from {json.dumps((ROOT / 'website' / 'scripts' / 'manual-shots' / 'mocks' / 'resadmin.mjs').as_uri())}\n"
+        f"import {{ createMock }} from {json.dumps((ROOT / 'website' / 'scripts' / 'manual-shots' / 'lib' / 'mock.mjs').as_uri())}\n"
         "const specs = (lang) => batchJobs(createMock(lang)).map((j) => j.spec);\n"
         "console.log(JSON.stringify({ en: specs('en'), zh: specs('zh-TW') }));\n"
     )
@@ -347,19 +466,30 @@ def test_batch_jobs_specs_carry_template_name_and_localized_machine_names() -> N
     en_specs, zh_specs = result["en"], result["zh"]
     assert len(en_specs) == len(zh_specs) == 10
     for en_spec, zh_spec in zip(en_specs, zh_specs, strict=True):
-        assert isinstance(en_spec.get("template_name"), str) and en_spec["template_name"]
+        assert (
+            isinstance(en_spec.get("template_name"), str) and en_spec["template_name"]
+        )
         assert en_spec["template_name"] == zh_spec["template_name"]
         # os_info 是機器名稱，依語言取（m.L），不是作業系統或範本名稱。
         assert isinstance(en_spec.get("os_info"), str) and en_spec["os_info"]
         assert en_spec["os_info"] != zh_spec["os_info"]
         for name in (en_spec["os_info"], zh_spec["os_info"]):
-            assert not any(marker in name for marker in ("Ubuntu", "LXC", "LTS", "PostgreSQL", "MySQL", "Node.js"))
+            assert not any(
+                marker in name
+                for marker in ("Ubuntu", "LXC", "LTS", "PostgreSQL", "MySQL", "Node.js")
+            )
     en_manual = _manual_text("en", "batch-review.md")
     assert "**Machine Name**" in en_manual
-    assert _locale("en", "resource.json")["BatchReviewPage.infoLabelMachineName"] == "Machine Name"
+    assert (
+        _locale("en", "resource.json")["BatchReviewPage.infoLabelMachineName"]
+        == "Machine Name"
+    )
     zh_manual = _manual_text("zh-TW", "batch-review.md")
     assert "**機器名稱**" in zh_manual
-    assert _locale("zh-TW", "resource.json")["BatchReviewPage.infoLabelMachineName"] == "機器名稱"
+    assert (
+        _locale("zh-TW", "resource.json")["BatchReviewPage.infoLabelMachineName"]
+        == "機器名稱"
+    )
 
 
 # ── pve-connections 停用節點只送 enabled，位址與優先度不變 ────────────────────────
@@ -367,7 +497,7 @@ def test_batch_jobs_specs_carry_template_name_and_localized_machine_names() -> N
 
 def test_pve_node_partial_update_keeps_unsent_fields() -> None:
     script = (
-        f'import scene from {json.dumps((SCENES / "pve-connections.mjs").as_uri())}\n'
+        f"import scene from {json.dumps((SCENES / 'pve-connections.mjs').as_uri())}\n"
         "const routes = [];\n"
         "const m = { lang: 'en', state: {}, L: (en) => en, use(list) { routes.push(...list); } };\n"
         "scene.mocks(m);\n"
@@ -392,7 +522,7 @@ def test_pve_node_partial_update_keeps_unsent_fields() -> None:
 
 def test_my_requests_rows_carry_disk_sizes() -> None:
     script = (
-        f'import scene from {json.dumps((SCENES / "my-requests.mjs").as_uri())}\n'
+        f"import scene from {json.dumps((SCENES / 'my-requests.mjs').as_uri())}\n"
         "const routes = [];\n"
         "const user = (id) => ({ id, email: `${id}@example`, full_name: id });\n"
         "const m = { lang: 'en', state: {}, L: (en) => en, users: { student: user('student'), teacher: user('teacher'), admin: user('admin') }, use(list) { routes.push(...list); } };\n"
@@ -425,7 +555,7 @@ def test_my_requests_rows_carry_disk_sizes() -> None:
 
 def test_my_requests_availability_full_days_are_expected() -> None:
     script = (
-        f'import scene from {json.dumps((SCENES / "my-requests.mjs").as_uri())}\n'
+        f"import scene from {json.dumps((SCENES / 'my-requests.mjs').as_uri())}\n"
         "const routes = [];\n"
         "const user = (id) => ({ id, email: `${id}@example`, full_name: id });\n"
         "const m = { lang: 'en', state: {}, L: (en) => en, users: { student: user('student'), teacher: user('teacher'), admin: user('admin') }, use(list) { routes.push(...list); } };\n"
@@ -446,7 +576,7 @@ def test_scene_section_counts_match_english_manual() -> None:
     pages = sorted(path.stem for path in SCENES.glob("*.mjs"))
     assert pages, "找不到 manual-shots 場景檔"
     script = (
-        f'import {{ parsePage }} from {json.dumps((ROOT / "website" / "scripts" / "manual-shots" / "lib" / "manual.mjs").as_uri())}\n'
+        f"import {{ parsePage }} from {json.dumps((ROOT / 'website' / 'scripts' / 'manual-shots' / 'lib' / 'manual.mjs').as_uri())}\n"
         f"const pages = {json.dumps(pages)};\n"
         f"const scenesDir = {json.dumps(SCENES.as_uri() + '/')};\n"
         "const out = {};\n"
@@ -459,6 +589,8 @@ def test_scene_section_counts_match_english_manual() -> None:
     result = json.loads(_run_node(script))
     assert set(result) == set(pages)
     mismatches = {
-        page: counts for page, counts in result.items() if counts["scene"] != counts["manual"]
+        page: counts
+        for page, counts in result.items()
+        if counts["scene"] != counts["manual"]
     }
     assert not mismatches, f"場景 sections 數與手冊小節數不一致：{mismatches}"

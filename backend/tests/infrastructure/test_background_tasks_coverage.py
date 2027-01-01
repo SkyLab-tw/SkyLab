@@ -98,7 +98,9 @@ async def test_submit_cancelled_while_waiting_for_semaphore_runs_cleanup() -> No
     runner._tasks["blocker"].cancel()
 
 
-async def test_submit_factory_cancelled_while_waiting_for_semaphore_does_not_start_work() -> None:
+async def test_submit_factory_cancelled_while_waiting_for_semaphore_does_not_start_work() -> (
+    None
+):
     """工廠任務還沒拿到名額就被取消時，工廠不可被呼叫，工作不能啟動。
 
     工廠產生的 coro 經 submit_sync 丟進執行緒池，執行緒一旦啟動就取消
@@ -133,7 +135,9 @@ async def test_submit_factory_cancelled_while_waiting_for_semaphore_does_not_sta
     runner._tasks["blocker"].cancel()
 
 
-async def test_submit_sync_cancelled_while_waiting_for_semaphore_does_not_run_sync_function() -> None:
+async def test_submit_sync_cancelled_while_waiting_for_semaphore_does_not_run_sync_function() -> (
+    None
+):
     """submit_sync 排隊中被取消時，同步函式不可被執行緒啟動。"""
     runner = BackgroundTaskRunner(max_concurrency=1)
     blocker_started = asyncio.Event()

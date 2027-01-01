@@ -77,9 +77,7 @@ def _added_columns(fake: _RecordingOp) -> set[tuple[str, str]]:
 
 
 @pytest.mark.parametrize("existing", [set(_SECTION_3_COLUMNS), set()])
-def test_section_3_columns_are_added_only_when_missing(
-    monkeypatch, existing
-) -> None:
+def test_section_3_columns_are_added_only_when_missing(monkeypatch, existing) -> None:
     fake = _run_upgrade(monkeypatch, existing)
     added = _added_columns(fake)
     assert added.isdisjoint(existing & set(_SECTION_3_COLUMNS))

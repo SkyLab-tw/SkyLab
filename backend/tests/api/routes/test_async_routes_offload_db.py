@@ -379,7 +379,9 @@ class _FakeClassroomManager:
         return None
 
     def get_session(self, session_id: str) -> ClassroomSession | None:
-        return self.live if self.live is not None and self.live.id == session_id else None
+        return (
+            self.live if self.live is not None and self.live.id == session_id else None
+        )
 
     async def start_session(self, **kwargs: Any) -> ClassroomSession:
         self._threads.mark("start_session")
@@ -399,9 +401,7 @@ class _FakeClassroomManager:
         self._threads.mark("stop_session")
         self._events.append("stop_session")
 
-    async def set_controller(
-        self, session_id: str, user_id: uuid.UUID | None
-    ) -> None:
+    async def set_controller(self, session_id: str, user_id: uuid.UUID | None) -> None:
         self._threads.mark("set_controller")
         self._events.append("set_controller")
 
@@ -480,10 +480,14 @@ async def test_classroom_create_broadcast_checks_db_off_loop_before_starting(
     monkeypatch.setattr(classroom_service, "end_read_transaction", end_read)
     monkeypatch.setattr(classroom_service, "vnc_session_manager", manager)
     monkeypatch.setattr(
-        classroom_service.proxmox_service, "find_resource", lambda vmid: {"type": "qemu"}
+        classroom_service.proxmox_service,
+        "find_resource",
+        lambda vmid: {"type": "qemu"},
     )
     monkeypatch.setattr(
-        classroom_service.classroom_presence_hub, "broadcast_to_class", broadcast_to_class
+        classroom_service.classroom_presence_hub,
+        "broadcast_to_class",
+        broadcast_to_class,
     )
 
     result = await classroom_routes.create_classroom_session(
@@ -520,7 +524,9 @@ async def test_classroom_stop_checks_operator_off_the_loop(
     fake_session = SimpleNamespace(
         get=lambda model, key: SimpleNamespace(user_id=uuid.uuid4())
     )
-    monkeypatch.setattr(classroom_service, "_require_session_operator", require_operator)
+    monkeypatch.setattr(
+        classroom_service, "_require_session_operator", require_operator
+    )
     monkeypatch.setattr(classroom_service, "end_read_transaction", end_read)
     monkeypatch.setattr(classroom_service, "vnc_session_manager", manager)
 
@@ -557,7 +563,9 @@ async def test_classroom_control_checks_operator_off_the_loop(
         get=lambda model, key: SimpleNamespace(user_id=uuid.uuid4())
     )
     monkeypatch.setattr(classroom_routes, "_require_monitor_permission", lambda u: None)
-    monkeypatch.setattr(classroom_service, "_require_session_operator", require_operator)
+    monkeypatch.setattr(
+        classroom_service, "_require_session_operator", require_operator
+    )
     monkeypatch.setattr(classroom_service, "end_read_transaction", end_read)
     monkeypatch.setattr(classroom_service, "vnc_session_manager", manager)
     monkeypatch.setattr(

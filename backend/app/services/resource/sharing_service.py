@@ -175,9 +175,7 @@ def add_share(
         # 違反 uq_resource_share_user。先 rollback 讓 session 可用，再確認
         # 另一筆是否已寫入：已存在就是「已經共享」，不是伺服器錯誤。
         session.rollback()
-        existing = share_repo.get_share(
-            session=session, vmid=vmid, user_id=target.id
-        )
+        existing = share_repo.get_share(session=session, vmid=vmid, user_id=target.id)
         if existing is not None:
             raise BadRequestError(
                 t("resource_settings.alreadyShared", email=target.email)

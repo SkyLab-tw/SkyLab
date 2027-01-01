@@ -34,11 +34,18 @@ def _make_connection() -> sa.Connection:
     return connection
 
 
-def _insert(connection: sa.Connection, row_id: int, status: str, *, password, password_hash) -> None:
+def _insert(
+    connection: sa.Connection, row_id: int, status: str, *, password, password_hash
+) -> None:
     connection.exec_driver_sql(
         "INSERT INTO vm_requests (id, status, password, password_hash) "
         "VALUES (:id, :status, :password, :password_hash)",
-        {"id": row_id, "status": status, "password": password, "password_hash": password_hash},
+        {
+            "id": row_id,
+            "status": status,
+            "password": password,
+            "password_hash": password_hash,
+        },
     )
     connection.commit()
 
@@ -101,7 +108,9 @@ def test_upgrade_logs_only_the_count(monkeypatch: pytest.MonkeyPatch, caplog) ->
         with caplog.at_level(logging.INFO, logger="alembic.runtime.migration"):
             _run_upgrade(monkeypatch, connection)
         messages = [record.getMessage() for record in caplog.records]
-        assert any("3" in message and "closed vm_requests" in message for message in messages)
+        assert any(
+            "3" in message and "closed vm_requests" in message for message in messages
+        )
         assert not any(_SECRET in message or _HASH in message for message in messages)
     finally:
         connection.close()

@@ -73,9 +73,7 @@ def db(monkeypatch: pytest.MonkeyPatch) -> Iterator[Session]:
 
 
 def _user(db: Session, role: UserRole) -> User:
-    user = User(
-        email=f"{uuid.uuid4().hex}@example.com", hashed_password="x", role=role
-    )
+    user = User(email=f"{uuid.uuid4().hex}@example.com", hashed_password="x", role=role)
     db.add(user)
     db.commit()
     return user
@@ -200,7 +198,9 @@ def test_publishing_a_draft_that_asks_for_a_privileged_container_is_refused(
     draft = environment_service.create_draft(
         db,
         teacher,
-        EnvironmentDraftIn(configuration=_payload(custom_unprivileged=False), editor={}),
+        EnvironmentDraftIn(
+            configuration=_payload(custom_unprivileged=False), editor={}
+        ),
     )
     environment = db.get(CourseEnvironment, draft["id"])
     assert environment is not None

@@ -169,9 +169,7 @@ def _invalid_call_result(
         "repair_hint": "此項目的有限重試已結束，請停止重試此項目。",
     }
     snapshot = (
-        state.turn.snapshot_items
-        if isinstance(state.turn.snapshot_items, list)
-        else []
+        state.turn.snapshot_items if isinstance(state.turn.snapshot_items, list) else []
     )
     current = next(
         (
@@ -284,7 +282,9 @@ def _record_tool_error(
         "title": outcome.get("title"),
         "item_id": outcome.get("item_id"),
         "assistant_message_index": _last_assistant_message_index(state.messages),
-        "target_node_key": _normalized_target_node_key(arguments.get("target_node_key")),
+        "target_node_key": _normalized_target_node_key(
+            arguments.get("target_node_key")
+        ),
     }
     if result.get("teacher_input_required"):
         # Asking the teacher is the next step, not an AI retry.
@@ -413,15 +413,19 @@ def _record_tool_success(
         # correction of a sibling failure. Among failures from the
         # same assistant message only the earliest one is in
         # ``repaired_keys``.
-        duplicate_repaired = write_accepted and key in repaired_keys and error.get(
-            "reason_code"
-        ) == "duplicate_title"
+        duplicate_repaired = (
+            write_accepted
+            and key in repaired_keys
+            and error.get("reason_code") == "duplicate_title"
+        )
         # An edit against a guessed id is repaired by listing, reading,
         # and editing the real id; the successful edit has a different
         # attempt key and item id than the failed one.
-        not_found_repaired = write_accepted and key in repaired_keys and error.get(
-            "reason_code"
-        ) == "item_not_found"
+        not_found_repaired = (
+            write_accepted
+            and key in repaired_keys
+            and error.get("reason_code") == "item_not_found"
+        )
         # A contract failure on create mints a fresh item id on every
         # attempt, so it can only be matched by the check steps it
         # complained about on the same machine. Edits keep a stable id,

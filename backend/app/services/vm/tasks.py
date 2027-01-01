@@ -58,9 +58,7 @@ async def provision_vm_request(
     """VM 申請佈建：clone 一台機器並掛到申請單上（worker 內限流）。"""
     # 舊版入列的 payload 可能還帶 concurrency：忽略它，併發上限由
     # run_provision_job 每次執行重讀 GovernanceConfig，不用入列時的舊值。
-    return await provision_pool.run_provision_job(
-        uuid.UUID(str(payload["request_id"]))
-    )
+    return await provision_pool.run_provision_job(uuid.UUID(str(payload["request_id"])))
 
 
 @queue_task(batch_provision_service.TASK_RUN_BATCH_JOB, timeout_seconds=6 * 3600)

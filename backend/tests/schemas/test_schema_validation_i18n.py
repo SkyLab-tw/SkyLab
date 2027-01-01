@@ -93,7 +93,9 @@ def test_new_validation_keys_exist_in_all_languages(lang: str, key: str) -> None
     assert translate(key, lang) != key
 
 
-def _assert_message(lang: str, key: str, trigger: Callable[[], object], **params: object) -> None:
+def _assert_message(
+    lang: str, key: str, trigger: Callable[[], object], **params: object
+) -> None:
     set_request_context(RequestContext(language=lang))
     try:
         with pytest.raises(ValidationError) as excinfo:
@@ -175,7 +177,9 @@ def test_spec_change_gpus_only_for_gpu(lang: str) -> None:
 
 @pytest.mark.parametrize("lang", LANGUAGES)
 def test_spec_change_gpu_requires_list(lang: str) -> None:
-    _assert_message(lang, "spec_change.gpu_list_required", lambda: _spec_create(change_type="gpu"))
+    _assert_message(
+        lang, "spec_change.gpu_list_required", lambda: _spec_create(change_type="gpu")
+    )
 
 
 @pytest.mark.parametrize("lang", LANGUAGES)
@@ -310,9 +314,9 @@ def test_gateway_monitoring_source_must_be_ip_or_cidr(lang: str) -> None:
     try:
         with pytest.raises(ValidationError) as excinfo:
             GatewayInstallOptions(monitoring_allow_from=["not-an-ip"])
-        assert translate(
-            "gateway.install_monitoring_source_invalid", lang
-        ).split(":")[0] in str(excinfo.value)
+        assert translate("gateway.install_monitoring_source_invalid", lang).split(":")[
+            0
+        ] in str(excinfo.value)
     finally:
         set_request_context(RequestContext())
 
@@ -380,7 +384,9 @@ def test_resource_settings_boot_device_key(lang: str) -> None:
 
 @pytest.mark.parametrize("lang", LANGUAGES)
 def test_resource_settings_nothing_to_update(lang: str) -> None:
-    _assert_message(lang, "resource_settings.nothingToUpdate", lambda: BootOptionsUpdate())
+    _assert_message(
+        lang, "resource_settings.nothingToUpdate", lambda: BootOptionsUpdate()
+    )
 
 
 @pytest.mark.parametrize("lang", LANGUAGES)
@@ -466,7 +472,9 @@ def test_hostname_messages_are_translated(lang: str) -> None:
         lang,
         "clone.invalidHostname",
         lambda: LXCCreateRequest(
-            hostname="bad host", ostemplate="local:vztmpl/x.tar", password="Secret123",
+            hostname="bad host",
+            ostemplate="local:vztmpl/x.tar",
+            password="Secret123",
             environment_type="Custom",
         ),
     )
@@ -474,7 +482,10 @@ def test_hostname_messages_are_translated(lang: str) -> None:
         lang,
         "clone.invalidHostname",
         lambda: VMCreateRequest(
-            hostname="bad host", template_id=100, username="alice", password="Secret123",
+            hostname="bad host",
+            template_id=100,
+            username="alice",
+            password="Secret123",
             environment_type="Custom",
         ),
     )
@@ -544,8 +555,6 @@ def test_already_translated_schemas_stay_translated(lang: str) -> None:
         assert translate("ip.invalid_cidr", lang).split(":")[0] in str(excinfo.value)
         with pytest.raises(ValidationError) as excinfo:
             AIAPIRequestCreate(purpose="purpose\x00text123")
-        assert translate("validation.no_control_characters", lang) in str(
-            excinfo.value
-        )
+        assert translate("validation.no_control_characters", lang) in str(excinfo.value)
     finally:
         set_request_context(RequestContext())

@@ -108,7 +108,9 @@ def test_signup_outside_local_requires_real_smtp() -> None:
         )
 
 
-def test_mailcatcher_counts_as_no_mail_outside_local(caplog: pytest.LogCaptureFixture) -> None:
+def test_mailcatcher_counts_as_no_mail_outside_local(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     with caplog.at_level(logging.WARNING, logger="app.core.config"):
         configured = Settings(  # type: ignore[call-arg]
             _env_file=None,

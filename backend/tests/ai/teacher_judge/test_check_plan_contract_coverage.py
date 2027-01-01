@@ -88,7 +88,9 @@ def test_unchanged_typed_plan_that_breaks_new_rules_stays_writable() -> None:
 
 def test_unchanged_typed_items_still_report_duplicate_step_ids() -> None:
     stored = [_version_item("a"), _version_item("b")]
-    analysis = TeacherJudgeRubricAnalysis.model_validate({"items": copy.deepcopy(stored)})
+    analysis = TeacherJudgeRubricAnalysis.model_validate(
+        {"items": copy.deepcopy(stored)}
+    )
     issues = analysis_write_issues(analysis, {"items": stored})
     assert any(
         issue.get("message") == "同一 node 內 check step id 重複"

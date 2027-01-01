@@ -58,9 +58,7 @@ def test_decrypt_value_accepts_legacy_salt() -> None:
 
     security._get_fernet.cache_clear()
     security._get_legacy_fernet.cache_clear()
-    legacy = security.derive_fernet(
-        settings.SECRET_KEY, salt=b"campus-cloud-fernet-v1"
-    )
+    legacy = security.derive_fernet(settings.SECRET_KEY, salt=b"campus-cloud-fernet-v1")
     token = legacy.encrypt(b"legacy-salt-secret").decode()
 
     assert decrypt_value(token) == "legacy-salt-secret"

@@ -46,9 +46,12 @@ def test_chat_request_requires_exactly_one_non_empty_mode() -> None:
         ChatRequest(message="   ")
     # 單一輪可產生數十筆訊息，上限提高到 120 後 41 筆應被接受，
     # 超過 120 筆才拒絕。
-    assert ChatRequest(
-        messages=[{"role": "user", "content": str(index)} for index in range(41)]
-    ).messages is not None
+    assert (
+        ChatRequest(
+            messages=[{"role": "user", "content": str(index)} for index in range(41)]
+        ).messages
+        is not None
+    )
     with pytest.raises(ValueError):
         ChatRequest(
             messages=[{"role": "user", "content": str(index)} for index in range(121)]
@@ -625,8 +628,9 @@ def test_compact_guest_diagnostics_keeps_warnings_and_newest_logs() -> None:
     assert 0 < recent_logs["returned_entries"] < 100
     # 保留的是尾端（最新）的日誌，不是舊版依序截斷留下的最舊幾筆。
     assert recent_logs["entries"][-1] == original["recent_logs"]["entries"][-1]
-    assert recent_logs["entries"][0]["timestamp"] > (
-        original["recent_logs"]["entries"][0]["timestamp"]
+    assert (
+        recent_logs["entries"][0]["timestamp"]
+        > (original["recent_logs"]["entries"][0]["timestamp"])
     )
     assert recent_logs["may_be_truncated"] is True
     assert "top_cpu" in partial["processes"] and "top_memory" in partial["processes"]
@@ -729,9 +733,7 @@ def _store_same_round_confirmation(call_id: str, token: str, *, consumed: bool) 
 def _same_round_ssh_history(*, truncate_first: bool) -> tuple[list[dict], list[dict]]:
     call_ids = ["ssh-1", "ssh-2", "ssh-3", "ssh-4"]
     results = [
-        _store_same_round_confirmation(
-            call_id, f"tok-{call_id}", consumed=index < 3
-        )
+        _store_same_round_confirmation(call_id, f"tok-{call_id}", consumed=index < 3)
         for index, call_id in enumerate(call_ids)
     ]
     history: list[dict] = [
@@ -757,9 +759,7 @@ def _same_round_ssh_history(*, truncate_first: bool) -> tuple[list[dict], list[d
         if index == 0 and truncate_first:
             # 前端截短形狀；preview 用明顯不同的內容，驗證伺服器會用
             # 自己的紀錄重建，而不是採用用戶端給的 preview。
-            serialized = json.dumps(
-                result, ensure_ascii=False, separators=(",", ":")
-            )
+            serialized = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
             content = {
                 "truncated": True,
                 "original_chars": len(serialized),
@@ -792,19 +792,13 @@ def test_same_round_ssh_results_over_char_limit_do_not_reject() -> None:
                 allowed_vmids=None,
             )
             messages = shrink_history_to_char_limit(messages)
-            transcript = [
-                item for item in messages if item.get("role") != "system"
-            ]
+            transcript = [item for item in messages if item.get("role") != "system"]
             assert len(json.dumps(transcript)) <= 64 * 1024
-            tool_messages = [
-                item for item in messages if item.get("role") == "tool"
-            ]
+            tool_messages = [item for item in messages if item.get("role") == "tool"]
             assert len(tool_messages) == 4
             # 最新一筆（剛確認的）結果完整，不可被縮短。
             assert json.loads(tool_messages[-1]["content"]) == results[-1]
-            assert "confirmation_token" not in json.loads(
-                tool_messages[-1]["content"]
-            )
+            assert "confirmation_token" not in json.loads(tool_messages[-1]["content"])
             if truncate_first:
                 first = json.loads(tool_messages[0]["content"])
                 assert first["truncated"] is True

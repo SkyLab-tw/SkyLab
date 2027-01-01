@@ -217,9 +217,7 @@ def _duplicate_process_entry(entry: Any) -> Any:
     if not isinstance(entry, dict):
         return entry
     return {
-        field: entry[field]
-        for field in _PROCESS_DUPLICATE_FIELDS
-        if field in entry
+        field: entry[field] for field in _PROCESS_DUPLICATE_FIELDS if field in entry
     }
 
 
@@ -262,9 +260,7 @@ def _bounded_process_list(
 def _bounded_processes(processes: dict[str, Any], budget: int) -> dict[str, Any]:
     """top_cpu 與 top_memory 平分預算，兩份清單都保留第一名。"""
     top_keys = [
-        key
-        for key in ("top_cpu", "top_memory")
-        if isinstance(processes.get(key), list)
+        key for key in ("top_cpu", "top_memory") if isinstance(processes.get(key), list)
     ]
     if not top_keys:
         return _bounded_value(processes, budget)
@@ -278,7 +274,9 @@ def _bounded_processes(processes: dict[str, Any], budget: int) -> dict[str, Any]
             break
         bounded = _bounded_value(item, remaining - overhead)
         result[key] = bounded
-        remaining -= len(json.dumps(bounded, ensure_ascii=False, default=str)) + overhead
+        remaining -= (
+            len(json.dumps(bounded, ensure_ascii=False, default=str)) + overhead
+        )
 
     cpu_pids: set[Any] = set()
     if isinstance(processes.get("top_cpu"), list):
@@ -290,7 +288,11 @@ def _bounded_processes(processes: dict[str, Any], budget: int) -> dict[str, Any]
     list_overhead = sum(
         len(json.dumps(key, ensure_ascii=False)) + 4 for key in top_keys
     ) + len(top_keys)
-    available = budget - len(json.dumps(result, ensure_ascii=False, default=str)) - list_overhead
+    available = (
+        budget
+        - len(json.dumps(result, ensure_ascii=False, default=str))
+        - list_overhead
+    )
     if available < 2 * len(top_keys):
         for key in top_keys:
             result[key] = []
@@ -371,9 +373,7 @@ def _bounded_guest_diagnostic(value: dict[str, Any], budget: int) -> dict[str, A
         if remaining - overhead >= 32:
             available = remaining - overhead
             process_budget = available // 2 if available >= 256 else available
-            bounded_processes = _bounded_processes(
-                value["processes"], process_budget
-            )
+            bounded_processes = _bounded_processes(value["processes"], process_budget)
             result["processes"] = bounded_processes
             remaining -= (
                 len(json.dumps(bounded_processes, ensure_ascii=False, default=str))
@@ -514,15 +514,18 @@ def _trim_history_to_char_limit(
     user turn 時改砍最舊的 assistant 工具輪，保留使用者問題與最新
     的工具結果。最後一段永遠不砍，砍不下去就交回呼叫端拒絕。
     """
+
     def serialized_length(messages: list[dict[str, Any]]) -> int:
         return len(json.dumps(messages, ensure_ascii=False, default=str))
 
     if serialized_length(normalized) <= _MAX_HISTORY_CHARS:
         return normalized
     segments = _history_segments(normalized)
-    while len(segments) > 1 and serialized_length(
-        [message for segment in segments for message in segment]
-    ) > _MAX_HISTORY_CHARS:
+    while (
+        len(segments) > 1
+        and serialized_length([message for segment in segments for message in segment])
+        > _MAX_HISTORY_CHARS
+    ):
         user_indices = [
             index
             for index, segment in enumerate(segments)

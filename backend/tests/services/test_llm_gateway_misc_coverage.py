@@ -87,8 +87,7 @@ async def test_write_usage_rejection_counts_dropped_by_count(
     before = _write_count("api_key", "dropped")
 
     assert (
-        await usage_writer.write_usage(lambda: True, source="api_key", count=7)
-        is False
+        await usage_writer.write_usage(lambda: True, source="api_key", count=7) is False
     )
     assert _write_count("api_key", "dropped") == before + 7
 
@@ -175,8 +174,17 @@ def test_count_rows_failed_includes_cancelled_and_error() -> None:
                 "call_type": "chat",
                 "user_id": user_id,
             }
-            assert ai_usage_export.count_rows(status="failed", model_name=None, **common) == 2
-            assert ai_usage_export.count_rows(status="success", model_name=None, **common) == 1
-            assert ai_usage_export.count_rows(status="error", model_name=None, **common) == 1
+            assert (
+                ai_usage_export.count_rows(status="failed", model_name=None, **common)
+                == 2
+            )
+            assert (
+                ai_usage_export.count_rows(status="success", model_name=None, **common)
+                == 1
+            )
+            assert (
+                ai_usage_export.count_rows(status="error", model_name=None, **common)
+                == 1
+            )
     finally:
         engine.dispose()

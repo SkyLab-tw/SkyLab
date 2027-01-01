@@ -134,9 +134,7 @@ def test_confirm_setup_guards(db: Session) -> None:
         totp_secret_encrypted=security.encrypt_value(secret),
     )
     with pytest.raises(BadRequestError) as enabled_error:
-        svc.confirm_setup(
-            session=db, user=enabled, code=totp_util.totp_code(secret)
-        )
+        svc.confirm_setup(session=db, user=enabled, code=totp_util.totp_code(secret))
     assert enabled_error.value.message == t("auth.totpAlreadyEnabled")
     assert enabled.totp_enabled is True
     not_started = _user(db)
@@ -205,9 +203,7 @@ def test_confirm_setup_reloads_enabled_state_from_db(file_db) -> None:
         other_user = other.get(User, user.id)
         assert other_user is not None
         other_user.totp_enabled = True
-        other_user.totp_secret_encrypted = security.encrypt_value(
-            "JBSWY3DPEHPK3PXP"
-        )
+        other_user.totp_secret_encrypted = security.encrypt_value("JBSWY3DPEHPK3PXP")
         other.add(other_user)
         other.commit()
 
@@ -230,9 +226,7 @@ def test_confirm_setup_enables_in_one_transaction(
         return real_consume(session=session, user=user, code=code, commit=commit)
 
     monkeypatch.setattr(svc, "_consume_code", spy)
-    svc.confirm_setup(
-        session=db, user=user, code=totp_util.totp_code(setup.secret)
-    )
+    svc.confirm_setup(session=db, user=user, code=totp_util.totp_code(setup.secret))
 
     assert commits == [False]  # 驗證不先 commit，啟用接在同一個交易裡
     assert user.totp_enabled is True

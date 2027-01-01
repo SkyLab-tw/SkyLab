@@ -249,7 +249,13 @@ def _update(user: Any, pos: int, **fields: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    "dest", [BLOCKED, BLOCKED_HOST, "192.168.100.1-192.168.100.9", f"{BLOCKED_HOST},172.16.5.9"]
+    "dest",
+    [
+        BLOCKED,
+        BLOCKED_HOST,
+        "192.168.100.1-192.168.100.9",
+        f"{BLOCKED_HOST},172.16.5.9",
+    ],
 )
 def test_student_rule_into_a_blocked_subnet_is_refused(pve: FakePve, dest: str) -> None:
     """報告的觸發情境：學生對自己的機器放行 PVE 管理網段。"""
@@ -381,7 +387,13 @@ def test_student_cannot_point_an_existing_rule_at_a_blocked_subnet(
 ) -> None:
     pve.rules.insert(
         0,
-        {"type": "out", "action": "ACCEPT", "dest": "8.8.8.8", "enable": 1, "comment": "dns"},
+        {
+            "type": "out",
+            "action": "ACCEPT",
+            "dest": "8.8.8.8",
+            "enable": 1,
+            "comment": "dns",
+        },
     )
     with pytest.raises(BadRequestError):
         _update(_student(), 0, dest=BLOCKED)
@@ -397,7 +409,10 @@ def test_student_cannot_point_an_existing_rule_at_a_blocked_subnet(
         ({"action": "ACCEPT", "dest": "8.8.8.8", "enable": 1}, {"dest": ""}),
         ({"action": "ACCEPT", "dest": "8.8.8.8", "enable": 1}, {"dest": "-"}),
         # 把自己的 DROP 改成 ACCEPT
-        ({"action": "DROP", "dest": "192.168.0.0/16", "enable": 1}, {"action": "ACCEPT"}),
+        (
+            {"action": "DROP", "dest": "192.168.0.0/16", "enable": 1},
+            {"action": "ACCEPT"},
+        ),
         # 先建停用的再打開
         ({"action": "ACCEPT", "dest": "192.168.0.0/16", "enable": 0}, {"enable": 1}),
     ],
@@ -407,7 +422,13 @@ def test_student_update_never_opens_a_blocked_subnet(
 ) -> None:
     pve.rules[:0] = [
         {"type": "out", "comment": "mine", **existing},
-        {"type": "out", "action": "REJECT", "dest": "1.1.1.1", "enable": 1, "comment": "x"},
+        {
+            "type": "out",
+            "action": "REJECT",
+            "dest": "1.1.1.1",
+            "enable": 1,
+            "comment": "x",
+        },
     ]
     _update(_student(), 0, **changes)
 
@@ -420,7 +441,13 @@ def test_student_update_never_opens_a_blocked_subnet(
 def test_turning_on_an_old_bypass_rule_is_refused(pve: FakePve) -> None:
     pve.rules.insert(
         0,
-        {"type": "out", "action": "ACCEPT", "dest": BLOCKED, "enable": 0, "comment": "m"},
+        {
+            "type": "out",
+            "action": "ACCEPT",
+            "dest": BLOCKED,
+            "enable": 0,
+            "comment": "m",
+        },
     )
     with pytest.raises(BadRequestError):
         _update(_student(), 0, enable=1)
@@ -435,7 +462,14 @@ def test_update_refuses_when_the_position_now_holds_another_rule(
 ) -> None:
     """檢查之後規則位移：不能把遞補上來的封鎖 DROP 改掉。"""
     pve.rules.insert(
-        0, {"type": "out", "action": "DROP", "dest": "1.1.1.1", "enable": 1, "comment": "m"}
+        0,
+        {
+            "type": "out",
+            "action": "DROP",
+            "dest": "1.1.1.1",
+            "enable": 1,
+            "comment": "m",
+        },
     )
     stale = pve.listed()
     reads = {"n": 0}
@@ -484,7 +518,14 @@ def test_update_with_explicit_null_clears_field_on_pve(pve: FakePve) -> None:
 
 def test_pve_failure_on_update_is_not_reported_as_a_conflict(pve: FakePve) -> None:
     pve.rules.insert(
-        0, {"type": "out", "action": "DROP", "dest": "1.1.1.1", "enable": 1, "comment": "m"}
+        0,
+        {
+            "type": "out",
+            "action": "DROP",
+            "dest": "1.1.1.1",
+            "enable": 1,
+            "comment": "m",
+        },
     )
 
     def down(*_args: Any) -> None:
@@ -544,13 +585,26 @@ def test_unrelated_rules_keep_a_newer_block_above_an_older_exception(
     _add_newer_block(pve)
     # 使用者自己的規則：最上面一條，另外視情況夾一條在例外與較舊的封鎖規則之間
     pve.rules.insert(
-        0, {"type": "out", "action": "REJECT", "dest": "9.9.9.9", "enable": 1, "comment": "m"}
+        0,
+        {
+            "type": "out",
+            "action": "REJECT",
+            "dest": "9.9.9.9",
+            "enable": 1,
+            "comment": "m",
+        },
     )
     if own_rule_between:
         above = next(i for i, r in enumerate(pve.rules) if r.get("dest") == BLOCKED)
         pve.rules.insert(
             above,
-            {"type": "out", "action": "REJECT", "dest": "1.1.1.1", "enable": 1, "comment": "x"},
+            {
+                "type": "out",
+                "action": "REJECT",
+                "dest": "1.1.1.1",
+                "enable": 1,
+                "comment": "x",
+            },
         )
 
     act()
@@ -591,7 +645,13 @@ def test_platform_connection_stays_above_an_overlapping_block(
     pve: FakePve, own_rule_between: bool
 ) -> None:
     """早期留下、和封鎖網段重疊的平台連線：新增無關的規則不能讓它斷線。"""
-    own = {"type": "out", "action": "REJECT", "dest": "1.1.1.1", "enable": 1, "comment": "x"}
+    own = {
+        "type": "out",
+        "action": "REJECT",
+        "dest": "1.1.1.1",
+        "enable": 1,
+        "comment": "x",
+    }
     pve.rules = [
         TOPOLOGY,
         *([own] if own_rule_between else []),
@@ -664,7 +724,13 @@ def test_sync_keeps_trusted_accepts_above_the_blocks_they_preceded(
 
 def test_admin_can_turn_an_existing_rule_into_an_exception(pve: FakePve) -> None:
     pve.rules.append(
-        {"type": "out", "action": "ACCEPT", "dest": "8.8.8.8", "enable": 1, "comment": "n"}
+        {
+            "type": "out",
+            "action": "ACCEPT",
+            "dest": "8.8.8.8",
+            "enable": 1,
+            "comment": "n",
+        }
     )
     _update(_admin(), len(pve.rules) - 1, dest=BLOCKED_HOST)
     assert pve.rules[0]["comment"] == "SkyLab:admin-allow: n"
@@ -713,7 +779,9 @@ def test_rejected_admin_update_leaves_the_blocks_in_force(broad_rule: FakePve) -
     assert _never_reached_blocked(broad_rule)
 
 
-def test_admin_exception_that_cannot_be_moved_opens_nothing(broad_rule: FakePve) -> None:
+def test_admin_exception_that_cannot_be_moved_opens_nothing(
+    broad_rule: FakePve,
+) -> None:
     def fail_move(_m: str, _p: int | None, fields: dict[str, Any]) -> None:
         if "moveto" in fields:
             raise RuntimeError("pve down")
@@ -765,7 +833,13 @@ def test_admin_toggling_an_owners_rule_does_not_approve_the_bypass(
 ) -> None:
     pve.rules.insert(
         0,
-        {"type": "out", "action": "ACCEPT", "dest": BLOCKED, "enable": 0, "comment": "m"},
+        {
+            "type": "out",
+            "action": "ACCEPT",
+            "dest": BLOCKED,
+            "enable": 0,
+            "comment": "m",
+        },
     )
     _update(_admin(), 0, enable=1)
     assert "m" in pve.comments()
@@ -812,7 +886,13 @@ def test_student_cannot_touch_or_forge_an_admin_exception(pve: FakePve) -> None:
 def test_existing_bypass_stops_working(pve: FakePve, heal: Callable[[], Any]) -> None:
     pve.rules[:0] = [
         TOPOLOGY,
-        {"type": "out", "action": "ACCEPT", "dest": BLOCKED, "enable": 1, "comment": "x"},
+        {
+            "type": "out",
+            "action": "ACCEPT",
+            "dest": BLOCKED,
+            "enable": 1,
+            "comment": "x",
+        },
         {"type": "out", "action": "ACCEPT", "dest": "+dc/mgmt", "enable": 1},
     ]
     assert _verdict(pve.rules, BLOCKED_HOST) == "ACCEPT"
@@ -995,13 +1075,21 @@ _own_rules = st.fixed_dictionaries(
 
 _ADMIN_EXCEPTIONS = [_admin_exception(d) for d in (BLOCKED_HOST, "192.168.0.0/16")]
 _ALL_BLOCKED = [BLOCKED, OTHER_BLOCKED, NEWER_BLOCKED, "10.10.0.0/16"]
-_PROBES = [BLOCKED_HOST, "192.168.100.9", NEWER_BLOCKED_HOST, "172.16.5.9", "10.10.0.19"]
+_PROBES = [
+    BLOCKED_HOST,
+    "192.168.100.9",
+    NEWER_BLOCKED_HOST,
+    "172.16.5.9",
+    "10.10.0.19",
+]
 
 
 def _platform_verdicts(rules: list[dict[str, Any]]) -> list[str]:
     """只看管理員與平台的規則（封鎖、例外、機器間連線）時，每個位址的結果。"""
     platform = [
-        r for r in rules if fw.block_rule_policy.is_block_rule(r) or fw._is_trusted_accept(r)
+        r
+        for r in rules
+        if fw.block_rule_policy.is_block_rule(r) or fw._is_trusted_accept(r)
     ]
     return [_verdict(platform, probe) for probe in _PROBES]
 
@@ -1028,14 +1116,14 @@ def test_students_can_never_open_a_blocked_subnet(data: st.DataObject) -> None:
                 {},
                 optional={
                     "action": st.sampled_from(["ACCEPT", "DROP"]),
-                    "dest": st.sampled_from(["", "-", "0.0.0.0/0", "192.168.0.0/16", BLOCKED]),
+                    "dest": st.sampled_from(
+                        ["", "-", "0.0.0.0/0", "192.168.0.0/16", BLOCKED]
+                    ),
                     "enable": st.sampled_from([0, 1]),
                 },
             )
         )
-        editable = [
-            r for r in fake.listed() if r.get("comment") in (None, "a", "b")
-        ]
+        editable = [r for r in fake.listed() if r.get("comment") in (None, "a", "b")]
         try:
             if editable and data.draw(st.booleans()):
                 fw.update_custom_rule(
@@ -1128,13 +1216,19 @@ def test_gateway_full_access_updates_both_protocols(
         ],
     )
 
-    assert fw._apply_gateway_full_access_rule("pve1", 100, "qemu", "10.0.0.3") == "updated"
+    assert (
+        fw._apply_gateway_full_access_rule("pve1", 100, "qemu", "10.0.0.3") == "updated"
+    )
 
     by_proto = {
-        r["proto"]: r["source"] for r in fake.rules if r.get("comment") == "SkyLab:gateway:full-access"
+        r["proto"]: r["source"]
+        for r in fake.rules
+        if r.get("comment") == "SkyLab:gateway:full-access"
     }
     assert by_proto == {"tcp": "10.0.0.3", "udp": "10.0.0.3"}
-    assert [r for r in fake.rules if r.get("comment") == GATEWAY["comment"]] == [GATEWAY]
+    assert [r for r in fake.rules if r.get("comment") == GATEWAY["comment"]] == [
+        GATEWAY
+    ]
 
 
 def test_gateway_full_access_dedupes_duplicates(
@@ -1149,7 +1243,9 @@ def test_gateway_full_access_dedupes_duplicates(
         ],
     )
 
-    assert fw._apply_gateway_full_access_rule("pve1", 100, "qemu", "10.0.0.3") == "updated"
+    assert (
+        fw._apply_gateway_full_access_rule("pve1", 100, "qemu", "10.0.0.3") == "updated"
+    )
 
     assert [(r["proto"], r["source"]) for r in fake.rules] == [
         ("tcp", "10.0.0.3"),
@@ -1160,17 +1256,23 @@ def test_gateway_full_access_dedupes_duplicates(
 def test_gateway_full_access_creates_missing_protocol(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake = _use_pve(
-        monkeypatch, [dict(GATEWAY), _full_access("udp", "10.0.0.2")]
+    fake = _use_pve(monkeypatch, [dict(GATEWAY), _full_access("udp", "10.0.0.2")])
+
+    assert (
+        fw._apply_gateway_full_access_rule("pve1", 100, "qemu", "10.0.0.3") == "created"
     )
 
-    assert fw._apply_gateway_full_access_rule("pve1", 100, "qemu", "10.0.0.3") == "created"
-
-    assert [(r["proto"], r["source"]) for r in fake.rules if r.get("comment") == "SkyLab:gateway:full-access"] == [
+    assert [
+        (r["proto"], r["source"])
+        for r in fake.rules
+        if r.get("comment") == "SkyLab:gateway:full-access"
+    ] == [
         ("tcp", "10.0.0.3"),
         ("udp", "10.0.0.3"),
     ]
-    assert [r for r in fake.rules if r.get("comment") == GATEWAY["comment"]] == [GATEWAY]
+    assert [r for r in fake.rules if r.get("comment") == GATEWAY["comment"]] == [
+        GATEWAY
+    ]
 
 
 def test_gateway_full_access_removes_all_when_ip_cleared(

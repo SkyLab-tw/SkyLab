@@ -181,13 +181,10 @@ def test_build_env_includes_out_of_range_forward_ports() -> None:
 
 
 def test_build_env_omits_forward_port_extras_when_none_or_in_range() -> None:
-    options = GatewayInstallOptions(
-        forward_port_start=40000, forward_port_end=49999
-    )
+    options = GatewayInstallOptions(forward_port_start=40000, forward_port_end=49999)
     assert "FORWARD_PORT_EXTRAS" not in svc.build_env(options)
-    assert (
-        "FORWARD_PORT_EXTRAS"
-        not in svc.build_env(options, extra_forward_ports=[(40010, "tcp")])
+    assert "FORWARD_PORT_EXTRAS" not in svc.build_env(
+        options, extra_forward_ports=[(40010, "tcp")]
     )
 
 
@@ -208,9 +205,9 @@ def test_install_script_is_valid_bash() -> None:
 def test_install_script_allows_forward_port_extras() -> None:
     from pathlib import Path
 
-    script = (
-        Path(__file__).resolve().parents[3] / "gateway" / "install.sh"
-    ).read_text(encoding="utf-8")
+    script = (Path(__file__).resolve().parents[3] / "gateway" / "install.sh").read_text(
+        encoding="utf-8"
+    )
 
     assert 'FORWARD_PORT_EXTRAS="${FORWARD_PORT_EXTRAS:-}"' in script
     assert "^([0-9]+)/(tcp|udp)$" in script
@@ -331,7 +328,9 @@ def test_start_install_sets_sftp_channel_timeout(monkeypatch) -> None:
 
     monkeypatch.setattr(nat_rule_repo, "list_rules", lambda _session: [])
     monkeypatch.setattr(
-        svc.gateway_service, "_exec", lambda _client, _command: (0, "SKYLAB_INSTALL_STARTED", "")
+        svc.gateway_service,
+        "_exec",
+        lambda _client, _command: (0, "SKYLAB_INSTALL_STARTED", ""),
     )
     monkeypatch.setattr(svc, "_read_status", lambda *_args: sentinel)
 

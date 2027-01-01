@@ -60,9 +60,7 @@ def validate_unicode_hostname(v: str) -> str:
     # 使用者直接填的 ASCII「xn--…」字串要真的能解出合法的顯示名稱，
     # 否則存進 PVE 後顯示時會解出代理字元等無法序列化的字串。
     if v.isascii() and v.lower().startswith("xn--") and _decode_ace_label(v) is None:
-        raise ValueError(
-            f"Hostname label {v!r} is not a valid Punycode (xn--) label"
-        )
+        raise ValueError(f"Hostname label {v!r} is not a valid Punycode (xn--) label")
     # 檢查 Punycode 編碼後的長度是否仍在 DNS label 限制內（≤ 63 字元）
     try:
         encoded = v.encode("punycode").decode("ascii")

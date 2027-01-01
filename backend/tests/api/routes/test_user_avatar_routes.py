@@ -200,9 +200,7 @@ def test_get_avatar_hides_file_when_avatar_url_detached(
 ) -> None:
     from app.api.routes import users as users_route
 
-    monkeypatch.setattr(
-        avatar_service, "find_avatar", lambda _uid: Path("avatar.png")
-    )
+    monkeypatch.setattr(avatar_service, "find_avatar", lambda _uid: Path("avatar.png"))
     user_id = uuid.uuid4()
     for avatar_url in (None, "https://example.com/avatar.png"):
         user = SimpleNamespace(deleted_at=None, avatar_url=avatar_url)
@@ -216,9 +214,7 @@ def test_get_avatar_serves_file_when_avatar_url_points_here(
 ) -> None:
     from app.api.routes import users as users_route
 
-    monkeypatch.setattr(
-        avatar_service, "find_avatar", lambda _uid: Path("avatar.png")
-    )
+    monkeypatch.setattr(avatar_service, "find_avatar", lambda _uid: Path("avatar.png"))
     user_id = uuid.uuid4()
     user = SimpleNamespace(
         deleted_at=None, avatar_url=f"{API}/users/{user_id}/avatar?v=42"

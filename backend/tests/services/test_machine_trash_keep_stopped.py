@@ -50,9 +50,7 @@ def _patch(monkeypatch, *, control) -> list[float]:
         "get_status",
         lambda node, vmid, rtype: {"status": "running"},
     )
-    monkeypatch.setattr(
-        machine_trash.proxmox_service, "task_wait_ceiling", ceiling
-    )
+    monkeypatch.setattr(machine_trash.proxmox_service, "task_wait_ceiling", ceiling)
     monkeypatch.setattr(machine_trash.proxmox_service, "control", control)
     monkeypatch.setattr(
         machine_trash.resource_repo,
@@ -126,9 +124,7 @@ def test_keep_stopped_does_not_touch_a_restored_machine(monkeypatch) -> None:
 
 
 def test_keep_stopped_skips_when_nothing_is_trashed(monkeypatch) -> None:
-    monkeypatch.setattr(
-        machine_trash, "Session", lambda engine: _FakeSession([])
-    )
+    monkeypatch.setattr(machine_trash, "Session", lambda engine: _FakeSession([]))
     monkeypatch.setattr(
         machine_trash.proxmox_service,
         "list_all_resources_by_vmid",
@@ -186,7 +182,8 @@ def test_keep_stopped_does_not_sync_onboot_for_stopped_machine_without_pending(
     """沒有逾時記號的已停機器不重寫 onboot。"""
     monkeypatch.setattr(machine_trash, "_onboot_zero_pending", set())
     _ceilings, sync_calls = _patch_stopped(
-        monkeypatch, control=lambda *args: (_ for _ in ()).throw(AssertionError("no control"))
+        monkeypatch,
+        control=lambda *args: (_ for _ in ()).throw(AssertionError("no control")),
     )
 
     machine_trash.keep_trashed_machines_stopped()
@@ -194,9 +191,7 @@ def test_keep_stopped_does_not_sync_onboot_for_stopped_machine_without_pending(
     assert sync_calls == []
 
 
-def test_keep_stopped_keeps_pending_when_onboot_sync_fails(
-    monkeypatch, caplog
-) -> None:
+def test_keep_stopped_keeps_pending_when_onboot_sync_fails(monkeypatch, caplog) -> None:
     """sync_onboot 回 False 記 ERROR，保留記號下一輪再補。"""
     import logging
 
@@ -235,10 +230,9 @@ def test_keep_stopped_stop_timeout_waits_for_next_round_to_sync_onboot(
     monkeypatch.setattr(
         machine_trash.proxmox_service,
         "sync_onboot",
-        lambda node, vmid, rtype, action: sync_calls.append(
-            (node, vmid, rtype, action)
-        )
-        or True,
+        lambda node, vmid, rtype, action: (
+            sync_calls.append((node, vmid, rtype, action)) or True
+        ),
     )
     machine_trash.keep_trashed_machines_stopped()
     assert sync_calls == [("pve1", 132, "qemu", "stop")]
@@ -279,9 +273,7 @@ def _patch_move_to_trash(monkeypatch, *, sync_result, control):
         "mark_linked_request_consumed",
         lambda **_kw: None,
     )
-    monkeypatch.setattr(
-        machine_trash, "mark_trashed", lambda resource, **_kw: None
-    )
+    monkeypatch.setattr(machine_trash, "mark_trashed", lambda resource, **_kw: None)
     monkeypatch.setattr(machine_trash.audit_service, "log_action", lambda **_kw: None)
     monkeypatch.setattr(
         machine_trash.operation_lease_service,

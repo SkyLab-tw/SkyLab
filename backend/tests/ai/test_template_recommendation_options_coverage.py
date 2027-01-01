@@ -369,12 +369,9 @@ def test_resolve_recommend_gpu_options_loads_when_a_candidate_requires_gpu(
             }
         ],
     )
-    assert (
-        options_service.resolve_recommend_gpu_options(
-            _request(), object(), requires_gpu=False
-        )
-        == [base]
-    )
+    assert options_service.resolve_recommend_gpu_options(
+        _request(), object(), requires_gpu=False
+    ) == [base]
     # LXC 範本掛不上 GPU，不算需要載入
     monkeypatch.setattr(
         options_service,
@@ -444,12 +441,9 @@ def test_resolve_recommend_gpu_options_loads_for_gpu_named_base_image(
             ]
         },
     )
-    assert (
-        options_service.resolve_recommend_gpu_options(
-            _request(), object(), requires_gpu=False
-        )
-        == [base]
-    )
+    assert options_service.resolve_recommend_gpu_options(
+        _request(), object(), requires_gpu=False
+    ) == [base]
 
 
 def test_resolve_recommend_gpu_options_loads_for_gpu_named_form_option(
@@ -477,12 +471,9 @@ def test_resolve_recommend_gpu_options_loads_for_gpu_named_form_option(
     ctx = RecommendationFormContext(
         vm_os_options=[VMOSOptionContext(template_id=9003, label="Ubuntu-GPU")]
     )
-    assert (
-        options_service.resolve_recommend_gpu_options(
-            _request(form_context=ctx), object(), requires_gpu=False
-        )
-        == [base]
-    )
+    assert options_service.resolve_recommend_gpu_options(
+        _request(form_context=ctx), object(), requires_gpu=False
+    ) == [base]
 
 
 def test_resolve_recommend_gpu_options_survives_image_list_failure(
@@ -492,7 +483,9 @@ def test_resolve_recommend_gpu_options_survives_image_list_failure(
     def failing() -> dict[str, Any]:
         raise RuntimeError("PVE down")
 
-    monkeypatch.setattr(options_service, "get_application_templates_cached", lambda _s: [])
+    monkeypatch.setattr(
+        options_service, "get_application_templates_cached", lambda _s: []
+    )
     monkeypatch.setattr(options_service, "get_base_resource_options_cached", failing)
     assert (
         options_service.resolve_recommend_gpu_options(
@@ -524,6 +517,7 @@ def test_resolve_resource_options_builds_node_connections(
         _request(), [{"mapping_id": "g", "node": "pve2"}], object(), object()
     )
     assert result["node_connections"] == {"pve1": 1, "pve2": 2}
+
     # 節點查不到連線或查詢失敗時不放進對應，下游就不會拿它過濾
     def lookup(node: str) -> int | None:
         if node == "pve2":

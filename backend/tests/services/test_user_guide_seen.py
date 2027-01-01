@@ -111,9 +111,7 @@ class _FakeOp:
         return self._bind
 
     def get_context(self):
-        return SimpleNamespace(
-            as_sql=False, dialect=SimpleNamespace(name="postgresql")
-        )
+        return SimpleNamespace(as_sql=False, dialect=SimpleNamespace(name="postgresql"))
 
     def execute(self, sql, *args, **kwargs):
         self.calls.append(("execute", str(sql)))
@@ -136,9 +134,7 @@ def test_migration_restores_postgresql_timeouts_after_ddl(monkeypatch):
         "app.alembic.versions.guide01_account_seen_guides"
     )
     previous = {"lock_timeout": "5s", "statement_timeout": "8s"}
-    monkeypatch.setattr(
-        migration, "_current_timeout", lambda name: previous[name]
-    )
+    monkeypatch.setattr(migration, "_current_timeout", lambda name: previous[name])
     engine = create_engine("sqlite://")
     with engine.begin() as connection:
         connection.exec_driver_sql('CREATE TABLE "user" (id INTEGER PRIMARY KEY)')
@@ -172,9 +168,7 @@ def test_migration_failed_ddl_propagates_original_error_without_restoring(
         "app.alembic.versions.guide01_account_seen_guides"
     )
     previous = {"lock_timeout": "5s", "statement_timeout": "8s"}
-    monkeypatch.setattr(
-        migration, "_current_timeout", lambda name: previous[name]
-    )
+    monkeypatch.setattr(migration, "_current_timeout", lambda name: previous[name])
     original_error = RuntimeError("lock timeout")
     engine = create_engine("sqlite://")
     with engine.begin() as connection:

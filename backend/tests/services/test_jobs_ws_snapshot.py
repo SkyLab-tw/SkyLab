@@ -151,7 +151,10 @@ def test_recent_cache_timestamp_is_query_start_not_write_time(
     user = SimpleNamespace(id="u1")
 
     jobs_service.list_recent_for_user(
-        session=None, user=user, limit=20, lang="zh-TW"  # type: ignore[arg-type]
+        session=None,
+        user=user,
+        limit=20,
+        lang="zh-TW",  # type: ignore[arg-type]
     )
 
     assert jobs_service._recent_cache[("u1", 20, False, "zh-TW")][0] == 100.0
@@ -182,7 +185,10 @@ def test_recent_cache_does_not_overwrite_newer_snapshot_written_during_build(
     user = SimpleNamespace(id="u1")
 
     result = jobs_service.list_recent_for_user(
-        session=None, user=user, limit=20, lang="zh-TW"  # type: ignore[arg-type]
+        session=None,
+        user=user,
+        limit=20,
+        lang="zh-TW",  # type: ignore[arg-type]
     )
 
     assert jobs_service._recent_cache[("u1", 20, False, "zh-TW")][1].total == 99

@@ -91,9 +91,7 @@ def test_tplgpu01_downgrade_with_existing_column_is_noop(monkeypatch) -> None:
 def test_tplgpu01_downgrade_restores_missing_column(monkeypatch) -> None:
     engine = sa.create_engine("sqlite://")
     with engine.begin() as connection:
-        connection.exec_driver_sql(
-            "CREATE TABLE vm_templates (id INTEGER PRIMARY KEY)"
-        )
+        connection.exec_driver_sql("CREATE TABLE vm_templates (id INTEGER PRIMARY KEY)")
         monkeypatch.setattr(tplgpu01, "op", _operations(connection))
         tplgpu01.downgrade()
 
@@ -116,9 +114,7 @@ def test_vmreqpw02_upgrade_keeps_null_password_rows(monkeypatch) -> None:
         connection.exec_driver_sql(
             "INSERT INTO vm_requests (id, password) VALUES (1, NULL), (2, 'enc')"
         )
-        monkeypatch.setattr(
-            vmreqpw02, "op", _operations(connection), raising=False
-        )
+        monkeypatch.setattr(vmreqpw02, "op", _operations(connection), raising=False)
         vmreqpw02.upgrade()
         vmreqpw02.downgrade()
 

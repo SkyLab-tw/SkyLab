@@ -75,9 +75,7 @@ def test_active_zones_queries_cloudflare(monkeypatch) -> None:
 
     def list_zones(**kwargs):
         seen.update(kwargs)
-        return SimpleNamespace(
-            items=["zone"], page_info=SimpleNamespace(total_pages=1)
-        )
+        return SimpleNamespace(items=["zone"], page_info=SimpleNamespace(total_pages=1))
 
     monkeypatch.setattr(cloudflare_service, "list_zones", list_zones)
     assert reverse_proxy_service._active_zones("s") == ["zone"]
@@ -93,9 +91,7 @@ def test_active_zones_reads_all_pages(monkeypatch) -> None:
         assert kwargs["per_page"] == 50
         assert kwargs["status"] == "active"
         items = [["z1"], ["z2"]][page - 1]
-        return SimpleNamespace(
-            items=items, page_info=SimpleNamespace(total_pages=2)
-        )
+        return SimpleNamespace(items=items, page_info=SimpleNamespace(total_pages=2))
 
     monkeypatch.setattr(cloudflare_service, "list_zones", list_zones)
     assert reverse_proxy_service._active_zones("s") == ["z1", "z2"]
@@ -236,6 +232,7 @@ def sync_env(monkeypatch):
     monkeypatch.setattr(
         gateway_certificate_service, "load_paths", lambda _s: env.certificate
     )
+
     def build_http_config(rules, cert, *, platform):
         env.build_calls.append((rules, cert, platform))
         return "conf"
@@ -263,9 +260,7 @@ def test_sync_nginx_writes_config_and_warns_without_certificate(
     sync_env.rules = [_rule(enable_https=False)]
     sync_env.platform = SimpleNamespace(enable_https=True)
 
-    with caplog.at_level(
-        logging.WARNING, logger=reverse_proxy_service.logger.name
-    ):
+    with caplog.at_level(logging.WARNING, logger=reverse_proxy_service.logger.name):
         reverse_proxy_service.sync_to_gateway(object())
 
     assert sync_env.writes == [(nginx.NGINX_HTTP_CONF_PATH, "conf")]
@@ -290,9 +285,7 @@ def test_sync_nginx_warns_without_certificate_when_rule_enables_https(
     sync_env.rules = [_rule(enable_https=True)]
     sync_env.platform = None
 
-    with caplog.at_level(
-        logging.WARNING, logger=reverse_proxy_service.logger.name
-    ):
+    with caplog.at_level(logging.WARNING, logger=reverse_proxy_service.logger.name):
         reverse_proxy_service.sync_to_gateway(object())
 
     assert "尚未設定 HTTPS 憑證" in caplog.text
@@ -304,9 +297,7 @@ def test_sync_nginx_does_not_warn_without_certificate_when_no_https(
     sync_env.rules = [_rule(enable_https=False)]
     sync_env.platform = SimpleNamespace(enable_https=False)
 
-    with caplog.at_level(
-        logging.WARNING, logger=reverse_proxy_service.logger.name
-    ):
+    with caplog.at_level(logging.WARNING, logger=reverse_proxy_service.logger.name):
         reverse_proxy_service.sync_to_gateway(object())
 
     assert "尚未設定 HTTPS 憑證" not in caplog.text
@@ -322,9 +313,7 @@ def test_sync_nginx_does_not_warn_when_certificate_present(
     sync_env.platform = SimpleNamespace(enable_https=True)
     sync_env.certificate = certificate
 
-    with caplog.at_level(
-        logging.WARNING, logger=reverse_proxy_service.logger.name
-    ):
+    with caplog.at_level(logging.WARNING, logger=reverse_proxy_service.logger.name):
         reverse_proxy_service.sync_to_gateway(object())
 
     assert sync_env.writes == [(nginx.NGINX_HTTP_CONF_PATH, "conf")]
@@ -378,9 +367,7 @@ def test_sync_nginx_refreshes_config_after_lock(monkeypatch) -> None:
     monkeypatch.setattr(gw_repo, "get_gateway_config", lambda _s: config)
     monkeypatch.setattr(gw_repo, "get_decrypted_private_key", lambda _c: "PEM")
     monkeypatch.setattr(ssh_module, "create_key_client", lambda *a, **k: _Client())
-    monkeypatch.setattr(
-        nginx, "lock_config_writes", lambda _s: events.append("lock")
-    )
+    monkeypatch.setattr(nginx, "lock_config_writes", lambda _s: events.append("lock"))
     monkeypatch.setattr(rp_repo, "list_rules", lambda _s: [])
     monkeypatch.setattr(platform_entry_service, "load_entry", lambda _s: None)
     monkeypatch.setattr(
@@ -402,9 +389,7 @@ def test_sync_nginx_refreshes_config_after_lock(monkeypatch) -> None:
 
     assert events == ["lock", "refresh"]
     assert built == [
-        nginx.CertificatePaths(
-            certificate="/new/fullchain.pem", key="/new/privkey.pem"
-        )
+        nginx.CertificatePaths(certificate="/new/fullchain.pem", key="/new/privkey.pem")
     ]
 
 
@@ -447,9 +432,7 @@ def test_sync_nginx_uses_an_independent_session_for_the_lock(monkeypatch) -> Non
     )
     monkeypatch.setattr(rp_repo, "list_rules", lambda _s: events.append("list") or [])
     monkeypatch.setattr(platform_entry_service, "load_entry", lambda _s: None)
-    monkeypatch.setattr(
-        gateway_certificate_service, "load_paths", lambda _s: None
-    )
+    monkeypatch.setattr(gateway_certificate_service, "load_paths", lambda _s: None)
     monkeypatch.setattr(
         nginx, "build_http_config", lambda rules, cert, *, platform: "conf"
     )
@@ -474,9 +457,7 @@ def test_sync_nginx_uses_an_independent_session_for_the_lock(monkeypatch) -> Non
 
 def test_remove_rules_holds_one_lock_across_sync_and_delete(monkeypatch) -> None:
     events: list[str] = []
-    monkeypatch.setattr(
-        nginx, "lock_config_writes", lambda _s: events.append("lock")
-    )
+    monkeypatch.setattr(nginx, "lock_config_writes", lambda _s: events.append("lock"))
     monkeypatch.setattr(
         reverse_proxy_service,
         "_cleanup_managed_dns_record",
@@ -492,7 +473,8 @@ def test_remove_rules_holds_one_lock_across_sync_and_delete(monkeypatch) -> None
     )
 
     reverse_proxy_service._remove_rules(
-        object(), [SimpleNamespace(id="rule-1", zone_id=None, cloudflare_record_id=None)]
+        object(),
+        [SimpleNamespace(id="rule-1", zone_id=None, cloudflare_record_id=None)],
     )
 
     # 先同步排除後的 nginx、再清 DNS、最後刪 DB，整段只取一次鎖
@@ -576,9 +558,7 @@ def test_apply_rule_integrity_error_rolls_back(monkeypatch, apply_env) -> None:
         return SimpleNamespace(id="rec-new")
 
     monkeypatch.setattr(rp_repo, "create_rule", create)
-    monkeypatch.setattr(
-        cloudflare_service, "upsert_reverse_proxy_dns_record", upsert
-    )
+    monkeypatch.setattr(cloudflare_service, "upsert_reverse_proxy_dns_record", upsert)
     session = _Session()
     with pytest.raises(BadRequestError):
         _apply(session)
@@ -609,9 +589,7 @@ def _managed_record(rid: str = "orphan-1") -> SimpleNamespace:
     )
 
 
-@pytest.mark.parametrize(
-    "error_type", [GatewayTimeoutError, UpstreamServiceError]
-)
+@pytest.mark.parametrize("error_type", [GatewayTimeoutError, UpstreamServiceError])
 def test_apply_rule_dns_timeout_adopts_existing_record(
     monkeypatch, apply_env, error_type
 ) -> None:
@@ -893,7 +871,9 @@ def test_annotate_dns_records(monkeypatch) -> None:
     assert foreign.managed_by_system is False
 
 
-def test_annotate_dns_records_does_not_mark_external_records_by_name(monkeypatch) -> None:
+def test_annotate_dns_records_does_not_mark_external_records_by_name(
+    monkeypatch,
+) -> None:
     """同名但不是本系統建的紀錄不可標成「本系統建立」。
 
     已存 record id 的規則只認 id；名稱退回只給 A／CNAME，且只給還沒存
@@ -902,9 +882,7 @@ def test_annotate_dns_records_does_not_mark_external_records_by_name(monkeypatch
     rule_with_id = _rule(
         vmid=201, domain="app.example.com", cloudflare_record_id="rec-a"
     )
-    rule_without_id = _rule(
-        vmid=202, domain="y.example.com", cloudflare_record_id=None
-    )
+    rule_without_id = _rule(vmid=202, domain="y.example.com", cloudflare_record_id=None)
     monkeypatch.setattr(
         rp_repo, "list_rules", lambda _s: [rule_with_id, rule_without_id]
     )
@@ -997,13 +975,9 @@ def test_cleanup_managed_dns_record_paths(
     monkeypatch.setattr(cloudflare_service, "delete_reverse_proxy_dns_record", fail)
     # 刪除失敗要往外拋：吞掉的話規則一刪，zone／record id 就再也找不到。
     failing_rule = _rule()
-    with caplog.at_level(
-        logging.ERROR, logger=reverse_proxy_service.logger.name
-    ):
+    with caplog.at_level(logging.ERROR, logger=reverse_proxy_service.logger.name):
         with pytest.raises(RuntimeError, match="cloudflare down"):
-            reverse_proxy_service._cleanup_managed_dns_record(
-                object(), failing_rule
-            )
+            reverse_proxy_service._cleanup_managed_dns_record(object(), failing_rule)
     errors = [
         record
         for record in caplog.records
@@ -1243,12 +1217,16 @@ class _LockSession:
 _LOCK_EVENTS: list = []
 
 
-def test_apply_rule_sync_failure_compensates_inside_one_lock(monkeypatch, apply_env) -> None:
+def test_apply_rule_sync_failure_compensates_inside_one_lock(
+    monkeypatch, apply_env
+) -> None:
     """同步失敗清 DNS、刪規則要在鎖內完成，只取一次鎖。"""
     _LOCK_EVENTS.clear()
     monkeypatch.setattr(reverse_proxy_service, "Session", _LockSession)
     monkeypatch.setattr(
-        nginx, "lock_config_writes", lambda session: _LOCK_EVENTS.append(("lock", session))
+        nginx,
+        "lock_config_writes",
+        lambda session: _LOCK_EVENTS.append(("lock", session)),
     )
 
     def failing_sync(_s):
@@ -1269,14 +1247,18 @@ def test_apply_rule_sync_failure_compensates_inside_one_lock(monkeypatch, apply_
         _apply(_LockSession())
 
     lock_targets = [
-        event[1] for event in _LOCK_EVENTS if isinstance(event, tuple) and event[0] == "lock"
+        event[1]
+        for event in _LOCK_EVENTS
+        if isinstance(event, tuple) and event[0] == "lock"
     ]
     assert len(lock_targets) == 1
     assert _LOCK_EVENTS.index("sync") < _LOCK_EVENTS.index("cleanup")
     assert _LOCK_EVENTS.index("cleanup") < _LOCK_EVENTS.index("delete")
     delete_index = _LOCK_EVENTS.index("delete")
     unlock_index = next(
-        i for i, e in enumerate(_LOCK_EVENTS) if isinstance(e, tuple) and e[0] == "unlock"
+        i
+        for i, e in enumerate(_LOCK_EVENTS)
+        if isinstance(e, tuple) and e[0] == "unlock"
     )
     assert delete_index < unlock_index
     assert lock_targets[0].committed is True
@@ -1287,7 +1269,9 @@ def test_set_rule_indexing_sync_failure_restores_inside_one_lock(monkeypatch) ->
     _LOCK_EVENTS.clear()
     monkeypatch.setattr(reverse_proxy_service, "Session", _LockSession)
     monkeypatch.setattr(
-        nginx, "lock_config_writes", lambda session: _LOCK_EVENTS.append(("lock", session))
+        nginx,
+        "lock_config_writes",
+        lambda session: _LOCK_EVENTS.append(("lock", session)),
     )
     rule = _rule(allow_indexing=False)
 
@@ -1309,13 +1293,17 @@ def test_set_rule_indexing_sync_failure_restores_inside_one_lock(monkeypatch) ->
 
     assert rule.allow_indexing is False
     lock_targets = [
-        event[1] for event in _LOCK_EVENTS if isinstance(event, tuple) and event[0] == "lock"
+        event[1]
+        for event in _LOCK_EVENTS
+        if isinstance(event, tuple) and event[0] == "lock"
     ]
     assert len(lock_targets) == 1
     # 改成新值、同步失敗、改回原值，三步都在同一把鎖內
     assert _LOCK_EVENTS.index(("update", True)) < _LOCK_EVENTS.index("sync")
     assert _LOCK_EVENTS.index("sync") < _LOCK_EVENTS.index(("update", False))
     unlock_index = next(
-        i for i, e in enumerate(_LOCK_EVENTS) if isinstance(e, tuple) and e[0] == "unlock"
+        i
+        for i, e in enumerate(_LOCK_EVENTS)
+        if isinstance(e, tuple) and e[0] == "unlock"
     )
     assert _LOCK_EVENTS.index(("update", False)) < unlock_index

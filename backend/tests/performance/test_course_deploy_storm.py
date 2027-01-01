@@ -115,9 +115,7 @@ async def test_double_click_deploy_provisions_once(
     # _mark_requeued 退回 queued 等重排。計數下來證明重排路徑
     # 真的被走過（fixture 預設 stub 成 no-op，這裡換成計數版）。
     requeued: list[uuid.UUID] = []
-    monkeypatch.setattr(
-        registry, "_mark_requeued", lambda tid: requeued.append(tid)
-    )
+    monkeypatch.setattr(registry, "_mark_requeued", lambda tid: requeued.append(tid))
     done: list[uuid.UUID] = []
     lock = threading.Lock()
     release = threading.Event()

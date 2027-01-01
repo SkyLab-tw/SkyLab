@@ -20,9 +20,7 @@ def test_get_nodes_for_ha_raises_when_db_fails(
 
     monkeypatch.setattr(node_repo, "get_all_nodes", _boom)
 
-    with caplog.at_level(
-        logging.ERROR, logger="app.infrastructure.proxmox.router"
-    ):
+    with caplog.at_level(logging.ERROR, logger="app.infrastructure.proxmox.router"):
         with pytest.raises(RuntimeError, match="db down"):
             router.get_nodes_for_ha()
 
@@ -73,9 +71,7 @@ def test_update_node_online_swallows_errors_but_logs_error(
 
     monkeypatch.setattr(node_repo, "update_node_status", _boom)
 
-    with caplog.at_level(
-        logging.ERROR, logger="app.infrastructure.proxmox.router"
-    ):
+    with caplog.at_level(logging.ERROR, logger="app.infrastructure.proxmox.router"):
         assert router.update_node_online(5, False) is None
 
     assert any(
@@ -125,12 +121,8 @@ def test_fetch_cluster_nodes_without_node_items_raises_when_nodes_unavailable(
         lambda host, **kwargs: _NoNodeItemsClient(RuntimeError("nodes down")),
     )
 
-    with caplog.at_level(
-        logging.ERROR, logger="app.infrastructure.proxmox.router"
-    ):
-        with pytest.raises(
-            RuntimeError, match="did not list exactly one node"
-        ):
+    with caplog.at_level(logging.ERROR, logger="app.infrastructure.proxmox.router"):
+        with pytest.raises(RuntimeError, match="did not list exactly one node"):
             router.fetch_cluster_nodes("10.0.0.1", "u", "p", False, 10)
 
     assert any(
@@ -192,9 +184,7 @@ class _StatusDownClient:
     """``/cluster/status`` 失敗，``/nodes`` 的回應由測試指定。"""
 
     def __init__(self, nodes_result: Any) -> None:
-        self.cluster = SimpleNamespace(
-            status=SimpleNamespace(get=self._get_status)
-        )
+        self.cluster = SimpleNamespace(status=SimpleNamespace(get=self._get_status))
         self.nodes = SimpleNamespace(get=self._get_nodes)
         self._nodes_result = nodes_result
 
@@ -359,9 +349,7 @@ def test_fetch_cluster_nodes_no_node_items_multiple_nodes_raises(
     monkeypatch.setattr(
         router,
         "open_client",
-        lambda host, **kwargs: _NoNodeItemsClient(
-            [{"node": "pve1"}, {"node": "pve2"}]
-        ),
+        lambda host, **kwargs: _NoNodeItemsClient([{"node": "pve1"}, {"node": "pve2"}]),
     )
 
     with pytest.raises(RuntimeError, match="lists 2 nodes"):

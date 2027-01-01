@@ -34,9 +34,7 @@ def _dropped_issue_reasons(issues: list[CheckStepIssue]) -> list[str]:
     return [f"檢查步驟已略過（{issue.detail}）" for issue in issues]
 
 
-def _pop_recovered_issue(
-    dropped_issues: list[CheckStepIssue], step_index: int
-) -> None:
+def _pop_recovered_issue(dropped_issues: list[CheckStepIssue], step_index: int) -> None:
     """步驟改以通用指令復原時，依原始步驟索引拿掉它在第一次驗證裡的那筆剔除原因。"""
     for index, issue in enumerate(dropped_issues):
         if issue.step_index == step_index:

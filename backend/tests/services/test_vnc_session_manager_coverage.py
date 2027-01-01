@@ -299,7 +299,9 @@ async def test_start_session_discarded_when_class_recheck_fails(
     def not_watchable(_class_id: uuid.UUID) -> None:
         raise BadRequestError("class no longer available")
 
-    monkeypatch.setattr(VncSessionManager, "_recheck_class_still_watchable", _REAL_RECHECK)
+    monkeypatch.setattr(
+        VncSessionManager, "_recheck_class_still_watchable", _REAL_RECHECK
+    )
     monkeypatch.setattr(module, "_class_still_watchable", not_watchable)
 
     with pytest.raises(BadRequestError):
@@ -329,7 +331,9 @@ async def test_start_session_propagates_unexpected_recheck_error(
     def broken(_class_id: uuid.UUID) -> None:
         raise RuntimeError("database unavailable")
 
-    monkeypatch.setattr(VncSessionManager, "_recheck_class_still_watchable", _REAL_RECHECK)
+    monkeypatch.setattr(
+        VncSessionManager, "_recheck_class_still_watchable", _REAL_RECHECK
+    )
     monkeypatch.setattr(module, "_class_still_watchable", broken)
 
     with caplog.at_level(logging.ERROR, logger=module.__name__):

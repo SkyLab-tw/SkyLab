@@ -279,9 +279,7 @@ class _IpSetEntry:
         self._firewall.ipsets[self._name] = [
             entry for entry in entries if entry["cidr"] != self._cidr
         ]
-        self._firewall.record_ipset_write(
-            "ipset.entry.delete", self._name, self._cidr
-        )
+        self._firewall.record_ipset_write("ipset.entry.delete", self._name, self._cidr)
 
 
 __all__ = ["FakeGuestFirewall"]

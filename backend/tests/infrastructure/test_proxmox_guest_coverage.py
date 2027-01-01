@@ -137,7 +137,9 @@ def test_get_osinfo_returns_none_for_errors_and_odd_payloads(
     "ping_error",
     [
         ResourceException(403, "Forbidden", "Permission denied"),
-        ResourceException(500, "Internal Server Error", "QEMU guest agent is not running"),
+        ResourceException(
+            500, "Internal Server Error", "QEMU guest agent is not running"
+        ),
         requests.exceptions.ConnectionError("connection refused"),
         requests.exceptions.Timeout("timed out"),
     ],
@@ -177,7 +179,9 @@ def test_get_osinfo_raises_for_upstream_errors(
     "osinfo",
     [
         ResourceException(501, "Not Implemented", "command not supported"),
-        ResourceException(500, "Internal Server Error", "QEMU guest agent is not running"),
+        ResourceException(
+            500, "Internal Server Error", "QEMU guest agent is not running"
+        ),
         ResourceException(500, "No QEMU guest agent configured", ""),
         ResourceException(
             500,
@@ -319,7 +323,9 @@ def test_exec_lxc_bad_host_key_becomes_readable_502(
         raise paramiko.BadHostKeyException("10.0.0.21", _FakeKey(), _FakeKey())
 
     monkeypatch.setattr(guest, "get_connection_id_for_node", lambda _n: 3)
-    monkeypatch.setattr(guest, "get_proxmox_settings", lambda _cid: _settings("root@pam"))
+    monkeypatch.setattr(
+        guest, "get_proxmox_settings", lambda _cid: _settings("root@pam")
+    )
     monkeypatch.setattr(guest, "get_node_host", lambda _n: "10.0.0.21")
     monkeypatch.setattr(guest, "get_active_host", lambda _cid: "10.0.0.1")
     monkeypatch.setattr(guest, "create_password_client", _bad_key)

@@ -174,14 +174,16 @@ async def test_shutdown_cancellation_counts_dropped_by_rows(writer, monkeypatch)
 
     def dropped() -> float:
         return float(
-            metrics.AI_USAGE_WRITES.labels(source="platform", result="dropped")
-            ._value.get()
+            metrics.AI_USAGE_WRITES.labels(
+                source="platform", result="dropped"
+            )._value.get()
         )
 
     def persisted() -> float:
         return float(
-            metrics.AI_USAGE_WRITES.labels(source="platform", result="persisted")
-            ._value.get()
+            metrics.AI_USAGE_WRITES.labels(
+                source="platform", result="persisted"
+            )._value.get()
         )
 
     monkeypatch.setattr(usage_writer, "WAIT_SECONDS", 0.02)
@@ -885,12 +887,15 @@ async def test_per_account_ingress_cap_shared_across_credentials(monkeypatch):
         assert [response.status_code for response in results] == [200] * (cap + 1)
         assert not ai_capacity._per_account_ingress
         # 名額已歸還，同一帳號的新請求可以正常進入
-        assert (await send(same_account, SimpleNamespace(id="key-a2"))).status_code == 200
+        assert (
+            await send(same_account, SimpleNamespace(id="key-a2"))
+        ).status_code == 200
         assert not ai_capacity._per_account_ingress
     finally:
         gate.set()
         await asyncio.gather(
-            *tasks, *([other_task] if other_task is not None else []),
+            *tasks,
+            *([other_task] if other_task is not None else []),
             return_exceptions=True,
         )
 

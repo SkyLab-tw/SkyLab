@@ -253,9 +253,7 @@ class _FakeGuest:
         prefix = "vz" if guest_type == "lxc" else "qm"
         self.config = SimpleNamespace(get=self._get_config, put=self._put_config)
         self.status = SimpleNamespace(
-            current=SimpleNamespace(
-                get=lambda: {"status": pve.guests[vmid]["status"]}
-            ),
+            current=SimpleNamespace(get=lambda: {"status": pve.guests[vmid]["status"]}),
             start=SimpleNamespace(
                 post=lambda **_: pve.submit(
                     f"{prefix}start", vmid, lambda: self._set_status("running")
@@ -305,7 +303,9 @@ class _FakeGuest:
     def delete(self, **_params: Any) -> str:
         guest = self.pve.guests[self.vmid]
         if str(guest["config"].get("protection", "0")) == "1":
-            raise ResourceException(500, "error", "can't remove - protection mode enabled")
+            raise ResourceException(
+                500, "error", "can't remove - protection mode enabled"
+            )
         if guest["status"] == "running":
             raise ResourceException(500, "error", "VM is running - destroy failed")
         return self.pve.submit(
@@ -474,7 +474,9 @@ def _requests_error(reason: Exception) -> requests.exceptions.ConnectionError:
 NEVER_STARTED = [
     pytest.param(ALREADY_RUNNING, id="refused-500"),
     pytest.param(ResourceException(400, "Bad Request", "invalid"), id="refused-400"),
-    pytest.param(ResourceException(403, "Forbidden", "no permission"), id="refused-403"),
+    pytest.param(
+        ResourceException(403, "Forbidden", "no permission"), id="refused-403"
+    ),
     pytest.param(ResourceException(595, "Connection refused", ""), id="proxy-refused"),
     pytest.param(
         _requests_error(NewConnectionError(None, "refused")),  # type: ignore[arg-type]
@@ -494,7 +496,9 @@ MAY_HAVE_STARTED = [
         requests.exceptions.ConnectionError(ProtocolError("aborted")), id="aborted"
     ),
     pytest.param(ACTIVE_LOCK_TIMEOUT, id="active-lock"),
-    pytest.param(ResourceException(596, "Connection timed out", ""), id="proxy-timeout"),
+    pytest.param(
+        ResourceException(596, "Connection timed out", ""), id="proxy-timeout"
+    ),
     pytest.param(ResourceException(502, "Bad Gateway", ""), id="bad-gateway"),
     pytest.param(ResourceException(504, "Gateway Timeout", ""), id="gateway-timeout"),
     pytest.param(ResourceException(408, "Request Timeout", ""), id="request-timeout"),
@@ -646,7 +650,9 @@ def test_forty_minute_clone_succeeds_and_keeps_its_lease(
     assert pve.guests[VMID]["name"] == "student-vm"
     assert "protection" not in pve.guests[VMID]["config"]
     # 每次詢問進度都續租，間隔遠小於續租後的有效時間
-    gaps = [later - earlier for earlier, later in zip(renewals, renewals[1:], strict=False)]
+    gaps = [
+        later - earlier for earlier, later in zip(renewals, renewals[1:], strict=False)
+    ]
     assert max(gaps) <= leases.POLL_RENEW_SECONDS < leases.POLL_TTL_SECONDS
     assert _row(engine) is None
 
@@ -660,7 +666,10 @@ def test_power_action_still_gives_up_after_five_minutes(
     with Session(engine) as session:
         with pytest.raises(TimeoutError):
             with leases.lease(
-                session, VMID, "resource_control", ttl_seconds=leases.GPU_APPLY_TTL_SECONDS
+                session,
+                VMID,
+                "resource_control",
+                ttl_seconds=leases.GPU_APPLY_TTL_SECONDS,
             ):
                 operations.control(NODE, VMID, "qemu", "start")
 
@@ -1504,9 +1513,7 @@ def test_cleanup_that_fails_leaves_a_record_for_every_caller(
     pve.fail_with["destroy"] = ResourceException(500, "error", "storage is busy")
 
     # 沒有外層租約（排程收掉已取消申請單的機器）
-    assert (
-        provisioning_service.cleanup_failed_resource(NODE, VMID, "qemu") is False
-    )
+    assert provisioning_service.cleanup_failed_resource(NODE, VMID, "qemu") is False
     assert [fence["creates"]["name"] for fence in _fences(engine)] == ["student-vm"]
 
     pve.fail_with.clear()
@@ -1705,9 +1712,7 @@ def direct_creation(
     monkeypatch.setattr(
         svc.firewall_service, "setup_default_rules", lambda *_, **__: None
     )
-    monkeypatch.setattr(
-        svc.firewall_service, "get_vm_firewall_rules", lambda *_: []
-    )
+    monkeypatch.setattr(svc.firewall_service, "get_vm_firewall_rules", lambda *_: [])
 
     def create() -> object:
         with Session(engine) as session:
@@ -1827,9 +1832,7 @@ def test_machine_nobody_registered_before_the_kill_is_reclaimed(
 ) -> None:
     """複製完成到寫進 resources 之間被砍：機器與 IP 都要收得回來。"""
     with monkeypatch.context() as killing:
-        _kill_at(
-            killing, provisioning_service.firewall_service, "setup_default_rules"
-        )
+        _kill_at(killing, provisioning_service.firewall_service, "setup_default_rules")
         with pytest.raises(_Killed):
             direct_creation()
     assert VMID in pve.guests
@@ -1901,7 +1904,9 @@ def test_other_creations_are_not_queued_behind_a_slow_clone(
     seen: list[int] = []
     real_submit = pve.submit
 
-    def submit(kind: str, target: int, effect: Callable[[], None] = lambda: None) -> str:
+    def submit(
+        kind: str, target: int, effect: Callable[[], None] = lambda: None
+    ) -> str:
         if kind == "qmclone":
             assert operations._vmid_allocation_thread_lock.locked() is False
             # 另一個連線看得到已提交的 IP，也寫得進資料庫
@@ -2016,7 +2021,9 @@ def test_queued_ct_clone_keeps_its_lease_and_reports_progress(
     def second_clone() -> None:
         with Session(engine) as session:
             with leases.lease(session, VMID, "provision", ttl_seconds=60):
-                with operations.task_poll_hook(lambda: reports.append(time.monotonic())):
+                with operations.task_poll_hook(
+                    lambda: reports.append(time.monotonic())
+                ):
                     _clone_ct()
 
     def wait_for_reports(count: int) -> None:
@@ -2205,17 +2212,13 @@ def test_undo_reports_whether_the_ip_can_be_released(
     state = {"unresolved": False, "removed": True}
     abandoned: list[str] = []
     monkeypatch.setattr(leases, "current_lease_vmid", lambda: VMID)
-    monkeypatch.setattr(
-        leases, "has_unresolved_tasks", lambda: state["unresolved"]
-    )
+    monkeypatch.setattr(leases, "has_unresolved_tasks", lambda: state["unresolved"])
     monkeypatch.setattr(
         leases,
         "abandon_created_guest",
         lambda _node, *, resource_type, name: abandoned.append(name),
     )
-    monkeypatch.setattr(
-        svc, "_rollback_created_resource", lambda *_: state["removed"]
-    )
+    monkeypatch.setattr(svc, "_rollback_created_resource", lambda *_: state["removed"])
 
     def undo(*, created: bool) -> bool:
         return svc._undo_failed_creation(NODE, VMID, "qemu", name="vm", created=created)

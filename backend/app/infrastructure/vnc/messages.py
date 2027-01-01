@@ -186,9 +186,7 @@ class ServerMessageSplitter:
                 elif msg_type == 3:  # ServerCutText
                     self._stage = "cuttext_header"
                 else:
-                    raise RfbStreamError(
-                        f"unsupported server message type {msg_type}"
-                    )
+                    raise RfbStreamError(f"unsupported server message type {msg_type}")
             elif self._stage == "colormap_header":
                 self._require(5)
                 self._pos += 3  # padding + first-colour
@@ -263,9 +261,7 @@ class ServerMessageSplitter:
             elif self._stage == "hextile_subencoding":
                 self._subencoding = self._read_u8()
                 if self._subencoding & _HEXTILE_RAW:
-                    self._skip_remaining = (
-                        self._tile_w * self._tile_h * PIXEL_BYTES
-                    )
+                    self._skip_remaining = self._tile_w * self._tile_h * PIXEL_BYTES
                     self._stage = "hextile_raw"
                 else:
                     self._stage = "hextile_background"

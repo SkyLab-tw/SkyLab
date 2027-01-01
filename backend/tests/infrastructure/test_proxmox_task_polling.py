@@ -139,7 +139,9 @@ def test_non_transport_error_is_not_retried(monkeypatch, clock) -> None:
 
 
 @pytest.mark.parametrize("status_code", [595, 596, 597, 598, 599, 502, 503, 504])
-def test_transient_forwarding_error_keeps_waiting(monkeypatch, clock, status_code) -> None:
+def test_transient_forwarding_error_keeps_waiting(
+    monkeypatch, clock, status_code
+) -> None:
     api = _FakeApi(
         [ResourceException(status_code, "forwarding failed", "unreachable"), DONE],
         clock,
@@ -156,9 +158,7 @@ def test_transient_forwarding_error_keeps_waiting(monkeypatch, clock, status_cod
 def test_non_transient_resource_error_is_not_retried(
     monkeypatch, clock, status_code
 ) -> None:
-    api = _FakeApi(
-        [ResourceException(status_code, "error", "refused"), DONE], clock
-    )
+    api = _FakeApi([ResourceException(status_code, "error", "refused"), DONE], clock)
     _use_api(monkeypatch, api)
 
     with pytest.raises(ResourceException):
@@ -166,7 +166,9 @@ def test_non_transient_resource_error_is_not_retried(
     assert api.calls == 1
 
 
-def test_persistent_forwarding_error_gives_up_after_tolerance(monkeypatch, clock) -> None:
+def test_persistent_forwarding_error_gives_up_after_tolerance(
+    monkeypatch, clock
+) -> None:
     api = _FakeApi([RUNNING], clock, call_cost=30.0)
     api.results_tail = ResourceException(596, "Connection timed out", "")
     _use_api(monkeypatch, api)

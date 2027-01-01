@@ -74,7 +74,9 @@ def state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setattr(terminal, "get_ws_current_user", fake_get_ws_current_user)
     monkeypatch.setattr(
-        terminal, "require_resource_console_access", fake_require_resource_console_access
+        terminal,
+        "require_resource_console_access",
+        fake_require_resource_console_access,
     )
     monkeypatch.setattr(terminal, "terminal_session_manager", st["manager"])
     return st
@@ -101,9 +103,7 @@ async def test_permission_denied_is_refused_before_accepting(
     assert ws.close_calls == [(1008, "Permission denied")]
     assert state["session_closed"]
     assert state["manager"].calls == []
-    assert seen == [
-        {"session": state["session"], "user": state["user"], "vmid": VMID}
-    ]
+    assert seen == [{"session": state["session"], "user": state["user"], "vmid": VMID}]
 
 
 async def test_permission_check_unexpected_error_is_logged(
@@ -124,9 +124,7 @@ async def test_permission_check_unexpected_error_is_logged(
 
     assert ws.close_calls == [(1008, "Permission denied")]
     assert state["session_closed"]
-    assert seen == [
-        {"session": state["session"], "user": state["user"], "vmid": VMID}
-    ]
+    assert seen == [{"session": state["session"], "user": state["user"], "vmid": VMID}]
     assert any("permission check failed" in r.getMessage() for r in caplog.records)
 
 

@@ -405,10 +405,7 @@ async def analyze_attachments_itemwise(
         # 第一階段拆解就被截斷：附件內容一次送太多，拆解結果不可靠。
         # 保留截斷輪已消耗的用量，回傳可行動的錯誤而不是讓例外變成 500。
         recovered_metrics = _metrics_from_exception(exc)
-        error = (
-            "附件內容太多，模型輸出超過上限，無法一次拆解完成；"
-            "請拆分附件後再送出。"
-        )
+        error = "附件內容太多，模型輸出超過上限，無法一次拆解完成；請拆分附件後再送出。"
         return TeacherJudgeItemwiseResult(
             reply=f"這次無法逐項核查附件：{error}",
             proposal=None,

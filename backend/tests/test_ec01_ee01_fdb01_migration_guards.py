@@ -44,9 +44,7 @@ def test_ec01_dedupes_every_table_before_adding_unique_constraints(
 
     unique_at = _first_index(fake, "create_unique_constraint")
     preceding_sql = [
-        args[0]
-        for name, args, _kwargs in fake.calls[:unique_at]
-        if name == "execute"
+        args[0] for name, args, _kwargs in fake.calls[:unique_at] if name == "execute"
     ]
     joined = "\n".join(preceding_sql)
     # Every table that gains a unique constraint is deduped first, on the
@@ -85,9 +83,7 @@ def test_ec01_group_merge_deletes_surplus_members_before_deleting_group(
     monkeypatch.setattr(ec01, "op", fake)
     ec01.upgrade()
 
-    merge_sql = next(
-        sql for sql in _executed_sql(fake) if 'DELETE FROM "group"' in sql
-    )
+    merge_sql = next(sql for sql in _executed_sql(fake) if 'DELETE FROM "group"' in sql)
     # Members are copied to the kept group and batch jobs are repointed
     # first; the surplus group's own member rows must then be removed
     # explicitly, because their foreign key is NO ACTION, before the

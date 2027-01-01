@@ -169,9 +169,7 @@ def test_restore_zero_exit_codes_from_original_json(monkeypatch) -> None:
                 target_results_json={"targets": "not a list"},
             )
         )
-        malformed_id = _add_target(
-            connection, targets, malformed_run, "vmid:202", None
-        )
+        malformed_id = _add_target(connection, targets, malformed_run, "vmid:202", None)
 
         assert migration._restore_zero_exit_codes() == 4
         codes = _exit_codes(connection, targets)

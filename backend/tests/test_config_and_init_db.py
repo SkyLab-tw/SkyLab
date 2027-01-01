@@ -157,9 +157,22 @@ def test_smtp_ca_cert_file_defaults_to_system_store() -> None:
 
 def test_desktop_download_url_local_sentinel_serves_local_file() -> None:
     # env_ignore_empty 讓 DESKTOP_CLIENT_DOWNLOAD_URL= 無效，改用 "local" 錨點。
-    assert _make_settings(DESKTOP_CLIENT_DOWNLOAD_URL="local").DESKTOP_CLIENT_DOWNLOAD_URL == ""
-    assert _make_settings(DESKTOP_CLIENT_DOWNLOAD_URL=" LOCAL ").DESKTOP_CLIENT_DOWNLOAD_URL == ""
-    assert _make_settings(DESKTOP_CLIENT_MAC_DOWNLOAD_URL="local").DESKTOP_CLIENT_MAC_DOWNLOAD_URL == ""
+    assert (
+        _make_settings(DESKTOP_CLIENT_DOWNLOAD_URL="local").DESKTOP_CLIENT_DOWNLOAD_URL
+        == ""
+    )
+    assert (
+        _make_settings(
+            DESKTOP_CLIENT_DOWNLOAD_URL=" LOCAL "
+        ).DESKTOP_CLIENT_DOWNLOAD_URL
+        == ""
+    )
+    assert (
+        _make_settings(
+            DESKTOP_CLIENT_MAC_DOWNLOAD_URL="local"
+        ).DESKTOP_CLIENT_MAC_DOWNLOAD_URL
+        == ""
+    )
 
 
 def test_desktop_download_url_from_env_local_sentinel(

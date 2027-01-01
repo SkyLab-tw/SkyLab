@@ -167,7 +167,9 @@ def platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Platfo
     monkeypatch.setattr(
         operations,
         "control",
-        lambda _node, _vmid, _type, action, **_kw: platform.power_actions.append(action),
+        lambda _node, _vmid, _type, action, **_kw: platform.power_actions.append(
+            action
+        ),
     )
     monkeypatch.setattr(coordinator.time, "sleep", lambda _seconds: None)
     yield platform
@@ -396,7 +398,9 @@ def test_class_reclaim_cleans_up_a_machine_that_is_really_gone(
 
     monkeypatch.setattr(nat_service, "remove_nat_rules_for_vmid", lambda *_args: None)
     monkeypatch.setattr(
-        reverse_proxy_service, "remove_reverse_proxy_rules_for_vmid", lambda *_args: None
+        reverse_proxy_service,
+        "remove_reverse_proxy_rules_for_vmid",
+        lambda *_args: None,
     )
     platform.pve[platform.b] = FakeClusterApi([])
     platform.update_b(enabled=False)

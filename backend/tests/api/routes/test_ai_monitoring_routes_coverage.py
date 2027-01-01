@@ -611,4 +611,6 @@ async def test_runtime_snapshot_models_non_json_logs_error(
         snapshot = await ai_monitoring.get_litellm_runtime_snapshot(USER)
     assert snapshot["models"] == []
     messages = _error_messages(caplog)
-    assert any("/v1/models" in message and "non-JSON" in message for message in messages)
+    assert any(
+        "/v1/models" in message and "non-JSON" in message for message in messages
+    )

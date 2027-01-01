@@ -177,8 +177,7 @@ def test_chat_prompt_limits_tool_calls_per_round() -> None:
         in CHAT_PROPOSAL_SYSTEM_TEMPLATE
     )
     assert (
-        "list_checklist 與 get_checklist_item 不受此限"
-        in CHAT_PROPOSAL_SYSTEM_TEMPLATE
+        "list_checklist 與 get_checklist_item 不受此限" in CHAT_PROPOSAL_SYSTEM_TEMPLATE
     )
     assert "可在同一輪一次讀取多個項目" in CHAT_PROPOSAL_SYSTEM_TEMPLATE
     assert "每一輪最多呼叫 3 個工具" not in CHAT_PROPOSAL_SYSTEM_TEMPLATE
@@ -191,10 +190,7 @@ def test_chat_system_prompt_write_limit_exempts_read_tools() -> None:
         "每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item"
         in CHAT_SYSTEM_TEMPLATE
     )
-    assert (
-        "list_checklist 與 get_checklist_item 不受此限"
-        in CHAT_SYSTEM_TEMPLATE
-    )
+    assert "list_checklist 與 get_checklist_item 不受此限" in CHAT_SYSTEM_TEMPLATE
     assert "可在同一輪一次讀取多個項目" in CHAT_SYSTEM_TEMPLATE
     assert "每一輪最多呼叫 3 個工具" not in CHAT_SYSTEM_TEMPLATE
 
@@ -401,9 +397,9 @@ async def test_unknown_tool_is_not_forced_and_keeps_staged_proposal(
         entry.get("tool") != "proposal_status" for entry in result.tool_calls or []
     )
     # 未知工具不應被記成工具呼叫，成功的只有那一筆建立。
-    assert [
-        entry.get("tool") for entry in result.tool_calls or []
-    ] == ["create_checklist_item"]
+    assert [entry.get("tool") for entry in result.tool_calls or []] == [
+        "create_checklist_item"
+    ]
     assert result.proposal is not None
     assert [item["title"] for item in result.proposal] == ["nginx 服務"]
 
@@ -440,7 +436,10 @@ async def test_duplicate_title_retry_reads_existing_item_instead_of_recreating(
             {
                 "id": "check.1",
                 "title": "唯讀取證",
-                "collector": {"type": "command", "argv": ["systemctl", "is-active", "nginx"]},
+                "collector": {
+                    "type": "command",
+                    "argv": ["systemctl", "is-active", "nginx"],
+                },
                 "assertion": {"type": "returncode_equals", "expected": 0},
             }
         ],
@@ -514,9 +513,16 @@ async def test_duplicate_create_of_staged_item_is_already_staged(
     assert result.proposal is not None
     assert [item["title"] for item in result.proposal] == ["nginx 服務"]
     assert "未通過驗證" not in result.reply
-    assert len(
-        [entry for entry in result.tool_calls or [] if entry.get("tool") == "create_checklist_item"]
-    ) == 1
+    assert (
+        len(
+            [
+                entry
+                for entry in result.tool_calls or []
+                if entry.get("tool") == "create_checklist_item"
+            ]
+        )
+        == 1
+    )
 
 
 async def test_finalizer_unknown_tool_is_not_forced_and_keeps_reply(
@@ -732,7 +738,11 @@ def _client_completion(
             {
                 "message": message,
                 "finish_reason": finish
-                or ("tool_calls" if isinstance(message, dict) and message.get("tool_calls") else "stop"),
+                or (
+                    "tool_calls"
+                    if isinstance(message, dict) and message.get("tool_calls")
+                    else "stop"
+                ),
             }
         ],
         "usage": {
@@ -769,20 +779,24 @@ async def test_restatement_transport_failure_keeps_prose_and_staged_proposal(
     monkeypatch.setattr(
         chat_transport.teacher_judge_client, "create_chat_completion", fake_client
     )
-    content, _metrics, staged_ops, _rejected, _tool_calls = (
-        await proposal_tool_loop.run_proposal_tool_loop(
-            {
-                "messages": [{"role": "user", "content": "檢查 nginx"}],
-                "max_tokens": 4096,
-                "response_format": {"type": "json_object"},
-            },
-            rubric_context=json.dumps({"items": []}),
-            template_key="linux",
-            template_commands=[GENERAL_COMMAND],
-            machine_entries=None,
-            analysis_revision=None,
-            rubric_available=True,
-        )
+    (
+        content,
+        _metrics,
+        staged_ops,
+        _rejected,
+        _tool_calls,
+    ) = await proposal_tool_loop.run_proposal_tool_loop(
+        {
+            "messages": [{"role": "user", "content": "檢查 nginx"}],
+            "max_tokens": 4096,
+            "response_format": {"type": "json_object"},
+        },
+        rubric_context=json.dumps({"items": []}),
+        template_key="linux",
+        template_commands=[GENERAL_COMMAND],
+        machine_entries=None,
+        analysis_revision=None,
+        rubric_available=True,
     )
 
     assert len(calls) == 3
@@ -811,20 +825,24 @@ async def test_low_remaining_budget_does_not_issue_another_tool_round(
     monkeypatch.setattr(
         chat_transport.teacher_judge_client, "create_chat_completion", fake_client
     )
-    _content, _metrics, staged_ops, _rejected, _tool_calls = (
-        await proposal_tool_loop.run_proposal_tool_loop(
-            {
-                "messages": [{"role": "user", "content": "檢查 nginx"}],
-                "max_tokens": 4096,
-            },
-            rubric_context=json.dumps({"items": []}),
-            template_key="linux",
-            template_commands=[GENERAL_COMMAND],
-            machine_entries=None,
-            analysis_revision=None,
-            rubric_available=True,
-            completion_token_budget=800,
-        )
+    (
+        _content,
+        _metrics,
+        staged_ops,
+        _rejected,
+        _tool_calls,
+    ) = await proposal_tool_loop.run_proposal_tool_loop(
+        {
+            "messages": [{"role": "user", "content": "檢查 nginx"}],
+            "max_tokens": 4096,
+        },
+        rubric_context=json.dumps({"items": []}),
+        template_key="linux",
+        template_commands=[GENERAL_COMMAND],
+        machine_entries=None,
+        analysis_revision=None,
+        rubric_available=True,
+        completion_token_budget=800,
     )
 
     assert len(calls) == 1
@@ -848,19 +866,23 @@ async def test_tool_round_failure_after_staging_keeps_proposal(
 
     monkeypatch.setattr(chat_transport, "call_vllm_message", fake)
     patch_teacher_judge_vllm_settings(monkeypatch)
-    _content, _metrics, staged_ops, _rejected, _tool_calls = (
-        await proposal_tool_loop.run_proposal_tool_loop(
-            {
-                "messages": [{"role": "user", "content": "檢查 nginx"}],
-                "max_tokens": 4096,
-            },
-            rubric_context=json.dumps({"items": []}),
-            template_key="linux",
-            template_commands=[GENERAL_COMMAND],
-            machine_entries=None,
-            analysis_revision=None,
-            rubric_available=True,
-        )
+    (
+        _content,
+        _metrics,
+        staged_ops,
+        _rejected,
+        _tool_calls,
+    ) = await proposal_tool_loop.run_proposal_tool_loop(
+        {
+            "messages": [{"role": "user", "content": "檢查 nginx"}],
+            "max_tokens": 4096,
+        },
+        rubric_context=json.dumps({"items": []}),
+        template_key="linux",
+        template_commands=[GENERAL_COMMAND],
+        machine_entries=None,
+        analysis_revision=None,
+        rubric_available=True,
     )
 
     assert len(calls) == 2
@@ -886,20 +908,24 @@ async def test_force_plain_reply_failure_keeps_staged_proposal(
 
     monkeypatch.setattr(chat_transport, "call_vllm_message", fake)
     patch_teacher_judge_vllm_settings(monkeypatch)
-    content, _metrics, staged_ops, _rejected, _tool_calls = (
-        await proposal_tool_loop.run_proposal_tool_loop(
-            {
-                "messages": [{"role": "user", "content": "檢查 nginx"}],
-                "max_tokens": 4096,
-                "response_format": {"type": "json_object"},
-            },
-            rubric_context=json.dumps({"items": []}),
-            template_key="linux",
-            template_commands=[GENERAL_COMMAND],
-            machine_entries=None,
-            analysis_revision=None,
-            rubric_available=True,
-        )
+    (
+        content,
+        _metrics,
+        staged_ops,
+        _rejected,
+        _tool_calls,
+    ) = await proposal_tool_loop.run_proposal_tool_loop(
+        {
+            "messages": [{"role": "user", "content": "檢查 nginx"}],
+            "max_tokens": 4096,
+            "response_format": {"type": "json_object"},
+        },
+        rubric_context=json.dumps({"items": []}),
+        template_key="linux",
+        template_commands=[GENERAL_COMMAND],
+        machine_entries=None,
+        analysis_revision=None,
+        rubric_available=True,
     )
 
     assert len(calls) == 3
@@ -937,20 +963,24 @@ async def test_truncated_final_reply_keeps_staged_proposal_and_usage(
     monkeypatch.setattr(
         chat_transport.teacher_judge_client, "create_chat_completion", fake_client
     )
-    content, metrics, staged_ops, _rejected, _tool_calls = (
-        await proposal_tool_loop.run_proposal_tool_loop(
-            {
-                "messages": [{"role": "user", "content": "檢查 nginx"}],
-                "max_tokens": 4096,
-                "response_format": {"type": "json_object"},
-            },
-            rubric_context=json.dumps({"items": []}),
-            template_key="linux",
-            template_commands=[GENERAL_COMMAND],
-            machine_entries=None,
-            analysis_revision=None,
-            rubric_available=True,
-        )
+    (
+        content,
+        metrics,
+        staged_ops,
+        _rejected,
+        _tool_calls,
+    ) = await proposal_tool_loop.run_proposal_tool_loop(
+        {
+            "messages": [{"role": "user", "content": "檢查 nginx"}],
+            "max_tokens": 4096,
+            "response_format": {"type": "json_object"},
+        },
+        rubric_context=json.dumps({"items": []}),
+        template_key="linux",
+        template_commands=[GENERAL_COMMAND],
+        machine_entries=None,
+        analysis_revision=None,
+        rubric_available=True,
     )
 
     assert len(calls) == 3
@@ -1030,20 +1060,24 @@ async def test_truncated_after_staged_keeps_proposal_and_warns_batching(
 
     monkeypatch.setattr(chat_transport, "call_vllm_message", fake)
     patch_teacher_judge_vllm_settings(monkeypatch)
-    content, metrics, staged_ops, _rejected, _tool_calls = (
-        await proposal_tool_loop.run_proposal_tool_loop(
-            {
-                "messages": [{"role": "user", "content": "檢查 nginx 與其他服務"}],
-                "max_tokens": 4096,
-                "response_format": {"type": "json_object"},
-            },
-            rubric_context=json.dumps({"items": []}),
-            template_key="linux",
-            template_commands=[GENERAL_COMMAND],
-            machine_entries=None,
-            analysis_revision=None,
-            rubric_available=True,
-        )
+    (
+        content,
+        metrics,
+        staged_ops,
+        _rejected,
+        _tool_calls,
+    ) = await proposal_tool_loop.run_proposal_tool_loop(
+        {
+            "messages": [{"role": "user", "content": "檢查 nginx 與其他服務"}],
+            "max_tokens": 4096,
+            "response_format": {"type": "json_object"},
+        },
+        rubric_context=json.dumps({"items": []}),
+        template_key="linux",
+        template_commands=[GENERAL_COMMAND],
+        machine_entries=None,
+        analysis_revision=None,
+        rubric_available=True,
     )
 
     assert calls == 3

@@ -44,9 +44,10 @@ def _is_explicit_refusal(exc: ResourceException) -> bool:
     if status == 500:
         return _WORKER_REGISTRY_PATH not in str(exc)
     # 408 是逾時；502～504 與 59x 是中途的代理斷線或逾時，請求可能已經送到
-    return (
-        400 <= status < 500 and status != 408
-    ) or status in (501, _PVE_PROXY_CONNECT_FAILED)
+    return (400 <= status < 500 and status != 408) or status in (
+        501,
+        _PVE_PROXY_CONNECT_FAILED,
+    )
 
 
 __all__ = ["task_never_started"]

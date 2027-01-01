@@ -146,9 +146,7 @@ def _is_last_active_admin(*, session: Session, user_id: Any) -> bool:
     對方還在而把最後一位管理員降掉。
     """
     user_service._lock_last_admin_check(session)
-    return (
-        user_service._other_active_admin_count(session, exclude_user_id=user_id) == 0
-    )
+    return user_service._other_active_admin_count(session, exclude_user_id=user_id) == 0
 
 
 def _sync_role_from_directory(

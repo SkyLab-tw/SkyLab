@@ -106,9 +106,7 @@ async def test_on_start_prunes_tasks_removed_in_new_version(
         (heartbeat_service._task_key("scheduler", "removed"),),
     ) in calls
     # 另一迴圈的任務不該被清掉
-    assert not any(
-        name == "srem" and "wireguard" in str(args) for name, args in calls
-    )
+    assert not any(name == "srem" and "wireguard" in str(args) for name, args in calls)
     # 目前註冊清單寫進 per-loop key
     assert (
         "delete",
@@ -499,7 +497,8 @@ async def test_run_push_notifier_clears_web_push_heartbeat_when_disabled(
     assert [loop["loop"] for loop in snap.loops] == ["scheduler"]
     assert [(t["loop"], t["task"]) for t in snap.tasks] == [("scheduler", "a")]
     assert "web_push" not in state["sets"][heartbeat_service.LOOPS_SET]
-    assert "web_push:process_push_notifications" not in state["sets"][
-        heartbeat_service.TASKS_SET
-    ]
+    assert (
+        "web_push:process_push_notifications"
+        not in state["sets"][heartbeat_service.TASKS_SET]
+    )
     assert heartbeat_service._loop_key("web_push") not in state["hashes"]

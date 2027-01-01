@@ -31,9 +31,7 @@ def _clean_ai_api_text(value: str, *, field: str, min_length: int) -> str:
         raise ValueError(t("validation.no_control_characters"))
     stripped = value.strip()
     if len(stripped) < min_length:
-        raise ValueError(
-            t("validation.string_too_short", field=field, min=min_length)
-        )
+        raise ValueError(t("validation.string_too_short", field=field, min=min_length))
     return stripped
 
 
@@ -65,9 +63,7 @@ class AIAPIRequestReview(BaseModel):
     def _validate_review_comment(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        cleaned = _clean_ai_api_text(
-            value, field="review_comment", min_length=0
-        )
+        cleaned = _clean_ai_api_text(value, field="review_comment", min_length=0)
         return cleaned or None
 
 

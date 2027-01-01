@@ -95,7 +95,9 @@ def test_delete_teacher_with_classes_does_not_promise_transfer(lang: str) -> Non
     for stale in ("轉移", "reassign", "別の担当者に移"):
         assert stale not in message, message
     # 仍要說明不能刪除，並給出實際可行的替代做法：停用帳號。
-    assert any(word in message for word in ("無法刪除", "Cannot delete", "削除できません"))
+    assert any(
+        word in message for word in ("無法刪除", "Cannot delete", "削除できません")
+    )
     assert any(word in message for word in ("停用", "disable", "無効化"))
 
 
@@ -108,11 +110,16 @@ def _manual_text(rel_path: str) -> str:
     [
         ("website/manual/account.md", ["reassign the class", "disable the account or"]),
         ("website/zh-TW/manual/account.md", ["轉移班級", "停用帳號或"]),
-        ("website/manual/admin-users.md", ["hand the class over", "disable the account or"]),
+        (
+            "website/manual/admin-users.md",
+            ["hand the class over", "disable the account or"],
+        ),
         ("website/zh-TW/manual/admin-users.md", ["把班級交接出去", "先停用帳號或"]),
     ],
 )
-def test_manuals_do_not_promise_class_transfer(rel_path: str, forbidden: list[str]) -> None:
+def test_manuals_do_not_promise_class_transfer(
+    rel_path: str, forbidden: list[str]
+) -> None:
     text = _manual_text(rel_path)
     for stale in forbidden:
         assert stale not in text, (rel_path, stale)
@@ -123,7 +130,12 @@ def test_manuals_do_not_promise_class_transfer(rel_path: str, forbidden: list[st
     [
         (
             "website/manual/account.md",
-            ["class records", "cannot be deleted", "no longer used", "disable the account"],
+            [
+                "class records",
+                "cannot be deleted",
+                "no longer used",
+                "disable the account",
+            ],
         ),
         (
             "website/zh-TW/manual/account.md",

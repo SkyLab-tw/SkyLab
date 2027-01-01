@@ -71,7 +71,11 @@ _HOST_MAP = _parse_map(_CONFIG, "$http_host", "skylab_proxy_host")
 
 
 def _redact_request(value: str) -> str:
-    return _apply_map(_REQUEST_MAPS[1], _apply_map(_REQUEST_MAPS[0], value, "$request"), "$skylab_request_no_token")
+    return _apply_map(
+        _REQUEST_MAPS[1],
+        _apply_map(_REQUEST_MAPS[0], value, "$request"),
+        "$skylab_request_no_token",
+    )
 
 
 def _redact_referer(value: str) -> str:
@@ -172,7 +176,9 @@ def test_ws_location_suppresses_error_log_with_token() -> None:
 
 def _proxy_redirect_rule() -> tuple[str, str]:
     """解析範本裡唯一的 proxy_redirect 規則，回傳 (來源前綴, 替換前綴)。"""
-    matches = re.findall(r"^\s*proxy_redirect\s+(\S+)\s+(\S+);\s*$", _CONFIG, re.MULTILINE)
+    matches = re.findall(
+        r"^\s*proxy_redirect\s+(\S+)\s+(\S+);\s*$", _CONFIG, re.MULTILINE
+    )
     assert len(matches) == 1, f"應只有一條 proxy_redirect 規則，實際：{matches}"
     return matches[0]
 
@@ -196,7 +202,10 @@ def test_proxy_redirect_is_server_level_and_not_overridden() -> None:
     assert source == "http://$skylab_proxy_host/"
     assert target == "$skylab_forwarded_proto://$skylab_proxy_host/"
     server_block = _CONFIG.split("server {", 1)[1]
-    assert f"proxy_redirect {source} {target};" in server_block.split("\n    location ", 1)[0]
+    assert (
+        f"proxy_redirect {source} {target};"
+        in server_block.split("\n    location ", 1)[0]
+    )
     assert "proxy_redirect default" not in _CONFIG
 
 
@@ -206,11 +215,15 @@ def test_proxy_redirect_restores_https_for_backend_redirects() -> None:
     # 純 http 請求改寫後不變。
     host = "example.edu:8082"
     assert (
-        _apply_proxy_redirect("http://example.edu:8082/api/v1/ai-proxy/models", host, "https")
+        _apply_proxy_redirect(
+            "http://example.edu:8082/api/v1/ai-proxy/models", host, "https"
+        )
         == "https://example.edu:8082/api/v1/ai-proxy/models"
     )
     assert (
-        _apply_proxy_redirect("http://example.edu:8082/api/v1/ai-proxy/models", host, "http")
+        _apply_proxy_redirect(
+            "http://example.edu:8082/api/v1/ai-proxy/models", host, "http"
+        )
         == "http://example.edu:8082/api/v1/ai-proxy/models"
     )
     assert _apply_proxy_redirect("http://example.edu:8082/", host, "https") == (

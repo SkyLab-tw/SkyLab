@@ -254,17 +254,14 @@ def _complete_config(**overrides) -> dict:
 def test_config_matches_request_vm(config, expected) -> None:
     req = _request(cores=2, memory=2048)
     assert (
-        coordinator._config_matches_request(config, req, "10.0.0.9", "qemu")
-        is expected
+        coordinator._config_matches_request(config, req, "10.0.0.9", "qemu") is expected
     )
 
 
 def test_config_matches_request_vm_requires_hostpci_for_gpu() -> None:
     req = _request(cores=2, memory=2048, gpu_mapping_id="gpu-1")
     assert (
-        coordinator._config_matches_request(
-            _complete_config(), req, "10.0.0.9", "qemu"
-        )
+        coordinator._config_matches_request(_complete_config(), req, "10.0.0.9", "qemu")
         is False
     )
     assert (
@@ -522,9 +519,7 @@ def test_adopt_half_configured_machine_is_removed(monkeypatch) -> None:
         lambda s, vmid, **kw: released.append((vmid, kw)),
     )
 
-    assert (
-        coordinator._adopt_existing_resource(session=session, request=req) is None
-    )
+    assert coordinator._adopt_existing_resource(session=session, request=req) is None
     assert cleaned == [("pve2", 321, "qemu", "host-1")]
     assert released == [(321, {"restore_reservation": True})]
     assert session.commits == 1
@@ -543,9 +538,7 @@ def test_adopt_half_configured_cleanup_failure_defers(monkeypatch) -> None:
         lambda *a, **k: False,
     )
     with pytest.raises(coordinator._AdoptTransient):
-        coordinator._adopt_existing_resource(
-            session=_FakeSession(), request=_request()
-        )
+        coordinator._adopt_existing_resource(session=_FakeSession(), request=_request())
 
 
 def test_adopt_config_unreadable_defers(monkeypatch) -> None:
@@ -562,9 +555,7 @@ def test_adopt_config_unreadable_defers(monkeypatch) -> None:
 
     monkeypatch.setattr(coordinator, "_machine_fully_configured", _unreadable)
     with pytest.raises(coordinator._AdoptTransient):
-        coordinator._adopt_existing_resource(
-            session=_FakeSession(), request=_request()
-        )
+        coordinator._adopt_existing_resource(session=_FakeSession(), request=_request())
 
 
 def test_adopt_get_config_resource_exception_defers(monkeypatch) -> None:
@@ -596,9 +587,7 @@ def test_adopt_get_config_resource_exception_defers(monkeypatch) -> None:
     )
 
     with pytest.raises(coordinator._AdoptTransient):
-        coordinator._adopt_existing_resource(
-            session=_FakeSession(), request=_request()
-        )
+        coordinator._adopt_existing_resource(session=_FakeSession(), request=_request())
     assert cleaned == []
 
 
@@ -915,7 +904,9 @@ def test_provision_orphan_delete_failure_keeps_ip(monkeypatch) -> None:
         lambda **kw: _request(status=VMRequestStatus.cancelled),
     )
     monkeypatch.setattr(
-        coordinator.provisioning_service, "_ensure_resource_stopped", lambda *a, **k: None
+        coordinator.provisioning_service,
+        "_ensure_resource_stopped",
+        lambda *a, **k: None,
     )
 
     def _delete_fails(*_a, **_kw):
@@ -929,7 +920,9 @@ def test_provision_orphan_delete_failure_keeps_ip(monkeypatch) -> None:
         lambda _s, vmid, **_kw: attempts.append(vmid),
     )
 
-    assert coordinator._provision_new_resource(session=_FakeSession(), request=req) is None
+    assert (
+        coordinator._provision_new_resource(session=_FakeSession(), request=req) is None
+    )
     assert attempts == []
     assert finish_session.commits == 1
 
@@ -958,7 +951,9 @@ def test_provision_orphan_release_failure_is_tolerated(monkeypatch) -> None:
         lambda **kw: _request(status=VMRequestStatus.cancelled),
     )
     monkeypatch.setattr(
-        coordinator.provisioning_service, "cleanup_failed_resource", lambda *a, **k: True
+        coordinator.provisioning_service,
+        "cleanup_failed_resource",
+        lambda *a, **k: True,
     )
 
     def _release_fails(*_a, **_kw):
@@ -972,7 +967,9 @@ def test_provision_orphan_release_failure_is_tolerated(monkeypatch) -> None:
         lambda vmid, **kw: left.append((vmid, kw)),
     )
 
-    assert coordinator._provision_new_resource(session=_FakeSession(), request=req) is None
+    assert (
+        coordinator._provision_new_resource(session=_FakeSession(), request=req) is None
+    )
     assert left == [(505, {"node": "pve1"})]
     assert finish_session.rollbacks >= 1
     assert finish_session.commits == 1
@@ -1716,6 +1713,7 @@ def test_due_starts_stale_recovery_cleans_network_rules_before_clear(
         "_cleanup_stale_network_rules",
         lambda *, session, vmid: order.append(f"rules:{vmid}"),
     )
+
     # 把 release_ip 的記錄也接進同一個順序清單
     def _release(session, vmid, **kw):
         order.append(f"release:{vmid}")
@@ -2047,9 +2045,7 @@ def test_due_stops_skips_machine_with_open_mining_incident(
     會毀掉待審的記憶體狀態。也不寫自動關機時間，事件結案後下一輪恢復。"""
     req = _request(vmid=35, end_at=NOW - timedelta(minutes=5))
     session = _patch_due_stops_running(monkeypatch, [req], noop_audit=noop_audit)
-    monkeypatch.setattr(
-        coordinator.mining_repo, "has_open_incident", lambda **kw: True
-    )
+    monkeypatch.setattr(coordinator.mining_repo, "has_open_incident", lambda **kw: True)
     controls: list = []
     monkeypatch.setattr(
         coordinator.proxmox_service, "control", lambda *a, **k: controls.append(a)
@@ -2115,7 +2111,9 @@ def test_due_stops_skips_without_vmid_and_already_stopped(
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
-def _patch_due_stops_running(monkeypatch, rows: list[VMRequest], *, noop_audit) -> _FakeSession:
+def _patch_due_stops_running(
+    monkeypatch, rows: list[VMRequest], *, noop_audit
+) -> _FakeSession:
     """把到期關機的 PVE 查詢釘成全部在跑；set_auto_stop 只記錄不 commit。"""
     session = _patch_due_stops(monkeypatch, rows)
     monkeypatch.setattr(
@@ -2133,9 +2131,7 @@ def _patch_due_stops_running(monkeypatch, rows: list[VMRequest], *, noop_audit) 
         "get_resource_by_vmid",
         lambda **kw: SimpleNamespace(auto_stop_at=None),
     )
-    monkeypatch.setattr(
-        coordinator.resource_repo, "set_auto_stop", lambda **kw: None
-    )
+    monkeypatch.setattr(coordinator.resource_repo, "set_auto_stop", lambda **kw: None)
     return session
 
 
@@ -2234,7 +2230,9 @@ def test_due_stops_counts_failed_task_as_sent(
     )
 
 
-def test_due_stops_rolls_back_and_continues_after_error(monkeypatch, noop_audit) -> None:
+def test_due_stops_rolls_back_and_continues_after_error(
+    monkeypatch, noop_audit
+) -> None:
     """第一台出資料庫錯誤時 rollback，同輪後面的機器仍要關機。"""
     first = _request(vmid=40, end_at=NOW - timedelta(minutes=5))
     second = _request(vmid=41, end_at=NOW - timedelta(minutes=5))
@@ -2275,9 +2273,7 @@ def test_due_stops_commits_audit_before_later_machine_fails(
         return {"status": "running"}
 
     monkeypatch.setattr(coordinator.proxmox_service, "get_status", _status)
-    monkeypatch.setattr(
-        coordinator.proxmox_service, "control", lambda *a, **k: None
-    )
+    monkeypatch.setattr(coordinator.proxmox_service, "control", lambda *a, **k: None)
 
     assert coordinator.process_due_request_stops() == 1
     assert len(noop_audit) == 1

@@ -79,7 +79,9 @@ def test_shipped_system_ai_config_has_no_backend_node_gpu_map(
     # 進版控的共用設定不能寫死某一台節點的 GPU 數，否則節點名稱恰好相同
     # 但沒有顯卡的部署會被誤報；各節點的實際數量應由即時來源計算。
     monkeypatch.setattr(
-        system_config, "CONFIG_FILE", system_config.BACKEND_ROOT / "config" / "system-ai.json"
+        system_config,
+        "CONFIG_FILE",
+        system_config.BACKEND_ROOT / "config" / "system-ai.json",
     )
     config = system_config.load_system_ai_config()
     assert "backend_node_gpu_map" not in config.template_recommendation.model_dump()

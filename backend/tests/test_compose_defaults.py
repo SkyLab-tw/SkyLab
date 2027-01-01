@@ -57,8 +57,10 @@ def _influxdb_entrypoint_script() -> str:
     entrypoint = _compose()["services"]["influxdb"]["entrypoint"]
     assert entrypoint[:2] == ["/bin/sh", "-c"]
     # compose 把 $$ 還原成 $；/entrypoint.sh 換成印出標記，測試不真的啟動
-    return entrypoint[2].replace("$$", "$").replace(
-        'exec /entrypoint.sh "$@"', 'printf "started|%s" "$*"'
+    return (
+        entrypoint[2]
+        .replace("$$", "$")
+        .replace('exec /entrypoint.sh "$@"', 'printf "started|%s" "$*"')
     )
 
 
@@ -80,7 +82,9 @@ def test_influxdb_bind_address_is_visible_inside_the_container() -> None:
     assert env["INFLUXDB_BIND_ADDRESS"] == "${INFLUXDB_BIND_ADDRESS:-127.0.0.1}"
 
 
-def _run_entrypoint(bind: str, password: str, token: str) -> subprocess.CompletedProcess[str]:
+def _run_entrypoint(
+    bind: str, password: str, token: str
+) -> subprocess.CompletedProcess[str]:
     env = {
         **os.environ,
         "INFLUXDB_BIND_ADDRESS": bind,
@@ -95,7 +99,9 @@ def _run_entrypoint(bind: str, password: str, token: str) -> subprocess.Complete
     )
 
 
-@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="POSIX sh required")
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("sh") is None, reason="POSIX sh required"
+)
 @pytest.mark.parametrize(
     ("bind", "password", "token"),
     [
@@ -125,12 +131,17 @@ def test_influxdb_entrypoint_explains_initialized_volume_keeps_credentials() -> 
     assert "switch the CLI to the new token" in script
     assert "reset the admin password" in script
     assert "finally delete the old token" in script
-    assert "delete both the influxdb-data and influxdb-config volumes and reinitialize" in script
+    assert (
+        "delete both the influxdb-data and influxdb-config volumes and reinitialize"
+        in script
+    )
     assert script.count("influxdb-config") == 2
     assert "website/guides/monitoring.md" in script
 
 
-@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="POSIX sh required")
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("sh") is None, reason="POSIX sh required"
+)
 @pytest.mark.parametrize(
     ("bind", "password", "token"),
     [
@@ -163,7 +174,10 @@ def test_docs_do_not_claim_empty_smtp_falls_back_to_mailcatcher() -> None:
     assert "the platform sends no mail" in deployment_en
     assert "平台不寄信" in deployment_zh
 
-    for relative in ("website/guides/development.md", "website/zh-TW/guides/development.md"):
+    for relative in (
+        "website/guides/development.md",
+        "website/zh-TW/guides/development.md",
+    ):
         text = _read_repo_text(relative)
         assert "unless you set `SMTP_HOST` in `.env`" not in text
         assert "除非 `.env` 設了 `SMTP_HOST`" not in text
@@ -189,9 +203,16 @@ def test_troubleshooting_requires_all_four_mailcatcher_settings() -> None:
 
 
 def test_upgrade_docs_warn_about_removed_mailcatcher_default() -> None:
-    for relative in ("website/operations/upgrade.md", "website/zh-TW/operations/upgrade.md"):
+    for relative in (
+        "website/operations/upgrade.md",
+        "website/zh-TW/operations/upgrade.md",
+    ):
         text = _read_repo_text(relative)
-        for assignment in ("SMTP_HOST=mailcatcher", "SMTP_PORT=1025", "EMAILS_FROM_EMAIL"):
+        for assignment in (
+            "SMTP_HOST=mailcatcher",
+            "SMTP_PORT=1025",
+            "EMAILS_FROM_EMAIL",
+        ):
             assert assignment in text
     assert "no longer defaults an empty `SMTP_HOST` to MailCatcher" in _read_repo_text(
         "website/operations/upgrade.md"

@@ -769,9 +769,7 @@ def test_update_storage_partial_update_only_overwrites_sent_fields(
         update_result=(_storage(), ["pve1"]),
     )
 
-    routes.update_storage(
-        7, SESSION, ADMIN, ProxmoxStorageUpdate(enabled=False)
-    )
+    routes.update_storage(7, SESSION, ADMIN, ProxmoxStorageUpdate(enabled=False))
 
     assert calls[0]["enabled"] is False
     assert calls[0]["speed_tier"] is None
@@ -820,9 +818,7 @@ def test_update_connection_forgets_old_host_key_when_host_changes(
                 setattr(existing, field, value)
         return existing
 
-    _update_repo(
-        monkeypatch, existing, [existing], update_impl=_apply_in_place
-    )
+    _update_repo(monkeypatch, existing, [existing], update_impl=_apply_in_place)
 
     routes.update_connection(
         1,
@@ -953,9 +949,7 @@ def test_delete_connection_forgets_node_host_keys(monkeypatch, audits) -> None:
             ]
         ),
     )
-    monkeypatch.setattr(
-        routes, "_resource_vmids_on_connection", lambda *a, **k: []
-    )
+    monkeypatch.setattr(routes, "_resource_vmids_on_connection", lambda *a, **k: [])
     monkeypatch.setattr(
         routes,
         "proxmox_storage_repo",
@@ -1051,9 +1045,7 @@ def test_sync_connection_success(monkeypatch, audits) -> None:
     assert "2 nodes, 4 storages" in audits.audit[0]["details"]
 
 
-def test_sync_connection_reports_failed_nodes_as_warnings(
-    monkeypatch, audits
-) -> None:
+def test_sync_connection_reports_failed_nodes_as_warnings(monkeypatch, audits) -> None:
     """主同步成功但個別節點讀不到 Storage 時，回應要帶 warnings、稽核
     要記失敗節點，不可只回 success=True 讓管理員誤以為全部同步完成。"""
     from app.services.proxmox.connection_sync_service import SyncInventoryResult
@@ -1144,9 +1136,7 @@ def test_create_connection_duplicate_name_is_conflict(monkeypatch, audits) -> No
     )
 
     with pytest.raises(ConflictError) as exc:
-        routes.create_connection(
-            SESSION, ADMIN, _connection_create(name="機房A")
-        )
+        routes.create_connection(SESSION, ADMIN, _connection_create(name="機房A"))
     assert exc.value.status_code == 409
     assert created == []
 
@@ -1225,9 +1215,7 @@ def test_update_connection_integrity_error_rolls_back(monkeypatch) -> None:
     assert session.rollbacks == 1
 
 
-def test_update_connection_renaming_to_free_name_succeeds(
-    monkeypatch, audits
-) -> None:
+def test_update_connection_renaming_to_free_name_succeeds(monkeypatch, audits) -> None:
     existing = _existing_conn(1, name="lab")
     _update_repo(monkeypatch, existing, [existing])
 
@@ -1250,9 +1238,7 @@ def test_update_connection_unsetting_default_is_rejected(monkeypatch) -> None:
     assert calls == []
 
 
-def test_update_connection_unsetting_non_default_succeeds(
-    monkeypatch, audits
-) -> None:
+def test_update_connection_unsetting_non_default_succeeds(monkeypatch, audits) -> None:
     existing = _existing_conn(1, is_default=False)
     _update_repo(monkeypatch, existing, [existing])
 
@@ -1285,9 +1271,7 @@ def test_reuses_stored_password_elsewhere(updates, should_block) -> None:
 def test_reuses_stored_password_allows_when_nothing_stored() -> None:
     existing = _existing_conn(encrypted_password=None)
     assert (
-        routes._reuses_stored_password_elsewhere(
-            existing, {"host": "attacker.example"}
-        )
+        routes._reuses_stored_password_elsewhere(existing, {"host": "attacker.example"})
         is False
     )
 
@@ -1414,15 +1398,11 @@ def test_sync_now_all_failed(monkeypatch, audits) -> None:
     assert audits.invalidated == [True]
 
 
-def test_sync_now_rolls_back_after_db_error_and_continues(
-    monkeypatch, audits
-) -> None:
+def test_sync_now_rolls_back_after_db_error_and_continues(monkeypatch, audits) -> None:
     # 第一條撞到資料庫錯誤（flush 失敗後 session 必須 rollback 才能再用），
     # 第二條仍要同步成功，而且錯誤訊息要用進迴圈前記下的名稱。
     session = _FakeSession()
-    _all_connections(
-        monkeypatch, [_conn(1, name="bad"), _conn(2, name="ok")]
-    )
+    _all_connections(monkeypatch, [_conn(1, name="bad"), _conn(2, name="ok")])
 
     def inventory(_session, conn):
         if conn.id == 1:
@@ -1447,9 +1427,7 @@ def test_sync_now_rolls_back_after_value_error_and_continues(
     monkeypatch, audits
 ) -> None:
     session = _FakeSession()
-    _all_connections(
-        monkeypatch, [_conn(1, name="bad"), _conn(2, name="ok")]
-    )
+    _all_connections(monkeypatch, [_conn(1, name="bad"), _conn(2, name="ok")])
 
     def inventory(_session, conn):
         if conn.id == 1:

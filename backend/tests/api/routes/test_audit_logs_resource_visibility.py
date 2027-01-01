@@ -31,7 +31,9 @@ def test_resource_audit_logs_delegate_to_get_resource_logs(
 
     # 只有新函式：route 若還呼叫 get_all 會直接 AttributeError
     monkeypatch.setattr(
-        audit_route, "audit_service", SimpleNamespace(get_resource_logs=get_resource_logs)
+        audit_route,
+        "audit_service",
+        SimpleNamespace(get_resource_logs=get_resource_logs),
     )
     viewer = SimpleNamespace(id=uuid.uuid4(), role=role)
     session = object()

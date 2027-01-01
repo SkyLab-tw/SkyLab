@@ -65,14 +65,13 @@ class Settings(BaseSettings):
         "releases/latest/download/SkyLab-Connect-mac-universal.dmg"
     )
 
-    @field_validator(
-        "DESKTOP_CLIENT_DOWNLOAD_URL", "DESKTOP_CLIENT_MAC_DOWNLOAD_URL"
-    )
+    @field_validator("DESKTOP_CLIENT_DOWNLOAD_URL", "DESKTOP_CLIENT_MAC_DOWNLOAD_URL")
     @classmethod
     def _desktop_download_url_local(cls, value: str) -> str:
         if isinstance(value, str) and value.strip().lower() == "local":
             return ""
         return value
+
     # Desktop VPN control plane. The public endpoint host falls back to the
     # configured Gateway VM host when left empty.
     WIREGUARD_ENDPOINT_HOST: str = ""
@@ -217,8 +216,7 @@ class Settings(BaseSettings):
     def _smtp_tls_and_ssl_are_exclusive(self) -> Self:
         if self.SMTP_TLS and self.SMTP_SSL:
             raise ValueError(
-                "SMTP_TLS and SMTP_SSL are mutually exclusive; "
-                "enable only one of them."
+                "SMTP_TLS and SMTP_SSL are mutually exclusive; enable only one of them."
             )
         return self
 

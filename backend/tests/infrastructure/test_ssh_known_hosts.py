@@ -60,9 +60,7 @@ def test_default_path_prefers_shared_volume_dir(
     monkeypatch.delenv("SSH_KNOWN_HOSTS_FILE", raising=False)
     monkeypatch.setattr(ssh_client_module, "_SHARED_KNOWN_HOSTS_DIR", str(shared))
 
-    assert ssh_client_module._known_hosts_file() == str(
-        shared / "skylab_known_hosts"
-    )
+    assert ssh_client_module._known_hosts_file() == str(shared / "skylab_known_hosts")
     assert (shared / "skylab_known_hosts").exists()
 
 
@@ -150,7 +148,9 @@ def test_writes_leave_no_temp_files(tmp_path, monkeypatch: pytest.MonkeyPatch) -
     ]
 
 
-def test_compose_mounts_same_named_volume_at_shared_dir_for_backend_and_worker() -> None:
+def test_compose_mounts_same_named_volume_at_shared_dir_for_backend_and_worker() -> (
+    None
+):
     """預設路徑賴著 compose 把同一個具名 volume 掛在 /app/data 給
     backend 與 worker；兩邊掛的不一樣，known_hosts 又會各自一份。"""
     compose = yaml.safe_load(

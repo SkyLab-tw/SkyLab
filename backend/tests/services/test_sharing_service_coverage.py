@@ -105,6 +105,7 @@ def state(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(
         svc.audit_service, "log_action", lambda **kw: st["audits"].append(kw)
     )
+
     def _cancel(**kw: Any) -> int:
         st["cancel_calls"].append(kw)
         return st["cancelled"]
@@ -393,9 +394,7 @@ def test_transfer_rejects_template_update_temp_vm(
             return SimpleNamespace(name="範本 A")
         return None
 
-    monkeypatch.setattr(
-        deletion_service, "updating_template_of_temp_vm", _updating
-    )
+    monkeypatch.setattr(deletion_service, "updating_template_of_temp_vm", _updating)
     session = _FakeSession()
     with pytest.raises(ConflictError):
         svc.transfer_ownership(

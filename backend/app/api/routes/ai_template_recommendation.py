@@ -262,7 +262,9 @@ async def recommend(
                     raise
                 # PVE 讀不到映像清單時仍給一份規格配置（作業系統留給使用者在表單選），
                 # 不要整個請求失敗、只剩一句「已保留你的需求」
-                logger.exception("Unable to load resource options for AI recommendation")
+                logger.exception(
+                    "Unable to load resource options for AI recommendation"
+                )
                 return {
                     "lxc_os_images": [],
                     "vm_operating_systems": [],
@@ -289,7 +291,9 @@ async def recommend(
                     open_ended=open_ended,
                 )
             except Exception:
-                logger.exception("Unable to recompute GPU options for the picked schedule")
+                logger.exception(
+                    "Unable to recompute GPU options for the picked schedule"
+                )
                 return None
 
     live_nodes_task = asyncio.create_task(

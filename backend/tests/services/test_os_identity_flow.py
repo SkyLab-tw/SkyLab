@@ -208,9 +208,7 @@ def test_machine_context_os_token_comes_from_resource_guest_os(
     assert "os=linux/ubuntu 24.04 (high)" in context
     # 測試資料真的有這台機器的 IP（兩張 IP 表都有），才驗得到不洩漏
     assert (
-        db.exec(
-            select(IpAllocation).where(IpAllocation.ip_address == _TEST_IP)
-        ).first()
+        db.exec(select(IpAllocation).where(IpAllocation.ip_address == _TEST_IP)).first()
         is not None
     )
     assert (

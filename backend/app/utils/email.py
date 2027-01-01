@@ -37,8 +37,8 @@ def render_email_template(*, template_name: str, context: dict[str, Any]) -> str
     ).read_text()
     # 開 autoescape：密碼等使用者輸入的值含 < 或 & 時，必須跳脫成實體，
     # 否則會被郵件程式當成標籤或實體解析，收件人看到的密碼就不完整。
-    rendered: str = Environment(autoescape=True).from_string(template_str).render(
-        context
+    rendered: str = (
+        Environment(autoescape=True).from_string(template_str).render(context)
     )
     return rendered
 

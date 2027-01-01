@@ -699,9 +699,7 @@ def create_artifact_set(
         )
 
     if not build_results:
-        raise HTTPException(
-            status_code=422, detail=t("artifact.no_creatable_items")
-        )
+        raise HTTPException(status_code=422, detail=t("artifact.no_creatable_items"))
     set_id = uuid.uuid4()
     version_by_node: dict[str, int] = {}
     if artifact_set_id is not None:
@@ -714,7 +712,9 @@ def create_artifact_set(
             ).all()
         )
         if not previous_rows:
-            raise HTTPException(status_code=404, detail=t("artifact.script_set_not_found"))
+            raise HTTPException(
+                status_code=404, detail=t("artifact.script_set_not_found")
+            )
         if any(
             previous.session_id != session_id
             or previous.source_file_id != source_file_id
@@ -879,17 +879,13 @@ def approve_artifact(
             select(TeacherJudgeScriptArtifact).where(
                 TeacherJudgeScriptArtifact.teaching_class_id == teaching_class_id,
                 TeacherJudgeScriptArtifact.session_id == artifact.session_id,
-                TeacherJudgeScriptArtifact.artifact_set_id
-                == artifact.artifact_set_id,
+                TeacherJudgeScriptArtifact.artifact_set_id == artifact.artifact_set_id,
             )
         ).all()
         if (
             siblings
-            and all(
-                row.status == TeacherJudgeScriptStatus.approved for row in siblings
-            )
-            and workspace.active_artifact_set_id
-            in (None, artifact.artifact_set_id)
+            and all(row.status == TeacherJudgeScriptStatus.approved for row in siblings)
+            and workspace.active_artifact_set_id in (None, artifact.artifact_set_id)
         ):
             workspace.active_artifact_set_id = artifact.artifact_set_id
             workspace.updated_at = _now()

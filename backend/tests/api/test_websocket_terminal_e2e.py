@@ -113,7 +113,9 @@ def client(
     monkeypatch.setattr(terminal, "terminal_session_manager", manager)
     monkeypatch.setattr(terminal, "get_ws_current_user", fake_get_ws_current_user)
     monkeypatch.setattr(
-        terminal, "require_resource_console_access", fake_require_resource_console_access
+        terminal,
+        "require_resource_console_access",
+        fake_require_resource_console_access,
     )
 
     @asynccontextmanager

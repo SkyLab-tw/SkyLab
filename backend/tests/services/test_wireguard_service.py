@@ -62,7 +62,9 @@ def _default_wireguard_db_helpers(monkeypatch) -> None:
         lambda *args, **kwargs: False,
     )
     monkeypatch.setattr(wireguard_service, "_list_peers_by_user", lambda **_: [])
-    monkeypatch.setattr(wireguard_service, "_ensure_pve_listing_available", lambda: None)
+    monkeypatch.setattr(
+        wireguard_service, "_ensure_pve_listing_available", lambda: None
+    )
 
 
 def _public_key(seed: int = 1) -> str:
@@ -238,9 +240,7 @@ def test_resource_targets_prefer_allocated_ip_over_guest_reported_ip(
     def _publishable(_session, ip_address, *, vmid):
         checked.append((ip_address, vmid))
 
-    monkeypatch.setattr(
-        wireguard_service, "assert_publishable_vm_ip", _publishable
-    )
+    monkeypatch.setattr(wireguard_service, "assert_publishable_vm_ip", _publishable)
 
     targets = wireguard_service._resource_targets(
         session=object(), user_id=uuid.uuid4()
@@ -404,9 +404,7 @@ def test_connect_reuses_device_address_and_activates_only_after_gateway_sync(
 
     def _fake_save(**kwargs):
         saved_active_states.append(kwargs["peer"].active)
-        events.append(
-            ("save", kwargs["peer"].active, kwargs["peer"].public_key)
-        )
+        events.append(("save", kwargs["peer"].active, kwargs["peer"].public_key))
         return kwargs["peer"]
 
     def _fake_sync(**_kwargs):
@@ -812,7 +810,10 @@ def test_get_or_create_peer_rejects_when_user_at_device_limit(monkeypatch) -> No
     )
 
     with pytest.raises(
-        ConflictError, match=re.escape(t("wireguard.tooManyDevices", limit=wireguard_service._MAX_PEERS_PER_USER))
+        ConflictError,
+        match=re.escape(
+            t("wireguard.tooManyDevices", limit=wireguard_service._MAX_PEERS_PER_USER)
+        ),
     ):
         wireguard_service._get_or_create_peer(
             session=object(),
@@ -841,7 +842,9 @@ class _EvictionSession:
         self.commits += 1
 
 
-def test_get_or_create_peer_evicts_oldest_revoked_peer_when_at_limit(monkeypatch) -> None:
+def test_get_or_create_peer_evicts_oldest_revoked_peer_when_at_limit(
+    monkeypatch,
+) -> None:
     user_id = uuid.uuid4()
     now = datetime.now(UTC)
     oldest_revoked = WireGuardPeer(
@@ -1013,7 +1016,10 @@ def test_get_or_create_peer_does_not_evict_current_manual_config(monkeypatch) ->
     )
 
     with pytest.raises(
-        ConflictError, match=re.escape(t("wireguard.tooManyDevices", limit=wireguard_service._MAX_PEERS_PER_USER))
+        ConflictError,
+        match=re.escape(
+            t("wireguard.tooManyDevices", limit=wireguard_service._MAX_PEERS_PER_USER)
+        ),
     ):
         wireguard_service._get_or_create_peer(
             session=object(),
@@ -1036,7 +1042,9 @@ def test_activate_peer_marks_never_activated_peer_revoked_on_sync_failure(
         active=False,
     )
     monkeypatch.setattr(wireguard_service, "_resource_targets", lambda **_: [])
-    monkeypatch.setattr(wireguard_service, "_endpoint_host", lambda _: "192.168.100.143")
+    monkeypatch.setattr(
+        wireguard_service, "_endpoint_host", lambda _: "192.168.100.143"
+    )
     monkeypatch.setattr(
         wireguard_service,
         "_sync_gateway_peer",
@@ -1076,7 +1084,9 @@ def test_activate_peer_keeps_previously_activated_peer_on_sync_failure(
         last_connected_at=datetime.now(UTC),
     )
     monkeypatch.setattr(wireguard_service, "_resource_targets", lambda **_: [])
-    monkeypatch.setattr(wireguard_service, "_endpoint_host", lambda _: "192.168.100.143")
+    monkeypatch.setattr(
+        wireguard_service, "_endpoint_host", lambda _: "192.168.100.143"
+    )
     monkeypatch.setattr(
         wireguard_service,
         "_sync_gateway_peer",
@@ -1360,9 +1370,7 @@ def test_owner_unusable_for_wireguard_covers_inactive_deleted_and_missing() -> N
         return User(**values)
 
     assert _real_owner_unusable(_Session(None), uuid.uuid4()) is True
-    assert (
-        _real_owner_unusable(_Session(_user(is_active=False)), uuid.uuid4()) is True
-    )
+    assert _real_owner_unusable(_Session(_user(is_active=False)), uuid.uuid4()) is True
     assert (
         _real_owner_unusable(
             _Session(_user(deleted_at=datetime.now(UTC))), uuid.uuid4()
@@ -1495,7 +1503,13 @@ def test_reconcile_expired_loop_skips_peer_renewed_before_its_turn(
         active=True,
         expires_at=datetime.now(UTC) - timedelta(minutes=1),
         endpoints=[
-            {"vmid": 101, "name": "", "service": "ssh", "host": "10.10.1.10", "port": 22}
+            {
+                "vmid": 101,
+                "name": "",
+                "service": "ssh",
+                "host": "10.10.1.10",
+                "port": 22,
+            }
         ],
     )
     real_list_expired = wireguard_service.peer_repo.list_expired_active
@@ -1547,7 +1561,13 @@ def test_reconcile_active_loop_skips_peer_disconnected_before_its_turn(
         active=True,
         expires_at=datetime.now(UTC) + timedelta(hours=1),
         endpoints=[
-            {"vmid": 101, "name": "", "service": "ssh", "host": "10.10.1.10", "port": 22}
+            {
+                "vmid": 101,
+                "name": "",
+                "service": "ssh",
+                "host": "10.10.1.10",
+                "port": 22,
+            }
         ],
     )
 
@@ -1604,7 +1624,13 @@ def test_reconcile_active_loop_skips_peer_disconnected_during_targets(
         active=True,
         expires_at=datetime.now(UTC) + timedelta(hours=1),
         endpoints=[
-            {"vmid": 101, "name": "", "service": "ssh", "host": "10.10.1.10", "port": 22}
+            {
+                "vmid": 101,
+                "name": "",
+                "service": "ssh",
+                "host": "10.10.1.10",
+                "port": 22,
+            }
         ],
     )
 
@@ -1837,9 +1863,13 @@ def test_activate_peer_computes_targets_before_lock_and_holds_lock_until_save(
 
     session = OrderingSession()
     monkeypatch.setattr(
-        wireguard_service, "_resource_targets", lambda **_: events.append("targets") or []
+        wireguard_service,
+        "_resource_targets",
+        lambda **_: events.append("targets") or [],
     )
-    monkeypatch.setattr(wireguard_service, "_endpoint_host", lambda _: "192.168.100.143")
+    monkeypatch.setattr(
+        wireguard_service, "_endpoint_host", lambda _: "192.168.100.143"
+    )
 
     def fake_sync(**_kwargs):
         assert session.commits == 0
@@ -1888,7 +1918,9 @@ def test_refresh_rejects_peer_disconnected_before_lock(monkeypatch) -> None:
         wireguard_service.peer_repo, "get_by_user_device", lambda **_: peer
     )
     monkeypatch.setattr(wireguard_service, "_resource_targets", lambda **_: [])
-    monkeypatch.setattr(wireguard_service, "_endpoint_host", lambda _: "192.168.100.143")
+    monkeypatch.setattr(
+        wireguard_service, "_endpoint_host", lambda _: "192.168.100.143"
+    )
     monkeypatch.setattr(
         wireguard_service,
         "_sync_gateway_peer",
@@ -1941,7 +1973,9 @@ def test_sync_gateway_peer_inactive_same_key_cleanup_removes_peer(
         old_peer_active=False,
     )
 
-    trap_line = next(line for line in scripts[0].splitlines() if line.startswith("trap "))
+    trap_line = next(
+        line for line in scripts[0].splitlines() if line.startswith("trap ")
+    )
     assert f"peer {_public_key(1)} remove" in trap_line
     assert "allowed-ips" not in trap_line
     assert "10.250.0.8 . 10.10.1.11 . 22" in trap_line
@@ -2011,8 +2045,12 @@ def test_gateway_state_id_checks_units_are_active(monkeypatch) -> None:
     assert wireguard_service._gateway_state_id(object()) == "boot\n1\n2"
     script = commands[0]
     wg_check = script.index("systemctl is-active --quiet wg-quick@")
-    firewall_check = script.index('systemctl is-active --quiet "$SKYLAB_WG_FIREWALL_UNIT"')
-    assert wg_check < firewall_check < script.index("cat /proc/sys/kernel/random/boot_id")
+    firewall_check = script.index(
+        'systemctl is-active --quiet "$SKYLAB_WG_FIREWALL_UNIT"'
+    )
+    assert (
+        wg_check < firewall_check < script.index("cat /proc/sys/kernel/random/boot_id")
+    )
     assert "set -eu" in script[:wg_check]
 
 
@@ -2116,9 +2154,27 @@ def test_resource_targets_preserves_unknown_from_existing_endpoints(
         session=object(),
         user_id=uuid.uuid4(),
         existing_endpoints=[
-            {"vmid": 102, "name": "unknown", "service": "ssh", "host": "10.10.1.11", "port": 22},
-            {"vmid": 102, "name": "unknown", "service": "rdp", "host": "10.10.1.11", "port": 3389},
-            {"vmid": 999, "name": "gone", "service": "ssh", "host": "10.10.1.99", "port": 22},
+            {
+                "vmid": 102,
+                "name": "unknown",
+                "service": "ssh",
+                "host": "10.10.1.11",
+                "port": 22,
+            },
+            {
+                "vmid": 102,
+                "name": "unknown",
+                "service": "rdp",
+                "host": "10.10.1.11",
+                "port": 3389,
+            },
+            {
+                "vmid": 999,
+                "name": "gone",
+                "service": "ssh",
+                "host": "10.10.1.99",
+                "port": 22,
+            },
         ],
     )
 
@@ -2202,15 +2258,19 @@ def test_reconcile_preserves_unknown_endpoint_and_removes_gone(monkeypatch) -> N
         "_sync_gateway_peer",
         lambda **kwargs: sync_calls.append(kwargs),
     )
-    monkeypatch.setattr(
-        wireguard_service.peer_repo, "save", lambda **kw: kw["peer"]
-    )
+    monkeypatch.setattr(wireguard_service.peer_repo, "save", lambda **kw: kw["peer"])
 
     wireguard_service.reconcile_once()
 
     assert len(sync_calls) == 1
     assert sync_calls[0]["new_endpoints"] == [
-        {"vmid": 101, "name": "running", "service": "ssh", "host": "10.10.1.10", "port": 22},
+        {
+            "vmid": 101,
+            "name": "running",
+            "service": "ssh",
+            "host": "10.10.1.10",
+            "port": 22,
+        },
         {"vmid": 102, "name": "", "service": "ssh", "host": "10.10.1.11", "port": 22},
     ]
     assert peer.allowed_endpoints == sync_calls[0]["new_endpoints"]
@@ -2245,9 +2305,7 @@ def test_reconcile_with_unknown_updates_gateway_state_id(monkeypatch) -> None:
         "_sync_gateway_peer",
         lambda **kwargs: sync_calls.append(kwargs),
     )
-    monkeypatch.setattr(
-        wireguard_service.peer_repo, "save", lambda **kw: kw["peer"]
-    )
+    monkeypatch.setattr(wireguard_service.peer_repo, "save", lambda **kw: kw["peer"])
 
     wireguard_service.reconcile_once()
 

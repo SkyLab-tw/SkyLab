@@ -103,9 +103,7 @@ def retry_reservations(monkeypatch):
         )
         return {}
 
-    monkeypatch.setattr(
-        svc.ip_management_service, "reserve_ips", fake_reserve_ips
-    )
+    monkeypatch.setattr(svc.ip_management_service, "reserve_ips", fake_reserve_ips)
     return calls
 
 
@@ -353,6 +351,7 @@ def test_recover_requires_enrollment(session, monkeypatch):
     user = uuid.uuid4()
     task = _task(session, job, user, status=BatchProvisionTaskStatus.failed)
     _resource(session, vmid=503, job_id=job.id, user_id=user)
+
     def found(vmid, *, strict=False):
         assert strict is True
         return {}
@@ -382,14 +381,10 @@ def test_recover_finds_resource_built_by_earlier_job_for_same_node(
         status=BatchProvisionJobStatus.completed,
         created_at=get_datetime_utc() - timedelta(minutes=40),
     )
-    old_job.template_params = {
-        "ip_reservation_prefix": f"{item.id}:{node.node_key}"
-    }
+    old_job.template_params = {"ip_reservation_prefix": f"{item.id}:{node.node_key}"}
     session.add(old_job)
     session.commit()
-    _task(
-        session, old_job, user, status=BatchProvisionTaskStatus.completed
-    )
+    _task(session, old_job, user, status=BatchProvisionTaskStatus.completed)
     _resource(session, vmid=505, job_id=old_job.id, user_id=user)
     new_job = _job(session, item, status=BatchProvisionJobStatus.failed)
     node.batch_job_id = new_job.id
@@ -588,7 +583,7 @@ def test_retry_recovered_tasks_activate_class(session, monkeypatch):
         created_at=get_datetime_utc() - timedelta(hours=1),
     )
     _node(session, item, job_id=job.id)
-    task =_task(session, job, uuid.uuid4(), status=BatchProvisionTaskStatus.failed)
+    task = _task(session, job, uuid.uuid4(), status=BatchProvisionTaskStatus.failed)
 
     def recover(**kw):
         kw["task"].status = BatchProvisionTaskStatus.completed
@@ -1030,9 +1025,7 @@ def test_provision_class_aborts_when_roster_changes_during_reserve(
 
     def reserve_while_roster_changes(_session, *, class_id, **_kw):
         with Session(session.get_bind()) as other:
-            other.add(
-                TeachingClassStudent(class_id=class_id, user_id=uuid.uuid4())
-            )
+            other.add(TeachingClassStudent(class_id=class_id, user_id=uuid.uuid4()))
             other.commit()
 
     monkeypatch.setattr(

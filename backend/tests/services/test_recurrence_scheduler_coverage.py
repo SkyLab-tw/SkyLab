@@ -802,9 +802,7 @@ def test_boot_one_propagates_converting_lookup_failure(monkeypatch) -> None:
     def lookup_failed(session, vmid: int) -> bool:
         raise RuntimeError("database unavailable")
 
-    monkeypatch.setattr(
-        resource_service, "_is_converting_to_template", lookup_failed
-    )
+    monkeypatch.setattr(resource_service, "_is_converting_to_template", lookup_failed)
 
     with pytest.raises(RuntimeError, match="database unavailable"):
         rs._boot_one(
@@ -1029,9 +1027,7 @@ def test_filter_due_for_boot_status_failure_logs_warning(monkeypatch, caplog) ->
     assert "cannot look up status for vmid=4" in caplog.text
 
 
-def test_stop_one_skips_when_reread_shows_extended_stop(
-    stop_env, monkeypatch
-) -> None:
+def test_stop_one_skips_when_reread_shows_extended_stop(stop_env, monkeypatch) -> None:
     """清單查出到處理之間使用者已延長，重讀看到較晚的 auto_stop_at
     就不能用舊值關機。"""
     stop_env["info"] = {"node": "pve1", "type": "qemu", "status": "running"}
@@ -1147,10 +1143,9 @@ def test_stop_one_timeout_then_stopped_syncs_onboot_and_clears(
     monkeypatch.setattr(
         rs.proxmox_service,
         "sync_onboot",
-        lambda node, vmid, rtype, action: sync_calls.append(
-            (node, vmid, rtype, action)
-        )
-        or True,
+        lambda node, vmid, rtype, action: (
+            sync_calls.append((node, vmid, rtype, action)) or True
+        ),
     )
 
     rs._stop_one(resource=_resource())
@@ -1217,17 +1212,15 @@ def test_boot_one_lxc_start_timeout_is_finalized_next_round(
     monkeypatch.setattr(
         resource_service,
         "ensure_lxc_login_password",
-        lambda **kw: lxc_calls.append(("password", kw["node"], kw["vmid"]))
-        or False,
+        lambda **kw: lxc_calls.append(("password", kw["node"], kw["vmid"])) or False,
     )
     sync_calls: list[tuple] = []
     monkeypatch.setattr(
         rs.proxmox_service,
         "sync_onboot",
-        lambda node, vmid, rtype, action: sync_calls.append(
-            (node, vmid, rtype, action)
-        )
-        or True,
+        lambda node, vmid, rtype, action: (
+            sync_calls.append((node, vmid, rtype, action)) or True
+        ),
     )
     stops: list[dict] = []
     monkeypatch.setattr(
@@ -1296,9 +1289,7 @@ def _finalize_setup(
         return SimpleNamespace(auto_stop_at=current_auto_stop)
 
     monkeypatch.setattr(rs.resource_repo, "get_resource_by_vmid", _get_resource)
-    monkeypatch.setattr(
-        rs.mining_guard, "is_held", lambda session, vmid: held
-    )
+    monkeypatch.setattr(rs.mining_guard, "is_held", lambda session, vmid: held)
     monkeypatch.setattr(
         rs.gpu_change_guard, "is_applying", lambda session, vmid: applying
     )
@@ -1310,22 +1301,21 @@ def _finalize_setup(
     monkeypatch.setattr(
         resource_service,
         "ensure_lxc_platform_key",
-        lambda **kw: env["key_calls"].append((kw["node"], kw["vmid"]))
-        or key_ok,
+        lambda **kw: env["key_calls"].append((kw["node"], kw["vmid"])) or key_ok,
     )
     monkeypatch.setattr(
         resource_service,
         "ensure_lxc_login_password",
-        lambda **kw: env["password_calls"].append((kw["node"], kw["vmid"]))
-        or password_ok,
+        lambda **kw: (
+            env["password_calls"].append((kw["node"], kw["vmid"])) or password_ok
+        ),
     )
     monkeypatch.setattr(
         rs.proxmox_service,
         "sync_onboot",
-        lambda node, vmid, rtype, action: env["sync_calls"].append(
-            (node, vmid, rtype, action)
-        )
-        or True,
+        lambda node, vmid, rtype, action: (
+            env["sync_calls"].append((node, vmid, rtype, action)) or True
+        ),
     )
     monkeypatch.setattr(
         rs.resource_repo,

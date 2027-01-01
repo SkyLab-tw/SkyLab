@@ -173,7 +173,9 @@ def _clear_leftover_provisioning(session: Session, request: object) -> bool:
     if not provisioning_service.cleanup_failed_resource(
         node,
         vmid,
-        str(existing.get("type") or scheduling_policy.resource_type_for_request(request)),  # type: ignore[arg-type]
+        str(
+            existing.get("type") or scheduling_policy.resource_type_for_request(request)
+        ),  # type: ignore[arg-type]
         name=str(hostname) if hostname else None,
     ):
         logger.warning(

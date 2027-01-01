@@ -94,9 +94,7 @@ def test_dismiss_missing_proposal_uses_i18n_message(
     db = make_session()
     class_id, item = _chat_session(db)
     monkeypatch.setattr(teacher_judge_sessions, "_access", lambda *args: None)
-    monkeypatch.setattr(
-        teacher_judge_sessions, "get_session", lambda *args: item
-    )
+    monkeypatch.setattr(teacher_judge_sessions, "get_session", lambda *args: item)
 
     with pytest.raises(HTTPException) as exc:
         teacher_judge_sessions.dismiss_message_proposal(
@@ -135,9 +133,7 @@ async def test_structured_validation_failure_keeps_code_and_item_ids(
         )
 
     monkeypatch.setattr(teacher_judge_sessions, "chat_with_rubric", fake_chat)
-    monkeypatch.setattr(
-        teacher_judge_sessions, "build_chat_assistant", failing_build
-    )
+    monkeypatch.setattr(teacher_judge_sessions, "build_chat_assistant", failing_build)
     monkeypatch.setattr(
         teacher_judge_sessions,
         "recover_chat_failure",

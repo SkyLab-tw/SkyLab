@@ -43,9 +43,11 @@ def test_parse_stream_payload_usage_only_chunk_has_no_content() -> None:
 
 
 def test_parse_stream_payload_reports_error_event() -> None:
-    assert script._parse_stream_payload(
-        {"error": {"message": "upstream timeout"}}
-    ) == ("", False, "upstream timeout")
+    assert script._parse_stream_payload({"error": {"message": "upstream timeout"}}) == (
+        "",
+        False,
+        "upstream timeout",
+    )
     assert script._parse_stream_payload({"error": "boom"}) == ("", False, "boom")
 
 
@@ -147,7 +149,9 @@ def test_rate_limit_detail_info_reads_scope() -> None:
     assert script._rate_limit_detail_info(
         {"scope": "in_progress", "current": 3, "limit": 3}
     ) == ("in_progress", "3/3")
-    assert script._rate_limit_detail_info({"scope": "account", "current": 20, "limit": 20}) == (
+    assert script._rate_limit_detail_info(
+        {"scope": "account", "current": 20, "limit": 20}
+    ) == (
         "account",
         "20/20",
     )
@@ -167,9 +171,7 @@ class _Fake429Response:
         }
 
 
-def _install_rate_limit_clients(
-    monkeypatch: pytest.MonkeyPatch, scope: str
-) -> None:
+def _install_rate_limit_clients(monkeypatch: pytest.MonkeyPatch, scope: str) -> None:
     monkeypatch.setattr(
         script,
         "_fetch_rate_limit_status",

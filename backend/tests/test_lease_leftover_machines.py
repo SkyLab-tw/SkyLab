@@ -366,9 +366,7 @@ def test_machine_without_a_name_is_not_a_remnant(engine: Engine, pve: FakePve) -
 
 
 @pytest.fixture
-def scheduler_clock(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch
-) -> SimpleNamespace:
+def scheduler_clock(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     clock = SimpleNamespace(now=50.0)
     monkeypatch.setattr(
         deletion_service.peer_rule_cleanup, "settle_released_ips", lambda _s: None
@@ -444,6 +442,7 @@ def adoptable(
     佈建中的申請單 plan 成功時已配過 IP，認領才認得它是這張單的半成品；
     沒有這筆配發的同名機器會被當成未登記的基礎設施機器擋下。
     """
+
     def list_all_resources(*, require_complete: bool = False) -> list[dict[str, Any]]:
         # 認領要看完整清單：部分連線列不出來時不可把沒列到的機器當成不存在
         assert require_complete is True

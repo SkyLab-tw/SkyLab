@@ -44,9 +44,7 @@ def test_collect_monitoring_snapshot_fetches_each_connection_once(
 
     snapshot = operations.collect_monitoring_snapshot()
 
-    assert snapshot.nodes == [
-        {"node": "pve1", "status": "online", "connection_id": 1}
-    ]
+    assert snapshot.nodes == [{"node": "pve1", "status": "online", "connection_id": 1}]
     assert snapshot.resources == [
         {"vmid": 100, "pool": "campus", "type": "qemu", "connection_id": 1}
     ]
@@ -78,9 +76,7 @@ def test_collect_monitoring_snapshot_preserves_partial_connection_failure(
 
     assert snapshot.failed_connections == 1
     assert snapshot.total_connections == 2
-    assert snapshot.nodes == [
-        {"node": "pve1", "status": "online", "connection_id": 1}
-    ]
+    assert snapshot.nodes == [{"node": "pve1", "status": "online", "connection_id": 1}]
 
 
 def test_collect_monitoring_snapshot_tags_each_entry_with_source_connection(

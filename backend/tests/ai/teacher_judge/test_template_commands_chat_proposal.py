@@ -444,8 +444,7 @@ async def test_collector_with_retired_success_criteria_is_rejected_and_repaired(
     rejected_result = json.loads(calls[1]["messages"][-1]["content"])
     assert rejected_result["reason_code"] == "check_plan_contract_invalid"
     assert any(
-        "success_criteria" in issue["field"]
-        for issue in rejected_result["issues"]
+        "success_criteria" in issue["field"] for issue in rejected_result["issues"]
     )
     assert result.proposal is not None
     assert len(result.proposal) == 1

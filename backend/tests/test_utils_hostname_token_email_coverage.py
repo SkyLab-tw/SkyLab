@@ -289,7 +289,10 @@ def test_reset_password_email_subject_follows_request_language() -> None:
         )
     finally:
         set_request_context(RequestContext())
-    assert data.subject == f"{settings.PROJECT_NAME} - Password recovery for user a@example.com"
+    assert (
+        data.subject
+        == f"{settings.PROJECT_NAME} - Password recovery for user a@example.com"
+    )
 
 
 def test_new_account_email_subject_follows_request_language() -> None:
@@ -302,7 +305,10 @@ def test_new_account_email_subject_follows_request_language() -> None:
         )
     finally:
         set_request_context(RequestContext())
-    assert data.subject == f"{settings.PROJECT_NAME} - new@example.com 様の新しいアカウント"
+    assert (
+        data.subject
+        == f"{settings.PROJECT_NAME} - new@example.com 様の新しいアカウント"
+    )
 
 
 def test_generate_new_account_email_strips_trailing_slash(monkeypatch) -> None:
@@ -393,9 +399,7 @@ def _write_test_ca(tmp_path, name: str = "campus-ca") -> str:
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - dt.timedelta(days=1))
         .not_valid_after(now + dt.timedelta(days=30))
-        .add_extension(
-            x509.BasicConstraints(ca=True, path_length=None), critical=True
-        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .sign(key, hashes.SHA256())
     )
     path = tmp_path / "smtp-ca.pem"
@@ -432,18 +436,14 @@ def test_smtp_context_without_ca_file_keeps_default_strictness(
     assert context.verify_flags & ssl.VERIFY_X509_STRICT
 
 
-def test_smtp_context_missing_ca_file_names_the_setting(
-    tmp_path, monkeypatch
-) -> None:
+def test_smtp_context_missing_ca_file_names_the_setting(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(settings, "SMTP_CA_CERT_FILE", str(tmp_path / "nope.pem"))
 
     with pytest.raises(ValueError, match="SMTP_CA_CERT_FILE"):
         email_utils._smtp_context()
 
 
-def test_smtp_context_invalid_ca_file_names_the_setting(
-    tmp_path, monkeypatch
-) -> None:
+def test_smtp_context_invalid_ca_file_names_the_setting(tmp_path, monkeypatch) -> None:
     bad = tmp_path / "bad.pem"
     bad.write_text("this is not a certificate\n", encoding="utf-8")
     monkeypatch.setattr(settings, "SMTP_CA_CERT_FILE", str(bad))
@@ -470,7 +470,9 @@ def test_send_email_starttls_uses_configured_ca(
 def test_send_email_does_not_retry_after_sendmail_failure(fake_smtp) -> None:
     fake_smtp.raise_on_sendmail = True
     with pytest.raises(smtplib.SMTPServerDisconnected):
-        email_utils.send_email(email_to="to@example.com", subject="Hi", html_content="<p/>")
+        email_utils.send_email(
+            email_to="to@example.com", subject="Hi", html_content="<p/>"
+        )
     [client] = fake_smtp.instances
     assert len(client.sendmail_calls) == 1
     assert client.close_calls == 1
@@ -501,9 +503,7 @@ def test_send_email_sanitizes_internationalized_envelope_addresses(
 ) -> None:
     monkeypatch.setattr(settings, "EMAILS_FROM_EMAIL", "noreply@學校.tw")
 
-    email_utils.send_email(
-        email_to="a@學校.tw", subject="Hi", html_content="<p/>"
-    )
+    email_utils.send_email(email_to="a@學校.tw", subject="Hi", html_content="<p/>")
 
     [client] = fake_smtp.instances
     assert len(client.sendmail_calls) == 1

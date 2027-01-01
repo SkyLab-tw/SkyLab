@@ -122,7 +122,10 @@ async def test_mark_refresh_redis_error(monkeypatch, caplog, fatal: bool) -> Non
         assert excinfo.value.status_code == 503
         assert "status unknown" in caplog.text
     else:
-        assert await tb.mark_refresh_token_used(_FakeRedis(fail=True), "r", _future()) is True
+        assert (
+            await tb.mark_refresh_token_used(_FakeRedis(fail=True), "r", _future())
+            is True
+        )
         assert "allowing" in caplog.text
 
 

@@ -834,9 +834,7 @@ def test_spec_apply_past_lock_is_interrupted_not_running(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(jobs_service, "_now", lambda: T0 + timedelta(minutes=31))
-    req = _spec(
-        status=SpecChangeRequestStatus.approved, apply_started_at=T0
-    )
+    req = _spec(status=SpecChangeRequestStatus.approved, apply_started_at=T0)
     assert jobs_service._spec_change_job_status(req) == (
         JobStatus.blocked,
         "套用已中斷，請重新套用",
@@ -870,9 +868,7 @@ def test_spec_apply_active_in_process_is_running_past_lock(
     monkeypatch.setattr(
         jobs_service.background_tasks, "is_active", lambda _task_id: True
     )
-    req = _spec(
-        status=SpecChangeRequestStatus.approved, apply_started_at=T0
-    )
+    req = _spec(status=SpecChangeRequestStatus.approved, apply_started_at=T0)
     assert jobs_service._spec_change_job_status(req)[0] == JobStatus.running
 
 
@@ -1030,11 +1026,11 @@ def test_other_job_titles_translated_by_lang() -> None:
         _spec(status=SpecChangeRequestStatus.approved, direct=True), lang="en"
     )
     assert direct.title == "Spec change: VMID 101 (cpu) (directly adjusted by an admin)"
-    assert jobs_service._deletion_to_job(_deletion(), lang="en").title == "Delete VMID 101"
     assert (
-        jobs_service._queue_task_title(
-            JobKind.resource_reset, {"vmid": 101}, lang="en"
-        )
+        jobs_service._deletion_to_job(_deletion(), lang="en").title == "Delete VMID 101"
+    )
+    assert (
+        jobs_service._queue_task_title(JobKind.resource_reset, {"vmid": 101}, lang="en")
         == "Reset: VMID 101"
     )
     clone = jobs_service._task_record_to_job(
@@ -1493,9 +1489,7 @@ def _subset_session(*models: Any) -> Session:
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    SQLModel.metadata.create_all(
-        engine, tables=[model.__table__ for model in models]
-    )
+    SQLModel.metadata.create_all(engine, tables=[model.__table__ for model in models])
     return Session(engine)
 
 

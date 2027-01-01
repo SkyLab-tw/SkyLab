@@ -420,13 +420,11 @@ def _locked_scheduled_deletion_at(session: Session, resource: Any) -> Any:
         return resource.scheduled_deletion_at
     if hasattr(session, "flush"):
         session.flush()
-    row = (
-        session.exec(
-            select(*(getattr(Resource, field) for field in _LOCKED_EXPIRED_FIELDS))
-            .where(Resource.vmid == resource.vmid)
-            .with_for_update()
-        ).first()
-    )
+    row = session.exec(
+        select(*(getattr(Resource, field) for field in _LOCKED_EXPIRED_FIELDS))
+        .where(Resource.vmid == resource.vmid)
+        .with_for_update()
+    ).first()
     if row is None:
         return None
     if isinstance(resource, Resource):
@@ -694,9 +692,9 @@ def set_by_admin(
     _reject_fixed_lifetime(session, resource)
     if expiry_date is not None and expiry_date <= _utc_now().astimezone(zone).date():
         raise BadRequestError(t("spec_change.expiry_must_be_future"))
-    if expiry_date is not None and expiry_date > _utc_now().astimezone(zone).date() + timedelta(
-        days=_MAX_EXPIRY_DAYS
-    ):
+    if expiry_date is not None and expiry_date > _utc_now().astimezone(
+        zone
+    ).date() + timedelta(days=_MAX_EXPIRY_DAYS):
         raise BadRequestError(t("resource_expiry.too_far", days=_MAX_EXPIRY_DAYS))
 
     previous = effective_expiry(resource, window_request(session, vmid), tz)

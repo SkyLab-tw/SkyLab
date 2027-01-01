@@ -78,10 +78,10 @@ def test_list_enabled_connection_ids_raises_when_db_fails(
 
     monkeypatch.setattr(connection_repo, "get_all_connections", _boom)
 
-    with caplog.at_level(
-        logging.ERROR, logger="app.infrastructure.proxmox.settings"
-    ):
-        with pytest.raises(RuntimeError, match="Unable to list Proxmox connections") as excinfo:
+    with caplog.at_level(logging.ERROR, logger="app.infrastructure.proxmox.settings"):
+        with pytest.raises(
+            RuntimeError, match="Unable to list Proxmox connections"
+        ) as excinfo:
             proxmox_settings.list_enabled_connection_ids()
     assert isinstance(excinfo.value.__cause__, RuntimeError)
     assert "db down" in str(excinfo.value.__cause__)

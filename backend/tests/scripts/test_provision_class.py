@@ -19,7 +19,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-SCRIPT_PATH = Path(__file__).resolve().parents[3] / "scripts/class-event/provision-class.py"
+SCRIPT_PATH = (
+    Path(__file__).resolve().parents[3] / "scripts/class-event/provision-class.py"
+)
 _spec = importlib.util.spec_from_file_location("provision_class", SCRIPT_PATH)
 assert _spec is not None and _spec.loader is not None
 mod = importlib.util.module_from_spec(_spec)
@@ -193,7 +195,11 @@ def test_api_call_converts_read_phase_errors_to_script_error(monkeypatch, exc):
 def test_api_call_keeps_http_error_as_api_error(monkeypatch):
     def raise_http(request, timeout=None):
         raise urllib.error.HTTPError(
-            "http://test/api/v1/foo", 400, "Bad Request", None, io.BytesIO(b'{"detail": "bad"}')
+            "http://test/api/v1/foo",
+            400,
+            "Bad Request",
+            None,
+            io.BytesIO(b'{"detail": "bad"}'),
         )
 
     monkeypatch.setattr(mod.urllib.request, "urlopen", raise_http)
@@ -219,7 +225,9 @@ class _BrokenBody:
         TimeoutError("timed out"),
     ],
 )
-def test_api_call_http_error_body_read_interrupted_keeps_status(monkeypatch, read_error):
+def test_api_call_http_error_body_read_interrupted_keeps_status(
+    monkeypatch, read_error
+):
     def raise_http(request, timeout=None):
         raise urllib.error.HTTPError(
             "http://test/api/v1/foo",
@@ -338,9 +346,7 @@ def test_resolve_token_logs_in_when_turnstile_is_disabled():
         .add("GET", "/login/methods", {"turnstile_site_key": None})
         .add("POST", "/login/access-token", {"access_token": "tok-1"})
     )
-    assert (
-        mod.resolve_token(api, email="admin@example.com", password="pw") == "tok-1"
-    )
+    assert mod.resolve_token(api, email="admin@example.com", password="pw") == "tok-1"
 
 
 # ─── LXC 映像自然排序 ─────────────────────────────────────────────────────────
@@ -474,16 +480,30 @@ def test_ensure_environment_creates_new_when_old_environment_renamed():
         .add(
             "POST",
             "/course-environments",
-            {"id": "env-2", "name": body["name"], "status": "draft", "version_id": "v9"},
+            {
+                "id": "env-2",
+                "name": body["name"],
+                "status": "draft",
+                "version_id": "v9",
+            },
         )
         .add(
             "POST",
             "/course-environments/env-2/publish",
-            {"id": "env-2", "name": body["name"], "status": "published", "version_id": "v9"},
+            {
+                "id": "env-2",
+                "name": body["name"],
+                "status": "published",
+                "version_id": "v9",
+            },
         )
     )
     assert mod.ensure_environment(api, "tok", cfg, body) == "v9"
-    post_call = next(call for call in api.calls if call[0] == "POST" and call[1] == "/course-environments")
+    post_call = next(
+        call
+        for call in api.calls
+        if call[0] == "POST" and call[1] == "/course-environments"
+    )
     assert all(node["memory_mb"] == 512 for node in post_call[3]["nodes"])
     assert api.called("POST", "/course-environments/env-2/publish")
 
@@ -501,12 +521,22 @@ def test_ensure_environment_updates_draft_environment_with_new_spec():
         .add(
             "PUT",
             "/course-environments/env-1",
-            {"id": "env-1", "name": body["name"], "status": "draft", "version_id": "v1"},
+            {
+                "id": "env-1",
+                "name": body["name"],
+                "status": "draft",
+                "version_id": "v1",
+            },
         )
         .add(
             "POST",
             "/course-environments/env-1/publish",
-            {"id": "env-1", "name": body["name"], "status": "published", "version_id": "v2"},
+            {
+                "id": "env-1",
+                "name": body["name"],
+                "status": "published",
+                "version_id": "v2",
+            },
         )
     )
     assert mod.ensure_environment(api, "tok", cfg, body) == "v2"
@@ -523,12 +553,22 @@ def test_ensure_environment_creates_and_publishes_when_missing():
         .add(
             "POST",
             "/course-environments",
-            {"id": "env-1", "name": body["name"], "status": "draft", "version_id": "v1"},
+            {
+                "id": "env-1",
+                "name": body["name"],
+                "status": "draft",
+                "version_id": "v1",
+            },
         )
         .add(
             "POST",
             "/course-environments/env-1/publish",
-            {"id": "env-1", "name": body["name"], "status": "published", "version_id": "v1"},
+            {
+                "id": "env-1",
+                "name": body["name"],
+                "status": "published",
+                "version_id": "v1",
+            },
         )
     )
     assert mod.ensure_environment(api, "tok", cfg, body) == "v1"
@@ -629,7 +669,9 @@ def test_wait_until_provisioned_retries_transient_errors(monkeypatch):
         Seq(
             [
                 mod.ApiError("POST", "/teaching-classes/cls-1/reconcile", 503, "busy"),
-                mod.ScriptError("POST /teaching-classes/cls-1/reconcile 連線中斷：reset"),
+                mod.ScriptError(
+                    "POST /teaching-classes/cls-1/reconcile 連線中斷：reset"
+                ),
                 {"status": "active", "ready_machines": 2, "total_machines": 2},
             ]
         ),
@@ -677,7 +719,9 @@ def test_verify_power_retries_transient_usage_errors(monkeypatch):
         "/teaching-classes/cls-1/resource-usage",
         Seq(
             [
-                mod.ApiError("GET", "/teaching-classes/cls-1/resource-usage", 503, "busy"),
+                mod.ApiError(
+                    "GET", "/teaching-classes/cls-1/resource-usage", 503, "busy"
+                ),
                 {
                     "items": [
                         {"vmid": 101, "status": "running"},
@@ -921,9 +965,7 @@ def test_prepare_and_submit_rejects_unavailable_student():
             "not_found": [],
             "invalid_role": [],
             "invalid_email": [],
-            "unavailable": [
-                {"email": "student002@example.com", "reason": "inactive"}
-            ],
+            "unavailable": [{"email": "student002@example.com", "reason": "inactive"}],
             "class": {"member_count": 1},
         }
     )
@@ -1018,9 +1060,7 @@ def test_prepare_and_submit_invalid_email_and_unavailable_show_separate_hints():
             "not_found": [],
             "invalid_role": [],
             "invalid_email": ["not-an-email"],
-            "unavailable": [
-                {"email": "student002@example.com", "reason": "inactive"}
-            ],
+            "unavailable": [{"email": "student002@example.com", "reason": "inactive"}],
             "class": {"member_count": 0},
         }
     )
@@ -1172,12 +1212,22 @@ def _run_api(cfg, *, retry_outcome, reconcile_outcome, final_detail):
         .add(
             "POST",
             "/course-environments",
-            {"id": "env-1", "name": cfg.environment_name, "status": "draft", "version_id": "v1"},
+            {
+                "id": "env-1",
+                "name": cfg.environment_name,
+                "status": "draft",
+                "version_id": "v1",
+            },
         )
         .add(
             "POST",
             "/course-environments/env-1/publish",
-            {"id": "env-1", "name": cfg.environment_name, "status": "published", "version_id": "v1"},
+            {
+                "id": "env-1",
+                "name": cfg.environment_name,
+                "status": "published",
+                "version_id": "v1",
+            },
         )
         .add(
             "GET",

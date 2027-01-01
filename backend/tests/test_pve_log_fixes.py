@@ -170,7 +170,10 @@ async def test_deferred_ssh_resumes_after_first_confirmation(
         # 以回傳 messages 裡第一筆 tool 的 id 定位。
         first_tool_call_id = tool_messages[0]["tool_call_id"]
         for item in history:
-            if item.get("role") == "tool" and item.get("tool_call_id") == first_tool_call_id:
+            if (
+                item.get("role") == "tool"
+                and item.get("tool_call_id") == first_tool_call_id
+            ):
                 item["content"] = json.dumps(
                     {
                         **confirmed.model_dump(mode="json"),
@@ -182,9 +185,7 @@ async def test_deferred_ssh_resumes_after_first_confirmation(
         # The route calls chat(history=...) without extra flags; it must not 422.
         resumed = await pve_chat_module.chat(history=history)
         assert resumed.needs_confirmation is True
-        second_tool_messages = [
-            m for m in resumed.messages if m.get("role") == "tool"
-        ]
+        second_tool_messages = [m for m in resumed.messages if m.get("role") == "tool"]
         second = json.loads(second_tool_messages[-1]["content"])
         assert second["pending"] is True
         assert second["command"] == "free -m"
@@ -831,9 +832,7 @@ async def test_live_ip_lookup_does_not_block_event_loop(
     # ticker 第一次執行之前就跑完，量不到。
     ticker_task = asyncio.create_task(ticker())
     await asyncio.sleep(0)
-    result = await ssh_exec_module._resolve_vm_credentials(
-        101, session=caller_session
-    )
+    result = await ssh_exec_module._resolve_vm_credentials(101, session=caller_session)
     await ticker_task
 
     assert result == ("10.0.0.9", "KEY")
@@ -919,9 +918,7 @@ async def test_live_ip_cache_failure_keeps_lookup_and_caller_session(
     monkeypatch.setattr(ssh_exec_module, "Session", _session_factory)
     caller_session = _CallerSession()
 
-    result = await ssh_exec_module._resolve_vm_credentials(
-        101, session=caller_session
-    )
+    result = await ssh_exec_module._resolve_vm_credentials(101, session=caller_session)
 
     assert result == ("10.0.0.9", "KEY")
     assert cache_sessions and cache_sessions[0].rollbacks == 1

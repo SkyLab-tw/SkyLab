@@ -78,7 +78,9 @@ def _drop_request_index(scratch_engine: sa.Engine) -> None:
         connection.exec_driver_sql(f"DROP INDEX {REQUEST_INDEX}")
 
 
-def _insert_request(scratch_engine: sa.Engine, request_id: str, change_type: str) -> None:
+def _insert_request(
+    scratch_engine: sa.Engine, request_id: str, change_type: str
+) -> None:
     with scratch_engine.begin() as connection:
         connection.exec_driver_sql(
             f"INSERT INTO {SPEC_TABLE} (id, change_type) VALUES ('{request_id}', '{change_type}')"
@@ -97,7 +99,9 @@ def _enum_labels(scratch_engine: sa.Engine) -> list[str]:
 
 def _request_ids(scratch_engine: sa.Engine) -> set[str]:
     with scratch_engine.connect() as connection:
-        rows = connection.exec_driver_sql(f"SELECT id::text FROM {SPEC_TABLE}").fetchall()
+        rows = connection.exec_driver_sql(
+            f"SELECT id::text FROM {SPEC_TABLE}"
+        ).fetchall()
     return {row[0] for row in rows}
 
 

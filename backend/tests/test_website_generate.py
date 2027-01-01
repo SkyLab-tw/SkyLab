@@ -94,7 +94,9 @@ def test_comment_sentence_starting_with_assignment_is_description() -> None:
 
 
 def test_commented_single_token_value_is_still_a_variable() -> None:
-    vars_ = _vars(_parse_env("# 【1】必改\n# 說明\n# LOGIN_RATE_LIMIT_PER_ACCOUNT=10\n"))
+    vars_ = _vars(
+        _parse_env("# 【1】必改\n# 說明\n# LOGIN_RATE_LIMIT_PER_ACCOUNT=10\n")
+    )
     assert vars_ == [
         {
             "name": "LOGIN_RATE_LIMIT_PER_ACCOUNT",
@@ -107,7 +109,9 @@ def test_commented_single_token_value_is_still_a_variable() -> None:
 
 def test_duplicate_variable_name_fails_generation() -> None:
     error = _parse_env_error("# 【2】環境\nENABLE_SIGNUP=true\n# ENABLE_SIGNUP=false\n")
-    assert error is not None and "ENABLE_SIGNUP" in error and "duplicate" in error.lower()
+    assert (
+        error is not None and "ENABLE_SIGNUP" in error and "duplicate" in error.lower()
+    )
 
 
 def test_real_env_example_has_no_duplicate_and_turnstile_keeps_requirement() -> None:
@@ -122,7 +126,10 @@ def test_real_env_example_has_no_duplicate_and_turnstile_keeps_requirement() -> 
     assert len(names) == len(set(names)), "真實 .env.example 出現重複變數"
     assert names.count("ENABLE_SIGNUP") == 1
     by_name = {v["name"]: v for s in payload["sections"] for v in s["vars"]}
-    assert "ENABLE_SIGNUP=true 且非 local 環境時" in by_name["TURNSTILE_SITE_KEY"]["description"]
+    assert (
+        "ENABLE_SIGNUP=true 且非 local 環境時"
+        in by_name["TURNSTILE_SITE_KEY"]["description"]
+    )
     assert by_name["LITELLM_SERVICE_API_KEY"]["value"] == ""
     assert "同一把受限 service key" in by_name["LITELLM_SERVICE_API_KEY"]["description"]
 
@@ -217,7 +224,9 @@ def test_importing_generate_does_not_write_pages(tmp_path: Path) -> None:
     assert not (tmp_path / "website" / "operations" / "environment.md").exists()
 
 
-def test_running_generate_as_main_produces_fixed_environment_page(tmp_path: Path) -> None:
+def test_running_generate_as_main_produces_fixed_environment_page(
+    tmp_path: Path,
+) -> None:
     script_dir = tmp_path / "website" / "scripts"
     script_dir.mkdir(parents=True)
     shutil.copy(GENERATE, script_dir / "generate.mjs")
@@ -240,7 +249,9 @@ def test_running_generate_as_main_produces_fixed_environment_page(tmp_path: Path
         cwd=str(tmp_path),
     )
     assert result.returncode == 0, result.stderr
-    page = (tmp_path / "website" / "operations" / "environment.md").read_text(encoding="utf-8")
+    page = (tmp_path / "website" / "operations" / "environment.md").read_text(
+        encoding="utf-8"
+    )
     assert page.count("`ENABLE_SIGNUP`") == 0
     assert "`TURNSTILE_SITE_KEY`" in page
     assert "兩個金鑰都是必填" in page
@@ -287,7 +298,9 @@ def test_running_generate_via_symlinked_checkout_produces_pages(tmp_path: Path) 
         cwd=str(tmp_path),
     )
     assert result.returncode == 0, result.stderr
-    page = (real_root / "website" / "operations" / "environment.md").read_text(encoding="utf-8")
+    page = (real_root / "website" / "operations" / "environment.md").read_text(
+        encoding="utf-8"
+    )
     assert "`FOO`" in page
 
 
@@ -338,7 +351,9 @@ def _compose_defaults() -> dict[str, str]:
     return defaults
 
 
-def _effective_value(values: dict[str, str], defaults: dict[str, str], name: str) -> str:
+def _effective_value(
+    values: dict[str, str], defaults: dict[str, str], name: str
+) -> str:
     """compose 的 `${VAR:-預設}`：範本值非空時用範本值，否則用 compose 預設。"""
     value = values.get(name, "")
     return value if value != "" else defaults[name]

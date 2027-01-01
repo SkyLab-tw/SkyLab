@@ -65,9 +65,7 @@ def delete_avatar_files(user_id: uuid.UUID) -> None:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
-                logger.warning(
-                    "Failed to remove avatar file %s", path, exc_info=True
-                )
+                logger.warning("Failed to remove avatar file %s", path, exc_info=True)
 
 
 def find_avatar(user_id: uuid.UUID) -> Path | None:

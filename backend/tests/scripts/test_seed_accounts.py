@@ -14,7 +14,9 @@ from types import SimpleNamespace
 
 import pytest
 
-SCRIPT_PATH = Path(__file__).resolve().parents[3] / "scripts/class-event/seed-accounts.py"
+SCRIPT_PATH = (
+    Path(__file__).resolve().parents[3] / "scripts/class-event/seed-accounts.py"
+)
 _spec = importlib.util.spec_from_file_location("seed_accounts", SCRIPT_PATH)
 assert _spec is not None and _spec.loader is not None
 mod = importlib.util.module_from_spec(_spec)

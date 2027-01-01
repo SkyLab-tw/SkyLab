@@ -98,9 +98,7 @@ def _admin(active: bool = True) -> User:
 @contextmanager
 def _session_with_users(*users: User) -> Iterator[Session]:
     """隔離的 SQLite：查詢條件真的對資料表執行，不寫死回傳值。"""
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}
-    )
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
     SQLModel.metadata.create_all(engine, tables=[User.__table__])
     with Session(engine) as session:
         session.add_all(users)

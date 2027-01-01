@@ -32,9 +32,7 @@ router = APIRouter(prefix="/push", tags=["push"])
 MAX_SUBSCRIPTIONS_PER_USER = 10
 
 
-def _prune_excess_subscriptions(
-    session: SessionDep, *, user_id, keep_id
-) -> None:
+def _prune_excess_subscriptions(session: SessionDep, *, user_id, keep_id) -> None:
     """把使用者的訂閱數壓回上限以內，刪最舊的（剛存的那筆除外）。"""
     subscriptions = list(
         push_repo.list_subscriptions_for_user(session=session, user_id=user_id)
@@ -44,8 +42,7 @@ def _prune_excess_subscriptions(
         return
     candidates = [sub for sub in subscriptions if sub.id != keep_id]
     candidates.sort(
-        key=lambda sub: sub.last_seen_at
-        or datetime.min.replace(tzinfo=timezone.utc)
+        key=lambda sub: sub.last_seen_at or datetime.min.replace(tzinfo=timezone.utc)
     )
     for stale in candidates[:excess]:
         push_repo.delete_subscription(session=session, subscription=stale)
@@ -94,11 +91,7 @@ def get_vapid_public_key(session: SessionDep, _: CurrentUser) -> VapidPublicKeyR
     "/subscriptions",
     response_model=PushSubscriptionPublic,
     dependencies=[
-        Depends(
-            rate_limit_by_user(
-                scope="push-subscribe", limit=30, window_seconds=60
-            )
-        )
+        Depends(rate_limit_by_user(scope="push-subscribe", limit=30, window_seconds=60))
     ],
 )
 def save_subscription(

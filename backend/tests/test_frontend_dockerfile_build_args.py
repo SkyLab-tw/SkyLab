@@ -60,7 +60,9 @@ def _env_assignments(text: str) -> dict[str, str]:
 def _frontend_build_args() -> dict[str, object]:
     compose = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
     args = compose["services"]["frontend"]["build"]["args"]
-    assert isinstance(args, dict), f"frontend build args 應為對照表，實際是 {type(args)}"
+    assert isinstance(args, dict), (
+        f"frontend build args 應為對照表，實際是 {type(args)}"
+    )
     return args
 
 

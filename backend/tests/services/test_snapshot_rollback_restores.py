@@ -79,7 +79,9 @@ class FakePve:
     def get_status(self, *_args: Any) -> dict[str, Any]:
         return {"status": self.status}
 
-    def rollback_snapshot(self, _node: str, _vmid: int, _rtype: str, snapname: str) -> str:
+    def rollback_snapshot(
+        self, _node: str, _vmid: int, _rtype: str, snapname: str
+    ) -> str:
         self.rolled_back.append(snapname)
         self.config = dict(self.snapshot_config)
         self.status = "running" if self.snapshot_has_memory else "stopped"
@@ -123,7 +125,9 @@ class FakePve:
 def pve(monkeypatch: pytest.MonkeyPatch) -> FakePve:
     fake = FakePve()
     monkeypatch.setattr(snapshot_service, "proxmox_service", fake)
-    monkeypatch.setattr(snapshot_service, "require_snapshot_available", lambda *_a: None)
+    monkeypatch.setattr(
+        snapshot_service, "require_snapshot_available", lambda *_a: None
+    )
     monkeypatch.setattr(
         snapshot_service.audit_service, "log_action", lambda **_kwargs: None
     )
@@ -395,7 +399,12 @@ def _seed_owner(session: Session) -> User:
     session.commit()
     session.refresh(user)
     session.add(
-        Resource(vmid=VMID, user_id=user.id, environment_type="lab", created_at=datetime.now(UTC))
+        Resource(
+            vmid=VMID,
+            user_id=user.id,
+            environment_type="lab",
+            created_at=datetime.now(UTC),
+        )
     )
     session.commit()
     return user

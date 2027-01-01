@@ -74,7 +74,9 @@ def test_forward_port_sync_command_replaces_old_rules() -> None:
     assert 'ufw --force delete "$rule_number"' in command
     assert "sort -rn" in command
     assert 'echo "SYNCED 40000:49999"' in command
-    assert command.index('ufw allow "40000:49999/tcp"') < command.index('ufw --force delete')
+    assert command.index('ufw allow "40000:49999/tcp"') < command.index(
+        "ufw --force delete"
+    )
 
 
 def test_forward_port_sync_command_keeps_out_of_range_ports() -> None:
@@ -381,9 +383,7 @@ def test_forward_port_sync_deletes_old_range_after_allowing_new_range(
     assert max(allow_indexes) < min(delete_indexes)
     # 刪掉的只有舊範圍的規則（IPv4 與 IPv6 各一條）；範圍外仍在用的
     # 25000 與其他備註的規則都不刪
-    deleted = {
-        line.split(" ", 2)[2] for line in log if line.startswith("delete ")
-    }
+    deleted = {line.split(" ", 2)[2] for line in log if line.startswith("delete ")}
     assert deleted == {
         "30000:39999/tcp",
         "30000:39999/tcp (v6)",
@@ -439,7 +439,7 @@ def test_gateway_installer_replaces_forwarding_rules_on_reinstall() -> None:
     script = (gateway_dir / "install.sh").read_text(encoding="utf-8")
 
     assert 'ufw --force delete "$rule_number"' in script
-    assert script.index('# SkyLab port forwarding[[:space:]]*$') < script.index(
+    assert script.index("# SkyLab port forwarding[[:space:]]*$") < script.index(
         'ufw allow "${FORWARD_PORT_RANGE}/${proto}"'
     )
 
@@ -561,7 +561,9 @@ def test_sync_forward_port_range_applies_new_range(monkeypatch) -> None:
     from app.repositories import gateway_config as gw_repo
     from app.repositories import nat_rule as nat_rule_repo
 
-    monkeypatch.setattr(gw_repo, "get_gateway_config", lambda _s: _fake_gateway_config())
+    monkeypatch.setattr(
+        gw_repo, "get_gateway_config", lambda _s: _fake_gateway_config()
+    )
     monkeypatch.setattr(gw_repo, "get_decrypted_private_key", lambda _c: "pem")
     monkeypatch.setattr(
         nat_rule_repo,
@@ -614,7 +616,9 @@ def test_sync_forward_port_range_raises_on_remote_failure(monkeypatch) -> None:
     from app.repositories import gateway_config as gw_repo
     from app.repositories import nat_rule as nat_rule_repo
 
-    monkeypatch.setattr(gw_repo, "get_gateway_config", lambda _s: _fake_gateway_config())
+    monkeypatch.setattr(
+        gw_repo, "get_gateway_config", lambda _s: _fake_gateway_config()
+    )
     monkeypatch.setattr(gw_repo, "get_decrypted_private_key", lambda _c: "pem")
     monkeypatch.setattr(nat_rule_repo, "list_rules", lambda _s: [])
 

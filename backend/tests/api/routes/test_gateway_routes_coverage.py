@@ -408,7 +408,9 @@ def test_control_service_success_and_error(
 def test_read_config_bad_request_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
     """Gateway 尚未設定時 service 丟 BadRequestError（400），路由不可改成 500／502。"""
     monkeypatch.setattr(
-        gw.gateway_service, "read_service_config", _raiser(BadRequestError("not set up"))
+        gw.gateway_service,
+        "read_service_config",
+        _raiser(BadRequestError("not set up")),
     )
     with pytest.raises(BadRequestError):
         gw.read_config(service="nginx", session=SESSION, _=_user())
@@ -430,15 +432,15 @@ def test_read_config_empty_message_error_is_logged_and_502(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """paramiko 拋訊息為空的例外時，回應不能是空 detail，後端也要留 traceback。"""
-    monkeypatch.setattr(
-        gw.gateway_service, "read_service_config", _raiser(EOFError())
-    )
+    monkeypatch.setattr(gw.gateway_service, "read_service_config", _raiser(EOFError()))
     with caplog.at_level("ERROR", logger="app.api.routes.gateway"):
         with pytest.raises(HTTPException) as info:
             gw.read_config(service="nginx", session=SESSION, _=_user())
     assert info.value.status_code == 502
     assert info.value.detail
-    assert any("讀取 nginx 服務設定檔失敗" in record.getMessage() for record in caplog.records)
+    assert any(
+        "讀取 nginx 服務設定檔失敗" in record.getMessage() for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize("exc", [BadRequestError("not set up"), ProxmoxError("down")])

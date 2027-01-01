@@ -364,8 +364,11 @@ def test_request_deletion_denied_before_taking_a_lease(
     _patch_request_deps(
         monkeypatch,
         db_resource=SimpleNamespace(
-            vmid=150, allocation_scope="personal", teaching_class_id=None,
-            request_id=None, environment_type=None,
+            vmid=150,
+            allocation_scope="personal",
+            teaching_class_id=None,
+            request_id=None,
+            environment_type=None,
         ),
         is_admin=False,
         find={"vmid": 150},
@@ -421,8 +424,11 @@ def test_request_deletion_refuses_machine_being_converted_to_template(
     _patch_request_deps(
         monkeypatch,
         db_resource=SimpleNamespace(
-            vmid=150, allocation_scope="personal", teaching_class_id=None,
-            request_id=None, environment_type=None,
+            vmid=150,
+            allocation_scope="personal",
+            teaching_class_id=None,
+            request_id=None,
+            environment_type=None,
         ),
         is_admin=True,
         find={"vmid": 150, "node": "pve1", "type": "lxc", "name": "ct"},
@@ -495,9 +501,7 @@ def test_request_deletion_enqueues_after_lease_released(
     owners: list[Any] = []
 
     def _enqueue(**kw: Any) -> None:
-        owners.append(
-            deletion_service.operation_lease_service.current_owner()
-        )
+        owners.append(deletion_service.operation_lease_service.current_owner())
 
     monkeypatch.setattr(deletion_service, "enqueue_processing", _enqueue)
     monkeypatch.setattr(
@@ -542,7 +546,9 @@ def test_purge_aborts_when_machine_restored_during_pve_lookup(
         lambda **_kw: calls.append("restore"),
     )
     monkeypatch.setattr(
-        deletion_service, "create_deletion_request", lambda **_kw: calls.append("create")
+        deletion_service,
+        "create_deletion_request",
+        lambda **_kw: calls.append("create"),
     )
     monkeypatch.setattr(
         deletion_service, "enqueue_processing", lambda **_kw: calls.append("enqueue")
@@ -622,7 +628,9 @@ def test_purge_queues_deletion_in_same_transaction_as_restore(
     monkeypatch.setattr(deletion_service.machine_trash, "restore_machine", _restore)
     req = _request()
     monkeypatch.setattr(
-        deletion_service, "create_deletion_request", lambda **_kw: order.append("create") or req
+        deletion_service,
+        "create_deletion_request",
+        lambda **_kw: order.append("create") or req,
     )
     monkeypatch.setattr(
         deletion_service, "enqueue_processing", lambda **_kw: order.append("enqueue")
@@ -717,7 +725,9 @@ def _purge_harness(
     monkeypatch.setattr(
         deletion_service.proxmox_service,
         "find_resource",
-        lambda vmid: calls.append("find") or {"vmid": vmid, "node": "pve1", "type": "lxc"},
+        lambda vmid: (
+            calls.append("find") or {"vmid": vmid, "node": "pve1", "type": "lxc"}
+        ),
     )
     monkeypatch.setattr(
         deletion_service, "enqueue_processing", lambda **_kw: calls.append("enqueue")
@@ -1241,9 +1251,7 @@ def test_process_one_request_conflict_exhaustion_does_not_touch_taken_over(
     final_req = _request(status=DeletionRequestStatus.running)
     final_req.id = req.id
     final_req.started_at = _NOW + timedelta(hours=1)
-    release_session = _FakeSession(
-        rowcount=0, get_map={req.id: final_req}
-    )
+    release_session = _FakeSession(rowcount=0, get_map={req.id: final_req})
     remaining = _patch_sessions(
         monkeypatch,
         [_FakeSession(get_map={req.id: req}), release_session],
@@ -1277,7 +1285,9 @@ def test_execute_deletion_takeover_loses_when_started_at_changed(
     )
 
     deletion_service._execute_deletion(
-        session, req, takeover_started_at=req.started_at  # type: ignore[arg-type]
+        session,
+        req,
+        takeover_started_at=req.started_at,  # type: ignore[arg-type]
     )
 
     assert seen == []
@@ -1291,9 +1301,7 @@ def test_execute_deletion_takeover_with_matching_started_at_proceeds(
     req.started_at = _NOW - timedelta(hours=2)
     fresh = _request(status=DeletionRequestStatus.running)
     fresh.id = req.id
-    session = _FakeSession(
-        rowcount=1, exec_results=[None], get_map={req.id: fresh}
-    )
+    session = _FakeSession(rowcount=1, exec_results=[None], get_map={req.id: fresh})
     _patch_proxmox_status(monkeypatch, {"status": "stopped"})
     seen: list[dict[str, Any]] = []
     monkeypatch.setattr(
@@ -1301,7 +1309,9 @@ def test_execute_deletion_takeover_with_matching_started_at_proceeds(
     )
 
     deletion_service._execute_deletion(
-        session, req, takeover_started_at=req.started_at  # type: ignore[arg-type]
+        session,
+        req,
+        takeover_started_at=req.started_at,  # type: ignore[arg-type]
     )
 
     assert len(seen) == 1
@@ -1481,9 +1491,7 @@ def test_execute_deletion_orphan_cleanup_not_attempted_when_presence_unverified(
     def _unverified(_s: Any, _vmid: int) -> None:
         raise ProxmoxError("presence unverified")
 
-    monkeypatch.setattr(
-        deletion_service, "ensure_vm_absent_everywhere", _unverified
-    )
+    monkeypatch.setattr(deletion_service, "ensure_vm_absent_everywhere", _unverified)
     orphaned: list[dict[str, Any]] = []
     monkeypatch.setattr(
         deletion_service.resource_service,
@@ -1493,7 +1501,9 @@ def test_execute_deletion_orphan_cleanup_not_attempted_when_presence_unverified(
 
     with pytest.raises(RuntimeError, match="delete failed"):
         deletion_service._execute_deletion(
-            session, req, own_retry=True  # type: ignore[arg-type]
+            session,
+            req,
+            own_retry=True,  # type: ignore[arg-type]
         )
 
     assert orphaned == []

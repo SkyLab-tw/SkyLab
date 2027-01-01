@@ -318,9 +318,7 @@ def test_max_deletions_per_tick_stops_and_keeps_cursor(
         102: {"node": "pve1", "type": "qemu"},
     }
     harness["snapshots"] = {
-        101: [
-            {"name": f"old-{i}", "snaptime": _ts(10)} for i in range(3)
-        ],
+        101: [{"name": f"old-{i}", "snaptime": _ts(10)} for i in range(3)],
         102: [{"name": "old", "snaptime": _ts(10)}],
     }
     monkeypatch.setattr(svc, "SNAPSHOT_CLEANUP_MAX_DELETIONS_PER_TICK", 2)
@@ -338,15 +336,11 @@ def test_time_budget_stops_tick(
     harness["batch"] = [SimpleNamespace(vmid=101)]
     harness["pve_map"] = {101: {"node": "pve1", "type": "qemu"}}
     harness["snapshots"] = {
-        101: [
-            {"name": f"old-{i}", "snaptime": _ts(10)} for i in range(3)
-        ],
+        101: [{"name": f"old-{i}", "snaptime": _ts(10)} for i in range(3)],
     }
     # 起始與第一次檢查在預算內，第二次刪之前的檢查已超過預算。
     readings = iter([0.0, 0.0, 0.0, 1000.0, 1000.0, 1000.0])
-    monkeypatch.setattr(
-        svc, "_monotonic_now", lambda: next(readings, 1000.0)
-    )
+    monkeypatch.setattr(svc, "_monotonic_now", lambda: next(readings, 1000.0))
 
     assert svc.process_snapshot_cleanup() == 1
     assert harness["deleted"] == [(101, "qemu", "old-0")]

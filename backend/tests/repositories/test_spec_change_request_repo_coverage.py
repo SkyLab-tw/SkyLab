@@ -95,9 +95,7 @@ def test_cancel_in_flight_cancels_applying_request(session: Session) -> None:
     )
     session.refresh(applying)
     assert applying.status == SpecChangeRequestStatus.cancelled
-    assert (
-        repo.get_open_spec_change_request_by_vmid(session=session, vmid=202) is None
-    )
+    assert repo.get_open_spec_change_request_by_vmid(session=session, vmid=202) is None
 
 
 def test_list_by_user_and_all_with_filters(session: Session) -> None:
@@ -276,7 +274,9 @@ def test_for_update_reloads_stale_identity_map_entry() -> None:
         request_id = created.id
         # 先無鎖載入一次，identity map 裡留著 pending 的舊物件
         assert (
-            repo.get_spec_change_request_by_id(session=first, request_id=request_id).status
+            repo.get_spec_change_request_by_id(
+                session=first, request_id=request_id
+            ).status
             == SpecChangeRequestStatus.pending
         )
         with Session(engine) as second:

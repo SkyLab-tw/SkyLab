@@ -128,7 +128,9 @@ def _patch_list_common(monkeypatch, *, owned, shared, taught, class_id):
     )
     monkeypatch.setattr(resource_service, "end_read_transaction", lambda s: None)
     monkeypatch.setattr(
-        resource_service, "_prefetch_list", lambda s, pairs: resource_service._ListPrefetch()
+        resource_service,
+        "_prefetch_list",
+        lambda s, pairs: resource_service._ListPrefetch(),
     )
     monkeypatch.setattr(
         resource_service.proxmox_service, "list_booting_vmids", lambda nodes: set()
@@ -233,10 +235,14 @@ def test_restore_after_failed_delete_retries_with_fresh_session(monkeypatch):
     assert fresh_session.commits == 1
 
 
-def test_restore_after_failed_delete_returns_false_when_retry_fails(monkeypatch, caplog):
+def test_restore_after_failed_delete_returns_false_when_retry_fails(
+    monkeypatch, caplog
+):
     snapshot = _snapshot()
     monkeypatch.setattr(
-        resource_service, "restore_linked_request", lambda **_: (_ for _ in ()).throw(RuntimeError("db down"))
+        resource_service,
+        "restore_linked_request",
+        lambda **_: (_ for _ in ()).throw(RuntimeError("db down")),
     )
 
     class _BrokenFresh:
@@ -278,7 +284,9 @@ def test_delete_appends_restore_failure_to_proxmox_error(monkeypatch):
     def delete_boom(*a, **k):
         raise ProxmoxError("pve gone")
 
-    monkeypatch.setattr(resource_service.proxmox_service, "delete_resource", delete_boom)
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "delete_resource", delete_boom
+    )
     monkeypatch.setattr(
         resource_service, "_restore_after_failed_delete", lambda **_: False
     )
@@ -318,9 +326,13 @@ def test_delete_appends_restore_failure_to_resource_exception(monkeypatch):
     )
 
     def delete_boom(*a, **k):
-        raise ResourceException(500, "Internal", "can't remove VM - protection mode enabled")
+        raise ResourceException(
+            500, "Internal", "can't remove VM - protection mode enabled"
+        )
 
-    monkeypatch.setattr(resource_service.proxmox_service, "delete_resource", delete_boom)
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "delete_resource", delete_boom
+    )
     monkeypatch.setattr(
         resource_service, "_restore_after_failed_delete", lambda **_: False
     )
@@ -384,13 +396,17 @@ def test_list_all_overlays_deleting(monkeypatch):
         resource_service.proxmox_service, "list_booting_vmids", lambda nodes: set()
     )
     monkeypatch.setattr(
-        resource_service.resource_repo, "get_resources_by_vmids", lambda *, session, vmids: {}
+        resource_service.resource_repo,
+        "get_resources_by_vmids",
+        lambda *, session, vmids: {},
     )
     monkeypatch.setattr(
         resource_service.resource_repo, "trashed_vmids", lambda *, session: set()
     )
     monkeypatch.setattr(
-        resource_service, "_prefetch_list", lambda s, pairs: resource_service._ListPrefetch()
+        resource_service,
+        "_prefetch_list",
+        lambda s, pairs: resource_service._ListPrefetch(),
     )
     monkeypatch.setattr(
         resource_service,
@@ -443,7 +459,9 @@ def test_list_by_user_missing_class_machine_still_listed(monkeypatch):
         teaching_class_id=class_id,
         allocation_scope="teaching_class",
     )
-    _patch_list_common(monkeypatch, owned=[], shared=[], taught=[taught], class_id=class_id)
+    _patch_list_common(
+        monkeypatch, owned=[], shared=[], taught=[taught], class_id=class_id
+    )
     monkeypatch.setattr(
         resource_service.proxmox_service, "list_all_resources", lambda: []
     )
@@ -479,7 +497,9 @@ def test_list_by_user_proxmox_error_keeps_shared_and_taught(monkeypatch):
     def unavailable():
         raise ProxmoxError("unavailable")
 
-    monkeypatch.setattr(resource_service.proxmox_service, "list_all_resources", unavailable)
+    monkeypatch.setattr(
+        resource_service.proxmox_service, "list_all_resources", unavailable
+    )
     session = FakeSession([[], []])
 
     result = {
@@ -513,9 +533,10 @@ def test_list_by_user_local_assembly_error_propagates_as_proxmox_error(
 
     # 本地組裝錯誤不外洩內部細節：使用者只看到通用 i18n 訊息，
     # 原因（連同堆疊）保留在 ERROR 日誌裡。
-    with caplog.at_level(
-        "ERROR", logger="app.services.resource.resource_service"
-    ), pytest.raises(ProxmoxError) as exc:
+    with (
+        caplog.at_level("ERROR", logger="app.services.resource.resource_service"),
+        pytest.raises(ProxmoxError) as exc,
+    ):
         resource_service.list_by_user(session=session, user_id=user_id)
 
     assert exc.value.message == t("resource.listForUserFailed")
@@ -600,7 +621,9 @@ def test_list_all_unreachable_connection_marks_db_only_machines_unknown(monkeypa
         resource_service.resource_repo, "trashed_vmids", lambda *, session: set()
     )
     monkeypatch.setattr(
-        resource_service, "_prefetch_list", lambda s, pairs: resource_service._ListPrefetch()
+        resource_service,
+        "_prefetch_list",
+        lambda s, pairs: resource_service._ListPrefetch(),
     )
     monkeypatch.setattr(
         resource_service,

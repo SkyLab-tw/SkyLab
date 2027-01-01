@@ -126,7 +126,7 @@ def test_key_helpers() -> None:
         == "ssh-ed25519 AAAAone"
     )
     assert (
-        svc._key_identity("no-pty,command=\"x\" ecdsa-sha2-nistp256 AAAAkey")
+        svc._key_identity('no-pty,command="x" ecdsa-sha2-nistp256 AAAAkey')
         == "ecdsa-sha2-nistp256 AAAAkey"
     )
     # 註解與非金鑰行保留，整行當識別值
@@ -358,7 +358,11 @@ def test_add_authorized_key_keeps_option_prefixed_keys(env: SimpleNamespace) -> 
     )
     assert out.authorized_keys == ["# hand-maintained", first, second, _USER_KEY]
     written = env.guest.calls[-1][0]
-    assert "AAAAkey1" in written and "AAAAkey2" in written and "# hand-maintained" in written
+    assert (
+        "AAAAkey1" in written
+        and "AAAAkey2" in written
+        and "# hand-maintained" in written
+    )
 
 
 def test_remove_authorized_key_qemu_cleans_guest(env: SimpleNamespace) -> None:

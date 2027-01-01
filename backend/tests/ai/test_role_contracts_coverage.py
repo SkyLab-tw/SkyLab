@@ -48,6 +48,3 @@ def test_adherence_result_rejects_negative_usage() -> None:
         AdherenceResult(
             AdherenceVerdict.ALLOW, AdherenceReason.NONE, elapsed_seconds=-0.5
         )
-
-
-

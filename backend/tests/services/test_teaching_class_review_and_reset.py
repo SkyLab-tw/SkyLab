@@ -351,7 +351,9 @@ def _retried_class(db: Session):
     db.add_all(jobs)
     db.commit()
     old_job, retry_job = jobs
-    db.add(BatchProvisionTask(job_id=retry_job.id, user_id=uuid.uuid4(), member_index=1))
+    db.add(
+        BatchProvisionTask(job_id=retry_job.id, user_id=uuid.uuid4(), member_index=1)
+    )
     db.commit()
     node = _node(db, item, retry_job.id)
     return item, node, old_job, retry_job

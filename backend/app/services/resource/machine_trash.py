@@ -310,15 +310,16 @@ def _sync_trashed_onboot_zero(*, vmid: int, info: dict[str, Any]) -> None:
                 ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
             ):
                 operation_lease_service.ensure_current_owner(session, vmid)
-                if not resource_repo.is_resource_trashed(
-                    session=session, vmid=vmid
-                ):
+                if not resource_repo.is_resource_trashed(session=session, vmid=vmid):
                     # 已還原：不替它寫 onboot，記號也不用留
                     _onboot_zero_pending.discard(vmid)
                     return
-                if proxmox_service.sync_onboot(
-                    str(info["node"]), vmid, info["type"], "stop"
-                ) is False:
+                if (
+                    proxmox_service.sync_onboot(
+                        str(info["node"]), vmid, info["type"], "stop"
+                    )
+                    is False
+                ):
                     logger.error(
                         "onboot=0 not written for trashed vmid=%s; "
                         "will retry next round",
@@ -393,9 +394,12 @@ def keep_trashed_machines_stopped() -> None:
                     if current.get("status") != "running":
                         # 送 stop 前已停下來：只補逾時留下的 onboot
                         if int(vmid) in _onboot_zero_pending:
-                            if proxmox_service.sync_onboot(
-                                str(info["node"]), int(vmid), info["type"], "stop"
-                            ) is False:
+                            if (
+                                proxmox_service.sync_onboot(
+                                    str(info["node"]), int(vmid), info["type"], "stop"
+                                )
+                                is False
+                            ):
                                 logger.error(
                                     "onboot=0 not written for trashed "
                                     "vmid=%s; will retry next round",
@@ -405,9 +409,7 @@ def keep_trashed_machines_stopped() -> None:
                                 _onboot_zero_pending.discard(int(vmid))
                         continue
                     try:
-                        with proxmox_service.task_wait_ceiling(
-                            TRASH_STOP_WAIT_SECONDS
-                        ):
+                        with proxmox_service.task_wait_ceiling(TRASH_STOP_WAIT_SECONDS):
                             synced = proxmox_service.control(
                                 str(info["node"]), int(vmid), info["type"], "stop"
                             )

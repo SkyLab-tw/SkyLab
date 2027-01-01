@@ -35,11 +35,7 @@ DISTINGUISHING_LABELS = (
 
 def _litellm_job() -> dict:
     config = yaml.safe_load(PROMETHEUS_YML.read_text(encoding="utf-8"))
-    jobs = [
-        job
-        for job in config["scrape_configs"]
-        if job.get("job_name") == "litellm"
-    ]
+    jobs = [job for job in config["scrape_configs"] if job.get("job_name") == "litellm"]
     assert len(jobs) == 1
     assert jobs[0]["static_configs"][0]["targets"] == ["litellm:4000"]
     return jobs[0]
@@ -64,9 +60,7 @@ def test_litellm_job_does_not_labeldrop_distinguishing_labels():
         if rule.get("action") != "labeldrop":
             continue
         dropped = [
-            name
-            for name in DISTINGUISHING_LABELS
-            if re.fullmatch(rule["regex"], name)
+            name for name in DISTINGUISHING_LABELS if re.fullmatch(rule["regex"], name)
         ]
         assert not dropped, f"labeldrop {rule['regex']!r} 丟掉了 {dropped}"
 

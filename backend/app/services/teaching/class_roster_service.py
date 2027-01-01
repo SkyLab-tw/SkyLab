@@ -306,7 +306,9 @@ def _lock_planning_class(session: Session, item: TeachingClass) -> None:
         raise BadRequestError(t("teachingClasses.studentsLocked"))
 
 
-def _enrollment_exists(session: Session, class_id: uuid.UUID, user_id: uuid.UUID) -> bool:
+def _enrollment_exists(
+    session: Session, class_id: uuid.UUID, user_id: uuid.UUID
+) -> bool:
     """名單上是不是已經有這位學生的列。"""
     return (
         session.exec(

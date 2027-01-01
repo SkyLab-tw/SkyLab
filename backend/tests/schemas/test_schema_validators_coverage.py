@@ -90,7 +90,9 @@ def test_password_fields_reject_control_characters(bad_password: str) -> None:
         )
     # 沒有控制字元的密碼照常通過，None 也不受影響
     assert PasswordResetRequest(password="Secret123").password == "Secret123"
-    assert TemplateCloneRequest(login_password="Secret123").login_password == "Secret123"
+    assert (
+        TemplateCloneRequest(login_password="Secret123").login_password == "Secret123"
+    )
     assert (
         VMRequestCreate(
             reason="for the course lab",
@@ -134,7 +136,9 @@ def test_authorized_key_remove_accepts_lines_add_would_reject() -> None:
         assert body.public_key == line
     # 新增端仍拒絕這些格式，避免把選項前綴誤當金鑰寫進去
     with pytest.raises(ValidationError):
-        AuthorizedKeyRequest(public_key='from="10.0.0.0/8" ssh-ed25519 AAAAkey user@host')
+        AuthorizedKeyRequest(
+            public_key='from="10.0.0.0/8" ssh-ed25519 AAAAkey user@host'
+        )
     with pytest.raises(ValidationError):
         AuthorizedKeyRequest(public_key="ssh-dss AAAAkey user@host")
 
@@ -383,14 +387,21 @@ def test_week_title_is_capped_at_255_chars() -> None:
 def test_share_and_transfer_accept_local_domain_emails() -> None:
     # *.local 是 LDAP 常見網域，EmailStr 會在查找前就拒絕；這裡只要形狀正確
     assert ResourceShareCreate(email="bob@school.local").email == "bob@school.local"
+    assert ResourceTransferRequest(email="bob@school.local").email == "bob@school.local"
     assert (
-        ResourceTransferRequest(email="bob@school.local").email == "bob@school.local"
+        ResourceShareCreate(email="  alice@example.com  ").email == "alice@example.com"
     )
-    assert ResourceShareCreate(email="  alice@example.com  ").email == "alice@example.com"
 
 
 def test_share_and_transfer_reject_malformed_emails() -> None:
-    for bad in ["not-an-email", "@example.com", "alice@", "a@b@example.com", "a b@example.com", ""]:
+    for bad in [
+        "not-an-email",
+        "@example.com",
+        "alice@",
+        "a@b@example.com",
+        "a b@example.com",
+        "",
+    ]:
         with pytest.raises(ValidationError):
             ResourceShareCreate(email=bad)
         with pytest.raises(ValidationError):

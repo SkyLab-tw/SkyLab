@@ -56,7 +56,9 @@ class _Session:
 class _FakeChannel:
     """paramiko channel 替身：stdout／stderr 共用同一條 channel。"""
 
-    def __init__(self, out_chunks: list[Any], err_chunks: list[Any], exit_code: int = 0) -> None:
+    def __init__(
+        self, out_chunks: list[Any], err_chunks: list[Any], exit_code: int = 0
+    ) -> None:
         self._out = bytearray()
         for chunk in out_chunks:
             self._out.extend(chunk.encode() if isinstance(chunk, str) else chunk)
@@ -560,9 +562,7 @@ def test_resolve_guest_ssh_user_without_ciuser_raises(monkeypatch) -> None:
         "find_resource",
         lambda _vmid: {"type": "qemu", "node": "pve"},
     )
-    monkeypatch.setattr(
-        ssh_mod.proxmox_service, "get_config", lambda *_a: {}
-    )
+    monkeypatch.setattr(ssh_mod.proxmox_service, "get_config", lambda *_a: {})
     with pytest.raises(RuntimeError):
         ssh_mod._resolve_guest_ssh_user(101)
 
@@ -606,9 +606,7 @@ async def test_run_guest_probe_batch_user_resolution_failure_is_resolve_failed(
 
 async def test_do_exec_resolves_ciuser_when_using_default_user(monkeypatch) -> None:
     _patch_exec(monkeypatch, {"ls": ([b"ok"], [], 0)})
-    monkeypatch.setattr(
-        ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: "student"
-    )
+    monkeypatch.setattr(ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: "student")
     result = await ssh_mod._do_exec(SSHExecRequest(vmid=1, command="ls"))
     assert result.exit_code == 0
     assert result.ssh_user == "student"
@@ -862,7 +860,12 @@ def _patch_ssh_exec_sync_with_real_session(
     """替身 SSH：先記下當下的交易狀態，再確認 started 稽核已經查得到。"""
 
     def fake_ssh_exec_sync(
-        host: str, port: int, username: str, private_key_pem: str, command: str, timeout: int
+        host: str,
+        port: int,
+        username: str,
+        private_key_pem: str,
+        command: str,
+        timeout: int,
     ) -> tuple[int, str, str]:
         del host, port, username, private_key_pem, command, timeout
         observed["in_transaction"] = session.in_transaction()
@@ -950,9 +953,7 @@ def test_resolve_vm_info_sync_ends_read_transaction_before_live_ip_lookup(
 async def test_pending_resolves_default_user_before_confirmation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: "student"
-    )
+    monkeypatch.setattr(ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: "student")
     monkeypatch.setattr(ssh_mod, "_log_ssh_audit", lambda **_kwargs: None)
 
     result = await ssh_mod.ssh_exec(
@@ -978,9 +979,7 @@ async def test_pending_keeps_explicit_user_without_resolving(
     monkeypatch.setattr(ssh_mod, "_log_ssh_audit", lambda **_kwargs: None)
 
     result = await ssh_mod.ssh_exec(
-        SSHExecRequest(
-            vmid=101, command="ls", ssh_user="alice", require_confirm=True
-        )
+        SSHExecRequest(vmid=101, command="ls", ssh_user="alice", require_confirm=True)
     )
 
     assert result.pending is True
@@ -1042,9 +1041,7 @@ async def test_confirm_with_changed_user_does_not_execute(
 async def test_confirm_with_same_resolved_user_executes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: "student"
-    )
+    monkeypatch.setattr(ssh_mod, "_resolve_guest_ssh_user", lambda _vmid: "student")
 
     async def resolved(_vmid: int, *, session: Any) -> tuple[str, str]:
         del session

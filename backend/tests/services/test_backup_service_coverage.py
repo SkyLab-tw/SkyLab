@@ -91,6 +91,7 @@ def test_backup_mode_lxc_feature_check_failure_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """查詢快照能力失敗不可退回 stop 模式：例外往上拋，由呼叫端決定失敗或 unknown。"""
+
     def _boom(_n: str, _v: int, _t: str) -> bool:
         raise RuntimeError("pve down")
 
@@ -150,7 +151,9 @@ def test_enqueue_exclusive_rejects_machine_being_converted_to_template(
         session.commit()
         enqueued: list[dict[str, Any]] = []
         monkeypatch.setattr(
-            svc, "enqueue_task_sync", lambda **kw: enqueued.append(kw) or SimpleNamespace(id=uuid.uuid4())
+            svc,
+            "enqueue_task_sync",
+            lambda **kw: enqueued.append(kw) or SimpleNamespace(id=uuid.uuid4()),
         )
         with pytest.raises(ConflictError):
             svc._enqueue_exclusive(
@@ -222,7 +225,9 @@ def test_restore_failure_restart_failure_is_logged_and_original_error_raised(
 
     monkeypatch.setattr(svc.proxmox_service, "control", _control)
     monkeypatch.setattr(svc.proxmox_service, "restore_backup", _restore)
-    monkeypatch.setattr(svc.mining_repo, "has_current_open_incident", lambda **_kw: False)
+    monkeypatch.setattr(
+        svc.mining_repo, "has_current_open_incident", lambda **_kw: False
+    )
 
     with pytest.raises(RuntimeError, match="restore failed"):
         svc.run_restore_task(

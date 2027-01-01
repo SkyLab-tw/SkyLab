@@ -257,7 +257,9 @@ def test_open_ended_request_competes_with_every_later_reservation(
     ],
     ids=["open-ended", "already-over", "aware", "naive"],
 )
-def test_occupancy_window_starts_now(occupied_until: datetime | None, days: int) -> None:
+def test_occupancy_window_starts_now(
+    occupied_until: datetime | None, days: int
+) -> None:
     assert svc._gpu_occupancy_window(occupied_until) == (
         NOW,
         NOW + timedelta(days=days),
@@ -494,7 +496,9 @@ def test_build_finished_by_another_process_during_the_check_is_seen(
     mine = _request(session)
     session.add(IpAllocation(ip_address="10.0.0.50", purpose="vm", vmid=500))
     session.commit()
-    read_requests = gas.vm_request_repo.get_unprovisioned_gpu_requests_overlapping_window
+    read_requests = (
+        gas.vm_request_repo.get_unprovisioned_gpu_requests_overlapping_window
+    )
     finished = []
 
     def other_process_finishes_first(**kwargs: Any) -> list[VMRequest]:

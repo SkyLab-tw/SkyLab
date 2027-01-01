@@ -325,8 +325,7 @@ def test_restore_qemu_recorded_credentials_writes_password_and_platform_key(
     )
 
     assert (
-        reset_service._restore_qemu_recorded_credentials("pve1", 101, resource)
-        is None
+        reset_service._restore_qemu_recorded_credentials("pve1", 101, resource) is None
     )
     assert updates == [
         {"cipassword": "$6$salt$" + "a" * 86},
@@ -362,8 +361,7 @@ def test_restore_qemu_recorded_credentials_skips_duplicate_platform_key(
     )
 
     assert (
-        reset_service._restore_qemu_recorded_credentials("pve1", 101, resource)
-        is None
+        reset_service._restore_qemu_recorded_credentials("pve1", 101, resource) is None
     )
     assert updates == [{"cipassword": "$6$salt$" + "a" * 86}]
 
@@ -384,9 +382,9 @@ def test_restore_qemu_recorded_credentials_windows_hash_only_warns(
     )
     resource = _fake_qemu_resource(login_password_hash="$6$salt$" + "a" * 86)
 
-    assert reset_service._restore_qemu_recorded_credentials(
-        "pve1", 101, resource
-    ) == t("reset.credentials_not_restored")
+    assert reset_service._restore_qemu_recorded_credentials("pve1", 101, resource) == t(
+        "reset.credentials_not_restored"
+    )
     # 雜湊寫不進 Windows 的 cipassword，不可把雜湊寫進去
     assert updates == []
 
@@ -848,13 +846,15 @@ class _TemplateCheckSession:
 def test_has_active_template_conversion_reads_template_rows() -> None:
     assert (
         reset_service._has_active_template_conversion(
-            _TemplateCheckSession([object()]), 101  # type: ignore[arg-type]
+            _TemplateCheckSession([object()]),
+            101,  # type: ignore[arg-type]
         )
         is True
     )
     assert (
         reset_service._has_active_template_conversion(
-            _TemplateCheckSession([]), 101  # type: ignore[arg-type]
+            _TemplateCheckSession([]),
+            101,  # type: ignore[arg-type]
         )
         is False
     )
@@ -865,7 +865,9 @@ def test_start_reset_rejects_during_template_conversion(
 ) -> None:
     monkeypatch.setattr(reset_service, "require_snapshot_available", lambda *_: None)
     monkeypatch.setattr(reset_service, "_has_init_snapshot", lambda *_: True)
-    monkeypatch.setattr(reset_service, "_init_snapshot_blocked_by_zfs", lambda *_: False)
+    monkeypatch.setattr(
+        reset_service, "_init_snapshot_blocked_by_zfs", lambda *_: False
+    )
     monkeypatch.setattr(
         reset_service, "_has_active_template_conversion", lambda *_: True
     )

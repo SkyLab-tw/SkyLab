@@ -257,9 +257,7 @@ def test_get_resource_logs_paginates_same_timestamp_records_without_gaps(
     ]
 
     pages = [
-        svc.get_resource_logs(
-            session=db, viewer=owner, vmid=101, skip=skip, limit=2
-        )
+        svc.get_resource_logs(session=db, viewer=owner, vmid=101, skip=skip, limit=2)
         for skip in (0, 2, 4)
     ]
 
@@ -267,5 +265,7 @@ def test_get_resource_logs_paginates_same_timestamp_records_without_gaps(
     assert all(page.count == 5 for page in pages)
     seen = [log.id for page in pages for log in page.data]
     # 同一時間的紀錄依 id 降序，跨頁不重不漏
-    assert seen == sorted((row.id for row in seeded), key=lambda row_id: row_id.int, reverse=True)
+    assert seen == sorted(
+        (row.id for row in seeded), key=lambda row_id: row_id.int, reverse=True
+    )
     assert set(seen) == {row.id for row in seeded}

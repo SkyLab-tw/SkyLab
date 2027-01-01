@@ -116,9 +116,7 @@ def test_configure_admin_rejects_second_call_once_admin_is_set(monkeypatch):
     monkeypatch.setattr(
         svc,
         "ensure_setup_open",
-        lambda *, session: SimpleNamespace(
-            completed=False, admin_user_id=uuid.uuid4()
-        ),
+        lambda *, session: SimpleNamespace(completed=False, admin_user_id=uuid.uuid4()),
     )
 
     def forbidden(*args, **kwargs):
@@ -424,7 +422,9 @@ def test_configure_proxmox_first_connection_is_default_even_when_request_says_no
     monkeypatch.setattr(
         svc.proxmox_connection_repo, "get_all_connections", lambda _s: []
     )
-    monkeypatch.setattr(svc.proxmox_connection_repo, "create_connection", create_connection)
+    monkeypatch.setattr(
+        svc.proxmox_connection_repo, "create_connection", create_connection
+    )
     monkeypatch.setattr(svc, "invalidate_proxmox_client", lambda: None)
     monkeypatch.setattr(
         svc.connection_sync_service, "sync_connection_inventory", lambda _s, _c: ([], 0)
@@ -454,7 +454,9 @@ def test_configure_proxmox_later_connection_keeps_requested_non_default(
         "get_all_connections",
         lambda _s: [SimpleNamespace(id=1, name="existing", host="pve.example.com")],
     )
-    monkeypatch.setattr(svc.proxmox_connection_repo, "create_connection", create_connection)
+    monkeypatch.setattr(
+        svc.proxmox_connection_repo, "create_connection", create_connection
+    )
     monkeypatch.setattr(svc, "invalidate_proxmox_client", lambda: None)
     monkeypatch.setattr(
         svc.connection_sync_service, "sync_connection_inventory", lambda _s, _c: ([], 0)

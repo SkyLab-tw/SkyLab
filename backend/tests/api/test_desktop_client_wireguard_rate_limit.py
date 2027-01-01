@@ -91,10 +91,16 @@ def test_wireguard_routes_carry_the_rate_limit_dependencies() -> None:
         if getattr(route, "path", None) is not None
     }
     connect_calls = [
-        dependency.call for dependency in by_path["/desktop-client/wireguard/connect"].dependant.dependencies
+        dependency.call
+        for dependency in by_path[
+            "/desktop-client/wireguard/connect"
+        ].dependant.dependencies
     ]
     refresh_calls = [
-        dependency.call for dependency in by_path["/desktop-client/wireguard/refresh"].dependant.dependencies
+        dependency.call
+        for dependency in by_path[
+            "/desktop-client/wireguard/refresh"
+        ].dependant.dependencies
     ]
     assert routes._WIREGUARD_CONNECT_RATE_LIMIT.dependency in connect_calls
     assert routes._WIREGUARD_REFRESH_RATE_LIMIT.dependency in refresh_calls

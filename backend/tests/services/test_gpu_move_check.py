@@ -922,9 +922,7 @@ def test_same_pool_move_with_unreadable_footprint_still_blocks(
 ) -> None:
     """151 也要搬到 pve-b 的同一個 pool、設定讀不到：仍擋，並記 ERROR。"""
     _storage(world.session, "pve-b", "local-lvm", avail_gb=500)
-    _setup_other_move(
-        world, monkeypatch, target_node="pve-b", footprint_raises=True
-    )
+    _setup_other_move(world, monkeypatch, target_node="pve-b", footprint_raises=True)
     with caplog.at_level(logging.ERROR, logger=move_check.pending_capacity.__name__):
         assert t("gpu_change.move_blocked_storage", node="pve-b") in _blockers(
             world.session
@@ -1533,9 +1531,7 @@ def test_move_blocked_by_local_cdrom_iso_with_cloudinit_in_name(world: World) ->
 
 
 def test_move_allowed_with_shared_cdrom(world: World) -> None:
-    world.session.add(
-        ProxmoxStorage(node_name=NODE, storage="nfs", is_shared=True)
-    )
+    world.session.add(ProxmoxStorage(node_name=NODE, storage="nfs", is_shared=True))
     world.session.commit()
     world.pve.config["ide2"] = "nfs:iso/ubuntu.iso,media=cdrom"
     assert _blockers(world.session) == []
@@ -1593,6 +1589,8 @@ def test_running_precheck_without_not_allowed_reports_unavailable_shared_storage
     ]
 
 
-def test_stopped_precheck_without_not_allowed_nodes_does_not_block(world: World) -> None:
+def test_stopped_precheck_without_not_allowed_nodes_does_not_block(
+    world: World,
+) -> None:
     world.pve.precheck = {"running": 0}
     assert _blockers(world.session) == []

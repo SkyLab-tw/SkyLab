@@ -82,9 +82,7 @@ _WIREGUARD_REFRESH_RATE_LIMIT = Depends(
 
 def _device_code_unavailable() -> HTTPException:
     """Redis 暫時讀寫失敗時回可重試的 503，不可誤報為不存在或已核准。"""
-    return HTTPException(
-        status_code=503, detail=t("desktop.device_code_unavailable")
-    )
+    return HTTPException(status_code=503, detail=t("desktop.device_code_unavailable"))
 
 
 @router.post("/auth/device-code", dependencies=[_DEVICE_CODE_RATE_LIMIT])
@@ -230,9 +228,7 @@ def poll_device_code(code: str) -> DevicePollResponse:
             # 另一支 poll 已取走；重新讀取確認是否已不存在
     except SyncKVUnavailableError:
         raise _device_code_unavailable() from None
-    raise HTTPException(
-        status_code=404, detail=t("desktop.device_code_not_found")
-    )
+    raise HTTPException(status_code=404, detail=t("desktop.device_code_not_found"))
 
 
 # ─── WireGuard tunnel lifecycle ─────────────────────────────────────────────

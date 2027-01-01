@@ -338,9 +338,7 @@ def _no_operation_lease_for_test_doubles(
             if as_utc(existing.expires_at) > now:
                 # Same operation and owner renews in place: the pending-task
                 # fence belongs to that attempt and must survive the renewal.
-                if not (
-                    existing.operation == operation and existing.owner == owner
-                ):
+                if not (existing.operation == operation and existing.owner == owner):
                     return False
                 existing.expires_at = expires_at
                 return True
@@ -569,9 +567,7 @@ def _no_classroom_start_recheck(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _pass(*_args: object, **_kwargs: object) -> None:
         return None
 
-    monkeypatch.setattr(
-        VncSessionManager, "_recheck_class_still_watchable", _pass
-    )
+    monkeypatch.setattr(VncSessionManager, "_recheck_class_still_watchable", _pass)
 
 
 def _is_truthy_env(value: str | None) -> bool:
@@ -710,9 +706,7 @@ def _cleanup_test_data(session: Session) -> None:
     # 刪使用者前要先刪測試使用者擁有的班級，子表由資料庫 CASCADE 處理。
     owned_classes = session.exec(
         with_trashed(
-            select(TeachingClass).where(
-                col(TeachingClass.owner_id).in_(test_user_ids)
-            )
+            select(TeachingClass).where(col(TeachingClass.owner_id).in_(test_user_ids))
         )
     ).all()
     for owned_class in owned_classes:

@@ -50,9 +50,7 @@ async def fetch_id_token_info(id_token: str) -> dict[str, Any]:
         raise GoogleTokenInfoNetworkError(str(exc)) from exc
     if r.status_code == 429 or r.status_code >= 500:
         # Google 暫時不可用或限流，不是 token 無效。
-        raise GoogleTokenInfoNetworkError(
-            f"tokeninfo returned HTTP {r.status_code}"
-        )
+        raise GoogleTokenInfoNetworkError(f"tokeninfo returned HTTP {r.status_code}")
     if r.status_code != 200:
         raise GoogleTokenInfoRejected(r.status_code)
     try:

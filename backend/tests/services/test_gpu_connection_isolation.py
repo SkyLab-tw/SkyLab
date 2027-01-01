@@ -125,7 +125,11 @@ def test_reads_on_one_connection_ignore_trouble_on_another(
     install_connections(monkeypatch, _cluster_a(), _cluster_b(trouble))
 
     detail = gpu_service.get_gpu_mapping("gpu-a", node="a1")
-    assert (detail.capacity_count, detail.used_count, detail.available_count) == (2, 1, 1)
+    assert (detail.capacity_count, detail.used_count, detail.available_count) == (
+        2,
+        1,
+        1,
+    )
 
     assert [option.mapping_id for option in gpu_service.list_gpu_options("a1")] == [
         "gpu-a"

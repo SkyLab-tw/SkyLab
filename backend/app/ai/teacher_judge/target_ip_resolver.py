@@ -40,12 +40,8 @@ def _allocated_ip_address(*, session: Session, vmid: int) -> str:
         allocated = resource_repo.get_allocated_ip_address(session=session, vmid=vmid)
     except Exception as exc:
         _rollback_quietly(session)
-        logger.error(
-            "VMID %s allocated IP lookup failed: %s", vmid, exc, exc_info=True
-        )
-        raise TargetIpLookupError(
-            f"VMID {vmid} IP 查詢失敗，請稍後再試。"
-        ) from exc
+        logger.error("VMID %s allocated IP lookup failed: %s", vmid, exc, exc_info=True)
+        raise TargetIpLookupError(f"VMID {vmid} IP 查詢失敗，請稍後再試。") from exc
     return (allocated or "").strip()
 
 
@@ -95,9 +91,7 @@ def resolve_target_ip_address(
             fallback_ip = _fallback_ip_address(session=session, vmid=vmid)
             if fallback_ip:
                 return fallback_ip
-            raise TargetIpLookupError(
-                f"VMID {vmid} IP 查詢失敗，請稍後再試。"
-            ) from exc
+            raise TargetIpLookupError(f"VMID {vmid} IP 查詢失敗，請稍後再試。") from exc
         node = str(found.get("node") or "")
         resource_type = str(found.get("type") or "")
 
@@ -115,9 +109,7 @@ def resolve_target_ip_address(
         fallback_ip = _fallback_ip_address(session=session, vmid=vmid)
         if fallback_ip:
             return fallback_ip
-        raise TargetIpLookupError(
-            f"VMID {vmid} IP 查詢失敗，請稍後再試。"
-        ) from exc
+        raise TargetIpLookupError(f"VMID {vmid} IP 查詢失敗，請稍後再試。") from exc
 
     live_ip = (live_ip or "").strip()
     if not live_ip:

@@ -273,9 +273,7 @@ async def test_write_passes_batch_count_to_writer(
 ) -> None:
     captured: list[tuple[str, int]] = []
 
-    async def fake_write_usage(
-        operation: Any, *, source: str, count: int = 1
-    ) -> bool:
+    async def fake_write_usage(operation: Any, *, source: str, count: int = 1) -> bool:
         captured.append((source, count))
         return True
 
@@ -292,9 +290,7 @@ async def test_write_rejected_batch_counts_dropped_once(
     inserts: Inserts, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # writer 拒收時已依筆數計 dropped；_write 不可再補計同批其餘筆數
-    async def fake_write_usage(
-        operation: Any, *, source: str, count: int = 1
-    ) -> bool:
+    async def fake_write_usage(operation: Any, *, source: str, count: int = 1) -> bool:
         return False
 
     monkeypatch.setattr(usage_batch, "write_usage", fake_write_usage)
@@ -380,9 +376,7 @@ def test_insert_rows_returns_true_when_every_row_succeeds_on_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # 整批失敗但逐筆都寫得進去時（例如整批交易被中斷），全部保留且回 True
-    attempts, succeeded = _install_record_fake(
-        monkeypatch, lambda rows: len(rows) > 1
-    )
+    attempts, succeeded = _install_record_fake(monkeypatch, lambda rows: len(rows) > 1)
     rows = [{"request_id": str(index)} for index in range(3)]
 
     assert usage_batch.insert_rows(rows) is True

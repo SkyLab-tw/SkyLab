@@ -350,9 +350,10 @@ def test_sync_scope_rules_replaces_rule_missing_a_desired_field(monkeypatch, mis
     )
     assert errors == []
     assert deleted == [(101, 2)]
-    assert [(c["vmid"], c.get("dest"), c.get("proto"), c.get("dport"), c.get("enable")) for c in created] == [
-        (101, "10.0.0.12", "tcp", "5432", 1)
-    ]
+    assert [
+        (c["vmid"], c.get("dest"), c.get("proto"), c.get("dport"), c.get("enable"))
+        for c in created
+    ] == [(101, "10.0.0.12", "tcp", "5432", 1)]
 
 
 def test_sync_scope_rules_replaces_in_rule_missing_source(monkeypatch):

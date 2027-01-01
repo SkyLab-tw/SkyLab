@@ -387,9 +387,7 @@ def test_save_draft_syncs_name_and_preserves_it_when_blank(db: Session) -> None:
     svc.save_draft(
         db,
         environment,
-        EnvironmentDraftIn(
-            configuration={"name": "   "}, editor={"name": "   "}
-        ),
+        EnvironmentDraftIn(configuration={"name": "   "}, editor={"name": "   "}),
     )
     assert environment.name == "Second"
 
@@ -549,9 +547,7 @@ def test_create_draft_integrity_error_without_existing_reraises(
 
     session = Mock()
     session.commit.side_effect = IntegrityError("INSERT", {}, Exception("unique"))
-    monkeypatch.setattr(
-        svc, "_find_draft_by_request_id", lambda *args, **kwargs: None
-    )
+    monkeypatch.setattr(svc, "_find_draft_by_request_id", lambda *args, **kwargs: None)
     with pytest.raises(IntegrityError):
         svc.create_draft(
             session,
@@ -583,9 +579,7 @@ def test_update_environment_sets_and_clears_max_when_explicit(db: Session) -> No
     environment, _ = _environment(db)
     environment.max_concurrent_sessions = 10
     db.commit()
-    svc.update_environment(
-        db, environment, _body(db, max_concurrent_sessions=5), ADMIN
-    )
+    svc.update_environment(db, environment, _body(db, max_concurrent_sessions=5), ADMIN)
     assert environment.max_concurrent_sessions == 5
     svc.update_environment(
         db, environment, _body(db, max_concurrent_sessions=None), ADMIN
@@ -835,9 +829,7 @@ def test_delete_environment_removes_versions_and_files(
 
 
 def test_latest_version_for_update_issues_a_locked_query() -> None:
-    version = CourseEnvironmentVersion(
-        environment_id=uuid.uuid4(), version=2
-    )
+    version = CourseEnvironmentVersion(environment_id=uuid.uuid4(), version=2)
     session = Mock()
     session.exec.return_value.first.return_value = version
 
@@ -934,9 +926,7 @@ def test_update_basics_locks_version_before_updating_environment(db: Session) ->
         svc.update_basics(
             db,
             environment,
-            EnvironmentBasicsIn(
-                name="Renamed", description="desc", usage_scope="both"
-            ),
+            EnvironmentBasicsIn(name="Renamed", description="desc", usage_scope="both"),
         )
     finally:
         event.remove(engine, "before_cursor_execute", record)

@@ -89,12 +89,18 @@ def test_ai_monitoring_error_keys_exist_in_all_languages() -> None:
         ):
             assert catalog.get(key), f"{language} 缺少 {key}"
     # 參數佔位符要在三個語系都保留，否則 t() 會回傳未填值的模板。
-    assert "{parameter}" in json.loads(
-        (locales / "en" / "routes_b.json").read_text(encoding="utf-8")
-    )["aiMonitoring.datetimeRequiresTimezone"]
-    assert "{max_rows}" in json.loads(
-        (locales / "ja" / "routes_b.json").read_text(encoding="utf-8")
-    )["aiMonitoring.exportTooManyRows"]
+    assert (
+        "{parameter}"
+        in json.loads((locales / "en" / "routes_b.json").read_text(encoding="utf-8"))[
+            "aiMonitoring.datetimeRequiresTimezone"
+        ]
+    )
+    assert (
+        "{max_rows}"
+        in json.loads((locales / "ja" / "routes_b.json").read_text(encoding="utf-8"))[
+            "aiMonitoring.exportTooManyRows"
+        ]
+    )
 
 
 def test_ai_usage_export_rejects_over_limit_before_streaming(
@@ -231,9 +237,7 @@ def test_monitoring_overview_aggregates_total_tokens_per_model(
 def test_model_summary_source_counts_default_to_zero() -> None:
     from app.schemas.ai_monitoring import AIMonitoringModelSummary
 
-    summary = AIMonitoringModelSummary(
-        model_name="m1", total_calls=0, failed_calls=0
-    )
+    summary = AIMonitoringModelSummary(model_name="m1", total_calls=0, failed_calls=0)
     assert summary.proxy_calls == 0
     assert summary.template_calls == 0
 
@@ -552,8 +556,7 @@ def test_failed_usage_record_leaves_session_usable(monkeypatch, caplog) -> None:
     )
 
     failed_before = float(
-        metrics.AI_USAGE_WRITES.labels(source="platform", result="failed")
-        ._value.get()
+        metrics.AI_USAGE_WRITES.labels(source="platform", result="failed")._value.get()
     )
     caller_session = object()
     try:
@@ -581,8 +584,9 @@ def test_failed_usage_record_leaves_session_usable(monkeypatch, caplog) -> None:
     )
     assert (
         float(
-            metrics.AI_USAGE_WRITES.labels(source="platform", result="failed")
-            ._value.get()
+            metrics.AI_USAGE_WRITES.labels(
+                source="platform", result="failed"
+            )._value.get()
         )
         == failed_before + 1
     )

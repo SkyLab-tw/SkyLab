@@ -2133,9 +2133,7 @@ def _body_only(
             message = {
                 **message,
                 "body": (
-                    b"data: "
-                    + _sse_error_body(message["body"], status_code)
-                    + b"\n\n"
+                    b"data: " + _sse_error_body(message["body"], status_code) + b"\n\n"
                 ),
             }
         await send(message)

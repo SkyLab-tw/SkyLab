@@ -43,7 +43,9 @@ def test_gateway_stat_panels_use_instant_queries():
     # Ranges plus lastNotNull keep the last pre-outage sample for the whole
     # 6h window when a series disappears (only `up` turns into 0 on scrape
     # failure). Instant queries show no data instead of a stale UP.
-    stat_panels = [p for p in load_dashboard("skylab-gateway")["panels"] if p["type"] == "stat"]
+    stat_panels = [
+        p for p in load_dashboard("skylab-gateway")["panels"] if p["type"] == "stat"
+    ]
     assert {p["id"] for p in stat_panels} == {2, 3, 4, 5, 6, 7}
     for panel in stat_panels:
         assert panel["targets"], panel["id"]
@@ -64,7 +66,7 @@ def test_logs_search_uses_backtick_string():
     panels = {p["id"]: p for p in load_dashboard("skylab-logs")["panels"]}
     for panel_id in (1, 2, 3):
         expr = panels[panel_id]["targets"][0]["expr"]
-        assert '|~ `$search`' in expr, panel_id
+        assert "|~ `$search`" in expr, panel_id
         assert '|~ "$search"' not in expr, panel_id
 
 
@@ -219,9 +221,11 @@ def test_proxmox_gateway_variable_is_keyed_by_vmid():
     assert query.count('" · "') == 2
     assert "if exists r.host then r.host else" in query
     assert 'group(columns: ["vmid"])' in query
-    assert query.index('group(columns: ["vmid"])') < query.index(
-        'sort(columns: ["_time"])'
-    ) < query.index("last()")
+    assert (
+        query.index('group(columns: ["vmid"])')
+        < query.index('sort(columns: ["_time"])')
+        < query.index("last()")
+    )
     assert "|> group()" in query
     assert 'keep(columns: ["_value"])' in query
     assert 'keep(columns: ["_value", ' not in query
@@ -232,9 +236,7 @@ def test_proxmox_gateway_variable_is_keyed_by_vmid():
     # 把 Grafana 的具名群組 regex 轉成 Python 語法驗證拆分結果。
     regex = variable["regex"]
     assert regex.startswith("/") and regex.endswith("/")
-    pattern = re.sub(
-        r"\(\?<([A-Za-z_][A-Za-z0-9_]*)>", r"(?P<\1>", regex[1:-1]
-    )
+    pattern = re.sub(r"\(\?<([A-Za-z_][A-Za-z0-9_]*)>", r"(?P<\1>", regex[1:-1])
     match = re.fullmatch(pattern, "105 · skylab-gateway · pve1")
     assert match is not None
     assert match.group("value") == "105"
@@ -254,16 +256,20 @@ def test_proxmox_gateway_panels_filter_by_vmid_and_group_before_derivative():
         # 累計計數器必須先依 vmid／nodename 分組再取 derivative，
         # 否則不同機器的計數會混在一起相減。
         assert 'group(columns: ["_field", "vmid", "nodename"])' in query
-        assert query.index('group(columns: ["_field", "vmid", "nodename"])') < query.index(
-            "derivative("
+        assert query.index(
+            'group(columns: ["_field", "vmid", "nodename"])'
+        ) < query.index("derivative(")
+        assert (
+            'keep(columns: ["_time", "_value", "_field", "vmid", "nodename"])' in query
         )
-        assert 'keep(columns: ["_time", "_value", "_field", "vmid", "nodename"])' in query
     # 面板 15 的 displayName 用 ${__field.labels.host}，最後的 group
     # 必須保留 host，否則圖例取不到值。
     cpu_query = panel_by_id(proxmox, 15)["targets"][0]["query"]
     assert 'group(columns: ["host", "vmid", "nodename"])' in cpu_query
     assert cpu_query.rstrip().endswith('group(columns: ["host", "vmid", "nodename"])')
-    assert cpu_query.index('group(columns: ["host", "vmid", "nodename"])') > cpu_query.index(
+    assert cpu_query.index(
+        'group(columns: ["host", "vmid", "nodename"])'
+    ) > cpu_query.index(
         'keep(columns: ["_time", "_value", "host", "vmid", "nodename"])'
     )
 
@@ -303,7 +309,9 @@ def test_infrastructure_stat_panels_use_instant_queries():
     # 6h window when an exporter stops exporting (only `up` turns into 0
     # on scrape failure). Instant queries show 無資料 instead of a stale UP.
     stat_panels = [
-        p for p in load_dashboard("skylab-infrastructure")["panels"] if p["type"] == "stat"
+        p
+        for p in load_dashboard("skylab-infrastructure")["panels"]
+        if p["type"] == "stat"
     ]
     assert {p["id"] for p in stat_panels} == {7, 8, 9, 10, 11, 12}
     for panel in stat_panels:
@@ -370,6 +378,7 @@ def test_queue_wait_fixture_uses_current_metric_buckets():
     assert by_model, "fixture has no queue wait bucket series"
     for model, buckets in by_model.items():
         assert set(buckets) == expected_le, model
+
     # A model whose observations only land above the old 75s cap: the 75s
     # bucket stays empty while the 90s bucket collects them.
     def step(values):
@@ -432,17 +441,17 @@ def test_platform_error_counts_include_first_occurrence():
     expr_failures = panel_by_id(platform, 15)["targets"][0]["expr"]
     assert "increase(" in expr_failures
     assert (
-        'min_over_time(skylab_scheduler_task_runs_total'
+        "min_over_time(skylab_scheduler_task_runs_total"
         '{job="skylab-backend",result="failure"}[15m]) unless'
         ' skylab_scheduler_task_runs_total{job="skylab-backend",result="failure"}'
         " offset 15m"
     ) in expr_failures
     assert (
-        'or increase(skylab_scheduler_task_runs_total'
+        "or increase(skylab_scheduler_task_runs_total"
         '{job="skylab-backend",result="failure"}[15m])'
     ) in expr_failures
     assert (
-        'or (min_over_time(skylab_scheduler_task_runs_total'
+        "or (min_over_time(skylab_scheduler_task_runs_total"
         '{job="skylab-backend",result="failure"}[15m]) unless'
         ' skylab_scheduler_task_runs_total{job="skylab-backend",result="failure"}'
         " offset 15m)"

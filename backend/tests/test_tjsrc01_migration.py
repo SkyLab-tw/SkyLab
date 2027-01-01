@@ -65,8 +65,14 @@ def _make_engine() -> sa.Engine:
     return engine
 
 
-def _seed(engine, *, source_type="uploaded", original_filename="rubric.xlsx",
-          file_hash="abc123", display_name="期末檢查表"):
+def _seed(
+    engine,
+    *,
+    source_type="uploaded",
+    original_filename="rubric.xlsx",
+    file_hash="abc123",
+    display_name="期末檢查表",
+):
     """一份來源檔與兩個共用它的對話；回傳 (source_id, [session_ids])。"""
     class_id = uuid.uuid4()
     source_id = uuid.uuid4()
@@ -134,15 +140,19 @@ def _selected_file_ids(engine, session_ids):
 
 def _file_row(engine, file_id):
     with engine.connect() as connection:
-        row = connection.execute(
-            sa.text(
-                "SELECT teaching_class_id, uploaded_by, original_filename, "
-                "file_hash, template_key, source_type, display_name, "
-                "environment_keys, analysis_revision, analysis_json, status, "
-                "created_at, updated_at FROM teacher_judge_files WHERE id = :id"
-            ),
-            {"id": file_id.hex if isinstance(file_id, uuid.UUID) else file_id},
-        ).mappings().first()
+        row = (
+            connection.execute(
+                sa.text(
+                    "SELECT teaching_class_id, uploaded_by, original_filename, "
+                    "file_hash, template_key, source_type, display_name, "
+                    "environment_keys, analysis_revision, analysis_json, status, "
+                    "created_at, updated_at FROM teacher_judge_files WHERE id = :id"
+                ),
+                {"id": file_id.hex if isinstance(file_id, uuid.UUID) else file_id},
+            )
+            .mappings()
+            .first()
+        )
     assert row is not None
     result = dict(row)
     for key in ("created_at", "updated_at"):
@@ -257,8 +267,8 @@ def test_files_table_status_renders_without_varchar_cast() -> None:
     """status 欄位要是資料庫的 enum 型別，psycopg 編譯的 INSERT 不可帶 ::VARCHAR。"""
     from sqlalchemy.dialects.postgresql.psycopg import dialect as psycopg_dialect
 
-    statement = migration._files_table().insert().values(
-        id=uuid.uuid4(), status="active"
+    statement = (
+        migration._files_table().insert().values(id=uuid.uuid4(), status="active")
     )
     compiled = str(statement.compile(dialect=psycopg_dialect()))
     assert "%(status)s" in compiled

@@ -64,9 +64,7 @@ class VLLMProfileError(ValueError):
     沒有回應可取用量時為空字典。
     """
 
-    def __init__(
-        self, message: str, *, usage: dict[str, Any] | None = None
-    ) -> None:
+    def __init__(self, message: str, *, usage: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.usage = dict(usage) if isinstance(usage, dict) else {}
 
@@ -90,9 +88,7 @@ class VLLMTruncatedError(VLLMProfileError):
     tokens the truncated generation already spent.
     """
 
-    def __init__(
-        self, message: str, *, usage: dict[str, Any] | None = None
-    ) -> None:
+    def __init__(self, message: str, *, usage: dict[str, Any] | None = None) -> None:
         super().__init__(message, usage=usage)
 
 

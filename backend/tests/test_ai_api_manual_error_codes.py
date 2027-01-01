@@ -38,7 +38,9 @@ def _row_index(lines: list[str], prefix: str) -> int:
         ),
     ],
 )
-def test_manuals_document_too_many_sequences(rel_path: str, required: list[str]) -> None:
+def test_manuals_document_too_many_sequences(
+    rel_path: str, required: list[str]
+) -> None:
     lines = _manual_lines(rel_path)
     unsupported = _row_index(lines, "| 400 `unsupported_parameter`")
     too_many = _row_index(lines, "| 400 `too_many_sequences` |")

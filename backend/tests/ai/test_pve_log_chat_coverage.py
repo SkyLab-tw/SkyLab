@@ -136,13 +136,9 @@ def test_execute_tool_sync_does_not_carry_unrelated_collection_errors() -> None:
     )
     assert "error" not in chat_mod._execute_tool_sync(context, "get_nodes", {})
     assert "error" not in chat_mod._execute_tool_sync(context, "get_cluster", {})
-    detail = chat_mod._execute_tool_sync(
-        context, "get_resource_detail", {"vmid": 201}
-    )
+    detail = chat_mod._execute_tool_sync(context, "get_resource_detail", {"vmid": 201})
     assert detail["error"]
-    other = chat_mod._execute_tool_sync(
-        context, "get_resource_detail", {"vmid": 202}
-    )
+    other = chat_mod._execute_tool_sync(context, "get_resource_detail", {"vmid": 202})
     assert "error" not in other
 
 
@@ -463,9 +459,7 @@ def test_confirmation_history_rejects_concurrent_consumption(monkeypatch) -> Non
 def test_confirmation_history_accepts_null_optional_ssh_params(monkeypatch) -> None:
     # 與 _execute_ssh_tool 共用正規化：null 的選填參數應視為預設值，
     # 而不是轉成字串 "None" 或拋 TypeError。
-    monkeypatch.setattr(
-        chat_mod, "settings", SimpleNamespace(ssh_default_user="root")
-    )
+    monkeypatch.setattr(chat_mod, "settings", SimpleNamespace(ssh_default_user="root"))
     _record()
     messages = _history(
         {**_RESULT, "reason": "r", "confirmation_token": "tok"},
@@ -585,7 +579,9 @@ async def test_chat_connection_failure(monkeypatch, error) -> None:
     assert result.reply == ""
 
 
-async def test_chat_empty_content_keeps_usage_and_reports_empty(monkeypatch, caplog) -> None:
+async def test_chat_empty_content_keeps_usage_and_reports_empty(
+    monkeypatch, caplog
+) -> None:
     # 正式 client 會把空內容變成 VLLMEmptyContentError；用量要記下來，
     # 訊息要說空回應，不能誤報成連線失敗。
     _patch_model(
@@ -703,7 +699,11 @@ async def test_check_pve_candidate_only_check_failure_is_an_error(
 async def test_chat_invalid_profile_response(monkeypatch, caplog) -> None:
     _patch_model(
         monkeypatch,
-        [VLLMProfileError("Profile complex_agent requires exactly one response choice")],
+        [
+            VLLMProfileError(
+                "Profile complex_agent requires exactly one response choice"
+            )
+        ],
     )
     with caplog.at_level("INFO", logger="app.ai.monitoring"):
         result = await chat_mod.chat(message="hi")
@@ -752,7 +752,9 @@ async def test_chat_exception_without_usage_reports_not_reported(
     assert recorded[-1]["metrics"]["usage_reported"] is False
 
 
-async def test_chat_timeout_with_empty_str_reports_model_timeout(monkeypatch, caplog) -> None:
+async def test_chat_timeout_with_empty_str_reports_model_timeout(
+    monkeypatch, caplog
+) -> None:
     # httpx 逾時例外的 str() 可能是空字串；用量紀錄與畫面都不能空白。
     _patch_model(monkeypatch, [httpx.ReadTimeout("")])
     recorded = _capture_usage(monkeypatch)
@@ -780,8 +782,12 @@ async def test_chat_regenerates_repeated_model_tool_call_ids(monkeypatch) -> Non
     _patch_model(
         monkeypatch,
         [
-            _tool_response("get_nodes", call_id="call_0", usage={"completion_tokens": 1}),
-            _tool_response("get_storage", call_id="call_0", usage={"completion_tokens": 1}),
+            _tool_response(
+                "get_nodes", call_id="call_0", usage={"completion_tokens": 1}
+            ),
+            _tool_response(
+                "get_storage", call_id="call_0", usage={"completion_tokens": 1}
+            ),
             _text_response(usage={"completion_tokens": 1}),
         ],
     )
@@ -868,9 +874,7 @@ async def test_chat_stops_tool_round_when_history_is_full(monkeypatch) -> None:
                 ],
             }
         )
-        history.append(
-            {"role": "tool", "tool_call_id": f"c{index}", "content": "[]"}
-        )
+        history.append({"role": "tool", "tool_call_id": f"c{index}", "content": "[]"})
     assert len(history) == chat_mod._MAX_RETURNED_TRANSCRIPT_MESSAGES
     _patch_model(monkeypatch, [_tool_response("get_nodes")])
     monkeypatch.setattr(collector.PveToolContext, "execute", lambda self, *_a, **_k: [])
@@ -936,7 +940,7 @@ async def test_chat_37_message_history_still_runs_multiple_tools(
                         ],
                     }
                 }
-            ]
+            ],
         }
 
     _patch_model(
@@ -1001,7 +1005,9 @@ async def test_chat_act_adherence_timeout_records_usage(monkeypatch) -> None:
     assert recorded[-1]["error_message"] == "request_timeout"
 
 
-async def test_chat_two_ssh_exec_in_one_round_is_not_tool_error(monkeypatch, caplog) -> None:
+async def test_chat_two_ssh_exec_in_one_round_is_not_tool_error(
+    monkeypatch, caplog
+) -> None:
     # 同一輪兩個 ssh_exec：第一個 pending、第二個 deferred 是正常流程，
     # 觀測不應記成 outcome=error。
     _patch_model(
@@ -1152,9 +1158,7 @@ async def test_chat_deadline_cancels_slow_model_call(monkeypatch, caplog) -> Non
         await asyncio.sleep(1)
         return _text_response()
 
-    monkeypatch.setattr(
-        chat_mod.vllm_client, "create_chat_completion", slow_completion
-    )
+    monkeypatch.setattr(chat_mod.vllm_client, "create_chat_completion", slow_completion)
     monkeypatch.setattr(chat_mod, "_CHAT_DEADLINE_SECONDS", 0.05)
     recorded = _capture_usage(monkeypatch)
     with caplog.at_level(logging.ERROR, logger="app.ai.pve_log.chat"):
@@ -1187,6 +1191,5 @@ async def test_chat_deadline_truncates_incomplete_tool_round(monkeypatch) -> Non
     assert result.tools_called == []
     assert result.messages[-1]["role"] == "user"
     assert not any(
-        m.get("role") == "assistant" and m.get("tool_calls")
-        for m in result.messages
+        m.get("role") == "assistant" and m.get("tool_calls") for m in result.messages
     )

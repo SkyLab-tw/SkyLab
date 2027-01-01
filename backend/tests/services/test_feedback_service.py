@@ -26,7 +26,9 @@ def _feedback(*, user=None, resolved_by=None):
         category=UserFeedbackCategory.bug,
         content="畫面打不開",
         app_version=None,
-        status=UserFeedbackStatus.resolved if resolved_by is not None else UserFeedbackStatus.open,
+        status=UserFeedbackStatus.resolved
+        if resolved_by is not None
+        else UserFeedbackStatus.open,
         resolved_by_id=resolved_by.id if resolved_by is not None else None,
         resolved_by=resolved_by,
         resolved_at=None,
@@ -63,7 +65,9 @@ def test_to_public_without_sender():
 def test_to_public_hides_deleted_resolver():
     deleted_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
     resolver = _user(
-        email="admin-gone@example.com", full_name="已刪除的管理員", deleted_at=deleted_at
+        email="admin-gone@example.com",
+        full_name="已刪除的管理員",
+        deleted_at=deleted_at,
     )
     public = feedback_service._to_public(_feedback(resolved_by=resolver), [])
     assert public.resolved_by_email is None

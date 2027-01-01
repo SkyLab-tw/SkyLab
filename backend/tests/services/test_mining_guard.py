@@ -233,9 +233,7 @@ def owner(session: Session) -> User:
     """機器的擁有者（學生）。"""
     user = _user(session, "owner", UserRole.student)
     session.add(
-        Resource(
-            vmid=VMID, user_id=user.id, environment_type="lab", created_at=CREATED
-        )
+        Resource(vmid=VMID, user_id=user.id, environment_type="lab", created_at=CREATED)
     )
     session.commit()
     return user
@@ -607,9 +605,7 @@ def _reset_payload(user: User, machine: FakeMachine) -> dict[str, Any]:
 
 
 def _request_reset(session: Session, machine: FakeMachine, user: User) -> None:
-    reset_service.start_reset(
-        session, vmid=VMID, resource_info=machine.info, user=user
-    )
+    reset_service.start_reset(session, vmid=VMID, resource_info=machine.info, user=user)
 
 
 def _request_restore(session: Session, machine: FakeMachine, user: User) -> None:
@@ -689,7 +685,11 @@ def _stub_enqueue(monkeypatch: pytest.MonkeyPatch) -> None:
     """入列只寫 TaskRecord，不真的送背景執行器。"""
 
     def enqueue(
-        *, session: Session, task_type: str, user_id: uuid.UUID, payload: dict[str, Any],
+        *,
+        session: Session,
+        task_type: str,
+        user_id: uuid.UUID,
+        payload: dict[str, Any],
         **_kw: Any,
     ) -> TaskRecord:
         record = TaskRecord(task_type=task_type, user_id=user_id, payload=payload)
@@ -728,7 +728,9 @@ def test_owner_can_restore_after_detected_incident_is_dismissed(
     assert machine.disk != "current"
 
 
-@pytest.mark.parametrize("operation", [_rollback, _run_queued_reset, _run_queued_restore])
+@pytest.mark.parametrize(
+    "operation", [_rollback, _run_queued_reset, _run_queued_restore]
+)
 @pytest.mark.usefixtures("owner")
 def test_admin_can_still_rewrite_a_paused_vm(
     session: Session,
@@ -990,7 +992,9 @@ def queued(monkeypatch: pytest.MonkeyPatch) -> list[Callable[[], None]]:
     monkeypatch.setattr(spec_change_service.background_tasks, "submit_sync", submit)
     # 目前規格、配額與節點容量不是這裡要測的
     monkeypatch.setattr(
-        spec_change_service, "_refresh_current_specs", lambda _s, request, **_kw: request
+        spec_change_service,
+        "_refresh_current_specs",
+        lambda _s, request, **_kw: request,
     )
     monkeypatch.setattr(spec_change_service, "_check_quota_delta", _noop)
     monkeypatch.setattr(spec_change_service, "_check_node_capacity", _noop)
@@ -1222,11 +1226,14 @@ def test_owner_cannot_turn_a_held_machine_into_a_template(
     # 沒有留下轉換中的範本，也沒有動到既有的範本列
     session.rollback()
     rows = session.exec(select(VMTemplate.status, VMTemplate.error_message)).all()
-    assert rows == {
-        _new_template: [],
-        _retry_template: [(VMTemplateStatus.failed, "previous attempt")],
-        _finish_template_update: [(VMTemplateStatus.updating, "previous attempt")],
-    }[convert]
+    assert (
+        rows
+        == {
+            _new_template: [],
+            _retry_template: [(VMTemplateStatus.failed, "previous attempt")],
+            _finish_template_update: [(VMTemplateStatus.updating, "previous attempt")],
+        }[convert]
+    )
 
 
 @pytest.mark.parametrize("convert", [_new_template, _retry_template])

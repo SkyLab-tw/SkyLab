@@ -387,9 +387,7 @@ def test_failed_mail_keeps_pending_account_for_retry(school_db, monkeypatch):
         user_service.register_user(
             session=school_db, user_in=UserRegister(email="student@ntub.edu.tw")
         )
-    stored = user_repo.get_user_by_email(
-        session=school_db, email="student@ntub.edu.tw"
-    )
+    stored = user_repo.get_user_by_email(session=school_db, email="student@ntub.edu.tw")
     assert stored is not None
     assert stored.registration_status == "pending_email"
 
@@ -637,9 +635,7 @@ def test_register_user_logs_error_when_email_prerequisite_missing(
     assert any("email delivery" in record.getMessage() for record in errors)
 
 
-def test_register_user_does_not_log_error_when_admin_disabled_signup(
-    school_db, caplog
-):
+def test_register_user_does_not_log_error_when_admin_disabled_signup(school_db, caplog):
     """管理員主動關閉註冊時拒絕是預期行為，不該記 ERROR。"""
     update_policy(
         school_db,

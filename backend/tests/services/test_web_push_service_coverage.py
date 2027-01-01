@@ -439,7 +439,9 @@ def test_bounded_payload_truncates_long_chinese_text_by_utf8_bytes() -> None:
         id="1",
     )
     payload = web_push_service._bounded_payload(message)
-    assert len(payload["title"].encode("utf-8")) <= web_push_service.MAX_PUSH_TITLE_BYTES
+    assert (
+        len(payload["title"].encode("utf-8")) <= web_push_service.MAX_PUSH_TITLE_BYTES
+    )
     assert len(payload["body"].encode("utf-8")) <= web_push_service.MAX_PUSH_BODY_BYTES
     assert (
         len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
@@ -463,12 +465,9 @@ def test_send_one_sends_truncated_payload(monkeypatch: pytest.MonkeyPatch) -> No
         kind="job",
         id="1",
     )
-    assert (
-        web_push_service._send_one(
-            _subscription(), message, private_key_pem="PEM", subject="mailto:a@b.c"
-        )
-        == (True, None)
-    )
+    assert web_push_service._send_one(
+        _subscription(), message, private_key_pem="PEM", subject="mailto:a@b.c"
+    ) == (True, None)
     payload = json.loads(captured[0]["data"])
     assert len(payload["body"].encode("utf-8")) <= web_push_service.MAX_PUSH_BODY_BYTES
     assert len(captured[0]["data"].encode("utf-8")) <= 4096
@@ -679,7 +678,9 @@ def test_process_user_reminder_messages_are_per_subscription_language(
     )
     captured: list[Any] = []
 
-    def fake_send_messages(*, session: Any, subscriptions: Any, message_for_language: Any) -> Any:
+    def fake_send_messages(
+        *, session: Any, subscriptions: Any, message_for_language: Any
+    ) -> Any:
         captured.append(message_for_language)
         return web_push_service.SendReport(sent=1)
 

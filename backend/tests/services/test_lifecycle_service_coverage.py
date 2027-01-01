@@ -726,7 +726,9 @@ def test_lock_and_reload_locks_and_repopulates() -> None:
     assert "42" in compiled
 
 
-def test_ttl_overflow_expiry_does_not_block_other_resources(env: dict[str, Any]) -> None:
+def test_ttl_overflow_expiry_does_not_block_other_resources(
+    env: dict[str, Any],
+) -> None:
     bad = _resource(vmid=1, expiry_date=date(9999, 12, 31))
     good = _resource(vmid=2, expiry_date=date(2026, 7, 15))
     env["resources"] = [bad, good]
@@ -745,7 +747,9 @@ def test_ttl_reload_recomputes_after_extension(
         expiry_notified_at=datetime(2026, 7, 2, tzinfo=timezone.utc),
     )
     env["resources"] = [resource]
-    env["pve_map"] = {101: {"name": "x", "node": "pve1", "type": "qemu", "status": "stopped"}}
+    env["pve_map"] = {
+        101: {"name": "x", "node": "pve1", "type": "qemu", "status": "stopped"}
+    }
 
     def reload_and_extend(session: Any, res: Any) -> Any:
         res.expiry_date = date(2027, 7, 1)
@@ -984,8 +988,18 @@ def test_idle_round_stops_sending_after_connection_error(
     second = _resource(vmid=102, idle_since=NOW - timedelta(hours=13))
     env["resources"] = [first, second]
     env["pve_map"] = {
-        101: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
-        102: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
+        101: {
+            "node": "pve1",
+            "type": "qemu",
+            "status": "running",
+            "uptime": 100 * 3600,
+        },
+        102: {
+            "node": "pve1",
+            "type": "qemu",
+            "status": "running",
+            "uptime": 100 * 3600,
+        },
     }
     monkeypatch.setattr(lifecycle_service, "_fetch_avg_cpu", lambda *a, **k: 1.0)
     monkeypatch.setattr(
@@ -1013,8 +1027,18 @@ def test_idle_round_stop_still_schedules_after_connection_error(
     second = _resource(vmid=102, idle_since=NOW - timedelta(hours=30))
     env["resources"] = [first, second]
     env["pve_map"] = {
-        101: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
-        102: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
+        101: {
+            "node": "pve1",
+            "type": "qemu",
+            "status": "running",
+            "uptime": 100 * 3600,
+        },
+        102: {
+            "node": "pve1",
+            "type": "qemu",
+            "status": "running",
+            "uptime": 100 * 3600,
+        },
     }
     monkeypatch.setattr(lifecycle_service, "_fetch_avg_cpu", lambda *a, **k: 1.0)
     actions = iter([IdleAction.notify, IdleAction.stop])
@@ -1113,9 +1137,24 @@ def test_idle_missing_resource_in_batch_does_not_abort_batch(
     env["resources"] = [first, missing, last]
     env["session"].missing_vmids = {102}
     env["pve_map"] = {
-        101: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
-        102: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
-        103: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
+        101: {
+            "node": "pve1",
+            "type": "qemu",
+            "status": "running",
+            "uptime": 100 * 3600,
+        },
+        102: {
+            "node": "pve1",
+            "type": "qemu",
+            "status": "running",
+            "uptime": 100 * 3600,
+        },
+        103: {
+            "node": "pve1",
+            "type": "qemu",
+            "status": "running",
+            "uptime": 100 * 3600,
+        },
     }
     monkeypatch.setattr(lifecycle_service, "_fetch_avg_cpu", lambda *a, **k: 1.0)
     monkeypatch.setattr(
@@ -1139,8 +1178,18 @@ def test_idle_cursor_commit_failure_does_not_abort_batch(
     second = _resource(vmid=102)
     env["resources"] = [first, second]
     env["pve_map"] = {
-        101: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
-        102: {"node": "pve1", "type": "qemu", "status": "running", "uptime": 100 * 3600},
+        101: {
+            "node": "pve1",
+            "type": "qemu",
+            "status": "running",
+            "uptime": 100 * 3600,
+        },
+        102: {
+            "node": "pve1",
+            "type": "qemu",
+            "status": "running",
+            "uptime": 100 * 3600,
+        },
     }
     monkeypatch.setattr(lifecycle_service, "_fetch_avg_cpu", lambda *a, **k: 1.0)
     monkeypatch.setattr(

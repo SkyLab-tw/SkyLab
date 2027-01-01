@@ -176,7 +176,9 @@ async def test_safe_close_reraises_unrelated_attribute_error() -> None:
 
 def test_apply_ws_language_uses_lang_query_param() -> None:
     set_request_context(
-        RequestContext(ip_address="1.2.3.4", user_agent="ua", language="en", request_id="rid")
+        RequestContext(
+            ip_address="1.2.3.4", user_agent="ua", language="en", request_id="rid"
+        )
     )
     try:
         utils.apply_ws_language(SimpleNamespace(query_params={"lang": "ja"}))
@@ -240,7 +242,10 @@ def _valid_user(**overrides: Any) -> SimpleNamespace:
     ],
 )
 def test_fetch_valid_user_rejects_invalid_users(user: Any, token_version: int) -> None:
-    assert utils.fetch_valid_user(_ValidUserSession(user), uuid.uuid4(), token_version) is None
+    assert (
+        utils.fetch_valid_user(_ValidUserSession(user), uuid.uuid4(), token_version)
+        is None
+    )
 
 
 def test_fetch_valid_user_accepts_valid_user_and_ignores_none_version() -> None:

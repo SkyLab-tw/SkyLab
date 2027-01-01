@@ -306,12 +306,12 @@ def test_compare_and_set_memory_only_when_expected_matches(
     assert kv.get("code1") == {"token": "abc", "created_at": 1.0}
     # 舊的預期值再寫一次要失敗，不能覆寫已核准的結果
     assert not kv.compare_and_set(
-        "code1", {"token": None, "created_at": 1.0}, {"token": "other", "created_at": 1.0}
+        "code1",
+        {"token": None, "created_at": 1.0},
+        {"token": "other", "created_at": 1.0},
     )
     assert kv.get("code1")["token"] == "abc"
-    assert not kv.compare_and_set(
-        "missing", {"token": None}, {"token": "abc"}
-    )
+    assert not kv.compare_and_set("missing", {"token": None}, {"token": "abc"})
 
 
 def test_compare_and_set_redis_only_when_expected_matches(
@@ -327,7 +327,9 @@ def test_compare_and_set_redis_only_when_expected_matches(
         "code1", {"token": None, "created_at": 1.0}, {"token": "abc", "created_at": 1.0}
     )
     assert not kv.compare_and_set(
-        "code1", {"token": None, "created_at": 1.0}, {"token": "other", "created_at": 1.0}
+        "code1",
+        {"token": None, "created_at": 1.0},
+        {"token": "other", "created_at": 1.0},
     )
     assert json.loads(fake.data["kv:device:code1"])["token"] == "abc"
 
@@ -488,9 +490,7 @@ def test_write_back_does_not_overwrite_concurrent_approval(
     def approver() -> None:
         try:
             results["approver_get"] = kv.get("code1")
-            results["approved"] = kv.compare_and_set(
-                "code1", old_value, approved_value
-            )
+            results["approved"] = kv.compare_and_set("code1", old_value, approved_value)
         except BaseException as exc:  # noqa: BLE001 - 收集到主執行緒再斷言
             errors.append(exc)
 

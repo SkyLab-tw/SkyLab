@@ -98,7 +98,9 @@ def test_schemas_still_accept_valid_combinations() -> None:
         create = PublishedServiceCreate(
             port=80, protocol=protocol, mode="port_forward", external_port=30080
         )
-        ConnectionCreate(source_vmid=None, target_vmid=150, ports=[create.to_port_spec()])
+        ConnectionCreate(
+            source_vmid=None, target_vmid=150, ports=[create.to_port_spec()]
+        )
     # 不經 Gateway 的規則不限協定
     PublishedServiceCreate(port=80, protocol="sctp", mode="firewall_only")
     ConnectionCreate(
@@ -126,7 +128,9 @@ def test_nat_service_refuses_other_protocols(
     written: list[Any] = []
     monkeypatch.setattr(nat_repo, "is_external_port_taken", lambda *_a: False)
     monkeypatch.setattr(nat_repo, "create_rule", lambda _s, rule: written.append(rule))
-    monkeypatch.setattr(nat_service, "_sync_nginx_stream", lambda *_a: written.append(1))
+    monkeypatch.setattr(
+        nat_service, "_sync_nginx_stream", lambda *_a: written.append(1)
+    )
 
     with pytest.raises(BadRequestError):
         nat_service.check_port_available(9180, protocol, object())

@@ -428,9 +428,7 @@ def test_enroll_skips_duplicate_without_failing_the_batch() -> None:
             # 重查才看得到已在名單上的列
             self.query_count += 1
             if self.query_count == 2:
-                return SimpleNamespace(
-                    first=lambda: SimpleNamespace(user_id=dupe_id)
-                )
+                return SimpleNamespace(first=lambda: SimpleNamespace(user_id=dupe_id))
             return SimpleNamespace(first=lambda: None)
 
         def add(self, obj: object) -> None:

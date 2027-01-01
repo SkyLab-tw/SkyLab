@@ -22,7 +22,7 @@ def _setup(monkeypatch, connection):
 
 def _create_table(connection) -> None:
     connection.exec_driver_sql(
-        'CREATE TABLE course_environments ('
+        "CREATE TABLE course_environments ("
         "id CHAR(32) PRIMARY KEY, "
         "owner_id CHAR(32) NOT NULL, "
         "name VARCHAR(255) NOT NULL, "
@@ -62,9 +62,12 @@ def test_upgrade_adds_nullable_column_and_partial_unique_index(monkeypatch) -> N
         assert indexes[0]["name"] == migration._INDEX
         assert indexes[0]["column_names"] == ["owner_id", "draft_request_id"]
         # 既有列是 NULL，不受唯一約束影響
-        assert connection.exec_driver_sql(
-            "SELECT draft_request_id FROM course_environments"
-        ).scalar() is None
+        assert (
+            connection.exec_driver_sql(
+                "SELECT draft_request_id FROM course_environments"
+            ).scalar()
+            is None
+        )
         # 多筆 NULL 也能共存
         connection.exec_driver_sql(
             "INSERT INTO course_environments VALUES "
@@ -108,9 +111,7 @@ def test_upgrade_and_downgrade_are_idempotent(monkeypatch) -> None:
         migration.upgrade()
         migration.upgrade()
         assert "draft_request_id" in _columns(connection)
-        assert (
-            len([index for index in _indexes(connection) if index["unique"]]) == 1
-        )
+        assert len([index for index in _indexes(connection) if index["unique"]]) == 1
         migration.downgrade()
         assert "draft_request_id" not in _columns(connection)
         assert not any(

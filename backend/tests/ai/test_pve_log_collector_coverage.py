@@ -342,16 +342,32 @@ def _config_for(config: dict[str, Any], resource_type: str = "qemu") -> Any:
             16,
         ),
         # T／M／K 單位換算
-        ({"sata0": "local:101/vm-101-disk-0,size=1T"}, "local:101/vm-101-disk-0,size=1T", 1024),
-        ({"ide0": "local:101/vm-101-disk-0,size=2048M"}, "local:101/vm-101-disk-0,size=2048M", 2),
-        ({"scsi0": "local:101/vm-101-disk-0,size=512M"}, "local:101/vm-101-disk-0,size=512M", 1),
+        (
+            {"sata0": "local:101/vm-101-disk-0,size=1T"},
+            "local:101/vm-101-disk-0,size=1T",
+            1024,
+        ),
+        (
+            {"ide0": "local:101/vm-101-disk-0,size=2048M"},
+            "local:101/vm-101-disk-0,size=2048M",
+            2,
+        ),
+        (
+            {"scsi0": "local:101/vm-101-disk-0,size=512M"},
+            "local:101/vm-101-disk-0,size=512M",
+            1,
+        ),
         (
             {"scsi0": "local:101/vm-101-disk-0,size=1073741824K"},
             "local:101/vm-101-disk-0,size=1073741824K",
             1024,
         ),
         # 小數 G 向上取整
-        ({"scsi0": "local:101/vm-101-disk-0,size=1.5G"}, "local:101/vm-101-disk-0,size=1.5G", 2),
+        (
+            {"scsi0": "local:101/vm-101-disk-0,size=1.5G"},
+            "local:101/vm-101-disk-0,size=1.5G",
+            2,
+        ),
         # 沒有 size= 時仍回傳原始設定，容量為 None
         (
             {"virtio0": "local:101/vm-101-disk-0"},
@@ -458,7 +474,9 @@ def test_merge_cluster_infos_all_standalone_is_not_a_cluster() -> None:
     assert merged.node_count == 2
 
 
-def test_get_cluster_lists_each_connection_and_marks_standalone_quorate(monkeypatch) -> None:
+def test_get_cluster_lists_each_connection_and_marks_standalone_quorate(
+    monkeypatch,
+) -> None:
     cluster_api = _Api(
         {
             "cluster/status": [
@@ -533,26 +551,20 @@ def test_duplicate_vmid_across_connections_is_not_guessed(monkeypatch) -> None:
     ]
 
     # 用 node 指定後，各自取回自己的狀態與設定，不互相蓋掉。
-    first = context.execute(
-        "get_resource_detail", {"vmid": 100, "node": "pve-a"}
-    )
+    first = context.execute("get_resource_detail", {"vmid": 100, "node": "pve-a"})
     assert first["summary"]["node"] == "pve-a"
     assert first["status"]["status"] == "stopped"
     assert first["config"]["name"] == "vm-pve-a"
     assert first["config"]["cpu_cores"] == 2
 
-    second = context.execute(
-        "get_resource_detail", {"vmid": 100, "node": "pve-b"}
-    )
+    second = context.execute("get_resource_detail", {"vmid": 100, "node": "pve-b"})
     assert second["summary"]["node"] == "pve-b"
     assert second["status"]["status"] == "running"
     assert second["config"]["name"] == "vm-pve-b"
     assert second["config"]["cpu_cores"] == 4
 
     # 快取分節點：再查第一台仍是第一台的資料。
-    again = context.execute(
-        "get_resource_detail", {"vmid": 100, "node": "pve-a"}
-    )
+    again = context.execute("get_resource_detail", {"vmid": 100, "node": "pve-a"})
     assert again["status"]["status"] == "stopped"
     assert again["config"]["name"] == "vm-pve-a"
     assert context.errors == []
