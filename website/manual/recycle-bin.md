@@ -44,9 +44,17 @@ In a narrower window, **Deleted by** and then **Source** also move under the nam
 ### Restore an item
 
 1. Click **Restore** on the item's row. Restoring doesn't ask for confirmation.
-2. A message reads **Restored**, the row leaves the list, and the item is back where it was. For example, a restored machine shows up again on My Resources with the same IP address and public services as before, but it is not started.
+2. A message reads **Restored**, the row leaves the list, and the item is back where it was. For example, a restored machine shows up again on My Resources with the same IP address and public services as before, but it is not started. For a machine that has expired or will be deleted soon, a warning appears instead of **Restored**; see below.
 
 If the item can't go back, a message explains why and the item stays in the Recycle Bin. For example, a group can't be restored while a new group has the same name. See the [table below](#what-restoring-and-deleting-forever-do-for-each-source) for what each source needs.
+
+While expiry reclamation is turned on, a restored machine that has already expired is not deleted right away. It is kept for a new period that starts when you restore it: the longer of **Deletion Grace Period (days)** and **Warn Before Expiry (days)** on [Resource Policies](/manual/governance), 7 days by default. A machine that has not expired yet, but would be deleted before the **Warn Before Expiry (days)** time is up, is kept for at least that many days. In both cases:
+
+- The warning you see when you restore it gives the expiry date and says in how many days, at the earliest, the machine may be permanently deleted. It stays on screen longer than other messages.
+- The machine's owner is emailed.
+- To keep the machine, request an extension before that time; see [Request an expiry extension](/manual/resource-detail#request-an-expiry-extension). Otherwise the platform deletes it permanently, and this time it does not go to the Recycle Bin.
+
+The **Undo** button on the message shown right after a deletion restores items the same way and shows the same warnings.
 
 ![Restore an item (numbers match the steps above)](/manual-shots/en/recycle-bin/s03.webp)
 
@@ -63,7 +71,7 @@ If the item can't go back, a message explains why and the item stays in the Recy
 1. Tick the checkbox at the start of each row, or tick the header checkbox to select every item currently listed. Hold Shift while clicking to select a range. Once at least one item is ticked, clicking a row ticks it too.
 2. The toolbar turns into a batch bar that shows "`<n>` selected", with **Restore** and **Delete forever** on the right.
 3. **Delete forever** asks for confirmation first. The dialog gives the number of items and lists their names (up to five, then "and `<n>` more"); when the selection includes machines, it also warns that they will be deleted from PVE and that their disks, IP addresses and backups will be cleared with them. Click **Delete `<n>` forever** if you are sure. **Restore** doesn't ask for confirmation.
-4. The items are handled one at a time, and the batch bar shows the progress, for example "Restoring… 1 / 3". One failure doesn't stop the others. When it finishes, the selection is cleared and a message says how many items were handled; if some failed, it gives the number that succeeded and the number that failed, with the reason of the first failure.
+4. The items are handled one at a time, and the batch bar shows the progress, for example "Restoring… 1 / 3". One failure doesn't stop the others. When it finishes, the selection is cleared and a message says how many items were handled; if some failed, it gives the number that succeeded and the number that failed, with the reason of the first failure. If some of the restored machines have expired or will be deleted soon, a separate warning says how many need an extension and lists them (up to five, then "and `<n>` more").
 5. Click × next to the count (**Clear selection**), or press Esc, to leave the batch bar.
 
 ![Restore or delete several items at once (numbers match the steps above)](/manual-shots/en/recycle-bin/s05.webp)
@@ -83,7 +91,7 @@ If the item can't go back, a message explains why and the item stays in the Recy
 
 | Source | While in the Recycle Bin | On restore | On delete forever |
 | --- | --- | --- | --- |
-| Machine ([My Resources](/manual/my-resources), [Resource Management](/manual/resource-management)) | The machine is shut down and stays on PVE as it was: disks, VMID, IP address, and the NAT and reverse proxy rules that publish it are all kept. It disappears from every list and can't be started, connected to or reconfigured, not even by an administrator or the people it is shared with. Its quota, disks and IP address still count against the owner. A pending spec change or extension request for the machine is kept, but can be approved only after the machine is restored; no new requests can be submitted in the meantime | The machine returns to the lists with the same IP address and public services, and its original request record comes back too; it is not started | Its deletion is queued: the machine is deleted from PVE, its disks, IP address and backups (including any in the Recycle Bin) are cleared, and the quota is released. Progress is on [Background Jobs](/manual/jobs) |
+| Machine ([My Resources](/manual/my-resources), [Resource Management](/manual/resource-management)) | The machine is shut down and stays on PVE as it was: disks, VMID, IP address, and the NAT and reverse proxy rules that publish it are all kept. It disappears from every list and can't be started, connected to or reconfigured, not even by an administrator or the people it is shared with. Its quota, disks and IP address still count against the owner. A pending spec change or extension request for the machine is kept, but can be approved only after the machine is restored; no new requests can be submitted in the meantime | The machine returns to the lists with the same IP address and public services, and its original request record comes back too; it is not started. A machine that has already expired is kept for a new period, and is deleted permanently afterwards unless its expiry is extended (see [Restore an item](#restore-an-item)) | Its deletion is queued: the machine is deleted from PVE, its disks, IP address and backups (including any in the Recycle Bin) are cleared, and the quota is released. Progress is on [Background Jobs](/manual/jobs) |
 | Template ([Templates](/manual/templates)) | It disappears from the template list, the request form and the clone menus; the template machine and its disk stay on PVE | The template returns to the list and can be used as before | The template machine and its disk are deleted from PVE in the background, together with its attachments; progress is on [Background Jobs](/manual/jobs). The reasons for refusing a deletion (machines made from it still exist, and so on) are checked again, and the deletion is refused if one applies. If the background deletion fails, the template returns to the template list with the error |
 | Template attachment (the template's edit dialog) | The file is kept | The template must still exist (not deleted forever), and it must not already have the maximum number of attachments | The file is deleted |
 | Backup (the **Backups** tab of [Resource Detail](/manual/resource-detail)) | The backup file stays on PVE's backup storage but leaves the backup list and can't be used to restore the machine; it still counts toward the machine's backup limit | It returns to the backup list | The backup file is deleted. This is refused while a backup or restore of the machine is running; try again later |
@@ -132,7 +140,7 @@ Deletions the platform carries out on its own, the things that have no Recycle B
 
 ### Why is my restored machine shut down?
 
-A machine is shut down when it moves to the Recycle Bin, and restoring it doesn't start it. On [My Resources](/manual/my-resources), click **Start & Enter**, or choose **Start** in the power menu.
+A machine is shut down when it moves to the Recycle Bin, and restoring it doesn't start it. On [My Resources](/manual/my-resources), click **Start & Enter**, or choose **Start** in the power menu. If the machine is past its expiry date, the platform shuts it down again each time it is started; if its approved time window has ended, it can't be started at all. In both cases, request an extension first.
 
 ### Can I restore my own deleted account?
 

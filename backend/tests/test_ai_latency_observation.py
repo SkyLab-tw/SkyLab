@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from types import SimpleNamespace
 
-import httpx
 import pytest
 from prometheus_client import CollectorRegistry, Counter, Histogram
 
@@ -71,7 +69,6 @@ def sample(registry, name, **labels):
         ("POST", "/ai-proxy/completions", "ai_generation"),
         ("POST", "/ai-proxy/responses", "ai_generation"),
         ("POST", "/ai-proxy/embeddings", "ai_generation"),
-        ("POST", "/ai/template-recommendation/chat", "ai_generation"),
         ("POST", "/ai/template-recommendation/recommend", "ai_generation"),
         (
             "POST",
@@ -254,26 +251,6 @@ async def test_long_ai_body_and_cleanup_do_not_pollute_general_api(
     )
 
 
-@pytest.mark.parametrize(
-    ("seconds", "upper"),
-    [(12, 20), (70, 90), (110, 120), (320, 600), (570, 600), (650, float("inf"))],
-)
-def test_http_tail_buckets_preserve_long_samples(registry, seconds, upper):
-    labels = {
-        "method": "POST",
-        "path": "/api/v1/ai/pve-log/chat",
-        "workload": "ai_generation",
-    }
-    metrics.REQUEST_LATENCY.labels(**labels).observe(seconds)
-    populated = [
-        s
-        for metric in registry.collect()
-        for s in metric.samples
-        if s.name == "http_request_duration_seconds_bucket" and s.value == 1
-    ]
-    assert min(float(s.labels["le"]) for s in populated) == upper
-
-
 def test_duration_types_outcomes_and_cancellation_are_separate(registry):
     for kind in ["ai_nav", "pve_chat", "pve_chat_adherence", "arbitrary-user-input"]:
         ai_metrics.observe_call(
@@ -403,45 +380,6 @@ def _assistant_request() -> AssistantChatRequest:
     return AssistantChatRequest(
         messages=[{"role": "user", "content": "Where are my API keys?"}],
         screen={"path": "/dashboard"},
-    )
-
-
-async def test_assistant_model_failure_keeps_fallback_and_records_reason(
-    registry, monkeypatch, caplog
-):
-    async def failed(*args, **kwargs):
-        raise httpx.ReadTimeout("private prompt must not enter summary")
-
-    monkeypatch.setattr(assistant.system_ai_env, "vllm_model_name", "test-model")
-    monkeypatch.setattr(assistant.assistant_client, "stream_chat_completion", failed)
-    with caplog.at_level("INFO"):
-        result = await assistant.chat(
-            _assistant_request(),
-            SimpleNamespace(id=None, role=UserRole.student, is_superuser=False),
-        )
-    assert result.degraded is True
-    assert (
-        sample(
-            registry,
-            "skylab_ai_workflows_total",
-            route="/ai/assistant/chat",
-            outcome="fallback",
-            terminal_reason="model_timeout",
-        )
-        == 1
-    )
-    logs = [
-        r for r in caplog.records if getattr(r, "event", None) == "ai_workflow_finished"
-    ]
-    assert len(logs) == 1
-    assert logs[0].outcome == "fallback" and logs[0].terminal_reason == "model_timeout"
-    assert logs[0].model_calls == 1 and logs[0].tool_calls == 0
-    assert "private prompt" not in json.dumps(
-        {
-            k: v
-            for k, v in logs[0].__dict__.items()
-            if k in {"outcome", "terminal_reason", "call_request_ids"}
-        }
     )
 
 

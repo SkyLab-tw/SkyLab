@@ -53,7 +53,7 @@ def list_pending_review(
     _: AdminUser,
 ) -> list[BatchProvisionJobPublic]:
     jobs = bp_repo.list_pending_review_jobs(session=session)
-    return [batch_provision_service.to_public(session, job) for job in jobs]
+    return batch_provision_service.to_public_many(session, jobs)
 
 
 @router.get("/", response_model=list[BatchProvisionJobPublic])
@@ -65,7 +65,7 @@ def list_review_jobs(
 ) -> list[BatchProvisionJobPublic]:
     """審核頁的完整列表：待審核之外也要看得到已核准 / 已駁回的批次。"""
     jobs = bp_repo.list_review_jobs(session=session, status=status, limit=limit)
-    return [batch_provision_service.to_public(session, job) for job in jobs]
+    return batch_provision_service.to_public_many(session, jobs)
 
 
 @router.get("/{job_id}/recurrence-preview", response_model=RecurrencePreview)
@@ -116,5 +116,6 @@ def review_teaching_class_jobs(
         reviewer_id=current_user.id,
         decision=BatchProvisionJobStatus(body.decision),
         review_comment=body.review_comment,
+        job_ids=body.job_ids,
     )
-    return [batch_provision_service.to_public(session, job) for job in reviewed]
+    return batch_provision_service.to_public_many(session, reviewed)

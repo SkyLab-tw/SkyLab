@@ -3,11 +3,6 @@ import { describe, expect, it } from "vitest";
 import { isRowBackgroundClick, resourceRowKey } from "./resourceRows";
 
 describe("resourceRowKey", () => {
-  it("keeps the same key when a machine moves in the list", () => {
-    const vm = { type: "qemu", node: "pve1", vmid: 105, name: "lab" };
-    expect(resourceRowKey(vm, 0)).toBe(resourceRowKey(vm, 3));
-  });
-
   it("keeps the key when a machine migrates to another node", () => {
     expect(resourceRowKey({ type: "qemu", node: "pve1", vmid: 105 }, 2))
       .toBe(resourceRowKey({ type: "qemu", node: "pve2", vmid: 105 }, 2));

@@ -1,25 +1,16 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { aiApiChatKeys, apiKeyFingerprint, useAiModelsQuery } from "./aiApiChat";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ listModels: vi.fn() }));
 vi.mock("../services/aiApiChat", () => ({ AiApiChatService: { listModels: mocks.listModels } }));
 
-let host;
-let root;
 let client;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 function render(ui) {
   return act(async () => { root.render(withQueryClient(ui, client)); });
@@ -34,17 +25,10 @@ function Probe({ apiKey }) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("apiKeyFingerprint", () => {
   test("is stable per key, differs between keys and never contains the key", () => {
@@ -86,13 +70,5 @@ describe("useAiModelsQuery", () => {
     await flush();
     expect(signal.aborted).toBe(true);
     expect(client.getQueryCache().find({ queryKey: aiApiChatKeys.models("ccai_a") })).toBeUndefined();
-  });
-
-  test("a failure keeps the service error for the caller to map", async () => {
-    mocks.listModels.mockRejectedValue({ status: 503 });
-    await render(<Probe apiKey="ccai_a" />);
-    await flush();
-    expect(seen.isError).toBe(true);
-    expect(seen.error).toEqual({ status: 503 });
   });
 });

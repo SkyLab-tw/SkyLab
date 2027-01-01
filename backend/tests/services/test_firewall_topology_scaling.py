@@ -84,8 +84,8 @@ def topology_env(monkeypatch: pytest.MonkeyPatch):
             return {vmid: ip or f"cached-{vmid}" for vmid, ip in live_ips.items()}
 
         monkeypatch.setattr(fw.resource_repo, "sync_ip_cache_many", sync_ip_cache_many)
-        monkeypatch.setattr(fw, "get_firewall_options", lambda node, vmid, rtype: {"enable": 1})
-        monkeypatch.setattr(fw, "get_vm_firewall_rules", lambda node, vmid, rtype: [])
+        monkeypatch.setattr(fw, "_read_firewall_options", lambda node, vmid, rtype: {"enable": 1})
+        monkeypatch.setattr(fw, "list_vm_firewall_rules_strict", lambda node, vmid, rtype: [])
         monkeypatch.setattr(fw, "_enrich_edges_from_db", lambda edges, session: None)
         return calls
 
@@ -143,7 +143,7 @@ def test_per_vm_pve_queries_run_in_parallel(
         barrier.wait()
         return {"enable": 1}
 
-    monkeypatch.setattr(fw, "get_firewall_options", options)
+    monkeypatch.setattr(fw, "_read_firewall_options", options)
 
     resp = _topology()
 
@@ -184,7 +184,7 @@ def test_edges_come_from_the_rules_read_in_parallel(
     comment = fw._make_connection_comment(100, 101, 22, "tcp")
     monkeypatch.setattr(
         fw,
-        "get_vm_firewall_rules",
+        "list_vm_firewall_rules_strict",
         lambda node, vmid, rtype: [{"pos": 0, "comment": comment}],
     )
 

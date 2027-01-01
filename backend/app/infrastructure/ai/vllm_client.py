@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import logging
 import weakref
@@ -49,8 +50,23 @@ class VLLMRequestProfile(str, Enum):
     ADHERENCE_CHECK = "adherence_check"
 
 
+def _response_usage(response: Any) -> dict[str, Any]:
+    """回應裡的用量（複製一份）；沒有或形狀不對就回空字典。"""
+    usage = response.get("usage") if isinstance(response, dict) else None
+    return dict(usage) if isinstance(usage, dict) else {}
+
+
 class VLLMProfileError(ValueError):
-    """Raised when a request or response violates its declared profile."""
+    """Raised when a request or response violates its declared profile.
+
+    ``usage`` 是這次回應已經消耗的用量：回應驗證失敗時（截斷、JSON 不合法、
+    工具參數不合法……）回應本身已有用量，呼叫端要照實記帳，不能丟掉。
+    沒有回應可取用量時為空字典。
+    """
+
+    def __init__(self, message: str, *, usage: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.usage = dict(usage) if isinstance(usage, dict) else {}
 
 
 class VLLMEmptyContentError(VLLMProfileError):
@@ -58,10 +74,22 @@ class VLLMEmptyContentError(VLLMProfileError):
 
     def __init__(self, profile: VLLMRequestProfile, response: dict[str, Any]) -> None:
         super().__init__(
-            f"Profile {profile.value} requires non-empty assistant content"
+            f"Profile {profile.value} requires non-empty assistant content",
+            usage=_response_usage(response),
         )
-        usage = response.get("usage")
-        self.usage = dict(usage) if isinstance(usage, dict) else {}
+
+
+class VLLMTruncatedError(VLLMProfileError):
+    """The generation hit the output token limit (``finish_reason=length``).
+
+    Kept distinct from other profile failures so callers that can recover
+    by asking for smaller batches (the Teacher Judge tool loop) can tell a
+    truncation apart from an unusable response. ``usage`` carries the
+    tokens the truncated generation already spent.
+    """
+
+    def __init__(self, message: str, *, usage: dict[str, Any] | None = None) -> None:
+        super().__init__(message, usage=usage)
 
 
 @dataclass(frozen=True)
@@ -261,12 +289,18 @@ def _prepare_request(
         raise VLLMProfileError(str(exc)) from exc
 
 
-def _validate_tool_calls(tool_calls: Any, profile: VLLMRequestProfile) -> bool:
+def _validate_tool_calls(
+    tool_calls: Any,
+    profile: VLLMRequestProfile,
+    *,
+    usage: dict[str, Any] | None = None,
+) -> bool:
     if not tool_calls:
         return False
     if not isinstance(tool_calls, list):
         raise VLLMProfileError(
-            f"Profile {profile.value} received an invalid tool_calls envelope"
+            f"Profile {profile.value} received an invalid tool_calls envelope",
+            usage=usage,
         )
     for tool_call in tool_calls:
         function = tool_call.get("function") if isinstance(tool_call, dict) else None
@@ -276,7 +310,8 @@ def _validate_tool_calls(tool_calls: Any, profile: VLLMRequestProfile) -> bool:
             or not function["name"].strip()
         ):
             raise VLLMProfileError(
-                f"Profile {profile.value} received an invalid native tool call"
+                f"Profile {profile.value} received an invalid native tool call",
+                usage=usage,
             )
         arguments = function.get("arguments")
         if isinstance(arguments, str):
@@ -284,41 +319,54 @@ def _validate_tool_calls(tool_calls: Any, profile: VLLMRequestProfile) -> bool:
                 arguments = json.loads(arguments or "{}")
             except json.JSONDecodeError as exc:
                 raise VLLMProfileError(
-                    f"Profile {profile.value} received invalid tool arguments"
+                    f"Profile {profile.value} received invalid tool arguments",
+                    usage=usage,
                 ) from exc
         if not isinstance(arguments, dict):
             raise VLLMProfileError(
-                f"Profile {profile.value} requires object tool arguments"
+                f"Profile {profile.value} requires object tool arguments",
+                usage=usage,
             )
     return True
 
 
 def _validate_response(response: Any, profile: VLLMRequestProfile) -> dict[str, Any]:
     policy = _profile_policy(profile)
+    # 驗證失敗時把回應已帶的用量帶出去，呼叫端才能照實記帳
+    usage = _response_usage(response)
     if not isinstance(response, dict):
         raise VLLMProfileError(
-            f"Profile {profile.value} received a non-object response"
+            f"Profile {profile.value} received a non-object response", usage=usage
         )
     choices = response.get("choices")
     if not isinstance(choices, list) or len(choices) != 1:
         raise VLLMProfileError(
-            f"Profile {profile.value} requires exactly one response choice"
+            f"Profile {profile.value} requires exactly one response choice",
+            usage=usage,
         )
     choice = choices[0]
     if not isinstance(choice, dict):
         raise VLLMProfileError(
-            f"Profile {profile.value} received an invalid response choice"
+            f"Profile {profile.value} received an invalid response choice",
+            usage=usage,
         )
     if choice.get("finish_reason") == "length":
-        raise VLLMProfileError(f"Profile {profile.value} response was truncated")
+        raise VLLMTruncatedError(
+            f"Profile {profile.value} response was truncated", usage=usage
+        )
     message = choice.get("message")
     if not isinstance(message, dict):
         raise VLLMProfileError(
-            f"Profile {profile.value} received an invalid assistant message"
+            f"Profile {profile.value} received an invalid assistant message",
+            usage=usage,
         )
-    has_tool_calls = _validate_tool_calls(message.get("tool_calls"), profile)
+    has_tool_calls = _validate_tool_calls(
+        message.get("tool_calls"), profile, usage=usage
+    )
     if has_tool_calls and VLLMCapability.NATIVE_TOOL_CALLS not in policy.capabilities:
-        raise VLLMProfileError(f"Profile {profile.value} received forbidden tool calls")
+        raise VLLMProfileError(
+            f"Profile {profile.value} received forbidden tool calls", usage=usage
+        )
     content = message.get("content")
     if has_tool_calls:
         return response
@@ -334,7 +382,8 @@ def _validate_response(response: Any, profile: VLLMRequestProfile) -> dict[str, 
         raise VLLMEmptyContentError(profile, response)
     if not isinstance(content, str) or not content.strip():
         raise VLLMProfileError(
-            f"Profile {profile.value} requires non-empty assistant content"
+            f"Profile {profile.value} requires non-empty assistant content",
+            usage=usage,
         )
     if policy.capabilities.intersection(
         {VLLMCapability.JSON_OBJECT, VLLMCapability.JSON_SCHEMA}
@@ -343,11 +392,13 @@ def _validate_response(response: Any, profile: VLLMRequestProfile) -> dict[str, 
             parsed = json.loads(content)
         except json.JSONDecodeError as exc:
             raise VLLMProfileError(
-                f"Profile {profile.value} received invalid JSON content"
+                f"Profile {profile.value} received invalid JSON content",
+                usage=usage,
             ) from exc
         if not isinstance(parsed, dict):
             raise VLLMProfileError(
-                f"Profile {profile.value} requires a JSON object response"
+                f"Profile {profile.value} requires a JSON object response",
+                usage=usage,
             )
     return response
 
@@ -365,6 +416,51 @@ def _is_context_overflow(response: httpx.Response, requested: Any) -> bool:
         return False
 
 
+async def _sse_lines(response: httpx.Response):
+    """從位元組串流切出 SSE 行，只認 ``\\n``、``\\r\\n``、``\\r``。
+
+    不用 ``aiter_lines``：httpx 的 LineDecoder 用 ``str.splitlines()`` 切行，
+    會把 JSON 字串裡合法出現的 U+2028、U+2029、U+0085 也當成換行，一行
+    ``data:`` 被切成兩段就整段壞掉。增量解碼讓多位元組字元跨 chunk 時不裂開；
+    緩衝尾巴是 ``\\r`` 時先不切，等下一個位元組確認是不是 ``\\r\\n``。
+    不合法的 UTF-8 用替代字元處理：串流在多位元組字元中間斷線時，尾巴的
+    半個字元也只變成替代字元，由呼叫端照「沒有走到結束原因」處理，不拋
+    ``UnicodeDecodeError``。
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    buffer = ""
+
+    async def _drain(eof: bool):
+        nonlocal buffer
+        while True:
+            nl = buffer.find("\n")
+            cr = buffer.find("\r")
+            if cr == -1 and nl == -1:
+                return
+            if cr != -1 and (nl == -1 or cr < nl):
+                if cr == len(buffer) - 1 and not eof:
+                    return  # 下一個 chunk 可能接 \n
+                yield buffer[:cr]
+                buffer = (
+                    buffer[cr + 2 :]
+                    if cr + 1 < len(buffer) and buffer[cr + 1] == "\n"
+                    else buffer[cr + 1 :]
+                )
+            else:
+                yield buffer[:nl]
+                buffer = buffer[nl + 1 :]
+
+    async for chunk in response.aiter_bytes():
+        buffer += decoder.decode(chunk)
+        async for line in _drain(False):
+            yield line
+    buffer += decoder.decode(b"", final=True)
+    async for line in _drain(True):
+        yield line
+    if buffer:
+        yield buffer
+
+
 async def _assemble_stream(
     response: httpx.Response,
     on_content: Callable[[str], Awaitable[None]],
@@ -379,7 +475,7 @@ async def _assemble_stream(
     finish_reason: Any = None
     usage: dict[str, Any] | None = None
     model: Any = None
-    async for line in response.aiter_lines():
+    async for line in _sse_lines(response):
         if not line.startswith("data:"):
             continue  # 註解（keep-alive）、event 欄位與空行
         data = line[5:].strip()

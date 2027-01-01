@@ -9,14 +9,17 @@ import logging
 import secrets
 from typing import Any
 
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session
 
 from app.core import security
 from app.core.config import settings
+from app.core.db import end_read_transaction
 from app.core.i18n import t
 from app.exceptions import AppError, AuthenticationError, BadRequestError
 from app.infrastructure import ldap as ldap_client
 from app.models import AuditAction, LdapConfig, User, UserRole
+from app.repositories import push as push_repo
 from app.repositories import user as user_repo
 from app.repositories.ldap_config import get_ldap_config, update_ldap_config
 from app.schemas import Token, TotpChallenge, UserUpdate
@@ -26,6 +29,7 @@ from app.services.user import (
     roster_invite_service,
     totp_service,
     turnstile_service,
+    user_service,
 )
 from app.services.user.tokens import create_token_pair
 
@@ -97,6 +101,8 @@ def test_config(
             if hasattr(test_target, key):
                 setattr(test_target, key, value)
         config = test_target
+    # service bind 是慢速網路 I/O：先歸還讀取交易的連線，之後再查 DB 會重新取用。
+    _release_read_transaction(session)
     try:
         ldap_client.test_bind(config)
     except AppError as exc:
@@ -126,6 +132,23 @@ def _role_from_groups(
     return UserRole.student
 
 
+def _release_read_transaction(session: Session) -> None:
+    """慢速網路 I/O 前歸還讀取交易的 DB 連線（測試用的假 session 不處理）。"""
+    if isinstance(session, Session):
+        end_read_transaction(session)
+
+
+def _is_last_active_admin(*, session: Session, user_id: Any) -> bool:
+    """是否為最後一位啟用中的管理員。
+
+    計數前先搶 user_service 的交易層級 advisory lock，再用同一支計數函式：
+    兩位管理員同時登入或同時被降級時，彼此要等對方提交，計數才不會都看到
+    對方還在而把最後一位管理員降掉。
+    """
+    user_service._lock_last_admin_check(session)
+    return user_service._other_active_admin_count(session, exclude_user_id=user_id) == 0
+
+
 def _sync_role_from_directory(
     *, session: Session, user: User, config: Any, info: Any
 ) -> None:
@@ -134,7 +157,10 @@ def _sync_role_from_directory(
     目錄端把老師移出群組後，本地角色若不跟著降回學生，權限就會永遠留著。
     只處理 ``auth_source == "ldap"`` 的帳號。有設定 admin 群組時角色完全以目錄
     為準（移出 admin 群組就降級，撤權才會生效）；沒設定 admin 群組時目錄無法
-    表達「管理員」，已是 admin 的帳號（手動指定）不動。
+    表達「管理員」，已是 admin 的帳號（手動指定）不動。teacher 群組同理：
+    沒設定 teacher 群組時目錄無法表達「教師」，已是 teacher 的帳號不降級，
+    但仍可依管理員群組升級。最後一位啟用中的管理員即使目錄上已不在管理員
+    群組也不降級，避免平台失去管理者；角色異動一律寫稽核。
     """
     if user.auth_source != "ldap":
         return
@@ -145,11 +171,45 @@ def _sync_role_from_directory(
         teacher_group_dn=config.teacher_group_dn,
         admin_group_dn=config.admin_group_dn,
     )
+    if user.role == UserRole.teacher and not config.teacher_group_dn:
+        if new_role != UserRole.admin:
+            return
     if new_role == user.role:
+        return
+    if (
+        user.role == UserRole.admin
+        and new_role != UserRole.admin
+        and getattr(user, "is_active", True)
+        and _is_last_active_admin(session=session, user_id=user.id)
+    ):
+        logger.error(
+            "LDAP role sync kept last active admin %s as admin "
+            "(directory role would be %s)",
+            user.email,
+            new_role.value,
+        )
+        audit_service.log_action(
+            session=session,
+            user_id=user.id,
+            action=AuditAction.user_update,
+            details=(
+                f"LDAP role sync kept {user.email} as admin "
+                f"(last active admin; directory role would be {new_role.value})"
+            ),
+        )
         return
     previous_role = user.role
     user_repo.update_user(
         session=session, db_user=user, user_in=UserUpdate(role=new_role)
+    )
+    audit_service.log_action(
+        session=session,
+        user_id=user.id,
+        action=AuditAction.user_update,
+        details=(
+            f"LDAP role sync changed {user.email}: "
+            f"{previous_role.value} -> {new_role.value}"
+        ),
     )
     session.commit()
     session.refresh(user)
@@ -192,6 +252,10 @@ def login_ldap(
             details=f"LDAP login failed ({reason}) for username: {username}",
         )
 
+    # 目錄驗證是慢速網路 I/O：先歸還讀取交易的連線，避免等目錄逾時時
+    # 抱著一條 idle in transaction 的 DB 連線。config 屬性已載入，之後
+    # 查帳號會自動重新取連線。
+    _release_read_transaction(session)
     try:
         info = ldap_client.authenticate_user(config, username, password)
     except AuthenticationError:
@@ -207,6 +271,7 @@ def login_ldap(
         raise BadRequestError(t("ldapAuth.invalidEmailAttribute"))
 
     user = user_repo.get_user_by_email(session=session, email=info.email)
+    created = False
     if user is None:
         if not config.auto_create_users:
             _fail(f"no local account for {info.email}")
@@ -225,11 +290,23 @@ def login_ldap(
             # LDAP 帳號不允許本地密碼登入 — 設不可猜的隨機雜湊。
             hashed_password=security.get_password_hash(secrets.token_urlsafe(32)),
         )
-        session.add(user)
-        session.commit()
-        session.refresh(user)
-        logger.info("Auto-created LDAP user %s with role %s", info.email, role.value)
-    elif roster_invite_service.is_unregistered(user):
+        try:
+            session.add(user)
+            session.commit()
+        except IntegrityError:
+            # 兩個首次登入請求同時查無帳號，先到的已建好：重查既有帳號並
+            # 走既有帳號分支，不要讓後到的撞唯一索引回 500。
+            session.rollback()
+            user = user_repo.get_user_by_email(session=session, email=info.email)
+            if user is None:
+                raise
+        else:
+            session.refresh(user)
+            logger.info(
+                "Auto-created LDAP user %s with role %s", info.email, role.value
+            )
+            created = True
+    if not created and roster_invite_service.is_unregistered(user):
         # 還沒完成註冊的帳號（自己註冊到一半，或老師先加進班級名單替學生留的）：
         # 目錄驗證過就是本人，比照首次登入自動建帳，收不收由同一個開關決定。
         # 名下的班級與機器原封不動；角色交給下面的 _sync_role_from_directory。
@@ -245,10 +322,12 @@ def login_ldap(
         # 還沒點的信箱驗證連結一併作廢
         user.token_version += 1
         session.add(user)
+        # 舊驗證連結作廢時也刪推播訂閱，與 token_version 放在同一筆交易。
+        push_repo.delete_subscriptions_for_user(session=session, user_id=user.id)
         session.commit()
         session.refresh(user)
         logger.info("LDAP login finished the registration of %s", info.email)
-    else:
+    elif not created:
         if user.auth_source != "ldap":
             # 標記欄位晚於帳號出現（或帳號先由管理員手動建立）：
             # 能用 LDAP 登入成功就代表密碼歸 LDAP 目錄管，自癒標記。

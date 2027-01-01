@@ -7,5 +7,9 @@
   "user.emailChangeMailSubject": "{project_name} - Confirm your new email address",
   "user.emailChangeMailBody": "Confirm your new email address for {project_name}.",
   "user.emailChangeMailLink": "Confirm email address",
-  "user.emailChangeMailExpiry": "This link expires in 1 hour."
+  "user.emailChangeMailExpiry": "This link expires in 1 hour.",
+  "user.emailChangeRequestedSubject": "{project_name} - Email change requested",
+  "user.emailChangeRequestedBody": "Someone used your account to request changing your sign-in email to {new_email}. If this was not you, change your password immediately and contact an administrator.",
+  "user.emailChangeCompletedSubject": "{project_name} - Email changed",
+  "user.emailChangeCompletedBody": "Your sign-in email has been changed to {new_email}. If this was not you, contact an administrator immediately."
 }

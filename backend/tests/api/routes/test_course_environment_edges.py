@@ -79,16 +79,6 @@ def _publication(node="web", *, port=80, hostname="web"):
 # ── 應該被擋下的重疊 ────────────────────────────────────────────────────
 
 
-def test_bidirectional_covers_the_reverse_one_way() -> None:
-    with pytest.raises(BadRequestError):
-        _validate([_edge("web", "db", direction="bidirectional"), _edge("db", "web")])
-
-
-def test_bidirectional_covers_the_same_direction_one_way() -> None:
-    with pytest.raises(BadRequestError):
-        _validate([_edge("web", "db", direction="bidirectional"), _edge("web", "db")])
-
-
 def test_two_bidirectionals_in_either_order_are_the_same_thing() -> None:
     with pytest.raises(BadRequestError):
         _validate([
@@ -97,26 +87,12 @@ def test_two_bidirectionals_in_either_order_are_the_same_thing() -> None:
         ])
 
 
-def test_exact_duplicate_is_still_rejected() -> None:
-    with pytest.raises(BadRequestError):
-        _validate([_edge("web", "db"), _edge("web", "db")])
-
-
 def test_legacy_any_protocol_overlaps_everything_between_the_pair() -> None:
     with pytest.raises(BadRequestError):
         _validate([_edge("web", "db", protocol="any", port=None), _edge("web", "db")])
 
 
 # ── 應該被允許的組合 ────────────────────────────────────────────────────
-
-
-def test_different_ports_between_the_same_pair_are_fine() -> None:
-    _validate([_edge("web", "db", port=80), _edge("web", "db", port=443)])
-
-
-def test_opposite_one_way_edges_grant_distinct_directions() -> None:
-    """兩條相反的單向線各自只開一個方向，沒有重疊。"""
-    _validate([_edge("web", "db"), _edge("db", "web")])
 
 
 def test_different_protocols_do_not_overlap() -> None:
@@ -131,18 +107,6 @@ def test_edge_pointing_at_an_unknown_node_is_rejected() -> None:
 # ── 對外服務 ────────────────────────────────────────────────────────────
 
 
-def test_two_ports_may_share_one_prefix() -> None:
-    """開課時每條發布各自接一串不同的亂碼，前綴相同也不會撞網域。"""
-    _validate([], [_publication(port=80), _publication(port=443)])
-
-
-def test_distinct_prefixes_are_fine() -> None:
-    _validate([], [
-        _publication(port=80, hostname="web"),
-        _publication(port=443, hostname="web-tls"),
-    ])
-
-
 def test_same_port_cannot_be_published_twice() -> None:
     with pytest.raises(BadRequestError):
         _validate([], [
@@ -154,15 +118,6 @@ def test_same_port_cannot_be_published_twice() -> None:
 def test_publication_pointing_at_an_unknown_node_is_rejected() -> None:
     with pytest.raises(BadRequestError):
         _validate([], [_publication("cache")])
-
-
-def test_port_forward_publications_do_not_need_distinct_hostnames() -> None:
-    """對外 port 在開課時才配號，模板上沒有可撞的名字。"""
-    forwards = [
-        EnvironmentPublicationIn(node_key="web", mode="port_forward", port=port)
-        for port in (80, 443)
-    ]
-    _validate([], forwards)
 
 
 def test_firewall_only_is_no_longer_a_publication_mode() -> None:

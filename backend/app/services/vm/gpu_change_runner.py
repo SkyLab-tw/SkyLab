@@ -8,9 +8,9 @@
    什麼都還沒寫）。
 2. 這台背後那張申請的節點欄位同步成 ``node``（每次都跑，重試時補上上次沒寫成
    的）。PVE 上有 lock 就不做。
-3. 要搬：先算好足跡與目標儲存（會拋錯的準備都在動設定之前做完），拔掉所有平台
-   管的卡，離線搬移。搬移失敗時把卡掛回來源節點；PVE 還鎖著（搬移任務還在跑）
-   就不動設定。
+3. 要搬：先算好足跡與目標儲存（會拋錯的準備都在動設定之前做完），關機後
+   再跑一次 PVE 預檢，拔掉所有平台管的卡，離線搬移。搬移失敗時把卡掛回來源
+   節點；PVE 還鎖著（搬移任務還在跑）就不動設定。
 4. 沒搬：拔掉這次不要的卡（多重集合差）。
 5. 依申請的順序掛上缺的卡；名額與 vGPU 規格在掛之前再確認一次。
 6. 第 4、5 步失敗：沒搬過就還原成原本的卡；搬過就留在目標節點，不搬回去。
@@ -173,6 +173,13 @@ class _Run:
     # 沒搬移時這次拔掉的卡與新掛上的位置，失敗時照著還原
     detached: list[VmGpu] = field(default_factory=list)
     attached_slots: list[int] = field(default_factory=list)
+    # 套用前機器實際掛的卡：還原時重讀 PVE 設定，和這份差異比對，不依賴寫入是否回報成功
+    original_gpus: list[VmGpu] = field(default_factory=list)
+    # 名額計算要排除的申請（預設用 request_id）：恢復已套用申請時，排除這台自己
+    # 已核准未套用的那張，否則它被算成別人的預留
+    exclude_request_id: uuid.UUID | None = None
+    # 還原前 rollback 失敗時換上的新 session，結束時由呼叫端關掉
+    replacement_sessions: list[Session] = field(default_factory=list)
     window: tuple[datetime, datetime] | None = None
     free: dict[Any, dict[str, int]] = field(default_factory=dict)
 
@@ -258,6 +265,15 @@ def _apply_gpu_change_unlocked(
                 t("gpu_change.started_during_apply"), node=run.node
             ) from exc
         finally:
+            for replacement in run.replacement_sessions:
+                try:
+                    replacement.close()
+                except Exception:
+                    logger.error(
+                        "Closing the replacement session for VM %s failed",
+                        run.vmid,
+                        exc_info=True,
+                    )
             if run.wrote_hostpci:
                 # 顯卡管理頁與申請表單馬上看到新的用量
                 gpu_service.invalidate_caches()
@@ -268,6 +284,7 @@ def _apply(
 ) -> GpuApplyResult:
     # 先讀設定：機器不在 node 上時 PVE 在這裡拋錯，節點紀錄還沒被寫成錯的
     config = proxmox_service.get_config(run.node, run.vmid, "qemu")
+    run.original_gpus = gpu_assignment_service.parse_vm_gpus(config)
     _sync_node_records(run, run.node)
     _ensure_unlocked(run, config)
     moved_from: str | None = None
@@ -348,6 +365,32 @@ def _assert_lease(run: _Run) -> None:
     end_read_transaction(run.session)
 
 
+def _reset_session_for_restore(run: _Run) -> None:
+    """還原前把 session 的交易狀態清乾淨。
+
+    拔卡或掛卡前若資料庫查詢已拋錯（連線中斷、語句錯誤），同一個 session
+    的交易處於失敗狀態，之後再查回收桶會拋 PendingRollbackError，卡掛不回去。
+    先 rollback；rollback 本身也失敗時記 ERROR，換一個新的 session 繼續還原。
+    """
+    try:
+        run.session.rollback()
+    except Exception:
+        logger.error(
+            "Rolling back the session for VM %s before restoring its GPUs failed; "
+            "opening a fresh session",
+            run.vmid,
+            exc_info=True,
+        )
+        try:
+            run.session.close()
+        except Exception:
+            logger.error(
+                "Closing the broken session for VM %s failed", run.vmid, exc_info=True
+            )
+        run.session = _open_session()
+        run.replacement_sessions.append(run.session)
+
+
 def _write_config(run: _Run, params: dict[str, str]) -> None:
     """寫 hostpci 設定；寫之前確認 lease 與機器還是關機。"""
     _assert_lease(run)
@@ -384,6 +427,38 @@ def _reattach(run: _Run, gpus: Sequence[VmGpu]) -> str | None:
         )
         return _error_text(exc)
     return None
+
+
+def _reattach_missing(run: _Run, original_gpus: Sequence[VmGpu]) -> str | None:
+    """重讀 PVE 設定，只把實際缺的卡掛回原本的位置。
+
+    拔卡的寫入已在 PVE 套用、但回應逾時或連線中斷時，呼叫端會收到例外：
+    不可依賴「寫入回報成功才記錄」，要以重讀到的 hostpci 為準。讀不到設定時
+    回傳狀態不明的錯誤文字，不猜哪些卡還在。
+    """
+    if not original_gpus:
+        return None
+    try:
+        config = proxmox_service.get_config(run.node, run.vmid, "qemu")
+    except Exception as exc:
+        logger.error(
+            "Reading the config of VM %s on %s after a failed detach failed; "
+            "not reattaching its GPUs",
+            run.vmid,
+            run.node,
+            exc_info=True,
+        )
+        return t("gpu_change.gpu_state_unknown", error=_error_text(exc))
+    present = Counter(
+        gpu.raw for gpu in gpu_assignment_service.parse_vm_gpus(config)
+    )
+    missing: list[VmGpu] = []
+    for gpu in original_gpus:
+        if present[gpu.raw] > 0:
+            present[gpu.raw] -= 1
+        else:
+            missing.append(gpu)
+    return _reattach(run, missing)
 
 
 def _forget_cluster_state() -> None:
@@ -551,7 +626,7 @@ def _release_connection(run: _Run, target_node: str) -> None:
 
 
 def _failed_before_migrate(
-    run: _Run, target_node: str, exc: Exception, detached: Sequence[VmGpu]
+    run: _Run, target_node: str, exc: Exception, original_gpus: Sequence[VmGpu]
 ) -> GpuApplyError:
     """拔卡或搬移前的電源檢查失敗：把已經拔掉的卡掛回來源節點，機器留在原地。"""
     logger.error(
@@ -562,10 +637,47 @@ def _failed_before_migrate(
         exc_info=exc,
     )
     message = t("gpu_change.migrate_failed", node=target_node, error=_error_text(exc))
-    error = _reattach(run, detached)
+    _reset_session_for_restore(run)
+    error = _reattach_missing(run, original_gpus)
     if error:
         message += _SEPARATOR + t("gpu_change.reattach_failed", error=error)
     return GpuApplyError(message, node=run.node)
+
+
+def _precheck_move(
+    run: _Run, config: dict[str, Any], footprint: MachineFootprint, target_node: str
+) -> None:
+    """機器已關機後、拔卡前再跑一次 PVE 預檢。
+
+    先前的預檢都在機器還沒關機時做，舊版 PVE 執行中的 VM 不回報缺少的
+    mapping／節點限定的儲存；這裡擋下來時還沒動任何設定，呼叫端會把機器
+    開回來，不用先停機、拔卡再失敗。
+    """
+    try:
+        detail = gpu_move_check.move_precheck_detail(
+            run.node,
+            run.vmid,
+            target_node,
+            config=config,
+            footprint=footprint,
+        )
+    except Exception as exc:
+        logger.error(
+            "Re-checking the PVE migrate precheck of VM %s from %s to %s failed",
+            run.vmid,
+            run.node,
+            target_node,
+            exc_info=True,
+        )
+        raise GpuApplyError(
+            t("gpu_change.migrate_failed", node=target_node, error=_error_text(exc)),
+            node=run.node,
+        ) from exc
+    if detail is not None:
+        raise GpuApplyError(
+            t("gpu_change.move_blocked_pve", node=target_node, detail=detail),
+            node=run.node,
+        )
 
 
 def _move(run: _Run, config: dict[str, Any], target_node: str) -> None:
@@ -574,14 +686,15 @@ def _move(run: _Run, config: dict[str, Any], target_node: str) -> None:
     footprint, storage = _prepare_move(run, target_node)
     _release_connection(run, target_node)
     _assert_lease(run)
+    _precheck_move(run, config, footprint, target_node)
     gpus = gpu_assignment_service.parse_vm_gpus(config)
     try:
         _detach(run, config, gpus)
     except _MachineStarted:
         raise
     except Exception as exc:
-        # 拔卡本身失敗：設定沒變，沒有東西要掛回
-        raise _failed_before_migrate(run, target_node, exc, []) from exc
+        # 拔卡回應遺失時 PVE 可能已套用：重讀設定，只掛回實際缺的卡
+        raise _failed_before_migrate(run, target_node, exc, gpus) from exc
     try:
         _require_stopped(run)
         _assert_lease(run)
@@ -703,8 +816,10 @@ def _detach_unwanted(
             keep[key] -= 1
         else:
             unwanted.append(gpu)
-    _detach(run, config, unwanted)
+    # 寫入前就記下打算拔的卡：寫入已在 PVE 套用、但回應遺失時，失敗路徑也要
+    # 知道哪些卡可能已經不在（_restore 仍會重讀 PVE 設定確認）
     run.detached = unwanted
+    _detach(run, config, unwanted)
 
 
 def _attach_missing(
@@ -725,9 +840,10 @@ def _attach_missing(
         value = gpu_assignment_service.hostpci_value(
             spec, machine=config.get("machine")
         )
+        # 寫入前就記下打算掛的位置：回應遺失但 PVE 已套用時還原要拔掉它
+        run.attached_slots.append(slot)
         _write_config(run, {f"hostpci{slot}": value})
         config[f"hostpci{slot}"] = value
-        run.attached_slots.append(slot)
         profile = f" ({spec.mdev_profile})" if spec.mdev_profile else ""
         run.changes.append(f"Attached {spec.mapping_id}{profile} at hostpci{slot}")
 
@@ -750,7 +866,11 @@ def _free_slots(
             node=run.node,
             vmid=run.vmid,
             window=run.window,
-            exclude_request_id=run.request_id,
+            exclude_request_id=(
+                run.exclude_request_id
+                if run.exclude_request_id is not None
+                else run.request_id
+            ),
             requested=requested,
         )
     return run.free[key]
@@ -804,6 +924,7 @@ def _attach_failure(run: _Run, exc: Exception, *, moved: bool) -> GpuApplyError:
             t("gpu_change.moved_but_attach_failed", node=run.node, error=error),
             node=run.node,
         )
+    _reset_session_for_restore(run)
     restore_error = _restore(run)
     if restore_error:
         error += _SEPARATOR + t("gpu_change.reattach_failed", error=restore_error)
@@ -811,10 +932,41 @@ def _attach_failure(run: _Run, exc: Exception, *, moved: bool) -> GpuApplyError:
 
 
 def _restore(run: _Run) -> str | None:
-    """拔掉這次掛上的、掛回這次拔掉的；盡力而為，失敗記 ERROR 並回傳錯誤文字。"""
+    """把設定還原成套用前的樣子；盡力而為，失敗記 ERROR 並回傳錯誤文字。
+
+    先重讀 PVE 設定，再和套用前的卡比對：寫入已在 PVE 套用、但回應遺失或
+    連線中斷時，``detached``／``attached_slots`` 沒有記錄的卡也要處理。讀不到
+    設定時不猜，說明狀態不明。
+    """
+    try:
+        config = proxmox_service.get_config(run.node, run.vmid, "qemu")
+    except Exception as exc:
+        logger.error(
+            "Reading the config of VM %s on %s while restoring its GPUs failed; "
+            "not changing its config",
+            run.vmid,
+            run.node,
+            exc_info=True,
+        )
+        return t("gpu_change.gpu_state_unknown", error=_error_text(exc))
+    present = gpu_assignment_service.parse_vm_gpus(config)
+    original = Counter(gpu.raw for gpu in run.original_gpus)
+    slots_to_delete: list[int] = []
+    for gpu in present:
+        if original[gpu.raw] > 0:
+            original[gpu.raw] -= 1
+        else:
+            slots_to_delete.append(gpu.slot)
+    present_raw = Counter(gpu.raw for gpu in present)
+    missing: list[VmGpu] = []
+    for gpu in run.original_gpus:
+        if present_raw[gpu.raw] > 0:
+            present_raw[gpu.raw] -= 1
+        else:
+            missing.append(gpu)
     errors: list[str] = []
-    if run.attached_slots:
-        slots = ",".join(f"hostpci{slot}" for slot in run.attached_slots)
+    if slots_to_delete:
+        slots = ",".join(f"hostpci{slot}" for slot in slots_to_delete)
         try:
             _write_config(run, {"delete": slots})
         except _MachineStarted as exc:
@@ -831,7 +983,7 @@ def _restore(run: _Run) -> str | None:
                 exc_info=True,
             )
             errors.append(_error_text(exc))
-    error = _reattach(run, run.detached)
+    error = _reattach(run, missing)
     if error:
         errors.append(error)
     return _SEPARATOR.join(errors) or None
@@ -843,15 +995,28 @@ def _restore(run: _Run) -> str | None:
 
 
 def restore_intended_gpus(node: str, vmid: int) -> str | None:
-    """Restore GPUs without dropping the snapshot/reset operation's lease."""
-    with _open_session() as session:
-        with operation_lease_service.lease(
-            session,
+    """Restore GPUs without dropping the snapshot/reset operation's lease.
+
+    不拋例外：取得 lease 或開 session 失敗時也只回警告，呼叫端的重置、
+    還原或快照回滾照樣完成。資料庫例外只放類別名稱，原文不給使用者看。
+    """
+    try:
+        with _open_session() as session:
+            with operation_lease_service.lease(
+                session,
+                vmid,
+                "gpu_restore",
+                ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+            ):
+                return _restore_intended_gpus_unlocked(node, vmid)
+    except Exception as exc:
+        logger.error(
+            "Restoring the GPUs of VM %s on %s could not start",
             vmid,
-            "gpu_restore",
-            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
-        ):
-            return _restore_intended_gpus_unlocked(node, vmid)
+            node,
+            exc_info=True,
+        )
+        return t("gpu_change.restore_failed", error=type(exc).__name__)
 
 
 def _restore_intended_gpus_unlocked(node: str, vmid: int) -> str | None:
@@ -890,14 +1055,25 @@ def _restore_intended_gpus_unlocked(node: str, vmid: int) -> str | None:
                     request, SpecChangeGpuSide.requested
                 )
             ]
-            # 不搬移，user_id 不會用到（只有節點紀錄的稽核用）；request_id 是已套用
-            # 的申請，本來就不在預留裡
+            # 不搬移，user_id 不會用到（只有節點紀錄的稽核用）。這次恢復的是
+            # 已套用的申請（本來就不在預留裡），但同一台機器可能另有一張已核准
+            # 未套用的顯卡調整，它的預留會被算成別人的、把最後一個名額擋掉；
+            # 建立端保證一台機器至多一張未結申請，恢復時排除它，待套用的那張
+            # 套用時仍會自己排除自己
+            pending = [
+                item
+                for item in spec_change_repo.get_approved_unapplied_gpu_requests(
+                    session=session
+                )
+                if item.resource_vmid == vmid
+            ]
             run = _Run(
                 session=session,
                 vmid=vmid,
                 node=node,
                 user_id=request.user_id,
                 request_id=request.id,
+                exclude_request_id=pending[0].id if pending else None,
             )
             return _restore_intended(run, wanted)
     except _MachineStarted:

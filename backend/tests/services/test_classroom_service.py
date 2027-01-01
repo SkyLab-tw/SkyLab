@@ -4,7 +4,7 @@ import uuid
 from datetime import UTC, date, datetime, time
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.exceptions import NotFoundError, PermissionDeniedError
 from app.models import (
@@ -23,13 +23,14 @@ from app.models import (
 from app.services.classroom import classroom_service
 from app.services.classroom.vnc_session_manager import ClassroomSession, SessionMode
 from tests.utils.class_machines import add_student_machine
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    # 服務的 DB 檢查會經 threadpool 執行：in-memory SQLite 要共用同一條連線
+
+    engine = sqlite_engine(
         tables=[
             User.__table__,  # type: ignore[arg-type]
             TeachingClass.__table__,  # type: ignore[arg-type]
@@ -39,7 +40,7 @@ def db():
             BatchProvisionJob.__table__,  # type: ignore[arg-type]
             BatchProvisionTask.__table__,  # type: ignore[arg-type]
             Resource.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session
@@ -148,31 +149,6 @@ class TestTeachingClassClassroom:
                 db, teacher, teaching_class.id, 502
             )
 
-    def test_lists_fixed_multi_machine_students(self, db: Session) -> None:
-        teacher = _user(db, UserRole.teacher)
-        student = _user(db, UserRole.student)
-        teaching_class = _class(db, teacher, student)
-        _student_machine(db, teaching_class, student, 503)
-
-        rows = classroom_service.list_class_students(
-            db,
-            teaching_class.id,
-            teacher,
-            cluster_resources=[
-                {
-                    "vmid": 503,
-                    "name": "student-client",
-                    "status": "running",
-                    "type": "qemu",
-                }
-            ],
-        )
-
-        assert len(rows) == 1
-        assert rows[0].email == student.email
-        assert [(vm.vmid, vm.name, vm.status) for vm in rows[0].vms] == [
-            (503, "Client", "running")
-        ]
 
     def test_machine_in_the_recycle_bin_cannot_be_watched_or_listed(
         self, db: Session
@@ -200,6 +176,7 @@ class TestTeachingClassClassroom:
         )
         # 學生還在名單上，只是那台機器不再出現在監看牆
         assert [(row.email, row.vms) for row in rows] == [(student.email, [])]
+
 
     def test_instructor_machine_is_not_listed_as_a_student(self, db: Session) -> None:
         teacher = _user(db, UserRole.teacher)

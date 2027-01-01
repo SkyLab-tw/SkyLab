@@ -3,6 +3,8 @@ import { useTranslation } from "react-i18next";
 import styles from "../LoginPage.module.scss";
 
 const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID ?? "";
+/* Google 按鈕的語言碼（與 Turnstile 的 LANGUAGES 對應不同格式） */
+const GOOGLE_LOCALES = { "zh-TW": "zh_TW", en: "en", ja: "ja" };
 let googleIdentityScriptPromise;
 
 function loadGoogleIdentityScript() {
@@ -25,6 +27,11 @@ function loadGoogleIdentityScript() {
       script.onload = resolve;
       script.onerror = reject;
       document.head.appendChild(script);
+    }).catch((err) => {
+      // 載入失敗（網路中斷等）：清掉快取與 script，下次掛載可以重試
+      googleIdentityScriptPromise = undefined;
+      document.getElementById("google-identity-services")?.remove();
+      throw err;
     });
   }
 
@@ -38,7 +45,8 @@ function loadGoogleIdentityScript() {
  * @param {boolean} busy 正在用 Google 憑證登入：按鈕變淡不能按，底下顯示提示
  */
 export default function GoogleSignIn({ busy, onCredential, onError }) {
-  const { t } = useTranslation("login");
+  const { t, i18n } = useTranslation("login");
+  const locale = GOOGLE_LOCALES[i18n.language];
   const buttonRef = useRef(null);
 
   useEffect(() => {
@@ -70,6 +78,7 @@ export default function GoogleSignIn({ busy, onCredential, onError }) {
           text: "signin_with",
           shape: "rectangular",
           logo_alignment: "left",
+          locale,
           width: Math.min(buttonRef.current.clientWidth || 360, 400),
         });
       })
@@ -80,7 +89,7 @@ export default function GoogleSignIn({ busy, onCredential, onError }) {
     return () => {
       cancelled = true;
     };
-  }, [onCredential, onError, t]);
+  }, [onCredential, onError, t, locale]);
 
   if (!GOOGLE_CLIENT_ID) return null;
   return (

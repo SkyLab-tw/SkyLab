@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from app.exceptions import NotFoundError
@@ -19,12 +20,23 @@ def _utc_now() -> datetime:
 
 
 def get_governance_config(*, session: Session) -> GovernanceConfig:
-    """取得治理設定 singleton；不存在則以預設值建立。"""
+    """取得治理設定 singleton；不存在則以預設值建立。
+
+    兩邊同時第一次建立時，後 commit 的一方會撞主鍵：捕捉 ``IntegrityError``
+    後 rollback 並重新讀取先寫入的那一列，而不是把例外往外拋。
+    """
     config = session.get(GovernanceConfig, GOVERNANCE_CONFIG_ID)
     if config is None:
         config = GovernanceConfig(id=GOVERNANCE_CONFIG_ID)
         session.add(config)
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            config = session.get(GovernanceConfig, GOVERNANCE_CONFIG_ID)
+            if config is None:
+                raise
+            return config
         session.refresh(config)
     return config
 

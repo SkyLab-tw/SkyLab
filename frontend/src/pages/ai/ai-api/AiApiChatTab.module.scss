@@ -2,6 +2,8 @@
   --chat-accent-soft: color-mix(in srgb, var(--color-primary) 10%, var(--color-surface));
   display: grid;
   grid-template-columns: 248px minmax(0, 1fr);
+  /* 列高固定成卡片高度：預設的 auto 列會被左欄整份對話清單撐高，把右欄底部的輸入框擠出卡片裁掉 */
+  grid-template-rows: minmax(0, 1fr);
   /* 跟著視窗高度走（扣掉頁首、分頁列與頁尾），大螢幕不在下方空一截；矮螢幕最少 580px */
   height: max(580px, calc(100dvh - 220px));
   /* 跟同頁的金鑰表格、用量區塊同一種玻璃卡（table-wrap／usagePanel），不用實心白底 */
@@ -16,6 +18,7 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
   gap: $spacing-16;
   padding: $spacing-16;
   border-right: 1px solid var(--color-divider);
@@ -583,7 +586,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .markdownStreaming::after,
+  .markdownStreaming > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+  .markdownStreaming > :is(ul, ol):last-child > li:last-child::after,
+  .markdownStreaming > blockquote:last-child > p:last-child::after,
   .statusDot,
   .thinking span {
     animation: none;

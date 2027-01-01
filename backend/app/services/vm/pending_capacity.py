@@ -25,26 +25,31 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
+from app.core.i18n import t
 from app.domain import class_schedule
+from app.domain.placement import advisor as placement_advisor
 from app.domain.placement import storage as placement_storage
+from app.domain.placement.config import settings as placement_settings
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity
-from app.exceptions import BadRequestError
+from app.exceptions import BadRequestError, NotFoundError
 from app.infrastructure.proxmox import get_connection_id_for_node
 from app.models import (
     BatchProvisionJob,
     ClassCapacityReservation,
+    Resource,
     SpecChangeRequest,
     SpecChangeRequestStatus,
     SpecChangeType,
@@ -57,10 +62,14 @@ from app.models import (
     VMRequestStatus,
     VMTemplate,
 )
-from app.services.proxmox import gpu_assignment_service
+from app.repositories import proxmox_node as proxmox_node_repo
+from app.repositories import proxmox_storage as proxmox_storage_repo
+from app.services.proxmox import gpu_assignment_service, proxmox_service
 from app.services.teaching import class_schedule_service
 from app.services.teaching.student_machine_mapping import late_join_user_ids
 from app.services.vm import placement_support
+
+logger = logging.getLogger(__name__)
 
 MIB = 1024**2
 GIB = 1024**3
@@ -98,6 +107,10 @@ class PendingMachine:
     #: GPU move 的 disk_gb 是否已有 exact footprint；手動建立的舊 PendingMachine
     #: 值視為 exact。共用帳本會標記近似 row，只有要求 exact 的 storage 檢查才拒絕它。
     gpu_move_disk_exact: bool = field(default=True, compare=False)
+    #: 這筆預留要加進 guest 數量上限的機器數。已存在機器的規格增量與
+    #: 不搬移的顯卡調整機器本身已算在執行中數量裡，填 0；新機器與要搬移
+    #: 的顯卡調整填 1。
+    guest_count: int = 1
 
 
 def machine_needs_storage(machine: PendingMachine) -> bool:
@@ -163,15 +176,45 @@ def _as_utc(value: datetime) -> datetime:
 def _machine_template_node(
     session: Session,
     machine_node: TeachingClassMachineNode,
-    cache: dict[uuid.UUID | None, str | None],
+    cache: dict[uuid.UUID, str | None],
 ) -> str | None:
-    if machine_node.source_type != "template":
-        return None
-    key = machine_node.source_template_id
-    if key not in cache:
-        template = session.get(VMTemplate, key) if key else None
-        cache[key] = template.node if template else None
-    return cache[key]
+    if machine_node.id in cache:
+        return cache[machine_node.id]
+    if machine_node.source_type == "template":
+        template = (
+            session.get(VMTemplate, machine_node.source_template_id)
+            if machine_node.source_template_id
+            else None
+        )
+        cache[machine_node.id] = template.node if template else None
+    elif machine_node.resource_type.lower() == "lxc":
+        # 自訂 LXC 沒有範本節點：create_lxc 接受指定節點，clone 限制不適用
+        cache[machine_node.id] = None
+    else:
+        # 自訂 VM 直接用 PVE 範本建：跨節點只能放共享儲存，與平台範本
+        # 一樣要限制，否則待建機器會被扣在錯的儲存池上。
+        # 延遲匯入：provisioning_service 經 placement_service 會回到本模組。
+        from app.services.proxmox import provisioning_service
+
+        try:
+            cache[machine_node.id] = provisioning_service.get_vm_target_node(
+                int(machine_node.custom_image_ref or "0")
+            )
+        except NotFoundError:
+            # 查不到範本（被刪、進了回收桶、或所在連線暫時列不出機器）時，
+            # 不能讓全平台的待建帳本整批算不出來：這一台先當作沒有範本
+            # 節點，照常列入，和平台範本列不存在時回 None 的處理一致。
+            # 記 ERROR 並把 None 放進 cache，避免同一批反覆查詢。
+            # 其他例外仍往外拋，不可吞掉。
+            logger.error(
+                "Custom VM template not found for class_id=%s machine_node_id=%s "
+                "custom_image_ref=%s; treating as no template node",
+                machine_node.class_id,
+                machine_node.id,
+                machine_node.custom_image_ref,
+            )
+            cache[machine_node.id] = None
+    return cache[machine_node.id]
 
 
 def class_reservation_machines(
@@ -196,7 +239,7 @@ def class_reservation_machines(
     申請不會和它搶容量（到期就封存回收）。查不到班級的預留一律算進去。
     """
     pending: list[PendingMachine] = []
-    template_nodes: dict[uuid.UUID | None, str | None] = {}
+    template_nodes: dict[uuid.UUID, str | None] = {}
     has_late_join_job = (
         select(BatchProvisionJob.id)
         .where(
@@ -365,6 +408,77 @@ def _growth(requested: int | None, current: int | None) -> int:
     return max(0, int(requested) - int(current or 0))
 
 
+def _main_disk_storage(
+    node: str,
+    vmid: int,
+    resource_type: Literal["qemu", "lxc"],
+    cache: dict[tuple[str, int, str], str | None],
+) -> str | None:
+    """機器主磁碟所在的儲存區名稱（``local-lvm:vm-100-disk-0,size=32G`` → local-lvm）。
+
+    resize 只會擴主磁碟（VM 的開機磁碟／LXC 的 rootfs），位置固定，所以
+    增量要扣這個儲存區，不能在節點上挑別的。讀不到設定（節點離線、機器
+    已刪）就記 ERROR 並回 None，呼叫端維持不指定儲存區——不能因為查不到
+    就整批帳本算不出來。
+    """
+    key = (node, vmid, resource_type)
+    if key not in cache:
+        try:
+            config = proxmox_service.get_config(
+                node, vmid, resource_type, current=True
+            )
+            disk = proxmox_service.main_disk(config, resource_type)
+            value = disk[1] if disk else ""
+            cache[key] = value.split(",", 1)[0].split(":", 1)[0].strip() or None
+        except Exception:
+            logger.exception(
+                "Failed to read main disk storage for vmid %s on %s", vmid, node
+            )
+            cache[key] = None
+    return cache[key]
+
+
+def _pick_platform_guest(session: Session, candidates: list, vmid: int):
+    """同號 VMID 出現多台時，挑平台資源列那條連線上的那一台。
+
+    整叢集清單不套 pool 篩選，管理員直接在另一條連線建的機器可能
+    和平台機器同號；只用 vmid 建表，後出現的會蓋掉前面的，增量
+    可能算到別條連線的節點。平台機器以 ``resources`` 列的
+    ``connection_id`` 為準，節點歸屬用節點登記換算；查不到歸屬或
+    候選不唯一時寧可略過（記 WARNING），不要猜。
+    """
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        return None
+    resource = session.get(Resource, vmid)
+    if resource is None or resource.connection_id is None:
+        logger.warning(
+            "Spec change for vmid %s matches %d guests but the platform "
+            "resource has no connection to disambiguate; skipping",
+            vmid,
+            len(candidates),
+        )
+        return None
+    node_connections = proxmox_node_repo.get_node_connection_map(session)
+    matches = [
+        guest
+        for guest in candidates
+        if node_connections.get(str(guest.node), (None, None))[0]
+        == resource.connection_id
+    ]
+    if len(matches) != 1:
+        logger.warning(
+            "Spec change for vmid %s matches %d guests on connection %s; "
+            "expected exactly one, skipping",
+            vmid,
+            len(matches),
+            resource.connection_id,
+        )
+        return None
+    return matches[0]
+
+
 def approved_spec_change_machines(
     session: Session, *, exclude_request_id: uuid.UUID | None = None
 ) -> list[PendingMachine]:
@@ -373,8 +487,12 @@ def approved_spec_change_machines(
     機器本身已經在 PVE 的已分配量裡，這裡只列「核准了、但還沒寫進機器」的
     增量。套用成功（applied_at 有值）後 PVE 已是新規格，不再列入；套用失敗
     仍保留核准，申請人可以重試，所以照樣列入。所在節點從 PVE 快照查，
-    查不到（機器已不在）就略過。磁碟不知道確切在哪個儲存區，``preplace_storage``
-    會在節點上挑一個放得下的先扣，屬保守估計。
+    查不到（機器已不在）就略過。同號 VMID 出現在多條連線時以平台資源
+    列的連線歸屬挑那一台，挑不出唯一一台就略過（見 ``_pick_platform_guest``）。
+    磁碟增量只會擴原本的主磁碟，位置固定：
+    從 PVE 設定讀主磁碟所在的儲存區放進 ``target_storage``，讓
+    ``preplace_storage`` 只扣那個 pool；讀不到設定時記 ERROR 並維持
+    不指定儲存區，由 ``preplace_storage`` 依速度等級挑一個。
     """
     statement = select(SpecChangeRequest).where(
         SpecChangeRequest.status == SpecChangeRequestStatus.approved,
@@ -388,10 +506,15 @@ def approved_spec_change_machines(
     if not rows:
         return []
     _nodes, resources = placement_support.load_cluster_state()
-    guests = {int(guest.vmid): guest for guest in resources}
+    guests_by_vmid: dict[int, list] = {}
+    for guest in resources:
+        guests_by_vmid.setdefault(int(guest.vmid), []).append(guest)
     pending: list[PendingMachine] = []
+    disk_storages: dict[tuple[str, int, str], str | None] = {}
     for request in rows:
-        guest = guests.get(int(request.vmid))
+        guest = _pick_platform_guest(
+            session, guests_by_vmid.get(int(request.vmid), []), int(request.vmid)
+        )
         if guest is None:
             continue
         cores = _growth(request.requested_cpu, request.current_cpu)
@@ -399,6 +522,14 @@ def approved_spec_change_machines(
         disk_gb = _growth(request.requested_disk, request.current_disk)
         if not (cores or memory_mb or disk_gb):
             continue
+        target_storage: str | None = None
+        if disk_gb:
+            target_storage = _main_disk_storage(
+                str(guest.node),
+                int(request.vmid),
+                "lxc" if guest.resource_type == "lxc" else "qemu",
+                disk_storages,
+            )
         pending.append(
             PendingMachine(
                 node=str(guest.node),
@@ -406,9 +537,85 @@ def approved_spec_change_machines(
                 memory_bytes=memory_mb * MIB,
                 disk_gb=disk_gb,
                 resource_type="lxc" if guest.resource_type == "lxc" else "vm",
+                target_storage=target_storage,
+                guest_count=0,
             )
         )
     return pending
+
+
+def _node_connection_ids(session: Session) -> dict[str, int | None]:
+    """節點名稱 → 所屬連線 id（未歸屬的節點是 None）。"""
+    return {
+        name: conn_id
+        for name, (conn_id, _conn_name) in proxmox_node_repo.get_node_connection_map(
+            session
+        ).items()
+    }
+
+
+def _shared_storage_keys(session: Session) -> set[tuple[str, str]]:
+    """標成共用的儲存：(節點, 儲存) 集合。"""
+    return {
+        (row.node_name, row.storage)
+        for row in proxmox_storage_repo.get_all_storages(session)
+        if row.is_shared
+    }
+
+
+def _is_shared_on_both(
+    shared_keys: set[tuple[str, str]], *, node_a: str, node_b: str, storage: str
+) -> bool:
+    return (node_a, storage) in shared_keys and (node_b, storage) in shared_keys
+
+
+def _exact_for_applies(
+    change: Any,
+    *,
+    exact_for: tuple[str, str] | None,
+    connection_ids: dict[str, int | None],
+    shared_keys: set[tuple[str, str]],
+) -> bool:
+    """這張搬移會不會扣到 ``exact_for`` 的 (目標節點, 儲存) pool。
+
+    同一個節點且儲存相同或尚未選定（None）時會；同一個連線上同名的共用
+    儲存在兩邊是同一個 pool，也會。其他申請不扣這個 pool，用近似值就好，
+    設定讀不到也不擋。
+    """
+    if exact_for is None:
+        return True
+    target_node, target_storage = exact_for
+    target_storage_value = getattr(change, "target_storage", None)
+    if change.node == target_node and (
+        target_storage_value is None or target_storage_value == target_storage
+    ):
+        return True
+    if target_storage_value is None:
+        # 還沒選定儲存的搬移可能挑共用 pool；只有被查的 pool 本身在兩邊
+        # 都是共用時才可能扣到它。
+        return (
+            change.node in connection_ids
+            and target_node in connection_ids
+            and connection_ids[change.node] == connection_ids[target_node]
+            and _is_shared_on_both(
+                shared_keys,
+                node_a=change.node,
+                node_b=target_node,
+                storage=target_storage,
+            )
+        )
+    return (
+        target_storage_value == target_storage
+        and change.node in connection_ids
+        and target_node in connection_ids
+        and connection_ids[change.node] == connection_ids[target_node]
+        and _is_shared_on_both(
+            shared_keys,
+            node_a=change.node,
+            node_b=target_node,
+            storage=target_storage,
+        )
+    )
 
 
 def approved_gpu_change_machines(
@@ -418,6 +625,7 @@ def approved_gpu_change_machines(
     exclude_request_ids: Collection[uuid.UUID] = (),
     disk_gb_overrides: Mapping[uuid.UUID, int] | None = None,
     exact_disk_gb: bool = False,
+    exact_for: tuple[str, str] | None = None,
 ) -> list[PendingMachine]:
     """已核准、還沒套用的顯卡調整：每張一台，落在套用後機器所在的節點。
 
@@ -425,10 +633,12 @@ def approved_gpu_change_machines(
     還要放得下整台機器：一般共用帳本用 ``PendingGpuChange`` 從 cluster/resources
     條目帶來的近似大小（CPU、記憶體、開機碟），不逐台讀 PVE 設定，因此某個來源
     節點離線也不能讓整個平台選點失敗。storage-specific 的 GPU move 檢查會把
-    ``exact_disk_gb`` 開成 True：每一個仍會佔 storage pool 的 moving row 都要用
+    ``exact_disk_gb`` 開成 True：仍會佔 storage pool 的 moving row 都要用
     ``machine_footprint`` 的現況磁碟大小，讀不到就以 ``CapacityError`` fail closed，
-    不能再落回可能只有開機碟的 ``maxdisk``。共用磁碟 sentinel ``""`` 不佔 pool，
-    不需要為它讀設定。留在原節點的機器本身已在 PVE 的已分配量裡，只預留顯卡名額。
+    不能再落回可能只有開機碟的 ``maxdisk``。給了 ``exact_for``（目標節點、
+    儲存）時，只有會扣到那個 pool 的申請才要求 exact footprint，其他申請用
+    近似值、設定讀不到也不擋。共用磁碟 sentinel ``""`` 不佔 pool，不需要為
+    它讀設定。留在原節點的機器本身已在 PVE 的已分配量裡，只預留顯卡名額。
     ``disk_gb_overrides`` 可帶入 backfill 已讀取的 exact footprint；
     ``exclude_request_ids`` 則用於 caller 正在重新驗證的 request。
     """
@@ -443,12 +653,20 @@ def approved_gpu_change_machines(
             if change.request_id not in exclude_request_ids
         ]
     overrides = dict(disk_gb_overrides or {})
-    if exact_disk_gb:
+    if exact_disk_gb or exact_for is not None:
+        connection_ids = _node_connection_ids(session) if exact_for else {}
+        shared_keys = _shared_storage_keys(session) if exact_for else set()
         for change in changes:
             if (
                 not change.moving
                 or getattr(change, "target_storage", None) == ""
                 or change.request_id in overrides
+                or not _exact_for_applies(
+                    change,
+                    exact_for=exact_for,
+                    connection_ids=connection_ids,
+                    shared_keys=shared_keys,
+                )
             ):
                 continue
             try:
@@ -456,11 +674,25 @@ def approved_gpu_change_machines(
                     change.source_node, change.vmid, session=session
                 )
             except Exception as exc:
+                logger.error(
+                    "GPU move request %s for VM %s has no exact storage "
+                    "footprint; refusing approximate capacity accounting: %s",
+                    change.request_id,
+                    change.vmid,
+                    exc,
+                    exc_info=True,
+                )
                 raise CapacityError(
                     f"GPU move {change.request_id} on {change.vmid} has no exact "
                     "storage footprint; refusing approximate capacity accounting"
                 ) from exc
             if not getattr(footprint, "local_disk_known", True):
+                logger.error(
+                    "GPU move request %s for VM %s has an unknown disk size; "
+                    "refusing approximate capacity accounting",
+                    change.request_id,
+                    change.vmid,
+                )
                 raise CapacityError(
                     f"GPU move {change.request_id} on {change.vmid} has no exact "
                     "storage footprint because a disk size is unknown; refusing "
@@ -495,6 +727,7 @@ def approved_gpu_change_machines(
                     or getattr(change, "target_storage", None) == ""
                     or change.request_id in overrides
                 ),
+                guest_count=1 if moving else 0,
             )
         )
     return pending
@@ -507,6 +740,7 @@ def gpu_move_capacity_ledger(
     exclude_request_ids: Collection[uuid.UUID] = (),
     disk_gb_overrides: Mapping[uuid.UUID, int] | None = None,
     exact_disk_gb: bool = False,
+    exact_for: tuple[str, str] | None = None,
     active_at: datetime | None = None,
 ) -> list[PendingMachine]:
     """GPU 搬移預檢共用的待建容量帳本。
@@ -514,7 +748,9 @@ def gpu_move_capacity_ledger(
     CPU／RAM 與儲存區都要看同一批其他已核准的機器，才不會把另一張已核准的
     GPU 搬移當成尚未佔用的空間。呼叫端排除自己的申請單，避免重複扣自己的預留；
     也可再傳入 exclusion set 與 backfill 的 exact disk override。``exact_disk_gb``
-    只給 storage 檢查開啟，一般 CPU／RAM caller 保留既有近似與離線行為。
+    只給 storage 檢查開啟，一般 CPU／RAM caller 保留既有近似與離線行為；
+    ``exact_for`` 限定只有會扣到該 (目標節點, 儲存) pool 的搬移才要求
+    exact footprint。
     """
     now = active_at if active_at is not None else datetime.now(UTC)
     return [
@@ -527,6 +763,7 @@ def gpu_move_capacity_ledger(
             exclude_request_ids=exclude_request_ids,
             disk_gb_overrides=disk_gb_overrides,
             exact_disk_gb=exact_disk_gb,
+            exact_for=exact_for,
         ),
     ]
 
@@ -566,20 +803,25 @@ def subtract_from_capacities(
 
     # Profile reservations are aggregated before converting them to the scalar
     # placement slot count. Other scalar GPU demands are still subtracted below.
-    for node, reservations in profile_by_node.items():
-        capacity = by_node.get(node)
-        if capacity is None:
-            continue
+    # 所有節點的預留合併後只查一次空位：逐節點呼叫會把整份 mapping／用量
+    # 掃描重算 N 次，卻只取其中一個節點的結果。
+    profile_capacities = [
+        (node, by_node[node]) for node in profile_by_node if node in by_node
+    ]
+    if profile_capacities:
+        merged: Counter = Counter()
+        for reservations in profile_by_node.values():
+            merged.update(reservations)
         try:
-            free = gpu_assignment_service.get_gpu_free_slots_by_node(
-                reservations.items()
-            )
+            free = gpu_assignment_service.get_gpu_free_slots_by_node(merged.items())
+        except Exception:
+            for _node, capacity in profile_capacities:
+                capacity.allocatable_gpu_slots = 0
+            raise
+        for node, capacity in profile_capacities:
             capacity.allocatable_gpu_slots = min(
                 capacity.allocatable_gpu_slots, free.get(node, 0)
             )
-        except Exception:
-            capacity.allocatable_gpu_slots = 0
-            raise
 
     for machine in machines:
         capacity = by_node.get(machine.node)
@@ -595,10 +837,24 @@ def subtract_from_capacities(
             capacity.allocatable_gpu_slots = max(
                 0, int(capacity.allocatable_gpu_slots) - machine.gpu_slots
             )
+        # 待建機器佔住 guest 名額：只扣 CPU／記憶體的話，同時段的待建
+        # 機器再多，guest 數量上限都看不到。已存在機器的增量 guest_count
+        # 是 0，機器本身已算在執行中數量裡。
+        capacity.running_resources = int(capacity.running_resources) + int(
+            machine.guest_count
+        )
+        capacity.guest_pressure_ratio = placement_advisor.guest_pressure_ratio(
+            int(capacity.running_resources),
+            int(capacity.total_cpu_cores),
+        )
+        capacity.guest_overloaded = (
+            capacity.guest_pressure_ratio >= placement_settings.guest_pressure_threshold
+        )
         capacity.candidate = (
             capacity.candidate
             and capacity.allocatable_cpu_cores > 0
             and capacity.allocatable_memory_bytes > 0
+            and not capacity.guest_overloaded
         )
 
 
@@ -684,6 +940,27 @@ def storage_room_gb(
     return placement_storage.remaining_gb(pool, disk_overcommit_ratio)
 
 
+def _mark_pool_full(
+    pools_by_node: dict[str, list[WorkingStoragePool]],
+    *,
+    node: str,
+    storage: str,
+    disk_overcommit_ratio: float,
+) -> None:
+    """把指定 pool 標記為已滿（含超賣額度），後續試放看不到它的剩餘空間。"""
+    pool = next(
+        (item for item in pools_by_node.get(node, []) if item.storage == storage),
+        None,
+    )
+    if pool is None:
+        return
+    pool.avail_gb = 0.0
+    pool.overcommit_used_gb = max(
+        float(pool.overcommit_used_gb),
+        float(pool.total_gb) * max(disk_overcommit_ratio, 1.0) - float(pool.total_gb),
+    )
+
+
 def preplace_storage(
     pools_by_node: dict[str, list[WorkingStoragePool]],
     machines: Iterable[PendingMachine],
@@ -698,8 +975,20 @@ def preplace_storage(
     不過帶 ``target_storage`` 的 GPU move 若指定的 pool 放不下，會直接拋錯，
     避免把 reservation 靜默略過。一般 caller 使用近似磁碟值；只有 exact
     GPU move storage validation 會要求每個佔 pool 的 row 都有 exact footprint。
+
+    帶非空 ``target_storage`` 的機器先放：未指定儲存區的機器（班級、
+    未建申請）若先放，會依速度等級挑節點上最快的 pool，可能吃掉已核准
+    GPU move 指定的 pool，讓兩筆原本都放得下的預留被誤判放不下。
+    規格調整的磁碟增量位置固定在主磁碟所在的儲存區，扣不下時把那個
+    pool 視為已滿（記 ERROR、不拋錯、不改扣別的 pool），後續檢查才不會
+    看到虛假的剩餘空間。主磁碟所在的儲存區不在納管清單裡時（pool 不存在）
+    沒有可以標記的 pool，直接略過不記 ERROR。
     """
-    for machine in machines:
+    ordered = sorted(
+        machines,
+        key=lambda machine: 0 if machine.target_storage else 1,
+    )
+    for machine in ordered:
         if machine.target_storage == "":
             # 已確認全部磁碟都在共用 storage，搬移不複製它們，不扣任何 pool。
             continue
@@ -727,11 +1016,38 @@ def preplace_storage(
             require_selected_storage=machine.gpu_move,
         )
         if machine.target_storage is not None and not placed:
-            # 已核准的 storage reservation 必須 fail closed；不能因為 pool
-            # 缺席或已滿就略過扣量，讓後續 move 看到虛假的剩餘空間。
-            raise CapacityError(
-                f"Reserved storage pool {machine.target_storage} on {machine.node} "
-                f"cannot fit {disk_gb} GB"
+            if machine.gpu_move:
+                # 已核准的 storage reservation 必須 fail closed；不能因為 pool
+                # 缺席或已滿就略過扣量，讓後續 move 看到虛假的剩餘空間。
+                raise CapacityError(
+                    t(
+                        "pending_capacity.reserved_storage_full",
+                        storage=machine.target_storage,
+                        node=machine.node,
+                        disk_gb=disk_gb,
+                    )
+                )
+            # 主磁碟在沒有納管的儲存上時，納管清單裡沒有這個 pool，
+            # 沒有可以標記的對象，直接略過，不記誤導的 ERROR。
+            if not any(
+                pool.storage == machine.target_storage
+                for pool in pools_by_node.get(machine.node, [])
+            ):
+                continue
+            # 規格調整的磁碟增量只能擴原本的主磁碟，位置固定：扣不下就把
+            # 該 pool 視為已滿，不改扣別的 pool，也不中斷整個帳本。
+            logger.error(
+                "Spec change disk increment of %s GB does not fit reserved "
+                "storage pool %s on %s; treating the pool as full",
+                disk_gb,
+                machine.target_storage,
+                machine.node,
+            )
+            _mark_pool_full(
+                pools_by_node,
+                node=machine.node,
+                storage=machine.target_storage,
+                disk_overcommit_ratio=disk_overcommit_ratio,
             )
 
 

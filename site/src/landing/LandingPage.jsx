@@ -278,6 +278,7 @@ function DemoContent({ t, lang }) {
   const [progress, setProgress] = useState(0);
   const [near, setNear] = useState(false);
   const [reduceMotion, setReduceMotion] = useState(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const demo = DEMOS[active];
   const base = `/demo/${lang === "zh-TW" ? "zh-TW" : "en"}`;
 
@@ -293,18 +294,47 @@ function DemoContent({ t, lang }) {
     return () => io.disconnect();
   }, []);
 
-  /* 換片或進出畫面時播放/暫停;muted 要設在屬性上,瀏覽器才允許自動播放 */
-  useEffect(() => {
+  /* 播放可能被瀏覽器拒絕(例如 iOS 低耗電模式):失敗時改給播放控制,
+     而不是停在封面圖讓使用者不知道可以點。muted 要設在屬性上,瀏覽器才允許自動播放 */
+  const attemptPlay = () => {
     const video = videoRef.current;
     if (!video) return;
     video.muted = true;
-    if (near && !reduceMotion) video.play().catch(() => {});
+    const result = video.play();
+    if (result && typeof result.then === "function") {
+      result.then(
+        () => {
+          /* 換片後舊影片晚到的結果不應改到新影片的狀態 */
+          if (videoRef.current === video) setAutoplayBlocked(false);
+        },
+        (error) => {
+          if (videoRef.current !== video) return;
+          /* pause() 或換片會讓未完成的 play() 以 AbortError 被拒,
+             那不是自動播放被擋,不該出現播放控制 */
+          if (error?.name === "AbortError") return;
+          setAutoplayBlocked(true);
+        },
+      );
+    }
+  };
+
+  /* 換片或進出畫面時播放/暫停 */
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (near && !reduceMotion) attemptPlay();
     else video.pause();
   }, [near, active, reduceMotion]);
 
   const select = (index) => {
-    setActive(index);
     setProgress(0);
+    if (index === active) {
+      /* 點目前的分頁不會改變 active,effect 不會重跑;在點擊手勢內直接再試一次播放 */
+      if (near && !reduceMotion) attemptPlay();
+      return;
+    }
+    setAutoplayBlocked(false);
+    setActive(index);
   };
 
   return (
@@ -324,8 +354,12 @@ function DemoContent({ t, lang }) {
           muted
           playsInline
           preload="none"
-          controls={reduceMotion}
+          controls={reduceMotion || autoplayBlocked}
           aria-label={t(`demo.${demo.id}.title`)}
+          onClick={() => {
+            const video = videoRef.current;
+            if (video && video.paused && near && !reduceMotion) attemptPlay();
+          }}
           onTimeUpdate={(e) => {
             const v = e.currentTarget;
             if (v.duration) setProgress(v.currentTime / v.duration);
@@ -355,10 +389,27 @@ function DemoContent({ t, lang }) {
 
 /* 收尾:雲海合攏後浮出的 CTA,構圖呼應開場 hero。
    官網的訪客是想到校試用的學校:主要動作是寫信聯繫,其次看原始碼與部署指南 */
-function OutroContent({ t, lang }) {
+function OutroContent({ t, lang, motionEnabled }) {
+  const rootRef = useRef(null);
   const docsHref = `${DOCS_URL}${languageInfo(lang).docsPath}guides/deployment`;
+
+  /* 運鏡開啟時,收尾的 [data-hud] 要捲到接近頁尾才浮出;鍵盤 Tab 進來時
+     瀏覽器只把連結捲進畫面,還停在透明的起點,焦點看不見。焦點落進收尾
+     區塊就把頁面捲到最底,讓 timeline 帶著內容浮現,焦點留在原地 */
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || !motionEnabled) return undefined;
+    const scrollToEnd = () => {
+      const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
+      if (maxScroll <= 0 || window.scrollY >= maxScroll - 2) return;
+      window.scrollTo({ top: maxScroll, behavior: "auto" });
+    };
+    el.addEventListener("focusin", scrollToEnd);
+    return () => el.removeEventListener("focusin", scrollToEnd);
+  }, [motionEnabled]);
+
   return (
-    <div className={styles.outro}>
+    <div className={styles.outro} ref={rootRef}>
       <p className={styles.heroKicker} data-hud>{t("hero.tagline")}</p>
       <h2 className={styles.outroTitle} data-hud>{t("outro.title")}</h2>
       <p className={styles.outroNote} data-hud>{t("contact.note")}</p>
@@ -425,13 +476,33 @@ export default function LandingPage() {
     );
   }, []);
 
-  /* 視窗尺寸變更後重建運鏡 timeline(相機位移量與視窗大小綁定) */
+  /* 視窗尺寸變更後重建運鏡 timeline(相機位移量與視窗大小綁定)。
+     只改高度、且幅度像網址列收合/展開時不要重建:觸控裝置捲動時網址列會
+     改變 innerHeight,若照重建,當前段落的 HUD 會被 revert 後重播進場。
+     判斷比照 ScrollTrigger 的 ignoreMobileResize:只有觸控裝置、寬度不變、
+     高度變化不超過目前 timeline 建立時高度的 25% 才忽略;其餘裝置尺寸
+     有變就重建。lastWidth/lastHeight 只代表目前 timeline 建立時的尺寸,
+     只在真的重建時更新,被忽略的 resize 不可更新基準,否則小幅度累積
+     超過門檻仍會被逐次忽略 */
   useEffect(() => {
     if (!motionEnabled) return undefined;
     let timer;
+    let lastWidth = window.innerWidth;
+    let lastHeight = window.innerHeight;
     const onResize = () => {
+      const width = window.innerWidth;
+      const height = window.innerHeight;
+      if (width === lastWidth && height === lastHeight) return;
+      const heightOnly = width === lastWidth;
+      const isTouchHeightOnly =
+        heightOnly && Boolean(ScrollTrigger.isTouch) && Math.abs(height - lastHeight) <= lastHeight * 0.25;
+      if (isTouchHeightOnly) return;
       clearTimeout(timer);
-      timer = setTimeout(() => setViewportTick((n) => n + 1), 200);
+      timer = setTimeout(() => {
+        lastWidth = window.innerWidth;
+        lastHeight = window.innerHeight;
+        setViewportTick((n) => n + 1);
+      }, 200);
     };
     window.addEventListener("resize", onResize);
     return () => {
@@ -556,7 +627,10 @@ export default function LandingPage() {
   }, [motionEnabled, viewportTick]);
 
   /* S4:教室座位隨滾動逐排點亮(=整班機器上線)。
-     亮的座位(data-seat)數量來自 stats.json;獨立成一段,運鏡開關或視窗尺寸變了就重建 */
+     亮的座位(data-seat)數量來自 stats.json;獨立成一段,運鏡開關或視窗尺寸變了就重建。
+     日/夜切換也要重建:gsap.to 會把初始化當下的 computed fill 寫成 inline style,
+     蓋過 .seat 的 class 色,切換模式後不重建就會留著另一個模式的起始色
+     (記住日間模式的訪客在 layout effect 切過去前先建好,也靠這次重建修正) */
   useEffect(() => {
     if (!motionEnabled) return undefined;
     const ctx = gsap.context(() => {
@@ -571,7 +645,7 @@ export default function LandingPage() {
       });
     }, rootRef);
     return () => ctx.revert();
-  }, [motionEnabled, viewportTick]);
+  }, [motionEnabled, viewportTick, mode]);
 
   const contentFor = (id) => {
     switch (id) {
@@ -584,7 +658,7 @@ export default function LandingPage() {
       case "ai": return <AiContent t={t} stats={stats} />;
       case "terminal": return <TerminalContent t={t} />;
       case "demo": return <DemoContent t={t} lang={i18n.language} />;
-      case "outro": return <OutroContent t={t} lang={i18n.language} />;
+      case "outro": return <OutroContent t={t} lang={i18n.language} motionEnabled={motionEnabled} />;
       default: return null;
     }
   };

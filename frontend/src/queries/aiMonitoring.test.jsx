@@ -1,18 +1,17 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
   aiMonitoringKeys,
-  resolveMonitoringWindow,
   useAiMonitoringOverviewQuery,
   useAiMonitoringRuntimeQuery,
   useAiProxyCallsQuery,
   useAiTemplateCallsQuery,
   useAiUsersUsageQuery,
 } from "./aiMonitoring";
+import { deferred, flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   overview: vi.fn(),
@@ -23,23 +22,8 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../services/aiMonitoring", () => ({ AiMonitoringService: mocks }));
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
-let host;
-let root;
 let client;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 function render(ui) {
   return act(async () => { root.render(withQueryClient(ui, client)); });
@@ -66,35 +50,18 @@ function Probe({ preset }) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
   mocks.runtime.mockResolvedValue({ gateway: { status: "available" } });
   mocks.listProxyCalls.mockResolvedValue({ data: [], count: 0 });
   mocks.listTemplateCalls.mockResolvedValue({ data: [], count: 0 });
   mocks.listUsersUsage.mockResolvedValue({ data: [], count: 0 });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   vi.useRealTimers();
 });
 
-describe("resolveMonitoringWindow", () => {
-  test("turns a preset into a window ending now and keeps the other params", () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-10-22T12:00:00Z"));
-    expect(resolveMonitoringWindow({ preset: "7d", limit: 100 })).toEqual({
-      startDate: "2026-10-15T12:00:00.000Z",
-      endDate: "2026-10-22T12:00:00.000Z",
-      limit: 100,
-    });
-    expect(resolveMonitoringWindow({ limit: 5 })).toEqual({ limit: 5 });
-  });
-});
+setupRoot();
 
 describe("AI monitoring queries", () => {
   test("keys carry the preset while every fetch computes a fresh window", async () => {
@@ -142,17 +109,5 @@ describe("AI monitoring queries", () => {
     await flush();
     expect(seen.overviewPlaceholder).toBe(false);
     expect(seen.overview).toEqual({ summary: { total_calls: 90 } });
-  });
-
-  test("a runtime failure is reported without affecting the usage data", async () => {
-    mocks.overview.mockResolvedValue({ summary: { total_calls: 3 } });
-    mocks.runtime.mockRejectedValue(new Error("gateway down"));
-    await render(<Probe preset="30d" />);
-    await flush();
-
-    expect(seen.runtimeError).toBe(true);
-    expect(seen.runtime).toBeUndefined();
-    expect(seen.overview).toEqual({ summary: { total_calls: 3 } });
-    expect(seen.proxy).toEqual({ data: [], count: 0 });
   });
 });

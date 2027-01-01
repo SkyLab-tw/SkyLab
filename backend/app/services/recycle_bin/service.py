@@ -34,6 +34,7 @@ from app.services.recycle_bin.core import (
     expiry_cutoff,
 )
 from app.services.recycle_bin.handlers import HANDLERS
+from app.services.security import mining_guard
 from app.services.user import audit_service
 
 logger = logging.getLogger(__name__)
@@ -56,6 +57,13 @@ class RecycleBinListing:
     #: 刪除者 id → (姓名, 信箱)；只有看得到全部的人（管理員）才有內容
     trashed_by: dict[uuid.UUID, tuple[str | None, str]]
     can_see_all: bool
+
+
+@dataclass(frozen=True)
+class RestoredItem:
+    entry: TrashEntry
+    #: 還原成功、但使用者還有事要處理時的提示（例如機器已到期，要申請延期）
+    notice: str | None = None
 
 
 def _visible_kinds(viewer: Any) -> list[TrashKind]:
@@ -111,7 +119,7 @@ def _label(entry: TrashEntry) -> str:
 
 def restore_item(
     *, session: Session, viewer: Any, kind: TrashKind, item_id: str
-) -> TrashEntry:
+) -> RestoredItem:
     """還原一筆。放不回去（名稱被用掉、上層不在了…）由各類的檢查拋錯，什麼都不改。"""
     handler, entry = _require_item(
         session=session, viewer=viewer, kind=kind, item_id=item_id
@@ -140,7 +148,26 @@ def restore_item(
     except Exception:
         session.rollback()
         raise
-    return entry
+    return RestoredItem(entry=entry, notice=_restore_notice(session, handler, entry))
+
+
+def _restore_notice(
+    session: Session, handler: TrashHandler, entry: TrashEntry
+) -> str | None:
+    """還原之後要提醒使用者的話。
+
+    還原這時已經提交：取提示失敗只記錯誤、回應照樣是還原成功（沒有提示），否則使用者
+    會以為沒還原成功。
+    """
+    try:
+        return handler.restore_notice(session, entry.item_id)
+    except Exception:
+        logger.error(
+            "Restored %s from the recycle bin but failed to build its notice",
+            _label(entry),
+            exc_info=True,
+        )
+        return None
 
 
 def purge_item(
@@ -150,6 +177,12 @@ def purge_item(
     handler, entry = _require_item(
         session=session, viewer=viewer, kind=kind, item_id=item_id
     )
+    if kind == TrashKind.resource:
+        # 因疑似挖礦被扣住的機器只有管理員能永久刪除：刪掉會連存證快照
+        # 與現場一起清掉。deletion_service.purge_trashed_machine 還會再查一次。
+        mining_guard.ensure_start_allowed(
+            session, int(entry.item_id), actor_id=viewer.id
+        )
     try:
         handler.purge(session, item_id, actor_id=viewer.id)
     except Exception:
@@ -186,6 +219,17 @@ def purge_expired(now: datetime | None = None) -> int:
                 continue
         for entry in expired:
             with Session(engine) as session:
+                if kind == TrashKind.resource and mining_guard.is_held(
+                    session, int(entry.item_id)
+                ):
+                    # 因疑似挖礦被扣住的機器延後永久刪除，等管理員判定；
+                    # 這一輪略過，不算清掉，下一次掃描再看。
+                    logger.warning(
+                        "Deferring purge of held machine kind=%s id=%s",
+                        kind.value,
+                        entry.item_id,
+                    )
+                    continue
                 try:
                     handler.purge(session, entry.item_id, actor_id=None)
                     audit_service.log_action(
@@ -226,6 +270,7 @@ __all__ = [
     "ADMIN_ONLY_KINDS",
     "PURGE_SWEEP_INTERVAL_SECONDS",
     "RecycleBinListing",
+    "RestoredItem",
     "list_items",
     "purge_expired",
     "purge_expired_task",

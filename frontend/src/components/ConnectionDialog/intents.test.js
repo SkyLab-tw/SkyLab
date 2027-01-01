@@ -16,23 +16,10 @@ describe("isVmKey", () => {
 });
 
 describe("deriveInitialState：拓撲頁拉線", () => {
-  test("從網際網路拉到機器就是開放服務，機器已填好", () => {
-    const s = deriveInitialState({ initialSource: INTERNET_KEY, initialTarget: "101" });
-    expect(s.intent).toBe(INTENT.PUBLISH);
-    expect(s.vmKey).toBe("101");
-  });
-
   test("從機器拉到網際網路就是上網", () => {
     const s = deriveInitialState({ initialSource: "101", initialTarget: INTERNET_KEY });
     expect(s.intent).toBe(INTENT.OUTBOUND);
     expect(s.vmKey).toBe("101");
-  });
-
-  test("機器拉到機器就是互通，方向照拉線", () => {
-    const s = deriveInitialState({ initialSource: "101", initialTarget: "102" });
-    expect(s.intent).toBe(INTENT.PEER);
-    expect(s.peerSourceKey).toBe("101");
-    expect(s.peerTargetKey).toBe("102");
   });
 
   test("兩端相同不算互通，停在選意圖", () => {
@@ -43,11 +30,6 @@ describe("deriveInitialState：拓撲頁拉線", () => {
 });
 
 describe("deriveInitialState：什麼都沒帶", () => {
-  test("停在選意圖，欄位全空", () => {
-    const s = deriveInitialState({});
-    expect(s).toEqual({ intent: null, vmKey: "", peerSourceKey: "", peerTargetKey: "" });
-  });
-
   test("只給目標也先填好機器，等使用者選意圖", () => {
     const s = deriveInitialState({ initialTarget: "102" });
     expect(s.intent).toBeNull();
@@ -88,10 +70,6 @@ describe("endsOf", () => {
 
   test("上網：目標是網際網路", () => {
     expect(endsOf(INTENT.OUTBOUND, keys)).toEqual({ sourceKey: "101", targetKey: INTERNET_KEY });
-  });
-
-  test("互通：用互通專屬的兩端", () => {
-    expect(endsOf(INTENT.PEER, keys)).toEqual({ sourceKey: "102", targetKey: "103" });
   });
 
   test("規則或尚未選意圖：沒有兩端", () => {

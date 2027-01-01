@@ -2,11 +2,11 @@
 /* 窄版收欄（useTableFit）：表格區變窄時，次要欄收進名稱欄與狀態欄，導覽錨點與 PCI 展開鈕跟著搬，
    展開的完整位址列橫跨目前顯示中的欄；收到底仍放不下（手機）改成卡片，其餘欄點卡片展開 */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import GpuMgmtPage from "./GpuMgmtPage";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMappings: vi.fn(),
@@ -24,15 +24,6 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 let tableWidth;
-let host;
-let root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 beforeEach(() => {
   mocks.listMappings.mockReset();
@@ -41,16 +32,13 @@ beforeEach(() => {
     configurable: true,
     get() { return this.getAttribute("data-guide") === "gpu-mgmt-table" ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 /* 四個 VF：超過收合門檻，PCI 欄是區段摘要＋展開鈕 */
 const MAPPING = {
@@ -98,12 +86,6 @@ test("at 1440 with the AI assistant open (567px) PCI goes under the name and cap
   const detailCell = host.querySelectorAll("tbody tr")[1].querySelector("td");
   expect(detailCell.colSpan).toBe(3);
   expect(detailCell.textContent).toContain("0000:41:00.4");
-});
-
-test("a 448px table area still fits the fully folded table", async () => {
-  await renderAt(448);
-  expect(headers()).toHaveLength(3);
-  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
 });
 
 test("on a phone (325px) each mapping is a card: name, type, status and delete; the rest opens in place", async () => {

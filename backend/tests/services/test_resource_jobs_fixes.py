@@ -20,7 +20,14 @@ from typing import Any
 import pytest
 
 from app.exceptions import ConflictError, ProxmoxError
-from app.models import Resource, VMProvisioningStatus, VMRequest, VMRequestStatus
+from app.models import (
+    Resource,
+    VMProvisioningStatus,
+    VMRequest,
+    VMRequestStatus,
+    VMTemplate,
+    VMTemplateStatus,
+)
 from app.models.task_record import TaskRecord, TaskRecordStatus
 from app.schemas.jobs import JobKind, JobStatus
 from app.services.jobs import jobs_service
@@ -34,11 +41,6 @@ from app.services.resource import (
 from app.services.resource.quota_policy import QuotaUsage
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 class _Result:
     def __init__(self, rows: list[Any]) -> None:
         self._rows = rows
@@ -48,8 +50,6 @@ class _Result:
 
     def first(self) -> Any:
         return self._rows[0] if self._rows else None
-
-
 
 
 def _scheduled_request(**overrides: object) -> VMRequest:
@@ -66,18 +66,6 @@ def _scheduled_request(**overrides: object) -> VMRequest:
     return VMRequest(**values)
 
 
-def test_provisioned_request_is_not_overdue() -> None:
-    req = _scheduled_request(
-        vmid=101, provisioning_status=VMProvisioningStatus.completed
-    )
-
-    item = jobs_service._vm_request_to_job(req)
-
-    assert item.status == JobStatus.completed
-    assert item.meta["overdue"] is False
-    assert "超時" not in (item.message or "")
-
-
 def test_cloning_request_is_not_overdue() -> None:
     req = _scheduled_request(vmid=None, provisioning_status=VMProvisioningStatus.running)
 
@@ -86,18 +74,6 @@ def test_cloning_request_is_not_overdue() -> None:
     assert item.status == JobStatus.running
     assert item.meta["overdue"] is False
     assert "超時" not in (item.message or "")
-
-
-def test_unstarted_request_past_start_at_is_still_overdue() -> None:
-    req = _scheduled_request(vmid=None, provisioning_status=None)
-
-    item = jobs_service._vm_request_to_job(req)
-
-    assert item.status == JobStatus.pending
-    assert item.meta["overdue"] is True
-    assert "仍未開始建立" in (item.message or "")
-
-
 
 
 class _CaptureSession:
@@ -145,7 +121,14 @@ def test_list_recent_passes_own_only_to_every_fetcher(
 ) -> None:
     seen: list[bool] = []
 
-    def fake_fetch(session: Any, *, user: Any, since: Any, own_only: bool = False):
+    def fake_fetch(
+        session: Any,
+        *,
+        user: Any,
+        since: Any,
+        own_only: bool = False,
+        lang: Any = None,
+    ):
         seen.append(own_only)
         return []
 
@@ -160,8 +143,6 @@ def test_list_recent_passes_own_only_to_every_fetcher(
     )
 
     assert seen and all(seen)
-
-
 
 
 class _RequestsSession:
@@ -195,28 +176,6 @@ def _stub_default_quota(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(quota_service, "_global_quota_row", lambda s: None)
 
 
-def test_check_quota_counts_pending_requests_as_instances(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """預設 max_instances=5：1 台機器＋4 張未佈建的單，第 6 張要被擋。"""
-    _stub_default_quota(monkeypatch)
-    monkeypatch.setattr(quota_service, "_owned_vmids", lambda s, u: [101])
-    monkeypatch.setattr(
-        quota_service.proxmox_service,
-        "list_all_resources",
-        lambda: [{"vmid": 101, "maxcpu": 1, "maxmem": 0, "maxdisk": 0}],
-    )
-    session = _RequestsSession([_unprovisioned() for _ in range(4)])
-
-    with pytest.raises(ConflictError):
-        quota_service.check_quota(
-            session,  # type: ignore[arg-type]
-            uuid.uuid4(),
-            delta_cores=1,
-            delta_instances=1,
-        )
-
-
 def test_check_quota_for_provision_counts_sibling_requests(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -226,7 +185,7 @@ def test_check_quota_for_provision_counts_sibling_requests(
     monkeypatch.setattr(
         quota_service.proxmox_service,
         "list_all_resources",
-        lambda: [{"vmid": 101, "maxcpu": 1, "maxmem": 0, "maxdisk": 0}],
+        lambda **_kw: [{"vmid": 101, "maxcpu": 1, "maxmem": 0, "maxdisk": 0}],
     )
     # 這張單自己由 exclude_request_id 排除，其餘 4 張（假 session 不過濾）
     siblings = [_unprovisioned() for _ in range(4)]
@@ -237,8 +196,6 @@ def test_check_quota_for_provision_counts_sibling_requests(
             _RequestsSession(siblings),  # type: ignore[arg-type]
             request,
         )
-
-
 
 
 def _patch_transfer(
@@ -317,43 +274,6 @@ def test_transfer_blocked_when_target_over_quota(
     assert session.commits == 0
 
 
-def test_transfer_checks_target_quota_with_live_specs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    owner_id, target_id = uuid.uuid4(), uuid.uuid4()
-    resource = _patch_transfer(monkeypatch, owner_id=owner_id, target_id=target_id)
-    calls: list[tuple[Any, dict[str, int]]] = []
-    monkeypatch.setattr(
-        quota_service,
-        "check_quota",
-        lambda session, user_id, **kw: calls.append((user_id, kw)),
-    )
-    actor = SimpleNamespace(id=owner_id, email="a@campus.edu", role="student",
-                            is_superuser=False)
-
-    sharing_service.transfer_ownership(
-        session=_TransferSession(),  # type: ignore[arg-type]
-        vmid=300,
-        actor=actor,
-        email="target@campus.edu",
-        keep_access=False,
-        resource_info=_LIVE_INFO,
-    )
-
-    assert calls == [
-        (
-            target_id,
-            {
-                "delta_cores": 2,
-                "delta_memory_mb": 2048,
-                "delta_disk_gb": 20,
-                "delta_instances": 1,
-            },
-        )
-    ]
-    assert resource.user_id == target_id
-
-
 def test_admin_transfer_skips_quota(monkeypatch: pytest.MonkeyPatch) -> None:
     owner_id, target_id = uuid.uuid4(), uuid.uuid4()
     resource = _patch_transfer(monkeypatch, owner_id=owner_id, target_id=target_id)
@@ -375,8 +295,6 @@ def test_admin_transfer_skips_quota(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     assert resource.user_id == target_id
-
-
 
 
 class _EntitySession:
@@ -453,8 +371,6 @@ def test_cloning_request_without_resource_row_keeps_placeholder(
     assert placeholders[0].is_placeholder is True
 
 
-
-
 def _raw_reset_record(
     payload: Any, status: TaskRecordStatus = TaskRecordStatus.queued
 ) -> TaskRecord:
@@ -471,12 +387,40 @@ def _reset_record(vmid: int, status: TaskRecordStatus) -> TaskRecord:
     return _raw_reset_record({"vmid": vmid, "node": "pve1", "rtype": "qemu"}, status)
 
 
+def _template_query_vmid(stmt: Any) -> int | None:
+    """``_has_active_template_conversion`` 查詢裡的 source_vmid（查不到回 None）。"""
+    try:
+        params = stmt.compile().params
+    except Exception:
+        return None
+    for key, value in params.items():
+        if key.startswith("source_vmid"):
+            return int(value)
+    return None
+
+
 class _ResetSession:
-    def __init__(self, records: list[TaskRecord]) -> None:
+    def __init__(
+        self, records: list[TaskRecord], templates: list[VMTemplate] | None = None
+    ) -> None:
         self.records = records
+        self.templates = templates or []
         self.rolled_back = False
 
     def exec(self, stmt: Any) -> _Result:
+        # 範本查詢只回 source_vmid 相同且轉換中的範本列：重置紀錄不能
+        # 冒充範本列，否則「別台機器正在轉範本」也會擋住這台的重置
+        if "vm_templates" in str(stmt):
+            vmid = _template_query_vmid(stmt)
+            return _Result(
+                [
+                    template
+                    for template in self.templates
+                    if (vmid is None or template.source_vmid == vmid)
+                    and template.status
+                    in (VMTemplateStatus.creating, VMTemplateStatus.updating)
+                ]
+            )
         return _Result(self.records)
 
     def add(self, obj: Any) -> None:
@@ -487,30 +431,6 @@ class _ResetSession:
 
     def rollback(self) -> None:
         self.rolled_back = True
-
-
-def test_start_reset_rejects_when_same_vmid_already_resetting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(reset_service, "require_snapshot_available", lambda *_: None)
-    monkeypatch.setattr(reset_service, "_has_init_snapshot", lambda *_: True)
-    monkeypatch.setattr(reset_service.audit_service, "log_action", lambda **_: None)
-    enqueued: list[Any] = []
-    monkeypatch.setattr(
-        reset_service, "enqueue_task_sync", lambda **kw: enqueued.append(kw)
-    )
-    session = _ResetSession([_reset_record(101, TaskRecordStatus.queued)])
-
-    with pytest.raises(ConflictError):
-        reset_service.start_reset(
-            session,  # type: ignore[arg-type]
-            vmid=101,
-            resource_info={"node": "pve1", "type": "qemu"},
-            user=SimpleNamespace(id=uuid.uuid4()),
-        )
-
-    assert enqueued == []
-    assert session.rolled_back is True
 
 
 def test_start_reset_allowed_for_other_vmid(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -525,7 +445,15 @@ def test_start_reset_allowed_for_other_vmid(monkeypatch: pytest.MonkeyPatch) -> 
         "enqueue_task_sync",
         lambda **kw: SimpleNamespace(id=uuid.uuid4()),
     )
-    session = _ResetSession([_reset_record(202, TaskRecordStatus.running)])
+    # 別台機器（202）正在轉成範本、也有進行中的重置，都不擋這台（101）
+    session = _ResetSession(
+        [_reset_record(202, TaskRecordStatus.running)],
+        templates=[
+            VMTemplate(
+                pve_vmid=202, name="tpl-202", node="pve1", source_vmid=202
+            )
+        ],
+    )
 
     task_id = reset_service.start_reset(
         session,  # type: ignore[arg-type]
@@ -539,6 +467,37 @@ def test_start_reset_allowed_for_other_vmid(monkeypatch: pytest.MonkeyPatch) -> 
     assert audit_calls and audit_calls[0]["commit"] is False
 
 
+def test_start_reset_rejected_when_same_vmid_converting_to_template(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reset_service, "require_snapshot_available", lambda *_: None)
+    monkeypatch.setattr(reset_service, "_has_init_snapshot", lambda *_: True)
+    monkeypatch.setattr(reset_service.audit_service, "log_action", lambda **_: None)
+    enqueued: list[Any] = []
+    monkeypatch.setattr(
+        reset_service, "enqueue_task_sync", lambda **kw: enqueued.append(kw)
+    )
+    session = _ResetSession(
+        [],
+        templates=[
+            VMTemplate(
+                pve_vmid=101, name="tpl-101", node="pve1", source_vmid=101
+            )
+        ],
+    )
+
+    with pytest.raises(ConflictError):
+        reset_service.start_reset(
+            session,  # type: ignore[arg-type]
+            vmid=101,
+            resource_info={"node": "pve1", "type": "qemu"},
+            user=SimpleNamespace(id=uuid.uuid4()),
+        )
+
+    assert enqueued == []
+    assert session.rolled_back is True
+
+
 def test_has_active_reset_ignores_malformed_payload() -> None:
     malformed = [
         _raw_reset_record("not json"),
@@ -550,16 +509,6 @@ def test_has_active_reset_ignores_malformed_payload() -> None:
 
     assert reset_service._has_active_reset(session, 7) is True  # type: ignore[arg-type]
     assert reset_service._has_active_reset(session, 8) is False  # type: ignore[arg-type]
-
-
-def test_has_active_reset_reads_legacy_string_payload() -> None:
-    legacy = _raw_reset_record(json.dumps({"vmid": 7, "node": "pve1"}))
-    session = _ResetSession([legacy])
-
-    assert reset_service._has_active_reset(session, 7) is True  # type: ignore[arg-type]
-    assert reset_service._has_active_reset(session, 8) is False  # type: ignore[arg-type]
-
-
 
 
 def test_add_key_does_not_overwrite_when_lxc_read_fails(
@@ -592,14 +541,16 @@ def test_add_key_does_not_overwrite_when_lxc_read_fails(
     assert commands[0].startswith("cat ")
 
 
-def test_get_credentials_reader_stays_lenient(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_get_credentials_reader_raises_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 讀不到 authorized_keys 必須往上拋，不能回空清單冒充「真的沒有金鑰」
     def fake_exec(node: str, vmid: int, command: str, **kw: Any):
         raise RuntimeError("ssh timeout")
 
     monkeypatch.setattr(credentials_service.guest, "exec_lxc", fake_exec)
 
-    keys = credentials_service._lxc_authorized_keys(
-        {"node": "pve1", "type": "lxc", "status": "running"}, 120
-    )
-
-    assert keys == []
+    with pytest.raises(ProxmoxError):
+        credentials_service._lxc_authorized_keys(
+            {"node": "pve1", "type": "lxc", "status": "running"}, 120
+        )

@@ -15,6 +15,7 @@ import ClassManagementPage from "./ClassManagementPage";
 import { withQueryClient } from "../../../queries/testing";
 import { TeachingClassesService } from "../../../services/teachingClasses";
 import "../../../i18n";
+import { flushPromises as flush } from "../../../testUtils";
 
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn() } }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => vi.fn() }));
@@ -25,12 +26,6 @@ afterEach(() => {
   cleanup = null;
   vi.restoreAllMocks();
 });
-
-/* TanStack Query 的通知走 setTimeout(0)：先等一個 timer tick 再清 microtask */
-async function flush() {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  for (let i = 0; i < 5; i += 1) await Promise.resolve();
-}
 
 function classRow(overrides = {}) {
   return {

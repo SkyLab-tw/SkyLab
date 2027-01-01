@@ -40,6 +40,7 @@ from app.ai.teacher_judge.schemas import (
     TeacherJudgeScriptRunSummary,
     TeacherJudgeScriptSetPublic,
     TeacherJudgeScriptSetRunRequest,
+    TeacherJudgeSessionAttachmentPublic,
     TeacherJudgeSessionAttachmentUploadResponse,
     TeacherJudgeSessionChatResponse,
     TeacherJudgeSessionCreateRequest,
@@ -90,6 +91,10 @@ from app.ai.teacher_judge.session_chat_service import (
     save_workflow_message,
 )
 from app.ai.teacher_judge.session_service import (
+    _is_week_conflict,
+    _is_week_fk_violation,
+    _week_not_found,
+    _week_taken_conflict,
     analysis_revision_conflict,
     clear_session_messages,
     ensure_active,
@@ -113,6 +118,7 @@ from app.api.deps import InstructorUser, SessionDep
 from app.core.authorizers import require_teaching_access
 from app.core.db import run_db_in_threadpool
 from app.core.i18n import t
+from app.infrastructure.ai.vllm_client import VLLMTruncatedError
 from app.infrastructure.worker import submit
 from app.models import TeachingClass, TeachingClassWeek
 from app.models.base import get_datetime_utc
@@ -140,11 +146,67 @@ router = APIRouter(
 logger = logging.getLogger(__name__)
 
 
+def _integrity_sqlstate(exc: IntegrityError) -> str | None:
+    orig = exc.orig
+    for attribute in ("pgcode", "sqlstate"):
+        value = getattr(orig, attribute, None)
+        if value:
+            return str(value)
+    diag = getattr(orig, "diag", None)
+    if diag is not None:
+        value = getattr(diag, "sqlstate", None)
+        if value:
+            return str(value)
+    return None
+
+
+def _integrity_message(exc: IntegrityError) -> str:
+    return str(exc.orig or exc).lower()
+
+
 def _is_selected_file_conflict(exc: IntegrityError) -> bool:
-    message = str(exc.orig or exc).lower()
-    return "uq_teacher_judge_sessions_selected_file" in message or (
-        "teacher_judge_sessions" in message and "selected_file_id" in message
+    # 只認唯一索引衝突：檔案被刪掉時的外鍵錯誤訊息裡也有
+    # selected_file_id，舊判斷會把那種情況誤報成檔案已被使用。
+    sqlstate = _integrity_sqlstate(exc)
+    message = _integrity_message(exc)
+    if sqlstate is not None:
+        # 有 sqlstate 時不可只看代碼：其他唯一鍵（例如週次）的衝突
+        # 也會是 23505，還要確認訊息指向選定檔案的唯一索引或欄位。
+        return sqlstate == "23505" and (
+            "uq_teacher_judge_sessions_selected_file" in message
+            or "selected_file_id" in message
+        )
+    if "foreign key" in message:
+        return False
+    return (
+        "uq_teacher_judge_sessions_selected_file" in message
+        or "unique constraint failed" in message
+        or (
+            "unique" in message
+            and "teacher_judge_sessions" in message
+            and "selected_file_id" in message
+        )
     )
+
+
+def _is_selected_file_fk_violation(exc: IntegrityError) -> bool:
+    """寫入時選定檔案的外鍵不成立：檔案在先前檢查後被刪掉。"""
+    sqlstate = _integrity_sqlstate(exc)
+    message = _integrity_message(exc)
+    if sqlstate is not None:
+        # 有 sqlstate 時不可只看代碼：其他外鍵（例如班級或使用者的）
+        # 錯誤也會是 23503，還要確認訊息指向選定檔案的外鍵或欄位。
+        return sqlstate == "23503" and (
+            "fk_teacher_judge_sessions_file_same_class" in message
+            or "selected_file_id" in message
+        )
+    if "fk_teacher_judge_sessions_file_same_class" in message:
+        return True
+    return "foreign key" in message and "selected_file_id" in message
+
+
+def _selected_file_not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail=t("file.not_found"))
 
 
 def _selected_file_conflict() -> HTTPException:
@@ -288,10 +350,13 @@ def list_sessions(
     current_user: InstructorUser,
     status: TeacherJudgeSessionStatus = TeacherJudgeSessionStatus.active,
     skip: int = Query(0, ge=0),
-    limit: int = Query(50, ge=1, le=100),
+    limit: int | None = Query(None, ge=1, le=1000),
 ) -> list[TeacherJudgeSessionPublic]:
+    # 一週一個對話，班級的對話數受課次數限制；前端不帶參數呼叫時要拿到
+    # 全部，否則最久沒動的課次會被誤顯示成「還沒有檢查」。只有明確帶
+    # limit 的呼叫者才分頁。
     _access(session, teaching_class_id, current_user)
-    rows = session.exec(
+    query = (
         select(TeacherJudgeSession)
         .where(
             TeacherJudgeSession.teaching_class_id == teaching_class_id,
@@ -304,8 +369,10 @@ def list_sessions(
             desc(TeacherJudgeSession.id),
         )
         .offset(skip)
-        .limit(limit)
-    ).all()
+    )
+    if limit is not None:
+        query = query.limit(limit)
+    rows = session.exec(query).all()
     return session_public_many(session, list(rows))
 
 
@@ -346,6 +413,12 @@ def create_session(
         return session_public(session, item)
     except IntegrityError as exc:
         session.rollback()
+        if _is_week_conflict(exc):
+            raise _week_taken_conflict() from exc
+        if _is_week_fk_violation(exc):
+            raise _week_not_found() from exc
+        if _is_selected_file_fk_violation(exc):
+            raise _selected_file_not_found() from exc
         if not _is_selected_file_conflict(exc):
             raise
         raise _selected_file_conflict() from exc
@@ -365,13 +438,23 @@ def fork_session(
     _access(session, teaching_class_id, current_user)
     source = get_session(session, teaching_class_id, session_id)
     _require_free_week(session, teaching_class_id, payload.teaching_class_week_id)
-    cloned = fork_session_data(
-        session,
-        source,
-        title=payload.title,
-        created_by=current_user.id,
-        week_id=payload.teaching_class_week_id,
-    )
+    try:
+        cloned = fork_session_data(
+            session,
+            source,
+            title=payload.title,
+            created_by=current_user.id,
+            week_id=payload.teaching_class_week_id,
+        )
+    except IntegrityError as exc:
+        # fork_session_data 本身已把週次衝突轉成 409；這裡再接住漏出來的
+        # 衝突（例如複製來源檔時先撞到索引），不要讓它變成 500。
+        session.rollback()
+        if _is_week_conflict(exc):
+            raise _week_taken_conflict() from exc
+        if _is_week_fk_violation(exc):
+            raise _week_not_found() from exc
+        raise
     return session_public(session, cloned)
 
 
@@ -436,9 +519,13 @@ def ensure_week_session(
         )
         session.add(item)
         session.commit()
-    except IntegrityError:
-        # 另一個請求剛好先建好了：回傳那一個，不要多一個對話
+    except IntegrityError as exc:
+        # 週次在檢查後被刪掉時外鍵不成立：回「課次不存在」，不要當成
+        # 另一個請求先建好而重查（查不到會變成 500）。
         session.rollback()
+        if _is_week_fk_violation(exc):
+            raise _week_not_found() from exc
+        # 另一個請求剛好先建好了：回傳那一個，不要多一個對話
         existing = _week_session(session, week_id)
         if existing is None:
             raise
@@ -513,6 +600,12 @@ def update_session(
         session.commit()
     except IntegrityError as exc:
         session.rollback()
+        if _is_week_conflict(exc):
+            raise _week_taken_conflict() from exc
+        if _is_week_fk_violation(exc):
+            raise _week_not_found() from exc
+        if _is_selected_file_fk_violation(exc):
+            raise _selected_file_not_found() from exc
         if not _is_selected_file_conflict(exc):
             raise
         raise _selected_file_conflict() from exc
@@ -549,6 +642,39 @@ def delete_session(
     _access(session, teaching_class_id, current_user)
     item = get_session(session, teaching_class_id, session_id)
     trash_session(session, item, actor_id=current_user.id)
+
+
+@router.get(
+    "/{session_id}/attachments",
+    response_model=list[TeacherJudgeSessionAttachmentPublic],
+)
+def list_pending_session_attachments(
+    teaching_class_id: uuid.UUID,
+    session_id: uuid.UUID,
+    session: SessionDep,
+    current_user: InstructorUser,
+) -> list[TeacherJudgeSessionAttachmentPublic]:
+    """尚未送出的附件：重新整理或換週後，前端靠這個還原輸入框的附件列。
+
+    只回沒有綁定訊息的附件；已送出的由訊息清單帶出。
+    """
+    _access(session, teaching_class_id, current_user)
+    item = get_session(session, teaching_class_id, session_id)
+    rows = session.exec(
+        select(TeacherJudgeSessionAttachment)
+        .where(
+            TeacherJudgeSessionAttachment.session_id == item.id,
+            ~exists().where(
+                col(TeacherJudgeMessageAttachment.attachment_id)
+                == col(TeacherJudgeSessionAttachment.id)
+            ),
+        )
+        .order_by(
+            TeacherJudgeSessionAttachment.created_at,
+            TeacherJudgeSessionAttachment.id,
+        )
+    ).all()
+    return [attachment_public(row) for row in rows]
 
 
 @router.post(
@@ -704,7 +830,9 @@ def dismiss_message_proposal(
         )
     ).first()
     if message is None:
-        raise HTTPException(status_code=404, detail="Proposal message not found")
+        raise HTTPException(
+            status_code=404, detail=t("teacherJudgeSessions.proposalMessageNotFound")
+        )
     message.metadata_json = {
         **(message.metadata_json or {}),
         "proposal_dismissed": True,
@@ -772,14 +900,18 @@ async def create_message(
 ) -> TeacherJudgeSessionChatResponse:
     user_id = current_user.id
     staged: list[ChatAdmission] = []
+    generation: ChatGeneration | None = None
 
     def recover_failure(status_code: int | None, error_message: str):
+        # 模型已經跑完時（組裝回覆或保存被拒），把用量交給回收路徑，
+        # 否則 record_chat_failure 會把這次呼叫記成 0。
         return recover_chat_failure(
             session,
             staged[0] if staged else None,
             user_id=user_id,
             status_code=status_code,
             error_message=error_message,
+            metrics=generation.metrics if generation is not None else None,
         )
 
     def admit() -> ChatAdmission:
@@ -844,10 +976,43 @@ async def create_message(
         )
         if failure is None:
             raise
+        if isinstance(exc.detail, dict) and exc.detail.get("code"):
+            # 結構化驗證失敗（例如缺 target_node_key）帶有 code 與
+            # item_ids，保留原 detail，不要用通用失敗文字蓋掉原因。
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=exc.detail,
+                headers=exc.headers,
+            ) from exc
         raise HTTPException(
             status_code=exc.status_code,
             detail=failure["content"],
             headers=exc.headers,
+        ) from exc
+    except VLLMTruncatedError as exc:
+        # 輸出截斷不是一般上游失敗：要回 502 並告訴老師分批送出，
+        # 不可落到下面的 except Exception 變成 500。截斷輪的用量
+        # 帶在例外上，回收時保留，不要記成零。
+        logger.exception(
+            "Teacher Judge message processing truncated for session %s", session_id
+        )
+        truncated_metrics = getattr(exc, "metrics", None)
+        await run_db_in_threadpool(
+            recover_chat_failure,
+            session,
+            staged[0] if staged else None,
+            user_id=user_id,
+            status_code=502,
+            error_message="model_output_truncated",
+            metrics=(
+                truncated_metrics
+                if isinstance(truncated_metrics, dict) and truncated_metrics
+                else None
+            ),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=t("teacherJudgeSessions.modelOutputTruncated"),
         ) from exc
     except Exception as exc:
         logger.exception(
@@ -1311,7 +1476,8 @@ def _update_target_review(
     student_id: str | None = None,
 ) -> TeacherJudgeScriptRunPublic:
     _access(session, teaching_class_id, current_user)
-    get_session(session, teaching_class_id, session_id)
+    item = get_session(session, teaching_class_id, session_id)
+    ensure_active(item)
     run = get_session_run_record(session, teaching_class_id, session_id, run_id)
     return save_target_review(
         session,

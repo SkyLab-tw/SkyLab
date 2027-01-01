@@ -205,6 +205,17 @@ LiteLLM 本身「不填 `rpm` 就不限速」；Campus 另外套預設 20，**�
 不會長時間佔住 vLLM 的模型（例如 embedding）；不限速模型在上游過載時沒有後端排隊保護，請求會直接
 進到 vLLM 內部排隊，上游回 429 時後端仍會暫停該模型並以單一請求試探恢復。
 
+**模型改名**：把 `alias` 改成新名稱，舊名稱寫進 `legacy_aliases`，讓呼叫端有時間改：
+
+```json
+"alias": "new-name",
+"legacy_aliases": [{ "name": "old-name", "remove_after": "2027-06-30" }]
+```
+
+這段期間兩個名稱都能用。它們是同一個模型，所以後端合併計算：排同一個佇列，共用新名稱的容量與
+處理席位。產生器會在舊名稱的 `model_info` 加上 `campus_canonical_alias` 標記，這個標記不可自行填寫。
+每個人的上限仍依名稱分別設定。過了 `remove_after` 的日期，產生器會報錯，要先刪掉這一筆才能繼續。
+
 ## 4. 正式啟動與既有獨立 gateway 接管
 
 需要 Linux Docker Engine、Docker Compose 2.20 以上，以及包含 `PyYAML`、
@@ -374,8 +385,9 @@ curl --fail --silent --show-error \
 `content` 為空且 `finish_reason=length`，先增加 token 預算並核對模型 parser，不能僅據此判定連線故障。
 
 embedding 可以批次送：`input` 填字串陣列，一次請求回傳同樣筆數的向量（`data` 依 `index` 對應），
-額度只算**一次呼叫**；embedding 沒有另外的額度。一次請求的內容上限是 1 MiB
-（`AI_API_MAX_REQUEST_BODY_BYTES`，超過回 413），資料量大時請分批，每批不超過這個大小：
+額度只算**一次呼叫**；embedding 沒有另外的額度。一次請求的內容上限預設是 8 MiB
+（`AI_API_MAX_REQUEST_BODY_BYTES`，超過回 413），所有請求都一樣；圖片轉成 base64 後大約是原檔的 4/3。
+資料量大時請分批，每批不超過這個上限：
 
 ```bash
 curl --fail --silent --show-error \
@@ -409,6 +421,8 @@ with urlopen(request, timeout=240) as response:
     payload = json.load(response)
 print(payload["choices"][0]["message"])
 ```
+
+網址上的 query string 不會轉送到模型服務，參數一律放在 JSON body。
 
 ### 額度與排隊如何判讀
 
@@ -465,7 +479,7 @@ logical request 不再次扣點。
   這個模型排的數量比「排最多的人」少，就把那個人**最新**的一個請求讓出來（回 503），新請求進入；
   否則新請求收到 503。同時送很多個請求的人，最先被讓位。
 - 排隊超過 120 秒回 503，請求不會送到模型；客戶端斷線時請求會從佇列移除。
-- 排隊前的入口同一時間最多 64 個請求，排隊與處理中合計最多 300 個，超過也回 503。
+- 排隊前的入口同一時間最多 64 個請求，排隊與處理中合計最多 300 個，超過也回 503。入口也有每把金鑰與每帳號的上限：同一把金鑰在入口階段（認證與收本文）同一時間最多 32 個請求，同一帳號的生成請求在收本文期間同一時間最多 32 個，超過任一上限也回 503。
 - 503 的 `code` 為 `server_busy`，`Retry-After` 依佇列長度估算；請依它延後重試，不要立即重送。
 - 時限：排隊最多 120 秒；放行後跑到完成，生成最多 30 分鐘。
 - 放行後 30 秒內有結果就照常回應。超過 30 秒，先回 HTTP 200，之後每 15 秒送一次保活資料，
@@ -473,7 +487,9 @@ logical request 不再次扣點。
   標準 SSE parser 與 JSON 解析器都會略過它們，OpenAI SDK 不必另外處理。
 - 開始保活之後才發生的錯誤（生成超過 30 分鐘、上游錯誤）無法再改狀態碼：非串流的本文是
   `{"error": {...}}`，串流是一個 `data: {"error": {...}}` 事件後結束。請檢查本文有沒有 `error`，
-  不要只看狀態碼。
+  不要只看狀態碼。串流在模型還沒開始輸出就失敗時，錯誤事件還會多一個數字欄位
+   `status`，是原本的 HTTP 狀態碼（例如 429、400），客戶端可據此決定要不要重試；
+   已經開始輸出後才發生的錯誤，以及非串流的本文，都沒有這個欄位，請不要假設它一定存在。
 - 客戶端 timeout 設「兩次收到資料的間隔」即可（例如 httpx、urllib 的讀取 timeout），建議 240 秒；
   不要把整個請求的總時限設得比預期的生成時間短。部署或重啟 backend 會中斷處理中的請求。
 
@@ -503,8 +519,11 @@ unset AI_API_SMOKE_KEY
 
 `verify-litellm-staging.sh` 需要 curl 與 jq，會核對 gateway 的模型清單是否等於 `models.json` 的 alias、
 每個 deployment 是否健康，以及 backend 容器能否連到 gateway。`verify-ai-api-cutover.sh` 需要 curl 與
-python3，會列出這把 key 看得到的模型，對每個模型送一次簡短的非串流 chat completion，因此會產生少量
-模型用量（請用專用測試 key）。它不測串流、`/completions` 與 `/responses`。操作結束可 `unset CAMPUS_AI_API_KEY`。
+python3，會列出這把 key 看得到的模型，對每個模型送一次簡短的非串流請求：聊天模型送
+chat completion，嵌入模型送 embeddings 請求，因此會產生少量模型用量（請用專用測試 key）。
+嵌入模型依模型清單的 `mode` 或 `supported_endpoints` 欄位辨識；模型清單無法這樣辨識的嵌入模型，
+可用 `AI_API_SMOKE_EMBEDDING_MODELS`（以逗號或空白分隔的模型 ID）另外指定。它不測串流、
+`/completions` 與 `/responses`。操作結束可 `unset CAMPUS_AI_API_KEY`。
 
 ### 真實環境健檢（點數、排隊、長輸出保活）
 
@@ -516,9 +535,14 @@ python3，會列出這把 key 看得到的模型，對每個模型送一次簡�
 - `AI_API_PUBLIC_BASE_URL`，以及至少 5 把 `CCAI_API_KEY_nn`：屬於不同的**非管理員**帳號，後台維持預設額度
   （學生 20 點、同時 3）。要測不限速模型時另放 1 把管理員金鑰並加 `--allow-admin`。
 - `AI_API_CAPACITY=模型=C,…`：模型容量 C（`models.json` 的 `litellm.rpm`，可由 `run_sharegpt_benchmark.sh`
-  量測）。排隊上限 Q = ⌊1.65 × C⌋；沒設的模型，`queue.burst`、`queue.fairness`、`queue.overflow` 會 SKIP。
-- `AI_API_SEATS=模型=S,…`：模型處理席位（`max_num_seqs`），`combo.long-under-queue` 用。
+  量測）。排隊上限 Q = ⌊1.65 × C⌋；沒設的模型，`queue.burst`、`queue.fairness`、`queue.overflow`
+  與 `combo.long-under-queue` 會 SKIP。
+- `AI_API_SEATS=模型=S,…`：模型處理席位（`max_num_seqs`），`combo.long-under-queue` 用
+  （`combo.long-under-queue` 另需 `AI_API_CAPACITY`）。
   兩者都可用 `--capacity M=C`、`--seats M=S` 臨時覆寫，CLI 優先於檔案。
+- `--unlimited-model M`：`queue.unlimited-model` 要測的平台不限速模型（`models.json` 的
+  `litellm.rpm: false`）。只有明確指定、且有管理員金鑰與 `--allow-admin` 才會測，沒給就 SKIP。
+  status 的每人上限為不限（`limit` 為 `null`）不代表平台不限速，檢查不會自動挑這種模型。
 
 ```bash
 python scripts/AI_live_test/ai_api_health_live.py --list                  # 列出所有檢查，不連線
@@ -536,7 +560,8 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # 合�
 | `--suite a,b` | 只跑這些組（`pre`、`points`、`queue`、`keepalive`、`combo`），組內全部檢查都跑；`pre` 一律先跑 |
 | `--only P`／`--skip P` | 依檢查 ID 選取／排除，支援 `*`，可重複；`--only` 優先於 profile；打錯 ID 會報錯（退出碼 2） |
 | `--model`、`--long-model`、`--queue-model` | 一般／保活／排隊檢查用的模型；`--model` 預設為有限模型中每人上限 N 最小者；`--long-model` 預設同 `--model`，兩者都沒給時取實測最慢的有限模型；`--queue-model` 預設同 `--model` |
-| `--long-seconds`、`--long-tokens-cap`、`--prompt-tokens` | 保活：生成秒數（quick 45、full 330）、`max_tokens` 上限（4096）、長 prompt 的 token 數 |
+| `--unlimited-model M` | `queue.unlimited-model` 要測的平台不限速模型（`litellm.rpm: false`）；必須明確給，沒給就 SKIP。每人不限不等於平台不限速 |
+| `--long-seconds`、`--long-tokens-cap`、`--prompt-tokens` | 保活：生成秒數（quick 45、full 330）、`max_tokens` 上限（16384）、長 prompt 的 token 數；模型的 `max_model_len` 較小、回 400 時請自己調低上限 |
 | `--keepalive-after`、`--keepalive-interval` | 後端保活時間點，預設 30／15 秒（對應 `relay_service.py`），改了後端才需要動 |
 | `--duration`、`--queue-slack` | `queue.retry-storm` 持續秒數（60）、`queue.burst` 耗時門檻的餘裕（30 秒） |
 | `--per-key` | 每把 key 同時送幾個請求，取代預設的保守值 3；只在確定帳號同時數不受限（例如管理員）時使用，讓 `queue.burst`／`queue.overflow` 用少量 key 就能送滿 |
@@ -572,6 +597,8 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # 合�
 | `--start` 卡在 LiteLLM 就緒 | `docker compose logs litellm`；多半是 `DATABASE_URL` 帳密／主機錯誤或首次 migration 仍在跑 |
 | key 核發回 HTTP 400 | 已有別把 key 用了別名 `campus-ai-api-service`：把那把 key 填進 `AI_API_API_KEY`，或在 LiteLLM 撤銷後重跑 |
 | 429 | 看 `detail.scope`：`account` 帳號每分鐘點數（各模型的扣點見 §6）、`in_progress` 同時進行數；依 `Retry-After` 延後重試 |
+| 400 `unsupported_parameter`／`invalid_model` | 內容帶了 LiteLLM 專用的欄位（例如 `fallbacks`、`num_retries`、`timeout`、`extra_headers`），或 `model` 是用逗號分隔的清單，兩者都不支援。拿掉 `error.param` 指出的欄位，或只填一個模型 ID；這類請求不扣點 |
+| 400 `too_many_sequences` | 請求展開後的生成數量超過模型的席位數上限：`n` 或 `best_of` 太大，或 `/completions` 的 `prompt` 陣列項目太多（讀不到席位數時上限為 16）。降低 `n` 或 `best_of`，或把 `prompt` 陣列拆成多次請求；這類請求不扣點 |
 | 403 `model_not_allowed` | 這個模型已下線（管理員把每人上限設為 `0`），改用 `/models` 中的其他模型 |
 | 413／415 | 請求超過 `AI_API_MAX_REQUEST_BODY_BYTES`，或 Content-Type 不是 JSON |
 | 503 `server_busy` | 排隊已滿、排隊逾時 120 秒（含處理席位一直滿），或被讓位；依 `Retry-After` 延後重試 |

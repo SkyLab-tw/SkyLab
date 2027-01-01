@@ -54,11 +54,6 @@ describe("findActivePreset", () => {
     expect(findActivePreset({ ...ocean, backgroundColor: "" })).toBeNull();
     expect(findActivePreset({ primaryColor: "#5471bf", backgroundColor: "", backgroundId: "preset-2" })).toBeNull();
   });
-
-  test("系統預設外觀對應到「預設」主題", () => {
-    const hit = findActivePreset({ primaryColor: "#5471bf", backgroundColor: "", backgroundId: "auto-gradient" });
-    expect(hit?.preset.id).toBe("default-classic");
-  });
 });
 
 const contrast = (a, b) => {

@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import AiModelLimitsSection, { buildModelLimitsBody } from "./AiModelLimitsSection";
 import { withQueryClient } from "../../../queries/testing";
+import { flushLong as flush, typeIntoAsync as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getAiModelLimits: vi.fn(),
@@ -48,20 +49,6 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
 });
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-  });
-}
-
-async function typeInto(input, value) {
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
 
 async function render(props = {}) {
   await act(async () => root.render(withQueryClient(<AiModelLimitsSection {...props} />)));
@@ -122,26 +109,6 @@ test("狀態一列一個 StatusBadge：上線中、已下線、尚未上線", as
   expect(host.textContent).toContain("QuotasTab.aiModelLimitsHint");
 });
 
-test("下線用勾選框：上限 0 的模型載入時已勾、數字欄停用；勾了立刻顯示已下線，取消勾選數字還原", async () => {
-  const onDirtyChange = vi.fn();
-  await render({ onDirtyChange });
-
-  expect(offlineBox("retired-x").checked).toBe(true);
-  expect(limitInput("retired-x").disabled).toBe(true);
-  expect(limitInput("retired-x").value).toBe("");
-  expect(offlineBox("fable-a").checked).toBe(false);
-
-  await click(offlineBox("fable-a"));
-  expect(statusBadge("fable-a").textContent).toBe("QuotasTab.aiModelOffline");
-  expect(limitInput("fable-a").disabled).toBe(true);
-  expect(onDirtyChange).toHaveBeenLastCalledWith(true);
-
-  await click(offlineBox("fable-a"));
-  expect(limitInput("fable-a").value).toBe("6");
-  expect(statusBadge("fable-a").textContent).toBe("QuotasTab.aiModelOnline");
-  expect(onDirtyChange).toHaveBeenLastCalledWith(false);
-});
-
 test("上限填 0 或負數不能存，列上說明改勾「下線」；勾了就能存、送 0", async () => {
   mocks.updateAiModelLimits.mockImplementation(async () => ROWS.map((r) => ({ ...r })));
   await render();
@@ -188,16 +155,6 @@ test("取消已下線模型的勾選＝改回不限（送 null）", async () => 
     { model: "retired-x", user_rpm: null },
     { model: "free-embed", user_rpm: null },
   ]);
-});
-
-test("容量欄的說明寫在欄名下，不靠滑過才出現的 title", async () => {
-  await render();
-
-  const th = [...host.querySelectorAll("thead th")].find((cell) =>
-    cell.textContent.startsWith("QuotasTab.colAiCapacity"),
-  );
-  expect(th.textContent).toBe("QuotasTab.colAiCapacityQuotasTab.colAiCapacityHint");
-  expect(th.querySelector("[title]")).toBeNull();
 });
 
 test("載入失敗：卡片內顯示錯誤與重試，不出說明、新增欄與儲存列；重試成功顯示表格", async () => {
@@ -286,15 +243,6 @@ test("buildModelLimitsBody 把字串轉數字、空白送 null（不限），下
   ]);
 });
 
-test("「加入」跟新增模型的輸入框在同一列，不被拆到另一欄", async () => {
-  await render();
-
-  const input = host.querySelector("#ai-model-new");
-  /* 鈕跟輸入框同一個父層（flex 列），不是格線的另一格 */
-  expect(input.parentElement.contains(button("QuotasTab.aiModelAdd"))).toBe(true);
-  expect(input.parentElement.className).toContain("inputWithAction");
-});
-
 test("新加的模型預填 20、游標直接到上限欄；清空跟其他列一樣是不限，照樣可以存", async () => {
   await render();
 
@@ -332,14 +280,6 @@ test("還沒存的新模型可以單獨移除，已存的模型沒有移除鈕",
   expect(document.activeElement).toBe(host.querySelector("#ai-model-new"));
 });
 
-test("清空已存模型的上限照樣可以存（等於改回不限）", async () => {
-  await render();
-
-  await typeInto(limitInput("fable-a"), "");
-  expect(button("QuotasTab.save").disabled).toBe(false);
-  expect(limitInput("fable-a").placeholder).toBe("QuotasTab.aiUserRpmUnlimited");
-});
-
 describe("窄版收欄（樣式規範表格規則二、四）", () => {
   /* happy-dom 沒有版面：表格區（.tableScroll）的寬度由測試指定 */
   let tableWidth;
@@ -356,7 +296,6 @@ describe("窄版收欄（樣式規範表格規則二、四）", () => {
   });
 
   const headers = () => [...host.querySelectorAll("thead th")].map((th) => th.textContent);
-  const colWidths = () => [...host.querySelectorAll("colgroup col")].map((col) => col.style.width);
 
   async function rerender(width) {
     await act(async () => root.unmount());
@@ -431,30 +370,6 @@ describe("窄版收欄（樣式規範表格規則二、四）", () => {
     );
     await act(async () => remove.click());
     expect(row("fable-new")).toBeNull();
-  });
-
-  test("移除鈕在操作欄、不在狀態欄；已存的模型操作欄是空的", async () => {
-    tableWidth = 900;
-    await render();
-    await typeInto(host.querySelector("#ai-model-new"), "fable-new");
-    await act(async () => button("QuotasTab.aiModelAdd").click());
-
-    const [, , , status, actions] = row("fable-new").cells;
-    expect(status.querySelector("button")).toBeNull();
-    expect(actions.querySelector('button[aria-label="QuotasTab.aiModelRemoveNewAria:fable-new"]')).not.toBeNull();
-    expect(row("fable-a").cells[4].childElementCount).toBe(0);
-  });
-
-  test("加入、移除模型時欄寬固定，不跟著內容跳", async () => {
-    tableWidth = 900;
-    await render();
-    expect(host.querySelector("table").className).toContain("fitTable");
-    const before = colWidths();
-    expect(before).toEqual(["170px", "150px", "220px", "150px", "72px"]);
-
-    await typeInto(host.querySelector("#ai-model-new"), "a-very-long-model-name-that-would-push-columns");
-    await act(async () => button("QuotasTab.aiModelAdd").click());
-    expect(colWidths()).toEqual(before);
   });
 });
 

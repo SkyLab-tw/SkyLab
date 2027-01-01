@@ -5,7 +5,6 @@
  * 啟用開關與刪除鈕留在卡片上，順序與備註點卡片展開。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const fw = vi.hoisted(() => ({
@@ -31,15 +30,19 @@ vi.mock("./MiniTopology", () => ({ default: () => <div data-testid="mini-topolog
 
 import { createTestQueryClient, withQueryClient } from "../../../../../queries/testing";
 import FirewallCard from "./FirewallCard";
+import { host, root, setupRoot } from "../../../../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const MANAGED = { pos: 0, type: "out", action: "ACCEPT", proto: "tcp", dport: "5432", dest: "10.30.7.19", comment: "SkyLab: → db", enable: 1, is_managed: true };
 const WEB = { pos: 1, type: "in", action: "ACCEPT", proto: "tcp", dport: "80,443", source: "140.131.0.0/16", comment: "校內網路", enable: 1 };
 const ALL_OUT = { pos: 2, type: "out", action: "DROP", proto: null, dport: null, dest: null, comment: null, enable: 0 };
+/* 用 macro 的規則沒有 proto／dport，介面限定在 iface */
+const MACRO_SSH = { pos: 0, type: "in", action: "ACCEPT", enable: 1, macro: "SSH", iface: "net0" };
+/* proto、dport、macro、sport、iface 五個欄位全空 */
+const NO_SELECTORS = { pos: 1, type: "in", action: "ACCEPT", enable: 1, proto: null, dport: null, macro: null, sport: null, iface: null };
+const SPORT_ONLY = { pos: 2, type: "in", action: "ACCEPT", enable: 1, sport: "1024:2048" };
 
-let host;
-let root;
 let tableWidth;
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 
@@ -54,16 +57,14 @@ beforeEach(() => {
     configurable: true,
     get() { return String(this.className).includes("tableFit") ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 async function renderAt(width) {
   tableWidth = width;
@@ -84,6 +85,19 @@ test("筆電寬度八欄都在，Port 欄只寫 Port", async () => {
     "FirewallCard.action", "FirewallCard.noteCol", "FirewallCard.actionsCol",
   ]);
   expect(rows()[1].cells[3].textContent).toBe("80, 443");
+});
+
+test("筆電寬度備註欄換行顯示全文：受管規則用換行的提示樣式、一般備註用換行的文字樣式", async () => {
+  await renderAt(897);
+  const managedNote = rows()[0].cells[6];
+  const userNote = rows()[1].cells[6];
+  expect(managedNote.className).toContain("noteCell");
+  expect(managedNote.className).not.toContain("detailCell");
+  expect(managedNote.textContent).toContain("FirewallCard.managedByService");
+  expect(managedNote.querySelector("[class*='noteHint']")).not.toBeNull();
+  expect(userNote.className).toContain("noteCell");
+  expect(userNote.textContent).toBe("校內網路");
+  expect(userNote.querySelector("[class*='noteText']")).not.toBeNull();
 });
 
 test("開著 AI 助手時只留方向、Port、動作、操作；協定、來源／目的、備註寫進 Port 欄，不橫捲", async () => {
@@ -130,4 +144,29 @@ test("手機寬度改成卡片：方向＋協定 Port、來源／目的、動作
   await act(async () => actions.querySelector('[role="switch"]').click());
   await act(async () => { for (let i = 0; i < 10; i += 1) await Promise.resolve(); });
   expect(fw.updateVmRule).toHaveBeenCalledTimes(1);
+});
+
+test("卡片版：用 macro 的規則顯示 macro 與介面，不寫所有流量；只有五個欄位全空才寫所有流量", async () => {
+  fw.getVmRules.mockResolvedValue([MACRO_SSH, NO_SELECTORS, SPORT_ONLY]);
+  await renderAt(278);
+  expect(host.querySelector("table").dataset.layout).toBe("cards");
+  const macroRow = rows()[0];
+  expect(macroRow.textContent).toContain("SSH");
+  expect(macroRow.textContent).toContain("FirewallCard.interface:net0");
+  expect(macroRow.textContent).not.toContain("FirewallCard.allTraffic");
+  /* 只有 sport 的規則也有限定，不可寫成所有流量 */
+  expect(rows()[2].textContent).toContain("FirewallCard.sourcePort:1024:2048");
+  expect(rows()[2].textContent).not.toContain("FirewallCard.allTraffic");
+  expect(rows()[1].textContent).toContain("FirewallCard.allTraffic");
+});
+
+test("表格版：用 macro 的規則的 Port 欄顯示 macro 與介面，協定欄不寫任意", async () => {
+  fw.getVmRules.mockResolvedValue([MACRO_SSH, NO_SELECTORS, SPORT_ONLY]);
+  await renderAt(897);
+  const macroRow = rows()[0];
+  expect(macroRow.cells[2].textContent).toBe("—");
+  expect(macroRow.cells[3].textContent).toContain("SSH");
+  expect(macroRow.cells[3].textContent).toContain("FirewallCard.interface:net0");
+  expect(macroRow.cells[3].textContent).not.toContain("FirewallCard.allTraffic");
+  expect(rows()[2].cells[3].textContent).toContain("FirewallCard.sourcePort:1024:2048");
 });

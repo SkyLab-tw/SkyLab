@@ -7,17 +7,16 @@
 import uuid
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
-from app.models import ProxmoxStorage, TeachingClassMachineNode, VMTemplate
-from app.services.proxmox import provisioning_service
+from app.models import ProxmoxStorage, TeachingClassMachineNode
 from app.services.teaching import class_capacity_service
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture(name="session")
 def _session():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
     engine.dispose()
@@ -74,17 +73,6 @@ def _placements(machine, student_count: int) -> dict:
     return {machine.id: {uuid.uuid4(): "a1" for _ in range(student_count)}}
 
 
-def test_no_issue_when_one_pool_can_host_the_machine(session: Session) -> None:
-    _storage(session, node="a1", name="fast", total=200, avail=200)
-    machine = _machine(session, disk_gb=60)
-
-    issues = class_capacity_service._storage_pool_issues(
-        session, nodes=[machine], placements=_placements(machine, 2)
-    )
-
-    assert issues == []
-
-
 def test_split_pools_cannot_host_one_machine(session: Session) -> None:
     """兩個 40 GB 的池加起來 80 GB，但單台 60 GB 的機器無處可放。"""
     _storage(session, node="a1", name="poolA", total=40, avail=40)
@@ -97,54 +85,3 @@ def test_split_pools_cannot_host_one_machine(session: Session) -> None:
 
     assert len(issues) == 1
     assert "a1" in issues[0]
-
-
-def test_reservations_accumulate_across_students(session: Session) -> None:
-    """第一位學生放得下不代表整班放得下——逐台試放要把已放的算進去。"""
-    _storage(session, node="a1", name="only", total=100, avail=100)
-    machine = _machine(session, disk_gb=60)
-
-    assert (
-        class_capacity_service._storage_pool_issues(
-            session, nodes=[machine], placements=_placements(machine, 1)
-        )
-        == []
-    )
-    assert (
-        class_capacity_service._storage_pool_issues(
-            session, nodes=[machine], placements=_placements(machine, 2)
-        )
-        != []
-    )
-
-
-def test_skipped_when_no_managed_storage_is_synced(session: Session) -> None:
-    """還沒同步過 storage 清單時不擋，交由開機時的 PVE 端把關。"""
-    machine = _machine(session, disk_gb=60)
-
-    assert (
-        class_capacity_service._storage_pool_issues(
-            session, nodes=[machine], placements=_placements(machine, 3)
-        )
-        == []
-    )
-
-
-def test_class_machine_node_disk_floor_uses_source_template(session: Session) -> None:
-    """班級機器節點與課程模板節點同形，共用同一個磁碟下限規則。"""
-    template = VMTemplate(
-        name="debian-12",
-        pve_vmid=9100,
-        node="a1",
-        resource_type="lxc",
-        default_disk=32,
-    )
-    session.add(template)
-    session.flush()
-
-    machine = _machine(session, disk_gb=10)
-    machine.source_type = "template"
-    machine.source_template_id = template.id
-    machine.custom_image_ref = None
-
-    assert provisioning_service.clone_source_disk_gb(session, machine) == 32

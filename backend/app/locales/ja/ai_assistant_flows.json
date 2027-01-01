@@ -47,7 +47,7 @@
   "aiAssistant.flow.share_template.2.detail": "「全員に公開」を選ぶと、学生が申請時に選べます。",
   "aiAssistant.flow.review_requests.title": "審査待ちのマシン申請を処理する",
   "aiAssistant.flow.review_requests.0.title": "1 件ずつ審査する",
-  "aiAssistant.flow.review_requests.0.detail": "内容を確認して「承認」または「拒否」を押します。",
+  "aiAssistant.flow.review_requests.0.detail": "内容を確認して「承認」または「却下」を押します。",
   "aiAssistant.flow.review_requests.1.title": "作成の進捗を確認する",
   "aiAssistant.flow.review_requests.1.detail": "作成の進捗と失敗の原因を確認します。",
   "aiAssistant.flow.review_requests.2.title": "マシンの開通を確認する",

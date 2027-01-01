@@ -173,9 +173,13 @@ def _backfill_targets() -> None:
                     else None
                 )
                 raw_exit_code = result.get("exit_code")
+                # 0 是合法的結束代碼，不能用 `or ""` 把它當成沒有值
                 exit_code = (
                     int(raw_exit_code)
-                    if re.fullmatch(r"-?[0-9]{1,9}", str(raw_exit_code or ""))
+                    if re.fullmatch(
+                        r"-?[0-9]{1,9}",
+                        str(raw_exit_code) if raw_exit_code is not None else "",
+                    )
                     else None
                 )
                 timing = _mapping(result.get("timing"))
@@ -267,11 +271,17 @@ def upgrade() -> None:
             "status IN ('pending', 'running', 'completed', 'completed_with_failures', 'failed', 'cancelled')",
             name="ck_teacher_judge_batches_status",
         ),
-        sa.ForeignKeyConstraint(
-            ["session_id", "teaching_class_id"],
-            ["teacher_judge_sessions.id", "teacher_judge_sessions.teaching_class_id"],
-            name="fk_teacher_judge_batches_session_same_class",
-        ),
+    )
+    # 單欄的 SET NULL 外鍵（欄位上的 ForeignKey）必須先於複合的 NO ACTION
+    # 外鍵建立：PostgreSQL 依建立順序觸發參照檢查，複合外鍵先建的話，
+    # 刪對話時 SET NULL 還沒執行就會先被擋下。晚加的複合外鍵比照
+    # latejoin01 的規則放在建立表格之後。
+    op.create_foreign_key(
+        "fk_teacher_judge_batches_session_same_class",
+        "teacher_judge_run_batches",
+        "teacher_judge_sessions",
+        ["session_id", "teaching_class_id"],
+        ["id", "teaching_class_id"],
     )
     op.create_index(
         "ix_teacher_judge_batches_class_created",

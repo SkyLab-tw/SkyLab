@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import copy
+import json
 import logging
+import re
 import uuid
 from datetime import datetime
 from threading import Event
@@ -52,7 +55,10 @@ from app.ai.teacher_judge.script_executor_service import (
     target_progress,
 )
 from app.ai.teacher_judge.script_policy import aggregate_check_status
-from app.ai.teacher_judge.target_ip_resolver import resolve_target_ip_address
+from app.ai.teacher_judge.target_ip_resolver import (
+    TargetIpLookupError,
+    resolve_target_ip_address,
+)
 from app.ai.teacher_judge.target_os import is_windows_target, resource_os_context
 from app.core.i18n import t
 from app.core.request_context import get_request_context
@@ -153,24 +159,168 @@ def _peer_ips_from_snapshot(snapshot: Any) -> set[str]:
     }
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _clean_surrogate_string(value: str) -> str:
+    """Replace lone surrogates, which pydantic cannot serialize to JSON."""
+
+    return _SURROGATE_RE.sub("\ufffd", value)
+
+
+def _clean_public_strings(value: Any) -> Any:
+    """Deep-copy a value, replacing lone surrogates in every string."""
+
+    if isinstance(value, str):
+        return _clean_surrogate_string(value)
+    if isinstance(value, list):
+        return [_clean_public_strings(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _clean_public_strings(item) for key, item in value.items()}
+    return copy.deepcopy(value)
+
+
+def _sanitize_check_text(value: Any) -> str:
+    if isinstance(value, str):
+        return _clean_surrogate_string(value)
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return _clean_surrogate_string(
+            json.dumps(value, ensure_ascii=False, default=str)[:4000]
+        )
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    return _clean_surrogate_string(str(value))
+
+
+def _sanitize_managed_check(check: Any) -> dict[str, Any] | None:
+    """Keep only the declared ManagedScriptCheck fields for public output."""
+
+    if not isinstance(check, dict):
+        return None
+    check_id = check.get("id")
+    if not isinstance(check_id, str) or not check_id:
+        return None
+    sanitized: dict[str, Any] = {"id": _clean_surrogate_string(check_id)}
+    for field in ("title", "status"):
+        if isinstance(check.get(field), str):
+            sanitized[field] = _clean_surrogate_string(check[field])
+    for field in ("evidence", "raw"):
+        if field in check:
+            sanitized[field] = _sanitize_check_text(check[field])
+    return sanitized
+
+
+def _sanitize_parsed_result(parsed: Any) -> Any:
+    """Keep only the declared ManagedScriptResult fields for public output."""
+
+    if not isinstance(parsed, dict):
+        return parsed
+    sanitized: dict[str, Any] = {}
+    if isinstance(parsed.get("schema_version"), str):
+        sanitized["schema_version"] = _clean_surrogate_string(parsed["schema_version"])
+    metadata = parsed.get("metadata")
+    if isinstance(metadata, dict):
+        clean_metadata = {
+            key: _clean_surrogate_string(value)
+            for key, value in metadata.items()
+            if key in {"timestamp", "platform"} and isinstance(value, str)
+        }
+        if clean_metadata:
+            sanitized["metadata"] = clean_metadata
+    if isinstance(parsed.get("summary"), str):
+        sanitized["summary"] = _clean_surrogate_string(parsed["summary"])
+    if isinstance(parsed.get("checks"), list):
+        sanitized["checks"] = [
+            sanitized_check
+            for check in parsed["checks"]
+            if (sanitized_check := _sanitize_managed_check(check)) is not None
+        ]
+    if isinstance(parsed.get("errors"), list):
+        sanitized["errors"] = [
+            _clean_surrogate_string(error)
+            for error in parsed["errors"]
+            if isinstance(error, str)
+        ]
+    return sanitized
+
+
+def _sanitize_public_value(value: Any, *, _depth: int = 0) -> Any:
+    """Sanitize a stored result document before public serialization."""
+
+    if _depth > 100:
+        return None
+    if isinstance(value, dict):
+        return {
+            key: (
+                _sanitize_parsed_result(item)
+                if key == "parsed_result"
+                else _sanitize_public_value(item, _depth=_depth + 1)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_public_value(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, str):
+        return _clean_surrogate_string(value)
+    return value
+
+
+def _peer_ip_redaction_pattern(peer_ips: set[str]) -> re.Pattern[str] | None:
+    cleaned = sorted(
+        {ip_address.strip() for ip_address in peer_ips if isinstance(ip_address, str) and ip_address.strip()},
+        key=lambda ip_address: (-len(ip_address), ip_address),
+    )
+    if not cleaned:
+        return None
+    ipv4 = [ip_address for ip_address in cleaned if ":" not in ip_address]
+    ipv6 = [ip_address for ip_address in cleaned if ":" in ip_address]
+    alternatives: list[str] = []
+    if ipv6:
+        alternatives.append(
+            r"(?<![0-9A-Fa-f:])"
+            rf"(?:{'|'.join(re.escape(ip_address) for ip_address in ipv6)})"
+            r"(?![0-9A-Fa-f:])"
+        )
+    if ipv4:
+        alternatives.append(
+            r"(?<!\d)(?<!\d\.)"
+            rf"(?:{'|'.join(re.escape(ip_address) for ip_address in ipv4)})"
+            r"(?!\d|\.\d)"
+        )
+    return re.compile("|".join(alternatives))
+
+
+def _redact_peer_ips_with_pattern(value: Any, pattern: re.Pattern[str]) -> Any:
+    if isinstance(value, str):
+        return _clean_surrogate_string(pattern.sub("<peer-ip>", value))
+    if isinstance(value, list):
+        return [_redact_peer_ips_with_pattern(item, pattern) for item in value]
+    if isinstance(value, dict):
+        return {
+            # teacher_review is teacher-authored text, not student evidence:
+            # keep peer addresses verbatim so a later save does not rewrite
+            # the stored review with "<peer-ip>".
+            key: (
+                _clean_public_strings(item)
+                if key == "teacher_review"
+                else _redact_peer_ips_with_pattern(item, pattern)
+            )
+            for key, item in value.items()
+        }
+    return value
+
+
 def _redact_peer_ips(value: Any, peer_ips: set[str]) -> Any:
     """Remove resolved peer addresses from public evidence without mutating raw DB data."""
 
     if not peer_ips:
         return value
-    if isinstance(value, str):
-        redacted = value
-        for ip_address in peer_ips:
-            redacted = redacted.replace(ip_address, "<peer-ip>")
-        return redacted
-    if isinstance(value, list):
-        return [_redact_peer_ips(item, peer_ips) for item in value]
-    if isinstance(value, dict):
-        return {
-            key: _redact_peer_ips(item, peer_ips)
-            for key, item in value.items()
-        }
-    return value
+    pattern = _peer_ip_redaction_pattern(peer_ips)
+    if pattern is None:
+        return value
+    return _redact_peer_ips_with_pattern(value, pattern)
 
 
 def _peer_resolution_for_target(
@@ -265,7 +415,7 @@ def run_to_public(
             run.results_document
             if include_internal
             else _public_targets_payload(
-                _redact_peer_ips(run.results_document, peer_ips)
+                _redact_peer_ips(_sanitize_public_value(run.results_document), peer_ips)
             )
         ),
         started_by=str(run.started_by) if run.started_by else None,
@@ -295,7 +445,7 @@ def get_script_run_public(
         or run.artifact_id != artifact_id
         or artifact_session_in_trash(session, run.artifact)
     ):
-        raise HTTPException(status_code=404, detail="Script run not found")
+        raise HTTPException(status_code=404, detail=t("run.script_run_not_found"))
     return run_to_public(run)
 
 
@@ -330,7 +480,7 @@ def list_session_run_summaries(
             teaching_class_id=str(row.teaching_class_id),
             artifact_id=str(row.artifact_id),
             status=row.status.value,
-            progress_json=row.progress_json,
+            progress_json=_public_targets_payload(row.progress_json),
             result_summary_json=row.result_summary_json,
             started_at=row.started_at.isoformat() if row.started_at else None,
             finished_at=row.finished_at.isoformat() if row.finished_at else None,
@@ -454,7 +604,9 @@ def update_target_review(
         target.get("status") != "completed"
         or (target.get("validation") or {}).get("valid") is False
     ):
-        raise HTTPException(status_code=409, detail="執行結果不完整或失敗，請重新執行成功後再判定。")
+        raise HTTPException(
+            status_code=409, detail=t("run.review_result_incomplete")
+        )
     parsed_result = target.get("parsed_result")
     raw_checks = parsed_result.get("checks") if isinstance(parsed_result, dict) else None
     if not isinstance(raw_checks, list):
@@ -711,35 +863,32 @@ def _resolve_running_targets(
     for vmid in target_vmids:
         member = member_by_vmid.get(vmid)
         if member is None:
-            raise HTTPException(
-                status_code=400,
-                detail=t("run.vmid_not_in_class", vmid=vmid),
+            raise TargetExecutionError(
+                t("run.vmid_not_in_class", vmid=vmid), "vmid_not_in_class"
             )
 
         live = live_by_vmid.get(vmid)
         live_type = str(live.get("type") or "") if live else ""
         live_status = str(live.get("status") or "") if live else ""
         if live is None or live_type not in {"qemu", "lxc"}:
-            raise HTTPException(
-                status_code=400,
-                detail=t("run.vmid_not_runnable", vmid=vmid),
+            raise TargetExecutionError(
+                t("run.vmid_not_runnable", vmid=vmid), "vmid_not_runnable"
             )
         resource = resource_repo.get_resource_by_vmid(session=session, vmid=vmid)
         if resource is None:
-            raise HTTPException(
-                status_code=400, detail=t("run.vmid_not_registered", vmid=vmid)
+            raise TargetExecutionError(
+                t("run.vmid_not_registered", vmid=vmid), "vmid_not_registered"
             )
         if str(resource.user_id) != member["user_id"]:
-            raise HTTPException(
-                status_code=400,
-                detail=t("run.owner_mismatch", vmid=vmid),
+            raise TargetExecutionError(
+                t("run.owner_mismatch", vmid=vmid), "owner_mismatch"
             )
         if live_status == "stopped" and preflight_results is not None:
             try:
                 check_current_target_power({**live, "vmid": vmid})
             except TargetExecutionError as exc:
                 if exc.reason_code not in {"vm_powered_off", "vm_status_unavailable"}:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    raise
                 preflight_results.append(
                     _node_target_failure(
                         {**member, "vmid": vmid},
@@ -750,9 +899,8 @@ def _resolve_running_targets(
                 continue
             live_status = "running"
         if live_status != "running":
-            raise HTTPException(
-                status_code=400,
-                detail=t("run.vmid_not_running", vmid=vmid),
+            raise TargetExecutionError(
+                t("run.vmid_not_running", vmid=vmid), "not_running"
             )
         # Guest OS 身份補偵測（僅欄位為空時探測一次並回寫；best-effort）
         os_identity_service.ensure_guest_os(
@@ -761,16 +909,33 @@ def _resolve_running_targets(
             node=str(live.get("node") or ""),
             resource_type=live_type,
         )
-        _ensure_linux_executor_capability(resource, vmid)
-        ip_address = resolve_target_ip_address(
-            session=session,
-            vmid=vmid,
-            live_resource=live,
-        )
+        try:
+            _ensure_linux_executor_capability(resource, vmid)
+        except HTTPException as exc:
+            detail = exc.detail
+            if isinstance(detail, dict):
+                message = str(detail.get("message") or detail.get("code") or "")
+            else:
+                message = str(detail)
+            raise TargetExecutionError(message, "unsupported_os") from exc
+        try:
+            ip_address = resolve_target_ip_address(
+                session=session,
+                vmid=vmid,
+                live_resource=live,
+            )
+        except TargetIpLookupError as exc:
+            raise TargetExecutionError(
+                t("run.ip_lookup_failed", vmid=vmid), "ip_lookup_failed"
+            ) from exc
         if not ip_address:
-            raise HTTPException(status_code=400, detail=t("run.no_ip", vmid=vmid))
+            raise TargetExecutionError(
+                t("run.no_ip", vmid=vmid), "missing_ip"
+            )
         if not resource.ssh_private_key_encrypted:
-            raise HTTPException(status_code=400, detail=t("run.no_ssh_key", vmid=vmid))
+            raise TargetExecutionError(
+                t("run.no_ssh_key", vmid=vmid), "missing_ssh_key"
+            )
 
         targets.append(
             {
@@ -800,6 +965,30 @@ def _resolve_running_targets(
     return targets
 
 
+def _resolve_running_targets_http(
+    *,
+    session: Session,
+    teaching_class_id: uuid.UUID,
+    target_vmids: list[int],
+    member_by_vmid: dict[int, dict[str, Any]] | None = None,
+    live_by_vmid: dict[int, dict[str, Any]] | None = None,
+    preflight_results: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """HTTP boundary for single runs: keep the 400 contract, drop reason codes."""
+
+    try:
+        return _resolve_running_targets(
+            session=session,
+            teaching_class_id=teaching_class_id,
+            target_vmids=target_vmids,
+            member_by_vmid=member_by_vmid,
+            live_by_vmid=live_by_vmid,
+            preflight_results=preflight_results,
+        )
+    except TargetExecutionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _node_target_failure(
     member: dict[str, Any],
     *,
@@ -808,7 +997,10 @@ def _node_target_failure(
 ) -> dict[str, Any]:
     """Represent one logical-node target that failed preflight."""
     vmid = member.get("vmid")
-    message = str(detail)
+    if isinstance(detail, dict):
+        message = str(detail.get("message") or detail.get("code") or "")
+    else:
+        message = str(detail)
     return {
         "vmid": int(vmid) if vmid is not None else None,
         "name": str(vmid) if vmid is not None else member.get("node_name"),
@@ -844,12 +1036,8 @@ def _resolve_node_targets(
     session: Session,
     teaching_class_id: uuid.UUID,
     target_node_key: str,
-    user_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Resolve every student machine attached to one class-local node.
-
-    ``user_ids`` 只留這些學生的機器（導師核查「檢查這位學生／已回報的學生」）。
-    """
+    """Resolve every student machine attached to one class-local node."""
 
     node = resolve_class_machine_node(session, teaching_class_id, target_node_key)
     if node is None:
@@ -857,7 +1045,7 @@ def _resolve_node_targets(
             status_code=400,
             detail={
                 "code": "teacher_judge_target_node_not_in_class",
-                "message": "指定的 target_node_key 不屬於目前班級。",
+                "message": t("run.target_node_not_in_class"),
                 "target_node_key": target_node_key,
             },
         )
@@ -867,14 +1055,12 @@ def _resolve_node_targets(
         teaching_class_id=teaching_class_id,
     )
     members = members_by_node.get(node.node_key, [])
-    if user_ids is not None:
-        members = [member for member in members if member.get("user_id") in user_ids]
     if not members:
         raise HTTPException(
             status_code=400,
             detail={
                 "code": "teacher_judge_node_has_no_students",
-                "message": "指定的邏輯機器目前沒有學生機器。",
+                "message": t("run.node_has_no_student_machines"),
                 "target_node_key": node.node_key,
                 "display_label": machine_node_display_label(node),
             },
@@ -913,7 +1099,7 @@ def _resolve_member_targets(
                 _node_target_failure(
                     member,
                     reason_code="missing_vmid",
-                    detail="student machine has no assigned VM/LXC",
+                    detail=t("run.student_machine_no_vmid"),
                 )
             )
             continue
@@ -928,14 +1114,31 @@ def _resolve_member_targets(
                     preflight_results=preflight_results,
                 )
             )
-        except HTTPException as exc:
+        except TargetExecutionError as exc:
             preflight_results.append(
                 _node_target_failure(
                     member,
-                    reason_code="target_not_ready",
-                    detail=exc.detail,
+                    reason_code=exc.reason_code,
+                    detail=str(exc),
                 )
             )
+        except HTTPException as exc:
+            detail = exc.detail
+            reason_code = "target_not_ready"
+            if isinstance(detail, dict) and detail.get("code") == "teacher_judge_unsupported_os":
+                reason_code = "unsupported_os"
+            preflight_results.append(
+                _node_target_failure(
+                    member,
+                    reason_code=reason_code,
+                    detail=detail,
+                )
+            )
+        # Persist this machine's guest-OS / IP-cache writes now, so the
+        # next machine's PVE and Guest Agent probes do not hold its row
+        # locks, and a later sync_ip_cache rollback cannot discard them.
+        if session is not None:
+            session.commit()
     return targets, preflight_results
 
 
@@ -1002,15 +1205,27 @@ def _attach_peer_runtime_contexts(
                         exc_info=True,
                     )
                     resource = None
-                if live is None or str(live.get("status") or "") != "running":
+                live_status = str(live.get("status") or "") if live else ""
+                if live is not None and live_status == "stopped":
+                    try:
+                        check_current_target_power({**live, "vmid": vmid})
+                    except TargetExecutionError as exc:
+                        reason_code = (
+                            "peer_status_unavailable"
+                            if exc.reason_code == "vm_status_unavailable"
+                            else "peer_not_running"
+                        )
+                    else:
+                        live_status = "running"
+                if reason_code is None and (live is None or live_status != "running"):
                     reason_code = "peer_not_running"
-                elif str(live.get("type") or "") not in {"qemu", "lxc"}:
+                elif reason_code is None and str(live.get("type") or "") not in {"qemu", "lxc"}:
                     reason_code = "peer_resource_type_invalid"
-                elif resource is None:
+                elif reason_code is None and resource is None:
                     reason_code = "peer_resource_missing"
-                elif str(resource.user_id) != str(member.get("user_id") or ""):
+                elif reason_code is None and str(resource.user_id) != str(member.get("user_id") or ""):
                     reason_code = "peer_owner_mismatch"
-                else:
+                elif reason_code is None:
                     try:
                         ip_address = resolve_target_ip_address(
                             session=session,
@@ -1066,6 +1281,53 @@ def _ensure_targets_on_node(
         )
 
 
+def _raise_if_active_session_run(
+    *,
+    session: Session,
+    teaching_class_id: uuid.UUID,
+    session_id: uuid.UUID | None,
+) -> None:
+    """Reject a new run while a batch or standalone run for this week is active."""
+
+    if session_id is None:
+        return
+    active_batch = session.exec(
+        select(TeacherJudgeRunBatch).where(
+            TeacherJudgeRunBatch.session_id == session_id,
+            TeacherJudgeRunBatch.teaching_class_id == teaching_class_id,
+            col(TeacherJudgeRunBatch.status).in_(["pending", "running"]),
+        ).order_by(desc(TeacherJudgeRunBatch.created_at))
+    ).first()
+    if active_batch is not None:
+        raise HTTPException(status_code=409, detail={
+            "code": "teacher_judge_batch_active",
+            "message": t("run.batch_active"),
+            "run_batch_id": str(active_batch.id),
+        })
+    active_run = session.exec(
+        select(TeacherJudgeScriptRun)
+        .join(
+            TeacherJudgeScriptArtifact,
+            col(TeacherJudgeScriptArtifact.id) == col(TeacherJudgeScriptRun.artifact_id),
+        )
+        .where(
+            TeacherJudgeScriptArtifact.session_id == session_id,
+            TeacherJudgeScriptArtifact.teaching_class_id == teaching_class_id,
+            col(TeacherJudgeScriptRun.run_batch_id).is_(None),
+            col(TeacherJudgeScriptRun.status).in_(
+                [TeacherJudgeScriptRunStatus.pending, TeacherJudgeScriptRunStatus.running]
+            ),
+        )
+        .order_by(desc(TeacherJudgeScriptRun.created_at))
+    ).first()
+    if active_run is not None:
+        raise HTTPException(status_code=409, detail={
+            "code": "teacher_judge_run_active",
+            "message": t("run.single_run_active"),
+            "run_id": str(active_run.id),
+        })
+
+
 def create_script_run(
     *,
     session: Session,
@@ -1075,10 +1337,6 @@ def create_script_run(
     target_vmids: list[int] | None,
     started_by: uuid.UUID | None,
     target_node_key: str | None = None,
-    requested_item_id: str | None = None,
-    run_batch_id: uuid.UUID | None = None,
-    commit: bool = True,
-    user_ids: set[str] | None = None,
 ) -> TeacherJudgeScriptRunPublic:
     requested_at = _now()
     artifact = get_artifact(
@@ -1089,17 +1347,7 @@ def create_script_run(
     if artifact.status != TeacherJudgeScriptStatus.approved:
         raise HTTPException(status_code=400, detail=t("run.artifact_not_approved"))
 
-    if run_batch_id is None:
-        require_active_artifact(session, artifact, lock=False)
-    else:
-        # The batch was admitted under the workspace lock before its early
-        # commit. A later switch must not change its immutable child selection.
-        accepted = session.get(TeacherJudgeRunBatch, run_batch_id)
-        if (accepted is None or accepted.status != "pending"
-            or accepted.teaching_class_id != teaching_class_id
-            or accepted.session_id != artifact.session_id
-            or accepted.artifact_set_id != artifact.artifact_set_id):
-            raise HTTPException(status_code=409, detail="Batch artifact context mismatch")
+    require_active_artifact(session, artifact, lock=False)
 
     requested_node_key = str(target_node_key or "").strip() or None
     artifact_node_keys = target_node_keys_from_snapshot(artifact.rubric_snapshot_json)
@@ -1108,7 +1356,7 @@ def create_script_run(
             status_code=400,
             detail={
                 "code": "teacher_judge_mixed_target_nodes",
-                "message": "同一份腳本不能同時執行多個 target_node_key。",
+                "message": t("run.mixed_target_nodes"),
                 "target_node_keys": sorted(artifact_node_keys),
             },
         )
@@ -1122,7 +1370,7 @@ def create_script_run(
             status_code=400,
             detail={
                 "code": "teacher_judge_target_node_mismatch",
-                "message": "執行目標與腳本的 target_node_key 不一致。",
+                "message": t("run.target_node_mismatch"),
                 "artifact_target_node_key": artifact_node_key,
                 "requested_target_node_key": requested_node_key,
             },
@@ -1131,7 +1379,7 @@ def create_script_run(
 
     preflight_results: list[dict[str, Any]] = []
     if target_scope == TeacherJudgeScriptRunTargetScope.manual:
-        targets = _resolve_running_targets(
+        targets = _resolve_running_targets_http(
             session=session,
             teaching_class_id=teaching_class_id,
             target_vmids=target_vmids or [],
@@ -1140,18 +1388,17 @@ def create_script_run(
         _ensure_targets_on_node(
             targets + preflight_results,
             artifact_node_key,
-            "手動執行目標不屬於腳本指定的 target_node_key。",
+            t("run.target_node_mismatch_manual"),
         )
     elif effective_node_key and not target_vmids:
         targets, preflight_results = _resolve_node_targets(
             session=session,
             teaching_class_id=teaching_class_id,
             target_node_key=effective_node_key,
-            user_ids=user_ids,
         )
     elif target_vmids:
         # Keep old all_with_vm/running_only callers functional during migration.
-        targets = _resolve_running_targets(
+        targets = _resolve_running_targets_http(
             session=session,
             teaching_class_id=teaching_class_id,
             target_vmids=target_vmids,
@@ -1160,7 +1407,7 @@ def create_script_run(
         _ensure_targets_on_node(
             targets + preflight_results,
             artifact_node_key,
-            "舊式 VMID 執行目標不屬於腳本指定的 target_node_key。",
+            t("run.target_node_mismatch_legacy"),
         )
     else:
         raise HTTPException(
@@ -1181,19 +1428,20 @@ def create_script_run(
         )
 
     # Single-run target preparation may contact PVE. Revalidate at admission.
-    if run_batch_id is None:
-        require_active_artifact(session, artifact)
+    require_active_artifact(session, artifact)
+    _raise_if_active_session_run(
+        session=session,
+        teaching_class_id=teaching_class_id,
+        session_id=artifact.session_id,
+    )
     run = _create_script_run_record(
         session=session, artifact=artifact, targets=targets,
         preflight_results=preflight_results, target_scope=target_scope,
-        target_node_key=effective_node_key, requested_item_id=requested_item_id,
-        run_batch_id=run_batch_id, started_by=started_by,
+        target_node_key=effective_node_key, run_batch_id=None,
+        started_by=started_by,
         requested_at=requested_at, prepared_at=_now(),
     )
-    if commit:
-        session.commit()
-    else:
-        session.flush()
+    session.commit()
     session.refresh(run)
     return run_to_public(run, include_internal=True)
 
@@ -1202,7 +1450,7 @@ def _create_script_run_record(
     *, session: Session, artifact: TeacherJudgeScriptArtifact,
     targets: list[dict[str, Any]], preflight_results: list[dict[str, Any]],
     target_scope: TeacherJudgeScriptRunTargetScope, target_node_key: str | None,
-    requested_item_id: str | None, run_batch_id: uuid.UUID | None,
+    run_batch_id: uuid.UUID | None,
     started_by: uuid.UUID | None, requested_at: datetime,
     prepared_at: datetime | None,
 ) -> TeacherJudgeScriptRun:
@@ -1238,7 +1486,7 @@ def _create_script_run_record(
             "target_node_key": target_node_key,
             "targets": targets,
             "preflight_results": preflight_results,
-            "requested_item_id": requested_item_id,
+            "requested_item_id": None,
         },
         status=TeacherJudgeScriptRunStatus.pending,
         progress_json={
@@ -1298,12 +1546,13 @@ def project_run_items(
 
     parsed = target_result.get("parsed_result")
     raw_checks = parsed.get("checks") if isinstance(parsed, dict) else []
-    if not isinstance(raw_checks, list):
-        raw_checks = []
+    sanitized_checks = (
+        [_sanitize_managed_check(check) for check in raw_checks]
+        if isinstance(raw_checks, list)
+        else []
+    )
     checks_by_id = {
-        str(check.get("id") or ""): check
-        for check in raw_checks
-        if isinstance(check, dict) and str(check.get("id") or "")
+        check["id"]: check for check in sanitized_checks if check is not None
     }
     mapped_by_item = _coverage_check_ids_by_item(artifact)
     mapped_check_ids = {
@@ -1392,10 +1641,7 @@ def project_run_items(
         ),
         "vmid": target_result.get("vmid"),
         "teacher_review": (
-            cast(
-                "dict[str, Any]",
-                _redact_peer_ips(raw_teacher_review, peer_ips or set()),
-            )
+            cast("dict[str, Any]", _clean_public_strings(raw_teacher_review))
             if isinstance(raw_teacher_review, dict)
             else None
         ),
@@ -1444,7 +1690,7 @@ def get_script_run_batch_public(
         rows = [row for row in rows if row[1].session_id == session_id]
     batch = session.get(TeacherJudgeRunBatch, run_batch_id)
     if batch is not None and (batch.teaching_class_id != teaching_class_id or (session_id is not None and batch.session_id != session_id)):
-        raise HTTPException(status_code=404, detail="Run batch not found")
+        raise HTTPException(status_code=404, detail=t("run.run_batch_not_found"))
     if not rows:
         if batch is not None:
             return TeacherJudgeRunBatchPublic(
@@ -1454,7 +1700,7 @@ def get_script_run_batch_public(
                 summary={"nodes": 0, "students": 0, "targets": 0, "completed": 0, "failed": 0, "queued": 0, "running": 0, "cancelled": 0},
                 nodes=[], students=[], **_batch_timing_fields(batch),
             )
-        raise HTTPException(status_code=404, detail="Run batch not found")
+        raise HTTPException(status_code=404, detail=t("run.run_batch_not_found"))
     nodes = load_class_machine_nodes(session, teaching_class_id)
     labels = {node.node_key: machine_node_display_label(node) for node in nodes}
     runs = [row[0] for row in rows]
@@ -1654,7 +1900,9 @@ def list_run_targets(
     peer_ips = _peer_ips_from_snapshot(run.target_snapshot_json)
     data = []
     for row in rows:
-        public_result = _public_target(_redact_peer_ips(row.to_result(), peer_ips))
+        public_result = _public_target(
+            _redact_peer_ips(_sanitize_public_value(row.to_result()), peer_ips)
+        )
         times = {key: row.to_result().get("timing", {}).get(key) for key in (
             "queued_at", "started_at", "script_finished_at", "received_at", "finished_at",
         )}
@@ -1692,44 +1940,57 @@ def create_script_run_batch(
     if session_id is not None:
         rows = [row for row in rows if row.session_id == session_id]
     if not rows:
-        raise HTTPException(status_code=404, detail="Script set not found")
+        raise HTTPException(
+            status_code=404, detail=t("artifact.script_set_not_found")
+        )
     nodes = load_class_machine_nodes(session, teaching_class_id)
     children = latest_set_children(
         rows,
         node_order={node.node_key: node.sort_order for node in nodes},
     )
     if not children:
-        raise HTTPException(status_code=409, detail="Script set has no executable children")
-    workspace = require_active_artifact(session, children[0])
-    if run_batch_id is not None and session.get(TeacherJudgeRunBatch, run_batch_id) is not None:
-        raise HTTPException(status_code=409, detail={
-            "code": "teacher_judge_batch_exists",
-            "message": "這筆執行已受理，請查詢原批次的進度。",
-        })
-    # require_active_artifact holds the workspace row lock until this admission
-    # commits. Concurrent requests must observe the previously accepted batch.
-    active_batch = session.exec(select(TeacherJudgeRunBatch).where(
-        TeacherJudgeRunBatch.session_id == workspace.id,
-        TeacherJudgeRunBatch.teaching_class_id == teaching_class_id,
-        col(TeacherJudgeRunBatch.status).in_(["pending", "running"]),
-    ).order_by(desc(TeacherJudgeRunBatch.created_at))).first()
-    if active_batch is not None:
-        raise HTTPException(status_code=409, detail={
-            "code": "teacher_judge_batch_active",
-            "message": "這週已有受理或執行中的批次，請接續查看進度。",
-            "run_batch_id": str(active_batch.id),
-        })
-    node_order = {node.node_key: node.sort_order for node in nodes}
-    children = sorted(active_set_children(session, workspace), key=lambda child: (node_order.get(child.target_node_key or "", 10**9), child.target_node_key or ""))
-    session_id = workspace.id
-    if any(child.status != TeacherJudgeScriptStatus.approved for child in children):
+        raise HTTPException(
+            status_code=409, detail=t("run.script_set_no_executable_children")
+        )
+    # Check approval before require_active_artifact: it reports only a
+    # generic not-active error when active_set_children is empty, which
+    # happens whenever any latest child is not approved.
+    candidate_workspace = (
+        session.get(TeacherJudgeSession, children[0].session_id)
+        if children[0].session_id is not None
+        else None
+    )
+    if (
+        candidate_workspace is not None
+        and candidate_workspace.active_artifact_set_id == artifact_set_id
+        and any(
+            child.status != TeacherJudgeScriptStatus.approved for child in children
+        )
+    ):
         raise HTTPException(
             status_code=409,
             detail={
                 "code": "teacher_judge_artifact_set_not_approved",
-                "message": "artifact set 的所有節點腳本都必須通過審查後才能執行。",
+                "message": t("run.artifact_set_not_approved"),
             },
         )
+    workspace = require_active_artifact(session, children[0])
+    if run_batch_id is not None and session.get(TeacherJudgeRunBatch, run_batch_id) is not None:
+        raise HTTPException(status_code=409, detail={
+            "code": "teacher_judge_batch_exists",
+            "message": t("run.batch_already_accepted"),
+        })
+    # require_active_artifact holds the workspace row lock until this admission
+    # commits. Concurrent requests must observe the previously accepted batch
+    # or standalone run.
+    _raise_if_active_session_run(
+        session=session,
+        teaching_class_id=teaching_class_id,
+        session_id=workspace.id,
+    )
+    node_order = {node.node_key: node.sort_order for node in nodes}
+    children = sorted(active_set_children(session, workspace), key=lambda child: (node_order.get(child.target_node_key or "", 10**9), child.target_node_key or ""))
+    session_id = workspace.id
     wanted_users: set[str] | None = None
     members_by_node = _class_member_by_node_key(
         session=session, teaching_class_id=teaching_class_id,
@@ -1769,7 +2030,7 @@ def create_script_run_batch(
                 if member.get("vmid") is None:
                     failures.append(_node_target_failure(
                         member, reason_code="missing_vmid",
-                        detail="student machine has no assigned VM/LXC",
+                        detail=t("run.student_machine_no_vmid"),
                     ))
                 else:
                     targets.append({
@@ -1787,7 +2048,7 @@ def create_script_run_batch(
                 target_scope=TeacherJudgeScriptRunTargetScope.all_students_on_node,
                 started_by=started_by,
                 target_node_key=child.target_node_key,
-                run_batch_id=run_batch_id, requested_item_id=None,
+                run_batch_id=run_batch_id,
                 requested_at=requested_at, prepared_at=None,
             )
         workspace.last_activity_at = requested_at
@@ -1824,22 +2085,30 @@ def prepare_script_run_batch(
             "email": target["user"].get("email"),
             "full_name": target["user"].get("full_name"),
         } for target in snapshot.get("targets") or []]
-        targets, failures = _resolve_member_targets(
-            session=session, teaching_class_id=artifact.teaching_class_id,
-            members=members, stop_event=stop_event,
-        )
-        failures = list(snapshot.get("preflight_results") or []) + failures
-        node_key = snapshot.get("target_node_key")
-        if node_key:
-            _attach_peer_runtime_contexts(
-                session=session, teaching_class_id=artifact.teaching_class_id,
-                executor_node_key=node_key,
-                peer_node_keys=peer_node_keys_from_snapshot(artifact.rubric_snapshot_json),
-                targets=targets,
-                stop_event=stop_event,
+        # Resolve PVE / Guest Agent / IP-cache side-effects in a separate
+        # short-lived session: sync_ip_cache rolls its session back on a
+        # cache-write failure, and that must not discard the run updates
+        # already made for earlier children in the main session. The main
+        # session only takes the run row lock to write the prepared state,
+        # after all PVE calls for this child have finished.
+        with Session(session.get_bind()) as work_session:
+            targets, failures = _resolve_member_targets(
+                session=work_session, teaching_class_id=artifact.teaching_class_id,
+                members=members, stop_event=stop_event,
             )
-        if stop_event is not None and stop_event.is_set():
-            raise InterruptedError("Batch preparation cancelled")
+            failures = list(snapshot.get("preflight_results") or []) + failures
+            node_key = snapshot.get("target_node_key")
+            if node_key:
+                _attach_peer_runtime_contexts(
+                    session=work_session, teaching_class_id=artifact.teaching_class_id,
+                    executor_node_key=node_key,
+                    peer_node_keys=peer_node_keys_from_snapshot(artifact.rubric_snapshot_json),
+                    targets=targets,
+                    stop_event=stop_event,
+                )
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError("Batch preparation cancelled")
+            work_session.commit()
         # PVE calls may outlive stale-run recovery. Recheck under the same run
         # row lock used by executor lifecycle writers before saving anything.
         session.refresh(run, with_for_update={"of": TeacherJudgeScriptRun})

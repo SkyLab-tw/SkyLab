@@ -383,11 +383,14 @@
           },
           "expr": "max(pg_up)",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "short",
           "mappings": [
             {
@@ -465,11 +468,14 @@
           },
           "expr": "sum(pg_stat_database_numbackends)",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "short",
           "mappings": [],
           "color": {
@@ -527,11 +533,14 @@
           },
           "expr": "sum(pg_database_size_bytes)",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "bytes",
           "mappings": [],
           "color": {
@@ -589,11 +598,14 @@
           },
           "expr": "sum(rate(pg_stat_database_blks_hit[5m])) / clamp_min(sum(rate(pg_stat_database_blks_hit[5m])) + sum(rate(pg_stat_database_blks_read[5m])), 1e-9)",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "percentunit",
           "decimals": 2,
           "mappings": [],
@@ -660,11 +672,14 @@
           },
           "expr": "sum(increase(pg_stat_database_deadlocks[1h]))",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "short",
           "mappings": [],
           "color": {
@@ -726,11 +741,14 @@
           },
           "expr": "max(redis_up)",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "short",
           "mappings": [
             {

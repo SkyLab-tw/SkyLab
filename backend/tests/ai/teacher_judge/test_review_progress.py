@@ -8,10 +8,14 @@ from datetime import date, time
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
+from sqlmodel import select
 
 from app.ai.teacher_judge import script_run_service as svc
 from app.ai.teacher_judge.run_record_service import update_batch
-from app.ai.teacher_judge.schemas import TeacherJudgeScriptSetRunRequest
+from app.ai.teacher_judge.schemas import (
+    TeacherJudgeScriptSetRunRequest,
+    TeacherJudgeSessionProgressPublic,
+)
 from app.models import TeachingClass, User, UserRole
 from app.models.teacher_judge_script_artifact import (
     TeacherJudgeScriptArtifact,
@@ -89,6 +93,23 @@ def test_progress_lists_every_student_with_their_reported_items() -> None:
     assert by_email["b@example.edu"]["ready_at"] is None
     assert by_email["c@example.edu"]["completed_item_ids"] == []
     assert by_email["c@example.edu"]["updated_at"] is None
+    # student_id 是名單列 id（批次結果用的那個），不是使用者 id
+    enrollment_id_by_user = {
+        str(row.user_id): str(row.id)
+        for row in db.exec(
+            select(TeachingClassStudent).where(
+                TeachingClassStudent.class_id == teaching_class.id,
+                TeachingClassStudent.status == "active",
+            )
+        ).all()
+    }
+    for row in progress["students"]:
+        assert row["student_id"] == enrollment_id_by_user[row["user_id"]]
+        assert row["student_id"] != row["user_id"]
+    validated = TeacherJudgeSessionProgressPublic.model_validate(progress)
+    assert {
+        student.student_id for student in validated.students
+    } == set(enrollment_id_by_user.values())
 
 
 def test_set_run_request_requires_students_only_for_student_scope() -> None:
@@ -154,11 +175,10 @@ def test_student_scoped_batch_only_runs_machines_those_students_have(
     assert exc.value.status_code == 400
 
 
-def test_node_targets_keep_only_the_selected_students(monkeypatch: pytest.MonkeyPatch) -> None:
-    alice, bob = str(uuid.uuid4()), str(uuid.uuid4())
+def test_node_targets_return_all_students_on_the_node(monkeypatch: pytest.MonkeyPatch) -> None:
     members = [
-        {"student_id": "e1", "user_id": alice, "vmid": 101, "node_key": "web"},
-        {"student_id": "e2", "user_id": bob, "vmid": 102, "node_key": "web"},
+        {"student_id": "e1", "user_id": str(uuid.uuid4()), "vmid": 101, "node_key": "web"},
+        {"student_id": "e2", "user_id": str(uuid.uuid4()), "vmid": 102, "node_key": "web"},
     ]
     monkeypatch.setattr(svc, "resolve_class_machine_node", lambda *args: type("Node", (), {"node_key": "web"})())
     monkeypatch.setattr(svc, "_class_member_by_node_key", lambda **_: {"web": members})
@@ -170,8 +190,8 @@ def test_node_targets_keep_only_the_selected_students(monkeypatch: pytest.Monkey
     )
 
     targets, failures = svc._resolve_node_targets(
-        session=None, teaching_class_id=uuid.uuid4(), target_node_key="web", user_ids={bob},
+        session=None, teaching_class_id=uuid.uuid4(), target_node_key="web",
     )
 
-    assert [target["vmid"] for target in targets] == [102]
+    assert [target["vmid"] for target in targets] == [101, 102]
     assert failures == []

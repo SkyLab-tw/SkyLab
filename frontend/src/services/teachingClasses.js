@@ -1,4 +1,9 @@
 import { apiDelete, apiGet, apiPatch, apiPost, apiPostMultipart, apiPut } from "./api";
+import { BLOB_REQUEST_TIMEOUT_MS } from "./fetchWithTimeout";
+
+/* 重試與對帳可能在同一個請求裡同步套用全班拓樸：對每位學生、每台機器依序查 PVE
+   並讀寫防火牆規則，一個班就是上百次呼叫，15 秒預設逾時等不到結果就被切斷 */
+export const CLASS_TOPOLOGY_TIMEOUT_MS = 120_000;
 
 const RESOURCE_USAGE_CACHE_TTL_MS = 5_000;
 const resourceUsageCache = new Map();
@@ -70,11 +75,19 @@ export const TeachingClassesService = {
   uploadWeekFile(classId, weekId, file) {
     const body = new FormData();
     body.append("file", file);
-    return apiPostMultipart(`/api/v1/teaching-classes/${classId}/weeks/${weekId}/files`, body);
+    /* 上傳時間全算在逾時內（回應標頭要等檔案傳完才到）：後端上限 100 MB，
+       慢的網路用一般 15 秒逾時一定被切斷，改用檔案上傳的放寬逾時 */
+    return apiPostMultipart(
+      `/api/v1/teaching-classes/${classId}/weeks/${weekId}/files`,
+      body,
+      { timeoutMs: BLOB_REQUEST_TIMEOUT_MS },
+    );
   },
   deleteWeekFile(classId, weekId, fileId) { return apiDelete(`/api/v1/teaching-classes/${classId}/weeks/${weekId}/files/${fileId}`); },
   provision(classId) { return apiPost(`/api/v1/teaching-classes/${classId}/provision`, {}); },
-  retryFailed(classId) { return apiPost(`/api/v1/teaching-classes/${classId}/retry-failed`, {}); },
+  retryFailed(classId) {
+    return apiPost(`/api/v1/teaching-classes/${classId}/retry-failed`, {}, { timeoutMs: CLASS_TOPOLOGY_TIMEOUT_MS });
+  },
   resetFailed(classId) { return apiPost(`/api/v1/teaching-classes/${classId}/reset-failed`, {}); },
   extend(classId, endDate) { return apiPost(`/api/v1/teaching-classes/${classId}/extend`, { end_date: endDate }); },
   // 封存一律回收學生機器；要讓學生繼續用機器請改用 extend
@@ -90,5 +103,7 @@ export const TeachingClassesService = {
   },
   provisionStatus(classId) { return apiGet(`/api/v1/teaching-classes/${classId}/provision-status`); },
   // 把建機結果寫回班級（會呼叫 PVE），只在輪詢時低頻呼叫，不要每次都打
-  reconcile(classId) { return apiPost(`/api/v1/teaching-classes/${classId}/reconcile`, {}); },
+  reconcile(classId) {
+    return apiPost(`/api/v1/teaching-classes/${classId}/reconcile`, {}, { timeoutMs: CLASS_TOPOLOGY_TIMEOUT_MS });
+  },
 };

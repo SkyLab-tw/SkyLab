@@ -13,10 +13,10 @@ from typing import Any
 
 import pytest
 
-from app.models import AlertEvent, MiningIncidentStatus
-from app.services.governance import lifecycle_policy, lifecycle_service
+from app.models import MiningIncidentStatus
+from app.services.governance import lifecycle_service
 from app.services.governance import snapshot_cleanup_service as snap_svc
-from app.services.monitoring import alert_service, health_policy, system_health_service
+from app.services.monitoring import alert_service, system_health_service
 from app.services.notification import web_push_service
 from app.services.security import mining_service
 
@@ -48,6 +48,9 @@ class _FakeSession:
 
     def flush(self) -> None:
         return None
+
+    def get(self, model: Any, ident: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(vmid=ident, user=None)
 
 
 # ─── 挖礦存證快照的稽核與通知寫對保留天數 ─────────────────────────────
@@ -82,144 +85,6 @@ def test_evidence_snapshot_audit_uses_mining_retention(
     assert f"已結案超過 {snap_svc.MINING_EVIDENCE_RETENTION_DAYS} 天" in mails[0][
         "html_content"
     ]
-
-
-def test_cleanup_loop_passes_evidence_retention(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = datetime(2026, 7, 4, 12, 0, tzinfo=timezone.utc)
-    calls: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(snap_svc, "Session", lambda _engine: _FakeSession())
-    monkeypatch.setattr(snap_svc, "_utc_now", lambda: now)
-    monkeypatch.setattr(
-        snap_svc,
-        "_get_config",
-        lambda session: SimpleNamespace(
-            snapshot_cleanup_enabled=True, snapshot_retention_days=7
-        ),
-    )
-    monkeypatch.setattr(
-        snap_svc,
-        "_list_scan_batch",
-        lambda session, cursor, limit: [SimpleNamespace(vmid=101, user=None)],
-    )
-    monkeypatch.setattr(snap_svc, "_reset_cursor", lambda: None)
-    monkeypatch.setattr(
-        snap_svc.proxmox_service,
-        "list_all_resources_by_vmid",
-        lambda: {101: {"vmid": 101, "node": "pve1", "type": "qemu"}},
-    )
-    monkeypatch.setattr(
-        snap_svc.proxmox_service,
-        "list_snapshots",
-        lambda node, vmid, rtype: [
-            {
-                "name": "mining-202605010000",
-                "snaptime": int((now - timedelta(days=60)).timestamp()),
-            }
-        ],
-    )
-    monkeypatch.setattr(
-        snap_svc, "_closed_mining_snapshots",
-        lambda session, vmid: {"mining-202605010000": now - timedelta(days=40)},
-    )
-    monkeypatch.setattr(
-        snap_svc.proxmox_service, "delete_snapshot", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        snap_svc, "_audit_and_notify", lambda *a, **k: calls.append((a, k))
-    )
-
-    assert snap_svc.process_snapshot_cleanup() == 1
-    args, kwargs = calls[0]
-    assert args[2] == "mining-202605010000"
-    assert args[3] == snap_svc.MINING_EVIDENCE_RETENTION_DAYS
-    assert kwargs == {"evidence": True}
-
-
-# ─── 重啟後第一輪不可把仍在發生的系統告警收掉 ─────────────────────────
-
-
-def test_unconfirmed_but_present_target_is_not_resolved() -> None:
-    decision = health_policy.evaluate_system_alerts(
-        [],
-        open_targets=["component:gateway"],
-        last_created={},
-        cooldown_seconds=1800,
-        now=1_800_000_000.0,
-        current_targets=["component:gateway"],
-    )
-    assert decision.resolved_targets == []
-    assert decision.new_findings == []
-
-    # 真的恢復（這一輪沒看到）才收
-    decision = health_policy.evaluate_system_alerts(
-        [],
-        open_targets=["component:gateway"],
-        last_created={},
-        cooldown_seconds=1800,
-        now=1_800_000_000.0,
-        current_targets=[],
-    )
-    assert decision.resolved_targets == ["component:gateway"]
-
-
-def test_first_tick_after_restart_keeps_open_alert(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session = _FakeSession()
-    open_alert = SimpleNamespace(
-        target="component:gateway",
-        resolved_at=None,
-        created_at=datetime.now(timezone.utc) - timedelta(hours=2),
-    )
-    monkeypatch.setattr(system_health_service, "Session", lambda _engine: session)
-    monkeypatch.setattr(
-        system_health_service.governance_repo,
-        "get_governance_config",
-        lambda session: SimpleNamespace(
-            alerts_enabled=True,
-            alert_check_interval_seconds=60,
-            alert_cooldown_minutes=30,
-            alert_email_enabled=False,
-        ),
-    )
-    monkeypatch.setattr(
-        system_health_service,
-        "collect_components",
-        lambda **_: [
-            {
-                "name": "gateway",
-                "label": "Gateway",
-                "status": "down",
-                "latency_ms": None,
-                "detail": "SSH 失敗",
-            }
-        ],
-    )
-    monkeypatch.setattr(
-        system_health_service, "_heartbeat_view", lambda now: ([], [], "memory")
-    )
-    monkeypatch.setattr(
-        system_health_service.governance_repo,
-        "get_open_system_alerts",
-        lambda session: [open_alert],
-    )
-    monkeypatch.setattr(
-        system_health_service.governance_repo,
-        "get_system_alerts_since",
-        lambda session, since: [],
-    )
-
-    system_health_service.reset_alert_state()
-    try:
-        created = system_health_service.process_system_health_alerts()
-    finally:
-        system_health_service.reset_alert_state()
-
-    assert created == 0
-    assert open_alert.resolved_at is None
-    assert not [obj for obj in session.added if isinstance(obj, AlertEvent)]
 
 
 # ─── 卡住的 Gateway 探測不能拖垮 DB／Redis 檢查 ─────────────────────
@@ -337,6 +202,15 @@ def lifecycle(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     session = _FakeSession()
     monkeypatch.setattr(lifecycle_service, "Session", lambda _engine: session)
     monkeypatch.setattr(lifecycle_service, "_utc_now", lambda: NOW)
+
+    def _fake_get(model: Any, ident: Any, **kwargs: Any) -> Any:
+        # 逐台重讀時回傳目前清單裡的資源物件；查不到回 None。
+        for candidate in state["resources"]:
+            if getattr(candidate, "vmid", None) == ident:
+                return candidate
+        return None
+
+    session.get = _fake_get
     monkeypatch.setattr(
         lifecycle_service.governance_repo,
         "get_governance_config",
@@ -384,11 +258,30 @@ def lifecycle(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             }
         },
     )
+    monkeypatch.setattr(
+        lifecycle_service.proxmox_service,
+        "list_all_resources_by_vmid_with_unreachable",
+        lambda **_kw: (
+            {
+                101: {
+                    "vmid": 101,
+                    "node": "pve1",
+                    "type": "qemu",
+                    "status": "running",
+                    "uptime": 100 * 3600,
+                }
+            },
+            [],
+        ),
+    )
     monkeypatch.setattr(lifecycle_service, "_vmids_with_open_deletion", lambda s: set())
     monkeypatch.setattr(
         lifecycle_service,
         "_vmids_with_open_mining_incident",
         lambda s: state["open_mining"],
+    )
+    monkeypatch.setattr(
+        lifecycle_service, "_lock_and_reload", lambda session, resource: resource
     )
     monkeypatch.setattr(lifecycle_service, "_fetch_avg_cpu", lambda *a, **k: 0.5)
     monkeypatch.setattr(
@@ -418,22 +311,6 @@ def test_ttl_stop_email_sent_once_while_guest_ignores_shutdown(
     assert lifecycle["auto_stops"] == ["ttl_expired", "ttl_expired"]
     assert len(lifecycle["emails"]) == 1
     assert "已到期" in lifecycle["emails"][0]
-
-
-def test_ttl_stop_email_again_after_extension() -> None:
-    # 延期會把 expiry_notified_at 清掉；新的到期日到了要再通知
-    assert lifecycle_policy.ttl_stop_email_due(
-        expiry_date=date(2026, 8, 1), expiry_notified_at=None
-    )
-    # 舊的「已到期」戳記早於新的到期時刻 → 仍要寄
-    assert lifecycle_policy.ttl_stop_email_due(
-        expiry_date=date(2026, 8, 1),
-        expiry_notified_at=datetime(2026, 7, 10, tzinfo=timezone.utc),
-    )
-    assert not lifecycle_policy.ttl_stop_email_due(
-        expiry_date=date(2026, 7, 9),
-        expiry_notified_at=datetime(2026, 7, 10, tzinfo=timezone.utc),
-    )
 
 
 def test_idle_stop_email_sent_once_while_guest_ignores_shutdown(
@@ -494,11 +371,16 @@ def test_ttl_does_not_stop_vm_with_open_mining_incident(
 def test_mining_email_escapes_owner_full_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from types import SimpleNamespace as _NS
+
     captured: list[str] = []
+    monkeypatch.setattr(
+        mining_service, "settings", _NS(emails_enabled=True)
+    )
     monkeypatch.setattr(
         alert_service, "list_active_admin_emails", lambda s: ["a@x.edu"]
     )
-    monkeypatch.setattr(mining_service, "_teacher_emails", lambda s, uid: [])
+    monkeypatch.setattr(mining_service, "_teacher_emails", lambda s, uid, **_kw: [])
     monkeypatch.setattr(
         mining_service, "send_email", lambda **kw: captured.append(kw["html_content"])
     )

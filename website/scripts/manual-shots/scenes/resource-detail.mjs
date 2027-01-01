@@ -370,7 +370,7 @@ export default {
       await s.click(tab(s, "screen"), { wait: 400 });
       const frame = s.page.locator('[data-guide="resource-detail-screen"] [role="region"]');
       await frame.locator("canvas").first().waitFor({ timeout: 10000 });
-      await frame.getByText(s.t("Connected", "已連接"), { exact: true }).waitFor({ timeout: 10000 });
+      await frame.getByText(s.t("Connected", "已連線"), { exact: true }).waitFor({ timeout: 10000 });
       await s.page.waitForTimeout(1200);
       await s.shot(1, tab(s, "screen"), P(s));
       await s.shot(2, frame.locator("> div").first(), P(s));

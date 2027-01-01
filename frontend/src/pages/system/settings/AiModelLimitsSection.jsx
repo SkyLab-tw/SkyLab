@@ -29,11 +29,11 @@ const EMPTY = Object.freeze([]);
 /* 手動新增的模型預填的每人每分鐘次數，與後端沒設定時的預設（quota_policy.AI_MODEL_DEFAULT_USER_RPM）相同 */
 const DEFAULT_USER_RPM = 20;
 
+/* 表單只存可編輯的欄位；上線狀態與容量是唯讀的，表格改從最新的查詢結果取，
+   免得模型上線或容量變了、但上限沒變時，effect 不重設表單，畫面還顯示舊狀態 */
 function toForm(rows) {
   return rows.map((row) => ({
     model: row.model,
-    capacity_rpm: row.capacity_rpm ?? null,
-    online: row.online,
     offline: row.user_rpm === 0,
     user_rpm: row.user_rpm == null || row.user_rpm === 0 ? "" : String(row.user_rpm),
   }));
@@ -290,14 +290,27 @@ export default function AiModelLimitsSection({ onDirtyChange }) {
 
   /* 有列還不能存（見 rowProblem）就不給存，原因寫在那一列；還沒存的新模型可以單獨移除 */
   const savedModels = useMemo(() => new Set(baseline.map((row) => row.model)), [baseline]);
-  /* 表格的列：表單值＋是否為還沒存的新模型、還不能存的原因與提示 id
+  /* 唯讀的上線狀態與容量依模型名稱從最新查詢結果取；手動新增、還沒存的模型沒有查詢結果，
+     預設為尚未上線、容量未知 */
+  const readOnlyByModel = useMemo(
+    () => new Map((rows ?? EMPTY).map((row) => [row.model, row])),
+    [rows],
+  );
+  /* 表格的列：表單值＋最新的唯讀資料＋是否為還沒存的新模型、還不能存的原因與提示 id
      （儲存格要用的狀態都放進 data，資料一變就重畫） */
   const tableRows = useMemo(
     () => form.map((row, index) => {
-      const tableRow = { ...row, isNew: !savedModels.has(row.model), hintId: `ai-model-hint-${index}` };
+      const readOnly = readOnlyByModel.get(row.model);
+      const tableRow = {
+        ...row,
+        capacity_rpm: readOnly?.capacity_rpm ?? null,
+        online: readOnly?.online ?? false,
+        isNew: !savedModels.has(row.model),
+        hintId: `ai-model-hint-${index}`,
+      };
       return { ...tableRow, problem: rowProblem(tableRow) };
     }),
-    [form, savedModels],
+    [form, readOnlyByModel, savedModels],
   );
   const hasProblemRow = tableRows.some((row) => row.problem);
 
@@ -327,7 +340,7 @@ export default function AiModelLimitsSection({ onDirtyChange }) {
     if (!newModelValid) return;
     setForm((prev) => [
       ...prev,
-      { model: trimmedNew, capacity_rpm: null, online: false, offline: false, user_rpm: String(DEFAULT_USER_RPM) },
+      { model: trimmedNew, offline: false, user_rpm: String(DEFAULT_USER_RPM) },
     ]);
     focusModelRef.current = trimmedNew;
     setNewModel("");

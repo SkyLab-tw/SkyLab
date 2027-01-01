@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import LoginPreflightPage from "./LoginPreflightPage";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
+import { advance, host, root, setupRoot } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   preflight: vi.fn(),
@@ -44,31 +44,21 @@ const RESULT_AT = 900;
 const SETTLED_AT = RESULT_AT + 6 * 260;
 const FINISH_AT = SETTLED_AT + 700;
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
   mocks.user = { role: "admin" };
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   vi.useRealTimers();
 });
 
-async function advance(ms) {
-  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-}
+setupRoot();
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<LoginPreflightPage />, client)); });
@@ -152,7 +142,22 @@ describe("LoginPreflightPage", () => {
     /* 失敗不等最短顯示時間 */
     await advance(SLACK);
     expect(title()).toBe("LoginPreflight.admin.errorTitle");
-    expect(count("LoginPreflight.status.fail")).toBe(6);
+    /* 檢查請求本身失敗時沒有任何一項的結果：六列顯示「未知」，不能全數打叉 */
+    expect(count("LoginPreflight.status.unknown")).toBe(6);
+    expect(count("LoginPreflight.status.fail")).toBe(0);
+    expect(host.querySelector("[role='alert']")).not.toBeNull();
+    expect(mocks.finishLoginPreflight).not.toHaveBeenCalled();
+  });
+
+  test("a student in the error state sees unknown rows, not failing ones", async () => {
+    mocks.user = { role: "student" };
+    mocks.preflight.mockRejectedValue({ status: 408, message: "timeout" });
+    await renderPage();
+    await advance(SLACK);
+    /* 學生端用專屬的「無法取得檢查結果」文案，不沿用「打叉的功能暫時不能用」 */
+    expect(title()).toBe("LoginPreflight.user.errorTitle");
+    expect(host.textContent).toContain("LoginPreflight.user.errorNotice");
+    expect(host.textContent).not.toContain("LoginPreflight.user.failedNotice");
     expect(host.querySelector("[role='alert']")).not.toBeNull();
     expect(mocks.finishLoginPreflight).not.toHaveBeenCalled();
   });

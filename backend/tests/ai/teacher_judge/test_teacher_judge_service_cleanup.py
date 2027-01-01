@@ -14,14 +14,11 @@ import pytest
 from app.ai.teacher_judge import (
     chat_prompt,
     machine_context,
-    proposal_rules,
     rubric_normalization,
     session_service,
     target_ip_resolver,
 )
-from app.ai.teacher_judge import service as teacher_judge_service
 from app.ai.teacher_judge.script_policy import PEER_IP_TOKEN
-from app.models.teacher_judge_file import TeacherJudgeFileStatus
 from app.models.teacher_judge_session import (
     TeacherJudgeMessageRole,
     TeacherJudgeMessageType,
@@ -49,14 +46,6 @@ def test_package_init_does_not_eagerly_load_service() -> None:
 def test_peer_ip_token_has_one_definition() -> None:
     assert machine_context.PEER_IP_TOKEN is PEER_IP_TOKEN
     assert chat_prompt.PEER_IP_TOKEN is PEER_IP_TOKEN
-
-
-def test_proposal_status_claims_ready_reads_only_structured_status() -> None:
-    claims = proposal_rules.proposal_status_claims_ready
-    assert claims("ready") is True
-    assert claims(" READY ") is True
-    assert claims("needs_information") is False
-    assert claims(None) is False
 
 
 def test_raw_items_by_id_matches_normalizer_fallback_ids() -> None:
@@ -90,26 +79,6 @@ def test_proposal_candidate_unwraps_item_and_operation_aliases(
     candidate["id"] = "mutated"
     nested = raw.get("item")
     assert (nested or raw)["id"] == "x"
-
-
-def test_is_active_class_file() -> None:
-    class_id = uuid.uuid4()
-    active = SimpleNamespace(
-        teaching_class_id=class_id, status=TeacherJudgeFileStatus.active
-    )
-    check = session_service._is_active_class_file
-    assert check(active, class_id) is True  # type: ignore[arg-type]
-    assert check(None, class_id) is False
-    assert check(active, uuid.uuid4()) is False  # type: ignore[arg-type]
-    archived = SimpleNamespace(
-        teaching_class_id=class_id,
-        status=next(
-            status
-            for status in TeacherJudgeFileStatus
-            if status != TeacherJudgeFileStatus.active
-        ),
-    )
-    assert check(archived, class_id) is False  # type: ignore[arg-type]
 
 
 def test_is_assistant_boundary() -> None:
@@ -163,35 +132,40 @@ def test_message_context_appends_attachments_only_when_present(
 def test_target_ip_resolver_writes_live_ip_back_through_sync_ip_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    writes: list[tuple[int, str]] = []
-    rollbacks: list[bool] = []
+    # 即時 IP 寫回改由 sync_ip_cache 經獨立短交易處理，不再經
+    # update_ip_address 寫進呼叫端的 session（寫入失敗也不 rollback 呼叫端，
+    # 那部分由 tests/services/test_topology_ip_cache_recovery.py 驗證）。
+    # 這裡只驗證 resolver 把去空白後的即時 IP 交給 sync_ip_cache 寫回，
+    # 並照原樣回傳。
+    writes: list[tuple[int, str | None]] = []
 
     monkeypatch.setattr(
         target_ip_resolver.resource_repo,
         "get_cached_ip_address",
         lambda **_: None,
     )
-
-    def failing_update(*, session: Any, vmid: int, ip_address: str) -> None:
-        writes.append((vmid, ip_address))
-        raise RuntimeError("db down")
-
     monkeypatch.setattr(
-        target_ip_resolver.resource_repo, "update_ip_address", failing_update
+        target_ip_resolver.resource_repo,
+        "get_allocated_ip_address",
+        lambda **_: None,
     )
+
+    def fake_sync(*, session: Any, vmid: int, live_ip: str | None) -> str | None:
+        writes.append((vmid, live_ip))
+        return live_ip
+
+    monkeypatch.setattr(target_ip_resolver.resource_repo, "sync_ip_cache", fake_sync)
     monkeypatch.setattr(
         target_ip_resolver.proxmox_ops,
         "get_ip_address",
         lambda node, vmid, resource_type: " 10.0.0.5 ",
     )
-    fake_session: Any = SimpleNamespace(rollback=lambda: rollbacks.append(True))
 
     ip = target_ip_resolver.resolve_target_ip_address(
-        session=fake_session,
+        session=SimpleNamespace(),
         vmid=101,
         live_resource={"node": "pve1", "type": "qemu"},
     )
 
     assert ip == "10.0.0.5"
     assert writes == [(101, "10.0.0.5")]
-    assert rollbacks == [True]

@@ -95,6 +95,15 @@ def test_teacher_run_response_keeps_vmid_needed_to_review_legacy_results(
     monkeypatch,
 ) -> None:
     db, class_id, judge_session, run = _completed_run()
+    # 先把內部欄位寫回 run，否則下面的 not in 斷言對沒有這些欄位的
+    # 測試資料永遠成立，驗不到回應過濾是否真的把它們濾掉。
+    document = dict(run.target_results_json or {})
+    target = dict(document["targets"][0])
+    target.update({"proxmox_node": "pve-1", "ip_address": "192.0.2.10"})
+    document["targets"] = [target]
+    run.target_results_json = document
+    db.add(run)
+    db.commit()
     monkeypatch.setattr(teacher_judge_sessions, "_access", lambda *args: None)
 
     result = teacher_judge_sessions.get_session_run(

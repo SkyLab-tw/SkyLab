@@ -10,7 +10,8 @@ import {
   planErrorKey,
   planRequestMessages,
   recentMessages,
-  streamStatusKey,
+  returnToClassId,
+  withoutReturnTo,
 } from "./taskState";
 
 describe("回答產生的過程", () => {
@@ -43,14 +44,6 @@ describe("回答產生的過程", () => {
     expect(applyStreamEvent(state, undefined)).toBe(state);
     expect(applyStreamEvent(state, { type: "delta", text: "b" })).not.toBe(state);
     expect(state).toEqual({ text: "a", tool: null });
-  });
-
-  test("等待時那一行字：查說明與查申請各有說法，其他工具用通用的，還沒用工具就不說", () => {
-    expect(streamStatusKey("read_help")).toBe("AiFloatingChat.statusReadHelp");
-    expect(streamStatusKey("get_my_requests")).toBe("AiFloatingChat.statusMyRequests");
-    expect(streamStatusKey("show_pages")).toBe("AiFloatingChat.statusWriting");
-    expect(streamStatusKey(null)).toBeNull();
-    expect(streamStatusKey(undefined)).toBeNull();
   });
 });
 
@@ -127,13 +120,6 @@ describe("送給規劃器的需求", () => {
     expect(planRequestMessages(history, {})).toEqual(history);
     expect(planRequestMessages(undefined, null)).toEqual([]);
   });
-
-  test("整份規劃請求穩定低於後端的字數上限", () => {
-    const facts = { purpose: "p".repeat(2_000), gpu: "q".repeat(2_000), display: "d".repeat(2_000), duration: "t".repeat(2_000), inferred: [] };
-    const messages = planRequestMessages([{ role: "user", content: "z".repeat(100_000) }], facts);
-    const total = messages.reduce((sum, item) => sum + item.content.length, 0);
-    expect(total).toBeLessThan(32 * 1024);
-  });
 });
 
 describe("失敗時的說法", () => {
@@ -157,17 +143,33 @@ describe("失敗時的說法", () => {
 });
 
 describe("教學環境編輯頁的分頁網址", () => {
-  test("步驟進到編輯頁，保留正在編輯的環境與返回班級的網址", () => {
-    expect(environmentStepPath("/course-template-management", undefined, "basic")).toBe("/course-template-management/new?tab=basic");
-    const path = "/course-template-management/env-42?returnTo=%2Fclass-setup%3FclassId%3D9%26step%3D3&tab=basic";
-    const target = environmentStepPath(path, undefined, "machines");
-    expect(target.split("?")[0]).toBe("/course-template-management/env-42");
-    expect(new URLSearchParams(target.split("?")[1]).get("returnTo")).toBe("/class-setup?classId=9&step=3");
-    expect(new URLSearchParams(target.split("?")[1]).get("tab")).toBe("machines");
-    // 人已經離開編輯頁：回到先前待過的那個環境，不另開新的
-    expect(environmentStepPath("/templates", target, "basic")).toContain("/course-template-management/env-42?");
-    const fromClass = environmentStepPath("/class-setup?classId=9&step=3", undefined, "basic");
-    expect(new URLSearchParams(fromClass.split("?")[1]).get("returnTo")).toBe("/class-setup?classId=9&step=3");
+  test("從建立班級出發時用目前班級覆寫 returnTo，不沿用先前去過的環境", () => {
+    const returnToFor = (classId) => encodeURIComponent(`/class-setup?classId=${classId}&step=3`);
+    // 先前去過的是班級 5 的編輯頁，現在做班級 9：開新的，不要帶回班級 5
+    const stale = `/course-template-management/env-5?returnTo=${returnToFor(5)}&tab=basic`;
+    const fromNine = environmentStepPath("/class-setup?classId=9&step=3", stale, "basic");
+    expect(fromNine.split("?")[0]).toBe("/course-template-management/new");
+    expect(new URLSearchParams(fromNine.split("?")[1]).get("returnTo")).toBe("/class-setup?classId=9&step=3");
+    // 先前去過的只是 /new?tab=basic（沒有 returnTo）：一樣要補上目前班級
+    const noReturnTo = environmentStepPath("/class-setup?classId=9&step=3", "/course-template-management/new?tab=basic", "machines");
+    expect(noReturnTo.split("?")[0]).toBe("/course-template-management/new");
+    const params = new URLSearchParams(noReturnTo.split("?")[1]);
+    expect(params.get("tab")).toBe("machines");
+    expect(params.get("returnTo")).toBe("/class-setup?classId=9&step=3");
+    // returnTo 指向同一個班級時，仍留在先前那個環境，returnTo 改成目前班級的第 3 步
+    const same = `/course-template-management/env-9?returnTo=${returnToFor(9)}&tab=basic`;
+    const kept = environmentStepPath("/class-setup?classId=9&step=1", same, "machines");
+    expect(kept.split("?")[0]).toBe("/course-template-management/env-9");
+    expect(new URLSearchParams(kept.split("?")[1]).get("returnTo")).toBe("/class-setup?classId=9&step=3");
+  });
+
+  test("returnTo 的班級 id 拿得到、拿不掉時保留其他參數", () => {
+    const path = "/course-template-management/new?returnTo=%2Fclass-setup%3FclassId%3D5%26step%3D3&tab=basic";
+    expect(returnToClassId(path)).toBe("5");
+    expect(withoutReturnTo(path)).toBe("/course-template-management/new?tab=basic");
+    expect(returnToClassId("/course-template-management/new?tab=basic")).toBeNull();
+    expect(withoutReturnTo("/course-template-management/env-42?tab=basic")).toBe("/course-template-management/env-42?tab=basic");
+    expect(returnToClassId("/course-template-management/new?returnTo=%2Ftemplates")).toBeNull();
   });
 
   test("只有某個環境的編輯頁才算，清單頁不算", () => {

@@ -13,7 +13,6 @@ from app.ai.teacher_judge.schemas import (
     TeacherJudgeScriptUpdateRequest,
 )
 from app.ai.teacher_judge.script_artifact_service import (
-    approve_artifact,
     archive_artifact,
     delete_artifact,
     get_artifact_public,
@@ -87,24 +86,6 @@ def get_class_teacher_judge_script(
         session=session,
         teaching_class_id=teaching_class_id,
         artifact_id=script_id,
-    )
-
-
-@router.post("/{script_id}/approve", response_model=TeacherJudgeScriptArtifactPublic)
-def approve_class_teacher_judge_script(
-    teaching_class_id: uuid.UUID,
-    script_id: uuid.UUID,
-    session: SessionDep,
-    current_user: InstructorUser,
-) -> TeacherJudgeScriptArtifactPublic:
-    _ensure_class_access(
-        session=session, teaching_class_id=teaching_class_id, current_user=current_user
-    )
-    return approve_artifact(
-        session=session,
-        teaching_class_id=teaching_class_id,
-        artifact_id=script_id,
-        approved_by=current_user.id,
     )
 
 

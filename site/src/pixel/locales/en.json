@@ -91,7 +91,6 @@
     ],
     "kicker": "Whole-class teaching",
     "summary": "The class wizard sets schedule, roster and environment; once an admin approves, every machine is built, and the AI tutor check runs on the whole class.",
-    "resultShort": "{{pass}} passed · {{fail}} didn't pass",
     "review": "Submitted, waiting for an admin to approve the class…",
     "retry": "Retry failed items",
     "retrying": "Resubmitting those machines; they're rebuilt once an admin approves…"
@@ -380,8 +379,6 @@
     }
   },
   "route": {
-    "title": "From the server room to your browser",
-    "desc": "Follow one machine: it's born in the server room, approved in the office, handed to a whole class, and finally opened in a student's browser.",
     "try": "Try it with Octo",
     "play": "Play the walkthrough",
     "playShort": "Play",
@@ -405,32 +402,25 @@
     },
     "stations": {
       "cloud": {
-        "title": "Servers become one resource pool",
-        "text": "SkyLab runs on Proxmox VE and pools the school's servers. Create VMs or containers from templates; snapshots and resizing happen on the web, and expired machines are reclaimed automatically."
+        "title": "Servers become one resource pool"
       },
       "placement": {
-        "title": "AI recommends, the scheduler places",
-        "text": "Describe your needs to the AI assistant to get a template, a spec and a filled-in request; at approval the scheduler picks the host by load."
+        "title": "AI recommends, the scheduler places"
       },
       "firewall": {
-        "title": "Draw a line, get a rule",
-        "text": "Draw lines on the topology map to allow traffic and the firewall rules are written for you; publish services by URL or port through the gateway."
+        "title": "Draw a line, get a rule"
       },
       "review": {
-        "title": "Capacity first, then approval",
-        "text": "Students request machines and pick a slot on the web; capacity is checked on submission and review, and admin-approved machines boot on time."
+        "title": "Capacity first, then approval"
       },
       "class": {
-        "title": "A whole class, built at once",
-        "text": "The class wizard sets schedule, roster and environment in one go; once an admin approves, every machine is built, and the classroom monitor shows the class during lessons."
+        "title": "A whole class, built at once"
       },
       "check": {
-        "title": "The AI tutor check runs on the class",
-        "text": "The AI tutor check runs this week's items on every machine, so you see who needs help and which item failed."
+        "title": "The AI tutor check runs on the class"
       },
       "browser": {
-        "title": "Open a browser, it's the machine",
-        "text": "Containers open a terminal and VMs a console desktop right in the browser, nothing to install; for SSH or remote desktop there's the SkyLab Connect desktop app."
+        "title": "Open a browser, it's the machine"
       }
     }
   },

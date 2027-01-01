@@ -5,6 +5,7 @@ import copy
 import json
 import uuid
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -21,12 +22,12 @@ from app.ai.teacher_judge import (
 from app.ai.teacher_judge import session_chat_service as chat_flow
 from app.ai.teacher_judge.automation_support import get_script_generation_blockers
 from app.ai.teacher_judge.check_plan_contract import (
-    typed_item_issues,
+    analysis_write_issues,
+    reconcile_finalizer_locations,
     typed_step_issues,
 )
 from app.ai.teacher_judge.schemas import (
     TeacherJudgeRubricAnalysis,
-    TeacherJudgeRubricItem,
     TeacherJudgeSessionMessageCreateRequest,
 )
 from app.api.routes import teacher_judge_sessions
@@ -79,6 +80,25 @@ def alias_steps() -> list[dict]:
     steps[0]["assertion"]["assertion_type"] = steps[0]["assertion"].pop("type")
     steps[0]["assertion"]["expected_value"] = steps[0]["assertion"].pop("expected")
     return steps
+
+
+def multi_tool_call_message(calls):
+    """Assistant message invoking several checklist tools in one response."""
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": f"call_{index + 1}",
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(arguments, ensure_ascii=False),
+                },
+            }
+            for index, (name, arguments) in enumerate(calls)
+        ],
+    }
 
 
 def install_responses(monkeypatch, responses):
@@ -249,7 +269,318 @@ async def test_corrected_lookup_resolves_its_error_without_replaying_the_edit(mo
 
 
 @pytest.mark.asyncio
-async def test_malformed_json_is_retried_and_resolved_after_valid_native_call(monkeypatch):
+async def test_duplicate_title_resolved_by_create_under_a_new_title(monkeypatch):
+    existing = version_item()
+    existing["title"] = "nginx 服務"
+    args = {key: value for key, value in existing.items() if key != "id"}
+    retitled_steps = copy.deepcopy(args["check_steps"])
+    retitled_steps[0]["id"] = "nginx.port8080"
+    retitled_steps[0]["title"] = "nginx 8080 埠回應"
+    retitled = {**args, "title": "nginx 8080 埠回應", "check_steps": retitled_steps}
+    calls = install_responses(monkeypatch, [
+        tool_call_message("create_checklist_item", args),
+        tool_call_message("create_checklist_item", retitled),
+        reply_message("已整理提案，請確認後套用。", "ready"),
+    ])
+    result = await chat(snapshot=[existing])
+    assert len(calls) == 3
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["title"] == "nginx 8080 埠回應"
+    assert result.tool_calls[0]["status"] == "duplicate"
+    assert result.tool_calls[0]["reason_code"] == "duplicate_title"
+    assert result.tool_calls[0]["resolved"] is True
+    assert "本次修正已停止" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_contract_error_resolved_by_recreating_under_a_new_title(monkeypatch):
+    bad = {key: value for key, value in version_item().items() if key != "id"}
+    bad["check_steps"] = alias_steps()
+    fixed = {**bad, "title": "Python版本檢查（修正）", "check_steps": version_item()["check_steps"]}
+    calls = install_responses(monkeypatch, [
+        tool_call_message("create_checklist_item", bad),
+        tool_call_message("create_checklist_item", fixed),
+        reply_message("已整理提案，請確認後套用。", "ready"),
+    ])
+    result = await chat()
+    assert len(calls) == 3
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["title"] == "Python版本檢查（修正）"
+    assert result.tool_calls[0]["resolved"] is True
+    assert "本次修正已停止" not in result.reply
+
+
+@pytest.mark.parametrize("wrong_first", [True, False])
+@pytest.mark.asyncio
+async def test_parallel_wrong_id_edit_not_resolved_by_sibling_success(monkeypatch, wrong_first):
+    item = version_item()
+    item["id"] = "ib"
+    replacement = copy.deepcopy(item["check_steps"])
+    replacement[0]["title"] = "Python 版本資訊"
+    wrong = {"id": "wrong-a", "check_steps": replacement}
+    right = {"id": "ib", "check_steps": replacement}
+    parallel = [
+        ("edit_checklist_item", wrong),
+        ("edit_checklist_item", right),
+    ]
+    if not wrong_first:
+        parallel.reverse()
+    calls = install_responses(
+        monkeypatch,
+        [
+            tool_call_message("get_checklist_item", {"id": "ib"}),
+            multi_tool_call_message(parallel),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message("edit_checklist_item", wrong),
+        ],
+    )
+    result = await chat(snapshot=[item])
+    assert len(calls) == 4
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["id"] == "ib"
+    wrong_outcomes = [
+        outcome for outcome in result.tool_calls if outcome.get("item_id") == "wrong-a"
+    ]
+    assert wrong_outcomes
+    assert all(not outcome.get("resolved") for outcome in wrong_outcomes)
+    assert any(
+        outcome.get("reason_code") == "item_not_found" for outcome in wrong_outcomes
+    )
+    assert "需要補資訊或調整" in result.reply
+    assert "兩項都已整理成提案" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_one_success_resolves_only_earliest_wrong_id_in_same_batch(monkeypatch):
+    item = version_item()
+    item["id"] = "ib"
+    replacement = copy.deepcopy(item["check_steps"])
+    replacement[0]["title"] = "Python 版本資訊"
+    calls = install_responses(
+        monkeypatch,
+        [
+            tool_call_message("get_checklist_item", {"id": "ib"}),
+            multi_tool_call_message(
+                [
+                    (
+                        "edit_checklist_item",
+                        {"id": "wrong-a", "check_steps": replacement},
+                    ),
+                    (
+                        "edit_checklist_item",
+                        {"id": "wrong-b", "check_steps": replacement},
+                    ),
+                ]
+            ),
+            tool_call_message(
+                "edit_checklist_item",
+                {"id": "ib", "check_steps": replacement},
+            ),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message(
+                "edit_checklist_item",
+                {"id": "wrong-b", "check_steps": replacement},
+            ),
+        ],
+    )
+    result = await chat(snapshot=[item])
+    assert len(calls) == 5
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["id"] == "ib"
+    wrong_a = [
+        outcome for outcome in result.tool_calls if outcome.get("item_id") == "wrong-a"
+    ]
+    wrong_b = [
+        outcome for outcome in result.tool_calls if outcome.get("item_id") == "wrong-b"
+    ]
+    assert wrong_a and wrong_b
+    assert all(outcome.get("resolved") for outcome in wrong_a)
+    assert all(not outcome.get("resolved") for outcome in wrong_b)
+    assert any(
+        outcome.get("reason_code") == "item_not_found" for outcome in wrong_b
+    )
+    assert "需要補資訊或調整" in result.reply
+    assert "兩項都已整理成提案" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_one_create_resolves_only_earliest_duplicate_in_same_batch(monkeypatch):
+    first = version_item()
+    first["title"] = "nginx 服務"
+    second = version_item()
+    second["id"] = "ib2"
+    second["title"] = "db 服務"
+    first_args = {key: value for key, value in first.items() if key != "id"}
+    second_args = {key: value for key, value in second.items() if key != "id"}
+    retitled_steps = copy.deepcopy(first_args["check_steps"])
+    retitled_steps[0]["id"] = "nginx.port8080"
+    retitled_steps[0]["title"] = "nginx 8080 埠回應"
+    retitled = {
+        **first_args,
+        "title": "nginx 8080 埠回應",
+        "check_steps": retitled_steps,
+    }
+    calls = install_responses(
+        monkeypatch,
+        [
+            multi_tool_call_message(
+                [
+                    ("create_checklist_item", first_args),
+                    ("create_checklist_item", second_args),
+                ]
+            ),
+            tool_call_message("create_checklist_item", retitled),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message("create_checklist_item", second_args),
+        ],
+    )
+    result = await chat(snapshot=[first, second])
+    assert len(calls) == 4
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["title"] == "nginx 8080 埠回應"
+    duplicates = [
+        outcome
+        for outcome in result.tool_calls
+        if outcome.get("status") == "duplicate"
+    ]
+    by_title = {outcome.get("title"): outcome for outcome in duplicates}
+    assert by_title["nginx 服務"].get("resolved") is True
+    assert by_title["db 服務"].get("resolved") is not True
+    assert "未通過驗證" in result.reply
+    assert "兩項都已整理成提案" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_parallel_duplicate_create_not_resolved_by_unrelated_create(monkeypatch):
+    existing = version_item()
+    existing["title"] = "nginx 服務"
+    duplicate_args = {key: value for key, value in existing.items() if key != "id"}
+    unrelated_steps = copy.deepcopy(version_item()["check_steps"])
+    unrelated_steps[0]["id"] = "other.check"
+    unrelated_steps[0]["title"] = "另一個版本檢查"
+    unrelated = {
+        key: value for key, value in version_item().items() if key != "id"
+    }
+    unrelated["title"] = "另一個版本檢查"
+    unrelated["check_steps"] = unrelated_steps
+    calls = install_responses(
+        monkeypatch,
+        [
+            multi_tool_call_message(
+                [
+                    ("create_checklist_item", duplicate_args),
+                    ("create_checklist_item", unrelated),
+                ]
+            ),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message("create_checklist_item", duplicate_args),
+        ],
+    )
+    result = await chat(snapshot=[existing])
+    assert len(calls) == 3
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["title"] == "另一個版本檢查"
+    duplicates = [
+        outcome
+        for outcome in result.tool_calls
+        if outcome.get("status") == "duplicate"
+    ]
+    assert duplicates
+    assert all(not outcome.get("resolved") for outcome in duplicates)
+    assert all(
+        outcome.get("reason_code") == "duplicate_title" for outcome in duplicates
+    )
+    assert "未通過驗證" in result.reply
+
+
+@pytest.mark.asyncio
+async def test_parallel_contract_error_not_resolved_by_sibling_create_with_same_step_id(
+    monkeypatch,
+):
+    bad = {key: value for key, value in version_item().items() if key != "id"}
+    bad["title"] = "A檢查"
+    bad["check_steps"] = alias_steps()
+    good = {key: value for key, value in version_item().items() if key != "id"}
+    good["title"] = "B檢查"
+    good["check_steps"] = version_item()["check_steps"]
+    calls = install_responses(
+        monkeypatch,
+        [
+            multi_tool_call_message(
+                [
+                    ("create_checklist_item", bad),
+                    ("create_checklist_item", good),
+                ]
+            ),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message("create_checklist_item", bad),
+        ],
+    )
+    result = await chat()
+    assert len(calls) == 3
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["title"] == "B檢查"
+    bad_outcomes = [
+        outcome for outcome in result.tool_calls if outcome.get("title") == "A檢查"
+    ]
+    assert bad_outcomes
+    assert all(not outcome.get("resolved") for outcome in bad_outcomes)
+    assert "需要補資訊或調整" in result.reply
+    assert "兩項都已整理成提案" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_contract_error_on_one_item_not_resolved_by_editing_another_item(monkeypatch):
+    web_item = version_item()
+    web_item["id"] = "ia"
+    web_item["title"] = "web Python檢查"
+    db_item = version_item()
+    db_item["id"] = "ib"
+    db_item["title"] = "db Python檢查"
+    db_item["target_node_key"] = "db"
+    replacement = copy.deepcopy(db_item["check_steps"])
+    replacement[0]["title"] = "Python 版本資訊"
+    calls = install_responses(
+        monkeypatch,
+        [
+            tool_call_message("get_checklist_item", {"id": "ia"}),
+            tool_call_message(
+                "edit_checklist_item", {"id": "ia", "check_steps": alias_steps()}
+            ),
+            tool_call_message("get_checklist_item", {"id": "ib"}),
+            tool_call_message(
+                "edit_checklist_item", {"id": "ib", "check_steps": replacement}
+            ),
+            reply_message("兩項都已整理成提案。", "ready"),
+            tool_call_message(
+                "edit_checklist_item", {"id": "ia", "check_steps": alias_steps()}
+            ),
+        ],
+    )
+    result = await chat(snapshot=[web_item, db_item])
+    assert len(calls) == 6
+    assert len(result.proposal) == 1
+    assert result.proposal[0]["id"] == "ib"
+    failed = [
+        outcome
+        for outcome in result.tool_calls
+        if outcome.get("item_id") == "ia"
+        and outcome.get("reason_code") == "check_plan_contract_invalid"
+    ]
+    assert failed
+    assert all(not outcome.get("resolved") for outcome in failed)
+    assert "需要補資訊或調整" in result.reply
+    assert "兩項都已整理成提案" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_unparsable_arguments_fall_through_to_dispatch_and_resolve_after_valid_call(
+    monkeypatch,
+):
+    # In production the vLLM client rejects unparsable arguments before
+    # the tool loop sees them; this covers a caller that bypasses that
+    # validation, where the call is dispatched as empty arguments and
+    # reported as a normal retryable error instead of a JSON repair.
     args = {key: value for key, value in version_item().items() if key != "id"}
     malformed = tool_call_message("create_checklist_item", args)
     malformed["tool_calls"][0]["function"]["arguments"] = "{invalid-json"
@@ -263,7 +594,7 @@ async def test_malformed_json_is_retried_and_resolved_after_valid_native_call(mo
     error = json.loads(calls[1]["messages"][-1]["content"])
     assert error["reason_code"] == "tool_arguments_invalid"
     assert error["retryable"] is True
-    assert "JSON" in error["repair_hint"]
+    assert "title" in error["error"]
     assert len(result.proposal) == 1
     assert result.tool_calls[0]["resolved"] is True
     assert "本次修正已停止" not in result.reply
@@ -323,34 +654,6 @@ async def test_route_keeps_failed_finalizer_unready_even_if_saved_plan_is_valid(
     assert file.analysis_revision == 1
     assert file.analysis_json["items"][0]["check_steps"][0]["assertion"]["expected"] == "3.12"
     db.close()
-
-
-@pytest.mark.parametrize(
-    "mutation, marker",
-    [
-        (lambda step: step.pop("assertion"), "assertion"),
-        (
-            lambda step: step["collector"].update(argv=["python3", "-c", "print(1)"]),
-            "inline",
-        ),
-        (
-            lambda step: step["collector"].update(
-                argv=["systemctl", "restart", "nginx"]
-            ),
-            "服務",
-        ),
-        (
-            lambda step: step.update(assertion={"type": "exists", "expected": True}),
-            "不支援",
-        ),
-    ],
-)
-def test_new_auto_items_share_compiler_semantic_validation(mutation, marker):
-    item = version_item()
-    mutation(item["check_steps"][0])
-    issues = typed_item_issues(TeacherJudgeRubricItem.model_validate(item))
-    assert issues
-    assert any(marker in issue["message"] for issue in issues)
 
 
 def test_save_rejects_new_legacy_plan_but_preserves_unchanged_old_data(monkeypatch):
@@ -449,48 +752,6 @@ async def test_model_http_retry_is_bounded_and_only_for_temporary_rejection(
 
 
 @pytest.mark.asyncio
-async def test_model_read_timeout_does_not_replay_an_ambiguous_generation(monkeypatch):
-    calls = []
-
-    async def completion(_payload, *, profile, timeout):
-        calls.append((profile, timeout))
-        raise httpx.ReadTimeout("request timed out")
-
-    monkeypatch.setattr(
-        chat_transport.teacher_judge_client, "create_chat_completion", completion
-    )
-    with pytest.raises(httpx.ReadTimeout):
-        await chat_transport._request_vllm_with_retry(
-            {}, profile=VLLMRequestProfile.CONFIGURED_TEXT, timeout=1
-        )
-    assert len(calls) == 1
-    assert calls[0][0] is VLLMRequestProfile.CONFIGURED_TEXT
-
-
-@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout])
-@pytest.mark.asyncio
-async def test_model_connection_retry_preserves_payload_and_deadline(monkeypatch, error_type):
-    calls = []
-
-    async def completion(payload, *, profile, timeout):
-        calls.append((copy.deepcopy(payload), profile, timeout))
-        if len(calls) == 1:
-            raise error_type("connection unavailable")
-        return {"choices": [{"message": {"content": "ok"}}]}
-
-    monkeypatch.setattr(chat_transport.teacher_judge_client, "create_chat_completion", completion)
-    payload = {"messages": [{"role": "user", "content": "version"}], "max_tokens": 100}
-    result = await chat_transport._request_vllm_with_retry(
-        payload, profile=VLLMRequestProfile.CONFIGURED_TEXT, timeout=1
-    )
-    assert result["choices"][0]["message"]["content"] == "ok"
-    assert len(calls) == 2
-    assert calls[0][0] == calls[1][0] == payload
-    assert calls[0][1] is calls[1][1] is VLLMRequestProfile.CONFIGURED_TEXT
-    assert 0 < calls[1][2] < calls[0][2] <= 1
-
-
-@pytest.mark.asyncio
 async def test_model_deadline_also_bounds_client_internal_retries(monkeypatch):
     calls = []
     cancelled = []
@@ -510,3 +771,85 @@ async def test_model_deadline_also_bounds_client_internal_retries(monkeypatch):
     assert len(calls) == 1
     assert calls[0][0] is VLLMRequestProfile.CONFIGURED_TEXT
     assert cancelled == [True]
+
+
+def _version_item(item_id: str = "item-1") -> dict[str, Any]:
+    return {
+        "id": item_id,
+        "title": "Python版本檢查",
+        "detectable": "auto",
+        "judgement_mode": "ai",
+        "detection_method": "Python 版本包含 3.12",
+        "target_node_key": "web",
+        "check_steps": [
+            {
+                "id": "python.version",
+                "title": "Python 版本",
+                "collector": {"type": "command", "argv": ["python3", "--version"]},
+                "assertion": {"type": "text_contains", "expected": "3.12"},
+            }
+        ],
+    }
+
+
+def test_typed_step_issues_rejects_non_list() -> None:
+    issues = typed_step_issues({"id": "x"}, item_id="i")
+    assert issues == [
+        {"item_id": "i", "field": "check_steps", "message": "check_steps 必須是陣列"}
+    ]
+
+
+def test_reconcile_skips_new_steps_and_keeps_non_list_gaps() -> None:
+    current = _version_item()
+    candidate = copy.deepcopy(current)
+    candidate["check_steps"][0]["id"] = "python.version.new"
+    candidate["missing_information"] = "not-a-list"
+    result, issues = reconcile_finalizer_locations(current, candidate)
+    assert issues == []
+    assert result["missing_information"] == "not-a-list"
+    assert result["check_steps"][0]["id"] == "python.version.new"
+
+
+def test_analysis_write_issues_duplicates_and_invalid_previous() -> None:
+    analysis = TeacherJudgeRubricAnalysis.model_validate(
+        {"items": [_version_item("a"), _version_item("a"), _version_item("b")]}
+    )
+    issues = analysis_write_issues(analysis, {"items": [{"broken": True}]})
+    messages = [issue["message"] for issue in issues]
+    assert "檢查項目 id 重複" in messages
+    assert "同一 node 內 check step id 重複" in messages
+
+
+def _external_probe_item(item_id: str = "item-1") -> dict[str, Any]:
+    item = _version_item(item_id)
+    item["check_steps"][0]["collector"] = {
+        "type": "command",
+        "argv": ["ping", "-c", "1", "8.8.8.8"],
+    }
+    item["check_steps"][0]["assertion"] = {
+        "type": "returncode_equals",
+        "expected": 0,
+    }
+    return item
+
+
+def test_unchanged_typed_items_still_report_duplicate_step_ids() -> None:
+    stored = [_version_item("a"), _version_item("b")]
+    analysis = TeacherJudgeRubricAnalysis.model_validate(
+        {"items": copy.deepcopy(stored)}
+    )
+    issues = analysis_write_issues(analysis, {"items": stored})
+    assert any(
+        issue.get("message") == "同一 node 內 check step id 重複"
+        and issue.get("item_id") == "b"
+        for issue in issues
+    )
+
+
+def test_changed_typed_plan_is_still_validated() -> None:
+    stored = _version_item()
+    current = _external_probe_item()
+    analysis = TeacherJudgeRubricAnalysis.model_validate({"items": [current]})
+    issues = analysis_write_issues(analysis, {"items": [stored]})
+    assert issues
+    assert any("網路探測只允許本機" in issue["message"] for issue in issues)

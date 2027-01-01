@@ -1,7 +1,8 @@
 /**
  * setup.js
  * 首次安裝初始化精靈（/api/v1/setup/*）。
- * 全部是免登入端點，只在後端 `system_setup.completed` 為 false 時可用；完成後一律 403。
+ * 只在後端 `system_setup.completed` 為 false 時可用；完成後一律 403。
+ * 第一步建立管理員免登入，之後的請求會由 api.js 自動帶上管理員的 token。
  */
 
 import { apiGet, apiPost, apiPut } from "./api";
@@ -12,6 +13,16 @@ import {
 
 /** PVE 測試連線／建立連線會實際打到 Proxmox，逾時要比一般請求長 */
 const PROXMOX_TIMEOUT_MS = 90_000;
+
+/** 依表單的 api_timeout 放寬 PVE 請求逾時：後端逐節點查詢，每次呼叫
+    都受 api_timeout 限制；固定 90 秒會在 api_timeout 設到 300 秒時
+    比單次呼叫還短，導致回應遺失。至少留 90 秒，並放寬到數次呼叫
+    依 api_timeout 連續進行的時間。 */
+export function proxmoxTimeoutMs(body) {
+  const apiTimeout = Number(body?.api_timeout);
+  if (!Number.isFinite(apiTimeout) || apiTimeout <= 0) return PROXMOX_TIMEOUT_MS;
+  return Math.max(PROXMOX_TIMEOUT_MS, apiTimeout * 2000 + 30_000);
+}
 /** Gateway 的測試與安裝狀態都要先 SSH 連上去 */
 const GATEWAY_TIMEOUT_MS = 45_000;
 
@@ -28,12 +39,12 @@ export const SetupService = {
 
   /** 步驟二：用表單內容測試 PVE 連線，回 { success, is_cluster, nodes, storages, error } */
   testProxmox(body) {
-    return apiPost("/api/v1/setup/proxmox/test", body, { timeoutMs: PROXMOX_TIMEOUT_MS });
+    return apiPost("/api/v1/setup/proxmox/test", body, { timeoutMs: proxmoxTimeoutMs(body) });
   },
 
   /** 步驟二：建立第一組 PVE 連線並同步節點／Storage */
   createProxmox(body) {
-    return apiPost("/api/v1/setup/proxmox", body, { timeoutMs: PROXMOX_TIMEOUT_MS });
+    return apiPost("/api/v1/setup/proxmox", body, { timeoutMs: proxmoxTimeoutMs(body) });
   },
 
   /** 步驟三：設定實驗室 IP 網段（欄位同 IP 管理頁的子網設定） */

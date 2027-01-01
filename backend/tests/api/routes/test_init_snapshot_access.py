@@ -12,8 +12,7 @@ from datetime import UTC, date, datetime, time
 from typing import Any
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.api.routes import resource_details as routes
 from app.exceptions import PermissionDeniedError
@@ -24,6 +23,7 @@ from app.models import (
     User,
     UserRole,
 )
+from tests.utils.sqlite import sqlite_engine
 
 VMID = 105
 INFO = {"vmid": VMID, "node": "pve1", "type": "qemu"}
@@ -41,10 +41,7 @@ ENROLLED_TEACHER = _teacher("enrolled-teacher@example.edu")
 
 @pytest.fixture()
 def db() -> Iterator[Session]:
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 

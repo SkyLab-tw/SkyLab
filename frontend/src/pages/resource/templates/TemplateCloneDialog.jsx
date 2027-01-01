@@ -51,6 +51,10 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
   const [count, setCount] = useState("1");
   const [cores, setCores] = useState(template?.default_cores || 2);
   const [memory, setMemory] = useState(template?.default_memory || 2048);
+  /* 滑桿的起始數字只是讓控制項有位置可放；範本沒給規格時，沒動過滑桿就不能當使用者指定，
+     送出時要留 null，交給後端沿用範本規格 */
+  const [coresTouched, setCoresTouched] = useState(false);
+  const [memoryTouched, setMemoryTouched] = useState(false);
   const [password, setPassword] = useState("");
   const [start, setStart] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -68,11 +72,22 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
     enabled: Boolean(template?.id) && allowPassword && template?.resource_type === "qemu",
   });
   const isWindows = detailQuery.data?.is_windows === true;
+  /* 清單的規格最優先；單一範本查詢只用這次開視窗之後成功抓到的結果回填，
+     舊快取不準蓋掉清單的新規格，抓取失敗時也不用舊值頂替 */
+  const freshDetail = detailQuery.isFetchedAfterMount && !detailQuery.isError ? detailQuery.data : undefined;
+  const knownCores = template?.default_cores ?? freshDetail?.default_cores ?? null;
+  const knownMemory = template?.default_memory ?? freshDetail?.default_memory ?? null;
+  useEffect(() => {
+    if (!coresTouched && knownCores != null && cores !== knownCores) setCores(knownCores);
+  }, [coresTouched, knownCores, cores]);
+  useEffect(() => {
+    if (!memoryTouched && knownMemory != null && memory !== knownMemory) setMemory(knownMemory);
+  }, [memoryTouched, knownMemory, memory]);
   /* GPU 不可跨 PVE 連線：只列出與範本同叢集的 GPU。需要 GPU 的範本才抓（TanStack Query，不輪詢） */
   const gpuQuery = useGpuOptionsQuery(template?.node ? { node: template.node } : undefined, { enabled: needsGpu });
   const gpuData = gpuQuery.data;
   /* 首載失敗後切回視窗的重試期間仍算失敗（不閃回載入中、不重複提示）：沒資料時 v5 每次重抓都清掉 isError */
-  const gpuLoadError = useLoadError(gpuQuery).error;
+  const { error: gpuLoadError, retry: retryGpu } = useLoadError(gpuQuery);
   const gpuFailed = needsGpu && gpuData === undefined && Boolean(gpuLoadError);
   const gpuOptions = (needsGpu ? gpuData : undefined) ?? NO_GPU_OPTIONS;
   const gpuLoading = needsGpu && gpuData === undefined && !gpuFailed;
@@ -83,8 +98,8 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
   const [gpuMappingId, setGpuMappingId] = useState("");
   const [gpuProfile, setGpuProfile] = useState("");
 
-  const coresMax = Math.max(8, template?.default_cores || 0);
-  const memoryMax = Math.max(32768, template?.default_memory || 0);
+  const coresMax = Math.max(8, knownCores || 0);
+  const memoryMax = Math.max(32768, knownMemory || 0);
   const coreTicks = [...new Set([1, 2, 4, 6, 8, coresMax])].sort((a, b) => a - b);
   const memoryTicks = [
     ...new Set([1024, 8192, 16384, 24576, 32768, memoryMax]),
@@ -147,8 +162,8 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
       const res = await TemplatesService.clone(template.id, {
         hostname: hostname.trim() || null,
         count: clampedCount,
-        cores: Number(cores),
-        memory: Number(memory),
+        cores: coresTouched ? Number(cores) : (knownCores ?? null),
+        memory: memoryTouched ? Number(memory) : (knownMemory ?? null),
         login_password: allowPassword && password ? password : null,
         gpu_mapping_id: needsGpu ? gpuMappingId : null,
         gpu_mdev_profile: needsGpu && isMdevGpu(selectedGpu) && effectiveGpuProfile
@@ -156,11 +171,21 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
           : null,
         start,
       });
-      toast.success(
-        (res?.tasks?.length ?? 0) > 1
-          ? t("TemplateCloneDialog.cloneQueuedMultiple", { count: res.tasks.length })
-          : t("TemplateCloneDialog.cloneQueuedSingle"),
-      );
+      const queued = res?.tasks?.length ?? 0;
+      /* 部分入列失敗時已送出的任務仍在建立：要顯示失敗筆數，免得使用者重送整批造成重複機器。
+         後端沒給 failed_count 時用「請求數 - 已送出數」推算 */
+      const failed = Math.max(Number(res?.failed_count) || 0, clampedCount - queued);
+      if (failed > 0) {
+        toast.warning(
+          t("TemplateCloneDialog.cloneQueuedPartial", { queued, failed, total: clampedCount }),
+        );
+      } else {
+        toast.success(
+          queued > 1
+            ? t("TemplateCloneDialog.cloneQueuedMultiple", { count: queued })
+            : t("TemplateCloneDialog.cloneQueuedSingle"),
+        );
+      }
       onClose();
     } catch (e) {
       toast.error(e?.message ?? t("TemplateCloneDialog.cloneFailed"));
@@ -173,6 +198,7 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
   return (
     <Modal
       closing={closing}
+      busy={busy}
       onClose={onClose}
       closeButton
       size="md"
@@ -181,7 +207,7 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
       description={t("TemplateCloneDialog.description")}
       actions={
         <>
-          <button type="button" className={styles.btnSecondary} onClick={onClose}>
+          <button type="button" className={styles.btnSecondary} onClick={onClose} disabled={busy}>
             {t("TemplateCloneDialog.cancel")}
           </button>
           <button
@@ -234,7 +260,11 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
       <div className={styles.field}>
         <div className={styles.sliderLabelRow}>
           <label htmlFor="clone-cores">{t("TemplateCloneDialog.coresLabel")}</label>
-          <span className={styles.sliderValue}>{t("TemplateCloneDialog.coresValue", { cores })}</span>
+          <span className={styles.sliderValue}>
+            {!coresTouched && knownCores == null
+              ? t("TemplateCloneDialog.specFollowsTemplate")
+              : t("TemplateCloneDialog.coresValue", { cores })}
+          </span>
         </div>
         <input
           id="clone-cores"
@@ -244,7 +274,10 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
           step={1}
           className={styles.slider}
           value={cores}
-          onChange={(e) => setCores(Number(e.target.value))}
+          onChange={(e) => {
+            setCores(Number(e.target.value));
+            setCoresTouched(true);
+          }}
         />
         <div className={styles.sliderTicks}>
           {coreTicks.map((v) => (
@@ -258,7 +291,11 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
       <div className={styles.field}>
         <div className={styles.sliderLabelRow}>
           <label htmlFor="clone-memory">{t("TemplateCloneDialog.memoryLabel")}</label>
-          <span className={styles.sliderValue}>{(memory / 1024).toFixed(1)} GB</span>
+          <span className={styles.sliderValue}>
+            {!memoryTouched && knownMemory == null
+              ? t("TemplateCloneDialog.specFollowsTemplate")
+              : `${(memory / 1024).toFixed(1)} GB`}
+          </span>
         </div>
         <input
           id="clone-memory"
@@ -268,7 +305,10 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
           step={512}
           className={styles.slider}
           value={memory}
-          onChange={(e) => setMemory(Number(e.target.value))}
+          onChange={(e) => {
+            setMemory(Number(e.target.value));
+            setMemoryTouched(true);
+          }}
         />
         <div className={styles.sliderTicks}>
           {memoryTicks.map((v) => (
@@ -350,10 +390,19 @@ export default function TemplateCloneDialog({ template, closing = false, onClose
                 </option>
               ))}
             </select>
-            {!gpuLoading && usableGpuOptions.length === 0 && (
+            {gpuFailed ? (
               <span className={styles.fieldWarn}>
-                {t("TemplateCloneDialog.gpuNoneWarning")}
+                {t("TemplateCloneDialog.gpuLoadFailed")}{" "}
+                <button type="button" className={styles.btnSecondary} onClick={() => retryGpu()}>
+                  {t("Error.retry", { ns: "common" })}
+                </button>
               </span>
+            ) : (
+              !gpuLoading && usableGpuOptions.length === 0 && (
+                <span className={styles.fieldWarn}>
+                  {t("TemplateCloneDialog.gpuNoneWarning")}
+                </span>
+              )
             )}
           </div>
           {gpuProfiles.length > 0 && (

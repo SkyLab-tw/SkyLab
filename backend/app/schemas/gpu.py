@@ -32,6 +32,8 @@ class GPUProfileOption(BaseModel):
     vram_mb: int = Field(default=0, description="每 instance framebuffer (MB)")
     max_instances: int = Field(default=0, description="單張實體卡最大 instance 數")
     creatable: bool = Field(default=False, description="目前記憶體是否還放得下這個 profile")
+    # 不可建時的逐規格原因（已在地化，例如和目前掛著的規格相同）；可建時為 None
+    blocked_reason: str | None = None
 
 
 class GPUDeviceMap(BaseModel):

@@ -15,6 +15,7 @@ import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
 import useTableFit from "../../../hooks/useTableFit";
 import EmptyState from "../../../components/EmptyState/EmptyState";
+import ErrorState from "../../../components/ErrorState/ErrorState";
 import styles from "../CourseOperations.module.scss";
 import { environmentSpecs } from "../nodeSpecs";
 import PageHeader from "../../../components/PageHeader/PageHeader";
@@ -249,7 +250,7 @@ export default function CourseTemplateManagementPage() {
     </div>
 
     <section>
-      {loading ? <LoadingState /> : !rows.length ? <EmptyState icon="view_quilt" title={t("CourseTemplateManagementPage.emptyTitle")}
+      {loading ? <LoadingState /> : templatesView.error ? <ErrorState onRetry={templatesView.retry} /> : !rows.length ? <EmptyState icon="view_quilt" title={t("CourseTemplateManagementPage.emptyTitle")}
         action={templates.length
           ? <button type="button" className={styles.btnSecondary} onClick={() => { setQuery(""); setStatus("all"); }}><MIcon name="filter_alt_off" size={16} />{t("EmptyState.clearFilters", { ns: "common" })}</button>
           : <button type="button" className={styles.btnPrimary} onClick={() => navigate("/course-template-management/new")}><MIcon name="add" size={16} />{t("CourseTemplateManagementPage.createEnvBtn")}</button>} /> : <div ref={fit.ref} className={styles.envTableWrap} data-guide="course-tpl-table"><DataTable

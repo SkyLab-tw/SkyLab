@@ -79,16 +79,6 @@ class ChatMessage(BaseModel):
         return clean_prompt_text(text)
 
 
-class ChatResponse(BaseModel):
-    request_id: str | None = None
-    reply: str = Field(..., description="AI text reply.")
-    prompt_tokens: int = Field(default=0)
-    completion_tokens: int = Field(default=0)
-    total_tokens: int = Field(default=0)
-    elapsed_seconds: float = Field(default=0.0)
-    tokens_per_second: float = Field(default=0.0)
-
-
 class ExtractedIntent(BaseModel):
     goal_summary: str = Field(..., description="Summary of the user's final goal.")
     role: str = Field(default="student")
@@ -97,6 +87,7 @@ class ExtractedIntent(BaseModel):
     needs_public_web: bool = Field(default=False)
     needs_database: bool = Field(default=False)
     requires_gpu: bool = Field(default=False)
+    gpu_declined: bool = Field(default=False)
     needs_windows: bool = Field(default=False)
     needs_desktop: bool = Field(default=False)
 
@@ -158,6 +149,7 @@ class RecommendationFormContext(BaseModel):
     hostname: ShortText | None = None
     reason: ReasonText | None = None
     lxc_os_image: ShortText | None = None
+    lxc_template_id: int | None = None
     vm_template_id: int | None = None
     username: ShortText | None = None
     cores: int | None = Field(default=None, ge=1)
@@ -211,6 +203,10 @@ class RecommendationRequest(BaseModel):
     budget_mode: str = Field(default="balanced")
     expected_users: int = Field(default=1, ge=1, le=100000)
     requires_gpu: bool = False
+    # 使用者明確回答「不需要 GPU」時為真；與「沒提到 GPU」區分，規劃時不可沿用表單殘留的卡
+    gpu_declined: bool = False
+    # 配置模式問到的用途摘要（乾淨的單一用途），服務名稱取不到時用它而不是整段對話
+    purpose: ShortText | None = None
     needs_windows: bool = False
     needs_desktop: bool = False
     needs_public_web: bool = False

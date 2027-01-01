@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime, time
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.exceptions import PermissionDeniedError
 from app.models import (
@@ -22,6 +22,7 @@ from app.models import (
     UserRole,
 )
 from app.services.monitoring import monitoring_service
+from tests.utils.sqlite import sqlite_engine
 
 CLASS_VMID = 501
 PERSONAL_VMID = 502
@@ -29,15 +30,13 @@ PERSONAL_VMID = 502
 
 @pytest.fixture
 def db(monkeypatch: pytest.MonkeyPatch) -> Iterator[Session]:
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             User.__table__,  # type: ignore[attr-defined]
             TeachingClass.__table__,  # type: ignore[attr-defined]
             Resource.__table__,  # type: ignore[attr-defined]
             ResourceShare.__table__,  # type: ignore[attr-defined]
-        ],
+        ]
     )
     monkeypatch.setattr(
         monitoring_service.proxmox_service,

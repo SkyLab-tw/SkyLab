@@ -250,7 +250,7 @@ AI_REQUEST_DURATION = Histogram(
     "Duration of public logical requests and individual System AI model calls",
     labelnames=("source", "model", "stream", "request_type", "outcome"),
     registry=REGISTRY,
-    buckets=(0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0),
+    buckets=(0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0),
 )
 AI_TIME_TO_FIRST_TOKEN = Histogram(
     "skylab_ai_time_to_first_token_seconds",
@@ -280,7 +280,7 @@ AI_PROXY_QUEUE_WAIT = Histogram(
     "Cumulative admission wait per terminated logical Campus AI proxy request",
     labelnames=("model",),
     registry=REGISTRY,
-    buckets=(0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 45, 60, 70, 75),
+    buckets=(0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 45, 60, 70, 75, 90, 105, 120, 130),
 )
 AI_PROXY_ADMISSION_REJECTIONS = Counter(
     "skylab_ai_proxy_admission_rejections_total",
@@ -350,7 +350,7 @@ _AI_GENERATION_POST_PATHS = frozenset({
     "/ai-proxy/chat/completions", "/ai-proxy/completions", "/ai-proxy/responses",
     "/ai-proxy/embeddings", "/ai-proxy/decisions",
     "/ai/assistant/chat", "/ai/pve-log/chat",
-    "/ai/template-recommendation/chat", "/ai/template-recommendation/recommend",
+    "/ai/template-recommendation/recommend",
     "/teaching-classes/{teaching_class_id}/judge/sessions/{session_id}/messages",
 })
 

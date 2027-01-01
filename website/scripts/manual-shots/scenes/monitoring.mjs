@@ -1,14 +1,17 @@
 // Manual page: manual/monitoring.md
 import { D, H, MIN, NOW, ago } from "../lib/mock.mjs";
-import { GB, main, stableTokens, toastOf, waitToast } from "../mocks/infra.mjs";
+import { GB, main, toastOf, waitToast } from "../mocks/infra.mjs";
+import { useMiningExemptions } from "../mocks/system.mjs";
 
 const unix = (ms) => (NOW - ms) / 1000;
 
 const TASKS = [
   "process_due_request_starts", "process_due_request_stops", "process_expired_requests", "process_expired_unprovisioned_requests",
-  "process_pending_deletions", "process_recurrence_windows", "process_scheduled_boot", "process_auto_stops",
+  "process_pending_deletions", "process_pending_backup_purges", "process_orphan_ip_allocations", "enforce_removed_uplinks", "purge_expired_recycle_bin", "keep_trashed_machines_stopped",
+  "reap_stale_script_runs", "reap_stale_task_records", "process_recurrence_windows", "process_scheduled_boot", "process_auto_stops",
   "process_quick_practice_lifecycle", "process_resource_alerts", "process_ttl_lifecycle", "process_idle_detection",
-  "process_mining_detection", "process_snapshot_cleanup", "process_system_health_alerts",
+  "process_mining_detection", "process_snapshot_cleanup", "reap_stale_batch_jobs", "requeue_stalled_batch_jobs",
+  "process_system_health_alerts",
 ];
 
 function health(m) {
@@ -109,10 +112,10 @@ function rrd() {
 }
 
 function routes(m) {
-  stableTokens(m);
   const st = m.state;
   st.alerts = alerts(m);
   st.incidents = incidents(m);
+  useMiningExemptions(m);
   const ov = overview();
   m.use([
     ["GET", /^\/api\/v1\/monitoring\/system-health$/, () => health(m)],

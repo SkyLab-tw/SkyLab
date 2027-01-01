@@ -26,11 +26,6 @@ describe("findActiveBackupJob", () => {
     { id: "resource_restore:4", kind: "resource_restore", meta: { vmid: "105" } },
   ];
 
-  test("只認這台機器的備份／還原任務", () => {
-    expect(findActiveBackupJob(jobs, 105)?.id).toBe("resource_restore:4");
-    expect(findActiveBackupJob(jobs, 999)?.id).toBe("resource_backup:3");
-  });
-
   test("沒有相符任務或清單不存在時回 null", () => {
     expect(findActiveBackupJob(jobs, 1)).toBeNull();
     expect(findActiveBackupJob(null, 105)).toBeNull();

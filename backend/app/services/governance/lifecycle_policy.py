@@ -17,6 +17,8 @@ class TtlAction(str, enum.Enum):
     warn = "warn"      # 到期前通知擁有者
     stop = "stop"      # 已到期：排程自動關機
     delete = "delete"  # 寬限期滿：進刪除佇列
+    # 從資源回收桶還原回來時已過期：告訴擁有者最快哪時會刪、要申請延期
+    restored_notice = "restored_notice"
     none = "none"
 
 
@@ -39,6 +41,72 @@ def expiry_datetime(expiry_date: date) -> datetime:
 DELETION_RETRY_AFTER_HOURS = 24
 
 
+def restored_deletion_at(
+    *,
+    expiry_date: date | None,
+    now: datetime,
+    warn_days: int,
+    grace_delete_days: int,
+) -> datetime | None:
+    """機器從資源回收桶還原給使用者時，最早什麼時候才可以被 TTL 刪除。
+
+    在回收桶期間 TTL 看不到這台，到期通知、關機與寬限期都沒有發生過，所以已經到期
+    的機器從還原這一刻重新給一段完整的寬限期；不這樣做的話，過了原本寬限期的機器
+    一還原，下一輪就被永久刪除。
+
+    寬限天數可以設成 0（到期即刪），平常靠到期前 ``warn_days`` 天的通知讓使用者有
+    時間反應；還原時那段時間已經過了（或只剩一部分），所以至少給 ``warn_days`` 天。
+
+    回 None 表示照原本的到期日走就好：還沒進入到期前通知的期間，或到期日加寬限期
+    本來就還有 ``warn_days`` 天以上。
+    """
+    if expiry_date is None:
+        return None
+    expiry_at = expiry_datetime(expiry_date)
+    if now >= expiry_at:
+        return now + timedelta(days=max(grace_delete_days, warn_days))
+    # 先減再比：到期日可以遠到 9999 年，往後加會溢位
+    notice = timedelta(days=warn_days)
+    if expiry_at - now >= notice - timedelta(days=grace_delete_days):
+        return None
+    return now + notice
+
+
+def granted_deletion_at(
+    *,
+    expiry_date: date | None,
+    scheduled_deletion_at: datetime | None,
+    now: datetime,
+) -> datetime | None:
+    """還原時由 ``restored_deletion_at`` 定的最早可刪除時間；沒有定過或已經過了回 None。
+
+    不管現在到期了沒：還沒到期、但還原時被補足時間的機器也有值。
+
+    ``scheduled_deletion_at`` 有兩個寫入來源：還原寫的是未來的時間，這之前不可以刪；
+    TTL 把機器排進刪除佇列時寫的是當下，之後看起來一定是過去。
+    """
+    if expiry_date is None or scheduled_deletion_at is None:
+        return None
+    scheduled_at = _as_utc(scheduled_deletion_at)
+    return scheduled_at if scheduled_at > now else None
+
+
+def held_until(
+    *,
+    expiry_date: date | None,
+    scheduled_deletion_at: datetime | None,
+    now: datetime,
+) -> datetime | None:
+    """已到期、但刪除時間還沒到（見 ``granted_deletion_at``）就回那個時間。"""
+    if expiry_date is None or now < expiry_datetime(expiry_date):
+        return None
+    return granted_deletion_at(
+        expiry_date=expiry_date,
+        scheduled_deletion_at=scheduled_deletion_at,
+        now=now,
+    )
+
+
 def decide_ttl_action(
     *,
     expiry_date: date | None,
@@ -57,10 +125,48 @@ def decide_ttl_action(
 
     expiry_at = expiry_datetime(expiry_date)
 
+    # 從資源回收桶還原回來、重新給了寬限期的機器：時間到之前不刪，和一般寬限期一樣
+    # 只關機；停著的不會走到關機那封信，所以另外通知一次（已經排進刪除的不用再通知）。
+    # 時間到了還沒延期，就接到下面「排過刪除卻沒成功」的重排規則去刪。
+    if (
+        held_until(
+            expiry_date=expiry_date,
+            scheduled_deletion_at=scheduled_deletion_at,
+            now=now,
+        )
+        is not None
+    ):
+        if is_running:
+            return TtlAction.stop
+        if not deletion_pending and ttl_stop_email_due(
+            expiry_date=expiry_date, expiry_notified_at=expiry_notified_at
+        ):
+            return TtlAction.restored_notice
+        return TtlAction.none
+
     # 寬限期滿：進刪除佇列（優先於 stop — 即使還在跑，刪除流程會處理）
     if now >= expiry_at + timedelta(days=grace_delete_days):
         if scheduled_deletion_at is None:
-            return TtlAction.delete
+            # 還沒排過刪除：刪除前必須先寄過這次到期的「將自動關機」通知，
+            # 並從通知時間起算寬限期。TTL 停用期間到期、或寬限期被調短時，
+            # 到期日加寬限期可能早已過去，但擁有者從未收到通知也不能直接刪。
+            if grace_delete_days == 0:
+                # 到期即刪：靠到期前 warn_days 天的通知讓使用者反應
+                return TtlAction.delete
+            if expiry_notified_at is not None and _as_utc(
+                expiry_notified_at
+            ) >= expiry_at and now >= _as_utc(
+                expiry_notified_at
+            ) + timedelta(days=grace_delete_days):
+                return TtlAction.delete
+            if ttl_stop_email_due(
+                expiry_date=expiry_date, expiry_notified_at=expiry_notified_at
+            ):
+                # 還沒寄過關機通知：先走通知與關機（即使已停著也要寄通知），
+                # 通知送出後 expiry_notified_at 會被蓋成通知時間，之後才會刪
+                return TtlAction.stop
+            # 已寄過通知、但通知後寬限期還沒過：停著就等、還在跑就先關機
+            return TtlAction.stop if is_running else TtlAction.none
         # 排程過但刪除單已 failed/cancelled（或當時 PVE 查不到而只記了時間），
         # 機器就這樣永遠留著 —— scheduled_deletion_at 有值會讓後續每個 tick
         # 都判成「已處理」。隔一段時間重排一次，直到真的有刪除單在跑。

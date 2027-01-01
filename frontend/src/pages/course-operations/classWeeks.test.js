@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isWeekVisible, parseStudentEmails, visibleWeekCount, weekFilesPayload } from "./classWeeks";
+import { isWeekVisible, parseStudentEmails, visibleWeekCount } from "./classWeeks";
 
 describe("parseStudentEmails", () => {
   it("accepts common separators, normalizes case, and removes duplicates", () => {
@@ -55,19 +55,5 @@ describe("visibleWeekCount", () => {
     expect(isWeekVisible({ status: "completed" })).toBe(true);
     expect(isWeekVisible({ status: "draft" })).toBe(false);
     expect(isWeekVisible(undefined)).toBe(false);
-  });
-});
-
-describe("weekFilesPayload", () => {
-  it("只送已上傳檔案的 id，不帶 storage_key", () => {
-    expect(weekFilesPayload([
-      { id: 7, filename: "lab.pdf", storage_key: "hack.task", target_path: "/root/lab.pdf" },
-      { id: "file-2", filename: "notes.md" },
-      { filename: "還沒上傳.pdf" },
-    ])).toEqual([
-      { id: "7", target_path: "/root/lab.pdf" },
-      { id: "file-2", target_path: null },
-    ]);
-    expect(weekFilesPayload(undefined)).toEqual([]);
   });
 });

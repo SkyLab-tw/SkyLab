@@ -179,5 +179,6 @@ def build_chat_payload(
         "top_p": chat_transport.settings.VLLM_TOP_P,
         "top_k": chat_transport.settings.VLLM_TOP_K,
         "repetition_penalty": chat_transport.settings.VLLM_REPETITION_PENALTY,
+        **chat_transport.sampling_extras(),
         "response_format": {"type": "json_object"},
     }

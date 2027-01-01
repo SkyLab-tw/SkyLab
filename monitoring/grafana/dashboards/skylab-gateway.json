@@ -67,7 +67,9 @@
           },
           "expr": "max(skylab_dependency_up{component=\"gateway\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -149,7 +151,9 @@
           },
           "expr": "max(up{job=\"gateway-node\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -231,7 +235,9 @@
           },
           "expr": "max(up{job=\"gateway-nginx\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -311,9 +317,11 @@
             "type": "prometheus",
             "uid": "skylab-prometheus"
           },
-          "expr": "max(nginx_up{job=\"gateway-nginx\"})",
+          "expr": "max(nginx_up{job=\"gateway-nginx\"}) or max(up{job=\"gateway-nginx\"}) * 0",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -395,7 +403,9 @@
           },
           "expr": "sum(nginx_connections_active{job=\"gateway-nginx\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
@@ -457,7 +467,9 @@
           },
           "expr": "time() - max(node_boot_time_seconds{job=\"gateway-node\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {

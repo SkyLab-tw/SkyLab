@@ -5,10 +5,13 @@
   刪除整個班級、週次與對話一起連帶刪除時，因為檢查時機太早而失敗。
 
 同一週還有多個對話時無法建立唯一鍵，這裡先檢查並停下來，不會自動刪任何資料；
-請先在 backend 容器內執行清理指令：
+請先用 prestart 服務執行清理指令（不要用 backend 服務：它依賴 prestart 先跑
+完 migration，會再次停在這裡）：
 
-    uv run python app/cleanup_judge_sessions.py            # 乾跑，列出會刪什麼
-    uv run python app/cleanup_judge_sessions.py --apply    # 實際刪除
+    docker compose run --rm prestart alembic upgrade tjsub03
+    docker compose run --rm prestart python app/cleanup_judge_sessions.py            # 乾跑，列出會刪什麼
+    docker compose run --rm prestart python app/cleanup_judge_sessions.py --apply    # 實際刪除
+    docker compose up -d                                                             # 讓 prestart 升到最新版
 
 Revision ID: tjweek01
 Revises: tjsub03
@@ -45,8 +48,9 @@ def upgrade() -> None:
     if duplicated_weeks:
         raise RuntimeError(
             f"{duplicated_weeks} 個週次有多個 AI導師檢查對話，無法套用「一週一個對話」。"
-            "請先 `alembic upgrade tjsub03`，再執行 `python app/cleanup_judge_sessions.py --apply`，"
-            "最後 `alembic upgrade heads`。"
+            "請先執行 `docker compose run --rm prestart alembic upgrade tjsub03`，"
+            "再執行 `docker compose run --rm prestart python app/cleanup_judge_sessions.py --apply`，"
+            "最後執行 `docker compose up -d` 讓 prestart 升到最新版。"
         )
 
     op.drop_index(_OLD_INDEX, table_name=_TABLE)

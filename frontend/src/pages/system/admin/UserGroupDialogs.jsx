@@ -52,7 +52,7 @@ function GroupRow({ group, busy, onRename, onImport, onDelete }) {
         <button type="button" className={styles.actionBtn} disabled={busy} title={t("UserGroups.importCsv")} aria-label={t("UserGroups.importCsvAria", { name: group.name })} onClick={() => onImport(group)}>
           <MIcon name="upload" size={17} />
         </button>
-        <button type="button" className={styles.actionBtn} disabled={busy || editing} title={t("UserGroups.rename")} aria-label={t("UserGroups.renameAria", { name: group.name })} onClick={() => setEditing(true)}>
+        <button type="button" className={styles.actionBtn} disabled={busy || editing} title={t("UserGroups.rename")} aria-label={t("UserGroups.renameAria", { name: group.name })} onClick={() => { setName(group.name); setEditing(true); }}>
           <MIcon name="edit" size={17} />
         </button>
         <button type="button" className={styles.actionBtnDanger} disabled={busy} title={t("UserGroups.delete")} aria-label={t("UserGroups.deleteAria", { name: group.name })} onClick={() => onDelete(group)}>
@@ -184,11 +184,13 @@ export function GroupPickDialog({ mode, groups, defaultGroupId, count, busy, clo
     () => (groups.some((group) => group.id === defaultGroupId) ? defaultGroupId : groups[0]?.id ?? ""),
   );
   const isAdd = mode === "add";
+  /* 所選群組可能在背景刷新後被別人刪掉：state 還留著舊 id 時，
+     以「清單裡找得到」為準，不讓選單默默顯示另一個群組 */
+  const selectedGroup = groups.find((item) => item.id === groupId) ?? null;
 
   function submit(event) {
     event.preventDefault();
-    const group = groups.find((item) => item.id === groupId);
-    if (group && !busy) onSubmit(group);
+    if (selectedGroup && !busy) onSubmit(selectedGroup);
   }
 
   return (
@@ -201,8 +203,8 @@ export function GroupPickDialog({ mode, groups, defaultGroupId, count, busy, clo
       title={isAdd ? t("UserGroups.addTitle", { count }) : t("UserGroups.removeTitle", { count })}
       actions={(
         <>
-          <button type="button" className={styles.btnSecondary} onClick={onClose}>{t("AdminPage.cancel")}</button>
-          <button type="submit" className={styles.btnPrimary} disabled={busy || !groupId}>
+          <button type="button" className={styles.btnSecondary} onClick={onClose} disabled={busy}>{t("AdminPage.cancel")}</button>
+          <button type="submit" className={styles.btnPrimary} disabled={busy || !selectedGroup}>
             {isAdd ? t("UserGroups.addSubmit") : t("UserGroups.removeSubmit")}
           </button>
         </>
@@ -213,7 +215,10 @@ export function GroupPickDialog({ mode, groups, defaultGroupId, count, busy, clo
       ) : (
         <label className={styles.field}>
           <span>{t("UserGroups.groupLabel")}</span>
-          <select value={groupId} onChange={(event) => setGroupId(event.target.value)} autoFocus>
+          <select value={selectedGroup ? groupId : ""} onChange={(event) => setGroupId(event.target.value)} autoFocus>
+            {!selectedGroup && (
+              <option value="" disabled>{t("UserGroups.reselectGroup")}</option>
+            )}
             {groups.map((group) => (
               <option key={group.id} value={group.id}>{group.name}</option>
             ))}

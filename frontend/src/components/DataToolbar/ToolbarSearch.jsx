@@ -28,7 +28,10 @@ export default function ToolbarSearch({ value, onChange, placeholder, clearable 
         ref={inputRef}
         value={value}
         onChange={(event) => onChange(event.target.value)}
-        onKeyDown={(event) => { if (event.key === "Escape" && value) onChange(""); }}
+        onKeyDown={(event) => {
+          // 組字中的 Esc 是取消這次選字（注音、倉頡、日文輸入法），不是清搜尋字；keyCode 229 是某些瀏覽器組字期間的標記
+          if (event.key === "Escape" && value && !event.nativeEvent.isComposing && event.keyCode !== 229 && event.nativeEvent.keyCode !== 229) onChange("");
+        }}
         placeholder={placeholder}
         aria-label={placeholder}
       />

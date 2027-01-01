@@ -10,7 +10,6 @@ from jwt.exceptions import InvalidTokenError
 from pydantic import ValidationError
 
 from app.api.deps import (
-    CurrentUser,
     SessionDep,
     TokenDep,
     enforce_account_rate_limit,
@@ -110,11 +109,16 @@ async def login_ldap(
     session: SessionDep, body: LdapLoginRequest
 ) -> Token | TotpChallenge:
     """以校園 LDAP/AD 帳號登入。"""
-    await _enforce_login_account_limit(f"ldap:{body.username}")
+    # 先正規化帳號再加前綴：enforce_account_rate_limit 只 strip 字串兩端，
+    # 前綴加在前面之後帳號開頭的空白會留在字串中間，每多一個空白就是一把
+    # 新的計次 key；目錄比對又會忽略前後與重複空白，所以帳號必須先整理好，
+    # 並把整理後的帳號交給目錄查詢。
+    username = " ".join(body.username.split()).lower()
+    await _enforce_login_account_limit(f"ldap:{username}")
     return await run_in_threadpool(
         ldap_auth_service.login_ldap,
         session=session,
-        username=body.username,
+        username=username,
         password=body.password,
     )
 
@@ -252,11 +256,14 @@ async def refresh_token(session: SessionDep, body: RefreshTokenRequest) -> Token
 @router.post("/login/logout")
 async def logout(
     token: TokenDep,
-    current_user: CurrentUser,
     response: Response,
     body: RefreshTokenRequest | None = None,
 ) -> Message:
     """Revoke the current access token (and optional refresh token) by JTI.
+
+    不依賴 CurrentUser：access token 已過期時也要能登出，否則依賴驗證
+    會先回 401、走不到撤銷，refresh token 會留在黑名單外繼續可用。
+    auth_service.logout 只驗簽、不驗效期，過期的 token 照樣撤銷。
 
     The blacklist entry expires automatically once the token would have
     expired, so revocation incurs zero ongoing storage cost.

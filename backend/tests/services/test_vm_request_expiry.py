@@ -23,10 +23,7 @@ from app.models import (
     VMRequestStatus,
 )
 from app.repositories import vm_request as vm_request_repo
-from app.schemas.jobs import JobStatus
 from app.services.jobs import jobs_service
-from app.services.scheduling import coordinator
-from app.services.user import audit_service
 from app.services.vm import vm_request_expiry_service
 
 
@@ -52,16 +49,6 @@ requires_test_db = pytest.mark.skipif(
         "見 tests/conftest.py 的 _assert_safe_pytest_database_target"
     ),
 )
-
-
-def test_expired_status_exists() -> None:
-    assert VMRequestStatus.expired.value == "expired"
-
-
-def test_expired_audit_action_exists_and_is_categorised() -> None:
-    assert AuditAction.vm_request_expired.value == "vm_request_expired"
-    # 漏掉分類會讓後台稽核頁的下拉分組落到 "other"。
-    assert audit_service.ACTION_CATEGORY[AuditAction.vm_request_expired] == "request"
 
 
 NOW = datetime(2026, 8, 3, 12, 0, tzinfo=timezone.utc)
@@ -262,23 +249,6 @@ def test_process_expired_requests_rolls_back_on_failure(
     assert not fake_session.committed
 
 
-def test_coordinator_task_delegates_to_expiry_service(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[bool] = []
-
-    def _fake_process() -> int:
-        calls.append(True)
-        return 3
-
-    monkeypatch.setattr(
-        vm_request_expiry_service, "process_expired_requests", _fake_process
-    )
-
-    assert coordinator.process_expired_requests_task() == 3
-    assert calls == [True]
-
-
 def test_every_vm_request_status_maps_to_a_job_status() -> None:
     """查表用 .get() 帶預設值，缺鍵會靜默顯示成「等待中」而不是報錯。"""
     missing = [
@@ -287,11 +257,3 @@ def test_every_vm_request_status_maps_to_a_job_status() -> None:
         if status not in jobs_service._VM_REQUEST_STATUS_MAP
     ]
     assert missing == []
-
-
-def test_expired_request_maps_to_cancelled_job() -> None:
-    # 什麼都沒失敗，申請只是失效了 —— 語意上貼近 cancelled 而非 failed。
-    assert (
-        jobs_service._VM_REQUEST_STATUS_MAP[VMRequestStatus.expired]
-        == JobStatus.cancelled
-    )

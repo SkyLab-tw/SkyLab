@@ -596,17 +596,8 @@ strong.reviewStatValue { font-size: $font-size-14; }
   @include btn-secondary;
 }
 
-.btnDangerOutline {
-  @include btn-danger-outline;
-}
-
 .iconBtn {
   @include btn-icon;
-}
-
-/* 單獨使用，不要跟 .iconBtn 疊：一般款的 hover 文字色會蓋掉紅字 */
-.iconBtnDanger {
-  @include btn-icon($danger: true);
 }
 
 /* 週次列上的動作選單鈕（⋮）：列本身已有選中淡底，鈕不再疊白底細框方塊（像框中框）；
@@ -629,15 +620,6 @@ strong.reviewStatValue { font-size: $font-size-14; }
   padding: $spacing-24;
   border-radius: $radius-16;
 }
-.cardTitle {
-  display: flex;
-  align-items: center;
-  gap: $spacing-8;
-  font-size: $font-size-16;
-  font-weight: $font-weight-700;
-  color: var(--color-text-primary);
-}
-
 .mutedText {
   font-size: $font-size-14;
   color: var(--color-text-muted);
@@ -902,11 +884,6 @@ strong.reviewStatValue { font-size: $font-size-14; }
   padding-right: 4px;
 }
 
-/* 刪除鈕靠右貼齊表格邊緣 */
-.rubricTableRow > .rubricActionsCell {
-  padding-right: $spacing-16;
-}
-
 .tableActions {
   display: flex;
   align-items: center;
@@ -1050,8 +1027,6 @@ strong.reviewStatValue { font-size: $font-size-14; }
   font-size: $font-size-12;
   line-height: 1.5;
 }
-
-.detectItemWide { grid-column: 1 / -1; }
 
 .detBadge {
   @include badge-base;
@@ -2003,6 +1978,13 @@ strong.reviewStatValue { font-size: $font-size-14; }
   line-height: 1.5;
 }
 
+/* 檢查表上方的提案阻擋提示：左右內距與上面提案卡片的外距對齊，上下留 8px，
+   不貼著面板左緣或下方表頭 */
+.proposalBlockerHint {
+  margin: 0;
+  padding: $spacing-8 $spacing-16;
+}
+
 .sessionItem:hover {
   background: var(--color-hover);
 }
@@ -2543,13 +2525,17 @@ strong.reviewStatValue { font-size: $font-size-14; }
   .rubricTableRow > .rubricDetectabilityCell { grid-column: 2; grid-row: 1; text-align: left; }
   .detailToggle { grid-column: 3; grid-row: 1; }
   .rubricTableRow > .rubricActionsCell { grid-column: 4; grid-row: 1; padding: 0; }
+  // 操作欄標了 data-align="end"，table-base 的靠右規則權重較高、卡片版仍會給它 24px 右內距；
+  // 清零要用同等權重的選擇器，不然刪除鈕會離卡片右緣多出 24px
+  .rubricTable:not([data-layout="cards"]) > tbody > tr > .rubricActionsCell:last-child {
+    padding: 0;
+  }
   .rubricTitleCell { grid-column: 1 / -1; grid-row: 2; }
   .tableField .rubricTitleInput { min-height: 44px; }
   .rubricDescriptionCell { grid-column: 1 / -1; grid-row: 3; }
   .rubricMethodLabel { display: flex; }
   .rubricMethodText { min-height: 0; padding: 4px 0; }
   .rubricTargetSummary { margin: 4px 0 0; }
-  .detectGrid { grid-template-columns: minmax(0, 1fr); }
   .rubricActionBar { gap: $spacing-8; }
   .checkWorkPane .rubricActionBar { padding: $spacing-16; }
 }
@@ -2583,20 +2569,6 @@ strong.reviewStatValue { font-size: $font-size-14; }
     will-change: auto;
   }
 }
-/* ── 表單欄位 ── */
-.field {
-  @include form-field;
-
-  select {
-    @include form-control;
-  }
-}
-
-/* 送出時未填的欄位：紅框標示並被聚焦（雙類名壓過 .dialogField input 這類巢狀選擇器） */
-.fieldInvalid.fieldInvalid {
-  @include form-control-invalid;
-}
-
 /* ── 學生總覽展開後的單台機器卡 ── */
 .reviewMachineFoot {
   display: flex;

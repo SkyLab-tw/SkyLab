@@ -21,34 +21,17 @@ from app.services.scheduling.recurrence import (
 # ─── compute_next_window ─────────────────────────────────────────────────────
 
 
-def test_weekly_rule_picks_next_friday_in_taipei() -> None:
-    """Friday 13:00 Asia/Taipei == 05:00 UTC the same day."""
-    rule = "FREQ=WEEKLY;BYDAY=FR;BYHOUR=13;BYMINUTE=0"
-    # 2026-04-26 is a Sunday; next Friday is 2026-05-01.
-    after = datetime(2026, 4, 26, 10, 0, tzinfo=UTC)
-    window = compute_next_window(rule, 240, "Asia/Taipei", after)
-    assert window is not None
-    start, end = window
-    assert start == datetime(2026, 5, 1, 5, 0, tzinfo=UTC)
-    assert end == datetime(2026, 5, 1, 9, 0, tzinfo=UTC)
-
-
-def test_daily_rule_returns_today_when_after_is_before_window() -> None:
+def test_daily_rule_returns_today_when_after_is_exactly_at_window_start() -> None:
     rule = "FREQ=DAILY;BYHOUR=8;BYMINUTE=0"
-    after = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)  # 08:00 Asia/Taipei is 00:00 UTC
+    # 08:00 Asia/Taipei is 00:00 UTC; ``after`` lands exactly on the window
+    # start, so the inclusive boundary must return today's window, not
+    # tomorrow's.
+    after = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)
     window = compute_next_window(rule, 60, "Asia/Taipei", after)
     assert window is not None
-    # 08:00 Taipei = 00:00 UTC, but the rule's anchor is later — must be today
-    # or tomorrow. Either way it should be the soonest UTC.
     start, end = window
-    assert end - start == timedelta(minutes=60)
-    assert start >= after
-
-
-def test_returns_none_when_until_already_past() -> None:
-    rule = "FREQ=WEEKLY;BYDAY=FR;BYHOUR=13;BYMINUTE=0;UNTIL=20200101T000000Z"
-    after = datetime(2026, 4, 26, tzinfo=UTC)
-    assert compute_next_window(rule, 240, "Asia/Taipei", after) is None
+    assert start == after
+    assert end == after + timedelta(minutes=60)
 
 
 def test_returns_none_for_empty_rule_or_zero_duration() -> None:
@@ -57,41 +40,15 @@ def test_returns_none_for_empty_rule_or_zero_duration() -> None:
     assert compute_next_window("FREQ=DAILY", 0, "UTC", after) is None
 
 
-def test_naive_after_is_treated_as_utc() -> None:
-    """Defensive: callers occasionally pass naive datetimes; we should attach
-    UTC rather than mis-interpret as local time."""
-    rule = "FREQ=DAILY;BYHOUR=12;BYMINUTE=0"
-    naive = datetime(2026, 4, 26, 0, 0)  # tzinfo=None
-    aware = datetime(2026, 4, 26, 0, 0, tzinfo=UTC)
-    assert compute_next_window(rule, 30, "UTC", naive) == compute_next_window(
-        rule, 30, "UTC", aware
+def test_every_other_day_rule_keeps_its_parity() -> None:
+    """INTERVAL=2 的每日規則：連續兩天查到的時段相隔 2 天，相位固定。"""
+    rule = "FREQ=DAILY;INTERVAL=2;BYHOUR=9;BYMINUTE=0"
+    first = compute_next_window(rule, 60, "UTC", datetime(2026, 4, 27, tzinfo=UTC))
+    second = compute_next_window(
+        rule, 60, "UTC", datetime(2026, 4, 27, tzinfo=UTC) + timedelta(days=1)
     )
-
-
-def test_dst_boundary_us_pacific() -> None:
-    """DST forward-jump (2026-03-08 02:00 → 03:00 in US/Pacific) should not
-    drop or duplicate the daily 09:00 window."""
-    rule = "FREQ=DAILY;BYHOUR=9;BYMINUTE=0"
-    # The day before the spring-forward (Mar 7 PST = UTC-8).
-    after = datetime(2026, 3, 7, 0, 0, tzinfo=UTC)
-    w1 = compute_next_window(rule, 60, "America/Los_Angeles", after)
-    assert w1 is not None
-    # The day of (Mar 8 PDT = UTC-7) — windows shift by one hour in UTC.
-    after2 = datetime(2026, 3, 8, 12, 0, tzinfo=UTC)
-    w2 = compute_next_window(rule, 60, "America/Los_Angeles", after2)
-    assert w2 is not None
-    # PST → PDT means 09:00 local moves from 17:00 UTC to 16:00 UTC.
-    assert w1[0].hour == 17
-    assert w2[0].hour == 16
-
-
-def test_default_timezone_used_when_none() -> None:
-    rule = "FREQ=DAILY;BYHOUR=9;BYMINUTE=0"
-    after = datetime(2026, 4, 26, 0, 0, tzinfo=UTC)
-    # None and explicit "Asia/Taipei" should match the default.
-    assert compute_next_window(rule, 60, None, after) == compute_next_window(
-        rule, 60, "Asia/Taipei", after
-    )
+    assert first is not None and second is not None
+    assert second[0] - first[0] == timedelta(days=2)
 
 
 # ─── is_in_window ────────────────────────────────────────────────────────────

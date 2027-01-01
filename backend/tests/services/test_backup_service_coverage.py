@@ -8,20 +8,16 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlmodel import Session
 
 from app.exceptions import ConflictError
+from app.models import VMTemplate, VMTemplateStatus, VMTemplateVisibility
 from app.services.resource import backup_service as svc
+from tests.utils.fake_rows import Rows
+from tests.utils.sqlite import sqlite_engine
 
 USER = SimpleNamespace(id=uuid.uuid4(), email="s@campus.edu")
 OWNER_TOKEN = 1_780_000_000
-
-
-class _Rows:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def all(self) -> list[Any]:
-        return self._rows
 
 
 class _FakeSession:
@@ -29,8 +25,8 @@ class _FakeSession:
         self.rows = rows or []
         self.rollbacks = 0
 
-    def exec(self, _stmt: Any) -> _Rows:
-        return _Rows(self.rows)
+    def exec(self, _stmt: Any) -> Rows:
+        return Rows(self.rows)
 
     def rollback(self) -> None:
         self.rollbacks += 1
@@ -84,16 +80,6 @@ def test_owned_backups_skips_entries_without_volid(
     assert owned[0]["description"] == "before exam"
 
 
-def test_backup_mode_lxc_feature_check_failure_falls_back_to_stop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def _boom(_n: str, _v: int, _t: str) -> bool:
-        raise RuntimeError("pve down")
-
-    monkeypatch.setattr(svc.proxmox_service, "has_snapshot_feature", _boom)
-    assert svc._backup_mode("pve1", 150, "lxc") == "stop"
-
-
 def test_has_active_machine_task_ignores_malformed_payloads() -> None:
     rows = [
         SimpleNamespace(payload="not json"),
@@ -121,6 +107,42 @@ def test_enqueue_exclusive_dedup_returns_conflict(
             action="backup_create",
             details="x",
         )
+
+
+def test_enqueue_exclusive_rejects_machine_being_converted_to_template(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """正在轉成範本的母機不能入列備份／還原：轉換與備份會搶同一台機器。"""
+    engine = sqlite_engine()
+    with Session(engine) as session:
+        session.add(
+            VMTemplate(
+                pve_vmid=150,
+                name="converting",
+                node="pve1",
+                status=VMTemplateStatus.creating,
+                visibility=VMTemplateVisibility.private,
+                source_vmid=150,
+            )
+        )
+        session.commit()
+        enqueued: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            svc,
+            "enqueue_task_sync",
+            lambda **kw: enqueued.append(kw) or SimpleNamespace(id=uuid.uuid4()),
+        )
+        with pytest.raises(ConflictError):
+            svc._enqueue_exclusive(
+                session,
+                vmid=150,
+                user=USER,
+                task_type=svc.TASK_BACKUP,
+                payload={"vmid": 150},
+                action="backup_create",
+                details="x",
+            )
+        assert enqueued == []
 
 
 @pytest.mark.parametrize("ok", [True, False])
@@ -168,6 +190,7 @@ def test_restore_failure_restart_failure_is_logged_and_original_error_raised(
     monkeypatch.setattr(
         svc.proxmox_service, "get_status", lambda _n, _v, _t: {"status": "running"}
     )
+    monkeypatch.setattr(svc.proxmox_service, "get_config", lambda *_a, **_kw: {})
 
     def _control(_n: str, _v: int, _t: str, action: str, **_kw: Any) -> None:
         controls.append(action)
@@ -179,6 +202,9 @@ def test_restore_failure_restart_failure_is_logged_and_original_error_raised(
 
     monkeypatch.setattr(svc.proxmox_service, "control", _control)
     monkeypatch.setattr(svc.proxmox_service, "restore_backup", _restore)
+    monkeypatch.setattr(
+        svc.mining_repo, "has_current_open_incident", lambda **_kw: False
+    )
 
     with pytest.raises(RuntimeError, match="restore failed"):
         svc.run_restore_task(

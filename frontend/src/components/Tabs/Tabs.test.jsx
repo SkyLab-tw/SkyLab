@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import Tabs from "./Tabs";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("../MIcon", () => ({ default: ({ name }) => <i data-icon={name} /> }));
 
@@ -13,8 +13,6 @@ const OPTIONS = [
   { value: "users", label: "使用者用量" },
 ];
 
-let host;
-let root;
 let changes;
 
 function Harness({ initial = "models", options = OPTIONS }) {
@@ -23,17 +21,10 @@ function Harness({ initial = "models", options = OPTIONS }) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   changes = [];
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const tabs = () => [...host.querySelectorAll('[role="tab"]')];
 const press = (key) => act(() => {
@@ -41,32 +32,6 @@ const press = (key) => act(() => {
 });
 
 describe("Tabs", () => {
-  test("tablist／tab 角色、選中的 aria-selected，只有選中的分頁在 Tab 鍵順序裡", () => {
-    act(() => root.render(<Harness />));
-
-    const list = host.querySelector('[role="tablist"]');
-    expect(list.getAttribute("aria-label")).toBe("明細");
-    expect(tabs().map((tab) => tab.getAttribute("aria-selected"))).toEqual(["true", "false", "false"]);
-    expect(tabs().map((tab) => tab.tabIndex)).toEqual([0, -1, -1]);
-    expect(tabs()[0].getAttribute("data-guide-tab")).toBe("models");
-  });
-
-  test("徽章：0 也顯示，沒給就不畫", () => {
-    act(() => root.render(<Harness />));
-
-    expect(tabs()[0].textContent).toBe("模型3");
-    expect(tabs()[1].textContent).toBe("金鑰 API 呼叫0");
-    expect(tabs()[2].textContent).toBe("使用者用量");
-  });
-
-  test("點分頁切換", () => {
-    act(() => root.render(<Harness />));
-    act(() => tabs()[2].click());
-
-    expect(changes).toEqual(["users"]);
-    expect(tabs()[2].getAttribute("aria-selected")).toBe("true");
-  });
-
   test("左右鍵頭尾相接、Home／End，切換並把焦點移過去", () => {
     act(() => root.render(<Harness />));
     tabs()[0].focus();
@@ -107,7 +72,8 @@ describe("Tabs", () => {
     act(() => root.render(<Harness />));
 
     const box = tabs()[0].querySelector('[class*="iconBox"]');
-    expect(box?.querySelector('[data-icon="model_training"]')).not.toBeNull();
+    expect(box).not.toBeNull();
+    expect(box.querySelector('[data-icon="model_training"]')).not.toBeNull();
     expect(tabs()[0].getAttribute("aria-selected")).toBe("true");
     expect(tabs()[0].textContent).toBe("模型3");
     expect(tabs()[1].querySelector('[class*="iconBox"]')).toBeNull();

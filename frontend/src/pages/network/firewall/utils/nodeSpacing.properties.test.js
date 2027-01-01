@@ -20,6 +20,19 @@ const rectArb = fc.record({
   h: fc.integer({ min: 20, max: 200 }),
 });
 
+/* 拖曳座標是小數：相減再加回來可能差一個浮點最小位數，間距判斷要留容差 */
+const decimalArb = fc.record({
+  x: fc.double({ min: -500, max: 500, noNaN: true, noDefaultInfinity: true }),
+  y: fc.double({ min: -500, max: 500, noNaN: true, noDefaultInfinity: true }),
+  w: fc.double({ min: 20, max: 300, noNaN: true, noDefaultInfinity: true }),
+  h: fc.double({ min: 20, max: 200, noNaN: true, noDefaultInfinity: true }),
+});
+
+const spacedWithinEpsilon = (a, b, gap = NODE_GAP) => !(
+  a.x + 1e-6 < b.x + b.w + gap && b.x - gap + 1e-6 < a.x + a.w
+  && a.y + 1e-6 < b.y + b.h + gap && b.y - gap + 1e-6 < a.y + a.h
+);
+
 const sizeOf = (node) => ({
   w: node.measured?.width ?? node.width ?? node.style?.width ?? 180,
   h: node.measured?.height ?? node.height ?? node.style?.height ?? 68,
@@ -59,6 +72,17 @@ describe("nearestFreeSpot", () => {
         const free = obstacles.every((o) => spaced(rect, o, gap));
         expect(spot === null).toBe(free);
         if (spot) for (const o of obstacles) expect(spaced({ ...rect, ...spot }, o, gap)).toBe(true);
+      }),
+    );
+  });
+
+  it("handles decimal coordinates: null exactly when free within floating-point tolerance, otherwise clear of every obstacle", async () => {
+    await fc.assert(
+      fc.property(decimalArb, fc.array(decimalArb, { maxLength: 6 }), fc.integer({ min: 0, max: 60 }), (rect, obstacles, gap) => {
+        const spot = nearestFreeSpot(rect, obstacles, gap);
+        const free = obstacles.every((o) => spacedWithinEpsilon(rect, o, gap));
+        expect(spot === null).toBe(free);
+        if (spot) for (const o of obstacles) expect(spacedWithinEpsilon({ ...rect, ...spot }, o, gap)).toBe(true);
       }),
     );
   });

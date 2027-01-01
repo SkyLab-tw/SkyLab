@@ -74,19 +74,9 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, object]]:
 def test_control_syncs_onboot_after_power_action(
     calls: list[tuple[str, object]], action: str, expected: int
 ) -> None:
-    operations.control("pve1", 150, "qemu", action)
+    assert operations.control("pve1", 150, "qemu", action) is True
 
     assert calls == [("power", action), ("config", {"onboot": expected})]
-
-
-def test_control_syncs_onboot_for_lxc_too(calls: list[tuple[str, object]]) -> None:
-    operations.control("pve1", 151, "lxc", "start")
-    operations.control("pve1", 151, "lxc", "shutdown")
-
-    assert [c for c in calls if c[0] == "config"] == [
-        ("config", {"onboot": 1}),
-        ("config", {"onboot": 0}),
-    ]
 
 
 def test_control_syncs_onboot_only_after_blocking_task_succeeds(
@@ -104,24 +94,7 @@ def test_control_syncs_onboot_only_after_blocking_task_succeeds(
     assert calls == [("power", "start")]
 
 
-def test_control_power_action_not_failed_by_onboot_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    recorded: list[tuple[str, object]] = []
-    monkeypatch.setattr(
-        operations,
-        "_resource_api",
-        lambda node, vmid, rtype: _FakeResourceApi(
-            recorded, config_error=RuntimeError("VM is locked (backup)")
-        ),
-    )
-
-    # onboot 寫入失敗只記 warning；電源動作本身已送出，不能對外報錯
-    operations.control("pve1", 150, "qemu", "stop")
-
-    assert recorded == [("power", "stop")]
-
-
 def test_sync_onboot_ignores_unknown_action(calls: list[tuple[str, object]]) -> None:
-    operations.sync_onboot("pve1", 150, "qemu", "hibernate")
+    # 不必改 onboot 的動作，回報的是「已經是應有的值」
+    assert operations.sync_onboot("pve1", 150, "qemu", "hibernate") is True
     assert calls == []

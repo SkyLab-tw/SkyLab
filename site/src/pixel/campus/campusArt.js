@@ -146,6 +146,6 @@ export const TREES = [
   { x: 56, y: GROUND_Y - 8 },
   { x: 109, y: GROUND_Y - 8 },
   { x: 178, y: GROUND_Y - 8 },
-  { x: 232, y: GROUND_Y - 8 },
+  { x: 231, y: GROUND_Y - 8 },
   { x: -2, y: GROUND_Y - 8 },
 ];

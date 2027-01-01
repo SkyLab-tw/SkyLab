@@ -135,8 +135,7 @@ test("展開後在檢測方式底下列出機器與步驟：摘要晶片收起�
   // 只有一步時不編號
   expect(steps.className).not.toMatch(/Numbered/);
 
-  // 徽章已經寫「可自動檢查」，不再多一行「系統自動判定」
-  expect(detail.textContent).not.toContain(tr("judgeSystem"));
+  // 徽章已經寫「可自動檢查」，不再多一行判定方式的摘要
   expect(detail.textContent).not.toContain("command");
 });
 

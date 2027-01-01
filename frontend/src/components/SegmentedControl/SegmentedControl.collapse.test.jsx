@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import SegmentedControl from "./SegmentedControl";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("../MIcon", () => ({ default: ({ name }) => <i data-icon={name} /> }));
 
@@ -17,65 +17,75 @@ const OPTIONS = [
 ];
 const NATURAL_WIDTH = 650;
 
-let host;
-let root;
 let available;
-let resizeCallback;
-let observed;
+let resizeObservers;
+let buttonOverflows;
 const originalResizeObserver = globalThis.ResizeObserver;
 
 const isExpandedGroup = (el) => el.getAttribute?.("role") === "group" && !/segmentCollapsed/.test(el.className);
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   available = 600;
-  observed = [];
+  buttonOverflows = false;
+  resizeObservers = [];
   globalThis.ResizeObserver = class {
-    constructor(callback) { resizeCallback = callback; }
-    observe(target) { observed.push(target); }
-    disconnect() {}
+    constructor(callback) { this.callback = callback; this.targets = []; resizeObservers.push(this); }
+    observe(target) { this.targets.push(target); }
+    disconnect() { this.targets = []; }
   };
   Object.defineProperty(HTMLElement.prototype, "scrollWidth", {
     configurable: true,
-    get() { return isExpandedGroup(this) ? NATURAL_WIDTH : 0; },
+    get() {
+      if (isExpandedGroup(this)) return NATURAL_WIDTH;
+      if (this.hasAttribute?.("aria-pressed")) return buttonOverflows ? 200 : 0;
+      return 0;
+    },
   });
   Object.defineProperty(HTMLElement.prototype, "clientWidth", {
     configurable: true,
-    get() { return this.getAttribute?.("role") === "group" ? available : 0; },
+    get() {
+      if (this.getAttribute?.("role") === "group") return available;
+      if (this.hasAttribute?.("aria-pressed")) return buttonOverflows ? 100 : 0;
+      return 0;
+    },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   delete HTMLElement.prototype.scrollWidth;
   delete HTMLElement.prototype.clientWidth;
   globalThis.ResizeObserver = originalResizeObserver;
 });
 
-/** 觸發一次尺寸通知：觀察中的每個元素回報同一個寬高 */
+setupRoot();
+
+/** 觸發一次尺寸通知：每個觀察者只收到自己觀察的元素，全部回報同一個寬高 */
 const resize = (width, height = 40) => act(() => {
-  resizeCallback(observed.map((target) => ({ target, contentRect: { width, height } })));
+  for (const observer of [...resizeObservers]) {
+    if (observer.targets.length) {
+      observer.callback(observer.targets.map((target) => ({ target, contentRect: { width, height } })));
+    }
+  }
 });
 const trigger = () => host.querySelector('[aria-haspopup="listbox"]');
 const segments = () => [...host.querySelectorAll("[aria-pressed]")];
 
-function render(onChange = () => {}, value = "all") {
-  act(() => root.render(<SegmentedControl options={OPTIONS} value={value} onChange={onChange} ariaLabel="類型" />));
+/** 只通知元件自己寬度變化，外層祖先不報：模擬同一列的兄弟元素把切換器擠窄，
+    或收成下拉後觸發鈕跟著目前選項的標籤變寬變窄 */
+const resizeGroupOnly = (width, height = 40) => act(() => {
+  const group = host.querySelector('[role="group"]');
+  for (const observer of [...resizeObservers]) {
+    if (observer.targets.includes(group)) {
+      observer.callback([{ target: group, contentRect: { width, height } }]);
+    }
+  }
+});
+
+function render(onChange = () => {}, value = "all", { fullWidth = false, options = OPTIONS } = {}) {
+  act(() => root.render(<SegmentedControl options={options} value={value} onChange={onChange} ariaLabel="類型" fullWidth={fullWidth} />));
 }
 
 describe("SegmentedControl 放不下時收成下拉", () => {
-  test("放得下就是分段，不出現下拉鈕", () => {
-    available = 800;
-    render();
-
-    expect(trigger()).toBeNull();
-    expect(segments()).toHaveLength(4);
-  });
-
   test("放不下收成下拉；外層變寬再展開，變窄又收回", () => {
     render();
     expect(trigger()).not.toBeNull();
@@ -108,14 +118,96 @@ describe("SegmentedControl 放不下時收成下拉", () => {
     expect(onChange).toHaveBeenCalledWith("vm");
   });
 
-  test("清單開著時只有高度變化不會重量、不會把清單關掉", () => {
+  test("清單關著時只有高度變化不會重量、不會重建觸發鈕", () => {
     render();
     resize(620, 40);
-    act(() => trigger().click());
-    expect(document.querySelector('[role="listbox"]')).not.toBeNull();
+    const before = trigger();
+    expect(before).not.toBeNull();
 
     resize(620, 900);
+    expect(trigger()).toBe(before);
+    expect(segments()).toHaveLength(0);
+  });
+
+  test("觸發鈕握著焦點時展開又收回被重建，焦點回到新按鈕", () => {
+    render();
+    resize(620, 40);
+    act(() => trigger().focus());
+    expect(document.activeElement).toBe(trigger());
+    const before = trigger();
+
+    resize(640);
+    expect(trigger()).not.toBe(before);
+    expect(document.activeElement).toBe(trigger());
+  });
+
+  test("fullWidth 時某段內容比按鈕還寬、整組沒溢出也會收成下拉", () => {
+    available = 800;
+    buttonOverflows = true;
+    render(() => {}, "all", { fullWidth: true });
+
+    expect(trigger()).not.toBeNull();
+    expect(segments()).toHaveLength(0);
+  });
+
+  test("分段狀態只有自己變窄時會收成下拉", () => {
+    available = 800;
+    render();
+    expect(segments()).toHaveLength(4);
+
+    resizeGroupOnly(800);
+    expect(segments()).toHaveLength(4);
+
+    available = 600;
+    resizeGroupOnly(600);
+    expect(trigger()).not.toBeNull();
+    expect(segments()).toHaveLength(0);
+  });
+
+  test("收合狀態只有自己寬度變化時觸發鈕仍是同一個節點", () => {
+    render();
+    const group = host.querySelector('[role="group"]');
+    expect(resizeObservers.some((observer) => observer.targets.includes(group))).toBe(true);
+    const before = trigger();
+    expect(before).not.toBeNull();
+
+    resizeGroupOnly(520);
+    expect(trigger()).toBe(before);
+    expect(segments()).toHaveLength(0);
+  });
+
+  test("收合後改傳較短的 options 且放得下時展開回分段", () => {
+    render();
+    expect(trigger()).not.toBeNull();
+
+    available = 800;
+    render(() => {}, "all", {
+      options: [
+        { value: "all", label: "全部" },
+        { value: "vm", label: "VM" },
+      ],
+    });
+
+    expect(trigger()).toBeNull();
+    expect(segments()).toHaveLength(2);
+  });
+
+  test("收合清單開著時選項內容變短也不重量、不關清單", () => {
+    render();
+    act(() => trigger().click());
     expect(document.querySelector('[role="listbox"]')).not.toBeNull();
-    expect(trigger().getAttribute("aria-expanded")).toBe("true");
+    const before = trigger();
+
+    available = 800;
+    render(() => {}, "all", {
+      options: [
+        { value: "all", label: "全部" },
+        { value: "vm", label: "VM" },
+      ],
+    });
+
+    expect(trigger()).toBe(before);
+    expect(document.querySelector('[role="listbox"]')).not.toBeNull();
+    expect(segments()).toHaveLength(0);
   });
 });

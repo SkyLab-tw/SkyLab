@@ -5,7 +5,6 @@ import { formatShortDateTime } from "../../utils/formatDate";
 
 /** 任務類型顯示名稱（與 JobsPage 的 KIND_LABELS 對齊，popover 用短版） */
 export const JOB_KIND_LABEL_KEYS = {
-  migration:     "JobRow.kindMigration",
   vm_request:    "JobRow.kindVmRequest",
   spec_change:   "JobRow.kindSpecChange",
   deletion:      "JobRow.kindDeletion",
@@ -22,6 +21,7 @@ export const JOB_STATUS_META_KEYS = {
   running:   { labelKey: "JobRow.statusRunning",   icon: "autorenew",     tone: "toneInfo", spin: true },
   completed: { labelKey: "JobRow.statusCompleted", icon: "check_circle",  tone: "toneSuccess" },
   failed:    { labelKey: "JobRow.statusFailed",    icon: "cancel",        tone: "toneDanger" },
+  rejected:  { labelKey: "JobRow.statusRejected",  icon: "cancel",        tone: "toneDanger" },
   blocked:   { labelKey: "JobRow.statusBlocked",   icon: "error_outline", tone: "tonePending" },
   cancelled: { labelKey: "JobRow.statusCancelled", icon: "cancel",        tone: "toneMuted" },
 };
@@ -33,7 +33,8 @@ export function JobRow({ job, onClick }) {
     job.progress !== null &&
     job.status !== "completed" &&
     job.status !== "cancelled" &&
-    job.status !== "failed";
+    job.status !== "failed" &&
+    job.status !== "rejected";
   const clickable = typeof onClick === "function";
 
   return (

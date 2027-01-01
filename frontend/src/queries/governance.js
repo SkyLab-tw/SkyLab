@@ -20,7 +20,9 @@ export function useGovernanceConfigQuery({ enabled = true } = {}) {
 export function useGovernanceCacheUpdater() {
   const queryClient = useQueryClient();
   return {
-    setConfig(config) {
+    /* 寫入前先取消還在路上的重抓：存檔前送出的舊回應不能晚到而把剛寫入的設定蓋回去 */
+    async setConfig(config) {
+      await queryClient.cancelQueries({ queryKey: governanceKeys.config });
       queryClient.setQueryData(governanceKeys.config, config);
     },
     invalidate() {

@@ -49,12 +49,16 @@ export function useAiModelLimitsQuery({ enabled = true } = {}) {
 export function useQuotaCacheUpdater() {
   const queryClient = useQueryClient();
   return {
+    /* 寫入前先取消還在路上的重抓：存檔前送出的舊回應不能晚到而把剛存的數值蓋回去，
+       否則表單會跟著基準值跳回舊值 */
     /** 全域預設存檔後直接換成回應，不必重抓 */
-    setGlobal(config) {
+    async setGlobal(config) {
+      await queryClient.cancelQueries({ queryKey: quotaKeys.global });
       queryClient.setQueryData(quotaKeys.global, config);
     },
     /** 模型上限存檔後直接換成回應 */
-    setAiModelLimits(rows) {
+    async setAiModelLimits(rows) {
+      await queryClient.cancelQueries({ queryKey: quotaKeys.aiModelLimits });
       queryClient.setQueryData(quotaKeys.aiModelLimits, rows);
     },
     /** 配額改了，用量與清單都重抓 */

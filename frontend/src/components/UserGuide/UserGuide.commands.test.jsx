@@ -15,7 +15,10 @@ const state = vi.hoisted(() => ({ user: null, updateUser: vi.fn(), markSeen: vi.
 const route = vi.hoisted(() => ({ pathname: "/my-resources" }));
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => state }));
 vi.mock("../../services/account", () => ({ AccountService: { markUserGuideSeen: state.markSeen } }));
-vi.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: route.pathname }) }));
+vi.mock("react-router-dom", () => ({
+  useLocation: () => ({ pathname: route.pathname }),
+  useSearchParams: () => [new URLSearchParams(""), vi.fn()],
+}));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 
 let root;
@@ -121,18 +124,24 @@ test("單步打光也能指任意錨點，標題與說明由呼叫端提供", as
   expect(dialog().textContent).toContain("確認服務已啟動");
 });
 
-test("要指的東西不在畫面上：等不到就安靜地收掉，不留看不見的遮罩", async () => {
+test("要指的東西不在畫面上：等不到就安靜地收掉，不擋住自動開啟的導覽", async () => {
+  // 學生首頁有自動開啟的完整導覽。spot 指不到目標逾時後必須清掉：殘留的 spotStep
+  // 會讓完整導覽的面板條件 !spotStep 不成立，導覽永遠打不開（手動按 ? 的 start 會先清，不受影響）
+  route.pathname = "/dashboard";
+  state.user = { id: "u1", role: "student", seen_user_guides: [] };
+  document.body.innerHTML = '<h1>首頁</h1><span data-user-guide-slot></span><div data-guide="home-schedule"></div>';
+  document.body.append(host);
   await render();
   await act(async () => {
     executeGuideCommand({ type: "spot", selector: '[data-guide="not-on-this-page"]', title: "不存在" });
   });
-  // 找目標最多重試 40 次、每次 100ms
+  // 找目標最多重試 40 次、每次 100ms；自動導覽 500ms 就開了，但 spot 還在時面板畫不出來
   await advance(2500);
-  expect(dialog()).toBeNull();
-  // 之後再指別的還是正常
-  await act(async () => { executeGuideCommand({ type: "spot", stepId: "0" }); });
+  // 逾時清掉 spot 之後，完整導覽的效果才接手定位，再推進一段讓面板畫出來
   await advance();
-  expect(dialog().textContent).toContain("UserGuide.myResources.step1.title");
+  expect(dialog()).not.toBeNull();
+  expect(dialog().textContent).toContain("UserGuide.studentHome.step1.title");
+  expect(dialog().textContent).toContain("UserGuide.skipButton");
 });
 
 test("不認得的步驟編號不做事", async () => {

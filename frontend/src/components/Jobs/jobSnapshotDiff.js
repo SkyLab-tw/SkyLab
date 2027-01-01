@@ -13,7 +13,7 @@
  * 純函式、無 DOM 依賴，方便單元測試。
  */
 
-export const TERMINAL_STATUSES = new Set(["completed", "failed", "blocked", "cancelled"]);
+export const TERMINAL_STATUSES = new Set(["completed", "failed", "rejected", "blocked", "cancelled"]);
 
 function parseTime(value) {
   if (!value) return 0;

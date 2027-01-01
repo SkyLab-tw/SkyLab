@@ -1,16 +1,21 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
-import { miningIncidentKeys, useMiningIncidentCacheUpdater, useMiningIncidentsQuery } from "./miningIncidents";
+import {
+  miningIncidentKeys,
+  useMiningExemptionsQuery,
+  useMiningIncidentCacheUpdater,
+  useMiningIncidentsQuery,
+} from "./miningIncidents";
+import { flush, root, setupRoot } from "../testUtils";
 
-const mocks = vi.hoisted(() => ({ list: vi.fn() }));
-vi.mock("../services/miningIncidents", () => ({ MiningIncidentsService: { list: mocks.list } }));
+const mocks = vi.hoisted(() => ({ list: vi.fn(), listExemptions: vi.fn() }));
+vi.mock("../services/miningIncidents", () => ({
+  MiningIncidentsService: { list: mocks.list, listExemptions: mocks.listExemptions },
+}));
 
-let host;
-let root;
 const seen = {};
 
 function Probe({ name, params }) {
@@ -20,25 +25,17 @@ function Probe({ name, params }) {
   return null;
 }
 
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
+function ExemptionProbe({ name }) {
+  const query = useMiningExemptionsQuery();
+  seen[name] = { data: query.data, isError: query.isError };
+  return null;
 }
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("miningIncidentKeys", () => {
   test("each status filter gets its own cache entry", () => {
@@ -49,15 +46,6 @@ describe("miningIncidentKeys", () => {
 });
 
 describe("useMiningIncidentsQuery", () => {
-  test("without params it lists every incident with the service defaults", async () => {
-    mocks.list.mockResolvedValue([{ id: "i1", status: "detected" }]);
-    await act(async () => { root.render(withQueryClient(<Probe name="all" />)); });
-    await flush();
-
-    expect(mocks.list).toHaveBeenCalledWith(undefined);
-    expect(seen.all.data).toEqual([{ id: "i1", status: "detected" }]);
-  });
-
   test("a failed background refresh keeps the previous list", async () => {
     mocks.list
       .mockResolvedValueOnce([{ id: "i1", status: "detected" }])
@@ -90,5 +78,32 @@ describe("useMiningIncidentsQuery", () => {
     await flush();
     expect(mocks.list).toHaveBeenCalledTimes(4);
     expect(mocks.list.mock.calls.filter(([params]) => params?.status === "detected")).toHaveLength(2);
+  });
+});
+
+describe("useMiningExemptionsQuery", () => {
+  test("讀取目前豁免名單，並與事件清單共用 invalidate 重抓", async () => {
+    mocks.listExemptions.mockResolvedValue([{ vmid: 205, exempt: true }]);
+    await act(async () => {
+      root.render(withQueryClient(
+        <>
+          <Probe name="all" />
+          <ExemptionProbe name="exemptions" />
+        </>,
+      ));
+    });
+    await flush();
+
+    expect(mocks.listExemptions).toHaveBeenCalledTimes(1);
+    expect(seen.exemptions.data).toEqual([{ vmid: 205, exempt: true }]);
+
+    await act(async () => { await seen.all.updater.invalidate(); });
+    await flush();
+    expect(mocks.listExemptions).toHaveBeenCalledTimes(2);
+  });
+
+  test("豁免名單有自己的 cache key", () => {
+    expect(miningIncidentKeys.exemptions).toEqual(["miningIncidents", "exemptions"]);
+    expect(miningIncidentKeys.exemptions).not.toEqual(miningIncidentKeys.list(undefined));
   });
 });

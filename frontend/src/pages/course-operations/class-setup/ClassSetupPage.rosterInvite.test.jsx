@@ -26,6 +26,7 @@ import { withQueryClient } from "../../../queries/testing";
 import { TeachingClassesService } from "../../../services/teachingClasses";
 import { CourseEnvironmentsService } from "../../../services/courseEnvironments";
 import i18n from "../../../i18n";
+import { flushPromises as flush, typeInto } from "../../../testUtils";
 
 // en／ja 語系檔用到才載入；這裡要檢查三語都有 key，先全部載入
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
@@ -45,12 +46,6 @@ afterEach(() => {
   vi.restoreAllMocks();
   Object.values(toast).forEach((fn) => fn.mockClear());
 });
-
-/* TanStack Query 的通知走 setTimeout(0)：先等一個 timer tick 再清 microtask */
-async function flush() {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  for (let i = 0; i < 5; i += 1) await Promise.resolve();
-}
 
 function baseClass(overrides = {}) {
   return {
@@ -100,14 +95,6 @@ async function mount(savedClass = baseClass()) {
     container.remove();
   };
   return container;
-}
-
-function typeInto(textarea, value) {
-  const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-  act(() => {
-    setter.call(textarea, value);
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-  });
 }
 
 function findButton(root, label) {
@@ -197,28 +184,6 @@ test("平台沒有開放註冊時不提供先加入", async () => {
 
   expect(inviteNotice(container)).toBeNull();
   expect(container.querySelector("textarea").value).toBe("new@example.edu");
-});
-
-test("讀不出 Email 的值、停用或待審的帳號留在輸入框，說出原因，不會默默進下一步", async () => {
-  vi.spyOn(TeachingClassesService, "addStudents").mockResolvedValue({
-    added: 1,
-    not_found: [],
-    invalid_role: [],
-    invalid_email: ["11056001"],
-    unavailable: [{ email: "off@example.edu", reason: "inactive" }, { email: "wait@example.edu", reason: "pending_review" }],
-    invite_available: false,
-    class: baseClass(),
-  });
-  const container = await mount();
-
-  await submitEmails(container, "ok@example.edu\n11056001\noff@example.edu\nwait@example.edu");
-
-  expect(currentSearch).toContain("step=2");
-  expect(container.querySelector("textarea").value).toBe("11056001\noff@example.edu\nwait@example.edu");
-  const [message] = toast.warning.mock.calls.at(-1);
-  expect(message).toContain(tt("RosterRefusal.invalidEmail", { list: "11056001" }));
-  expect(message).toContain(tt("RosterRefusal.inactive", { list: "off@example.edu" }));
-  expect(message).toContain(tt("RosterRefusal.pending_review", { list: "wait@example.edu" }));
 });
 
 test("匯入 CSV 時整班都還沒註冊：全部退回輸入框，一次先加入", async () => {

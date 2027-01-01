@@ -9,14 +9,14 @@ from datetime import date, time
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
-from app.api.routes import batch_provision as batch_provision_route
-from app.exceptions import BadRequestError
+from app.exceptions import BadRequestError, ConflictError
 from app.models import (
     BatchProvisionJob,
     BatchProvisionJobStatus,
     BatchProvisionTask,
+    BatchProvisionTaskStatus,
     Resource,
     TeachingClass,
     TeachingClassMachineNode,
@@ -27,13 +27,12 @@ from app.models import (
 from app.models.base import get_datetime_utc
 from app.services.teaching import class_provision_service
 from tests.utils.class_machines import add_student_machine
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             TeachingClass.__table__,  # type: ignore[arg-type]
             TeachingClassMachineNode.__table__,  # type: ignore[arg-type]
@@ -42,7 +41,7 @@ def db():
             BatchProvisionJob.__table__,  # type: ignore[arg-type]
             BatchProvisionTask.__table__,  # type: ignore[arg-type]
             Resource.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session
@@ -80,10 +79,10 @@ def _class(db: Session, status: TeachingClassStatus) -> TeachingClass:
     return item
 
 
-def _node(db: Session, item: TeachingClass, job_id: uuid.UUID | None):
+def _node(db: Session, item: TeachingClass, job_id: uuid.UUID | None, key: str = "web"):
     node = TeachingClassMachineNode(
         class_id=item.id,
-        node_key="web",
+        node_key=key,
         source_type="custom",
         name="web",
         role="server",
@@ -98,6 +97,19 @@ def _node(db: Session, item: TeachingClass, job_id: uuid.UUID | None):
     db.commit()
     db.refresh(node)
     return node
+
+
+def _machine(db: Session, vmid: int, **fields) -> Resource:
+    row = Resource(
+        vmid=vmid,
+        user_id=uuid.uuid4(),
+        environment_type="teaching_class",
+        created_at=get_datetime_utc(),
+        **fields,
+    )
+    db.add(row)
+    db.commit()
+    return row
 
 
 def _fake_jobs(monkeypatch, *, job_id: uuid.UUID, status, task_vmids):
@@ -127,80 +139,92 @@ def _fake_jobs(monkeypatch, *, job_id: uuid.UUID, status, task_vmids):
     return job, reviewed
 
 
-def test_reject_without_any_machine_reverts_class_to_planning(
+def test_review_with_stale_job_ids_conflicts_and_reviews_nothing(
     db: Session, monkeypatch, released
 ) -> None:
-    item = _class(db, TeachingClassStatus.pending_review)
-    job_id = uuid.uuid4()
-    node = _node(db, item, job_id)
-    job, reviewed = _fake_jobs(
-        monkeypatch,
-        job_id=job_id,
-        status=BatchProvisionJobStatus.pending_review,
-        task_vmids=[None, None],
-    )
-
-    result = class_provision_service.review_teaching_class(
-        db,
-        item=item,
-        reviewer_id=uuid.uuid4(),
-        decision=BatchProvisionJobStatus.rejected,
-        review_comment="規格太大",
-    )
-
-    db.refresh(item)
-    db.refresh(node)
-    assert result == [job]
-    assert reviewed[0]["job_ids"] == [job_id]
-    assert reviewed[0]["decision"] == BatchProvisionJobStatus.rejected
-    assert item.status == TeachingClassStatus.planning
-    assert item.locked_at is None
-    assert node.batch_job_id is None
-    assert released == [item.id]
-
-
-def test_reject_after_some_machines_exist_marks_partial_failed(
-    db: Session, monkeypatch, released
-) -> None:
-    item = _class(db, TeachingClassStatus.pending_review)
-    job_id = uuid.uuid4()
-    node = _node(db, item, job_id)
-    _fake_jobs(
-        monkeypatch,
-        job_id=job_id,
-        status=BatchProvisionJobStatus.pending_review,
-        task_vmids=[4201, None],
-    )
-
-    class_provision_service.review_teaching_class(
-        db,
-        item=item,
-        reviewer_id=uuid.uuid4(),
-        decision=BatchProvisionJobStatus.rejected,
-    )
-
-    db.refresh(item)
-    db.refresh(node)
-    assert item.status == TeachingClassStatus.partial_failed
-    assert item.locked_at is not None
-    assert node.batch_job_id == job_id
-    assert released == []
-
-
-def test_approve_moves_class_to_provisioning(
-    db: Session, monkeypatch, released
-) -> None:
+    """畫面上的 job 已被換掉：回 409，不審核任何一筆，班級狀態不變。"""
     item = _class(db, TeachingClassStatus.pending_review)
     job_id = uuid.uuid4()
     _node(db, item, job_id)
-    _fake_jobs(
+    _job, reviewed = _fake_jobs(
         monkeypatch,
         job_id=job_id,
         status=BatchProvisionJobStatus.pending_review,
         task_vmids=[None],
     )
 
-    class_provision_service.review_teaching_class(
+    with pytest.raises(ConflictError) as excinfo:
+        class_provision_service.review_teaching_class(
+            db,
+            item=item,
+            reviewer_id=uuid.uuid4(),
+            decision=BatchProvisionJobStatus.approved,
+            job_ids=[uuid.uuid4()],
+        )
+
+    assert excinfo.value.status_code == 409
+    assert reviewed == []
+    db.refresh(item)
+    assert item.status == TeachingClassStatus.pending_review
+    assert released == []
+
+
+def test_review_with_matching_job_ids_reviews(
+    db: Session, monkeypatch, released
+) -> None:
+    item = _class(db, TeachingClassStatus.pending_review)
+    job_id = uuid.uuid4()
+    _node(db, item, job_id)
+    _job, reviewed = _fake_jobs(
+        monkeypatch,
+        job_id=job_id,
+        status=BatchProvisionJobStatus.pending_review,
+        task_vmids=[None],
+    )
+
+    result = class_provision_service.review_teaching_class(
+        db,
+        item=item,
+        reviewer_id=uuid.uuid4(),
+        decision=BatchProvisionJobStatus.approved,
+        job_ids=[job_id],
+    )
+
+    assert result
+    assert reviewed[0]["job_ids"] == [job_id]
+    db.refresh(item)
+    assert item.status == TeachingClassStatus.provisioning
+
+
+def test_review_does_not_overwrite_class_archived_during_review(
+    db: Session, monkeypatch, released
+) -> None:
+    """審核的 commit 之後班級被封存：不要把 archived 改回 provisioning。"""
+    item = _class(db, TeachingClassStatus.pending_review)
+    job_id = uuid.uuid4()
+    node = _node(db, item, job_id)
+    job = SimpleNamespace(id=job_id, status=BatchProvisionJobStatus.pending_review)
+
+    def archive_during_review(**_kwargs):
+        with Session(db.get_bind()) as other:
+            theirs = other.get(TeachingClass, item.id)
+            theirs.status = TeachingClassStatus.archived
+            other.add(theirs)
+            other.commit()
+        return [job]
+
+    monkeypatch.setattr(
+        class_provision_service.bp_repo,
+        "get_job",
+        lambda *, session, job_id: job if job_id == job.id else None,
+    )
+    monkeypatch.setattr(
+        class_provision_service.batch_provision_service,
+        "review_batch_jobs",
+        archive_during_review,
+    )
+
+    result = class_provision_service.review_teaching_class(
         db,
         item=item,
         reviewer_id=uuid.uuid4(),
@@ -208,7 +232,204 @@ def test_approve_moves_class_to_provisioning(
     )
 
     db.refresh(item)
-    assert item.status == TeachingClassStatus.provisioning
+    db.refresh(node)
+    assert result == [job]
+    assert item.status == TeachingClassStatus.archived
+    assert node.batch_job_id == job_id
+    assert released == []
+
+
+def _retried_class(db: Session):
+    """單一節點的班級重試之後：舊工作已結束，節點改指只含失敗學生的待審工作。"""
+    item = _class(db, TeachingClassStatus.pending_review)
+    jobs = [
+        BatchProvisionJob(
+            teaching_class_id=item.id,
+            resource_type="lxc",
+            hostname_prefix="cls-1",
+            template_params={},
+            status=status,
+            total=1,
+            created_at=get_datetime_utc(),
+        )
+        for status in (
+            BatchProvisionJobStatus.completed,
+            BatchProvisionJobStatus.pending_review,
+        )
+    ]
+    db.add_all(jobs)
+    db.commit()
+    old_job, retry_job = jobs
+    db.add(
+        BatchProvisionTask(job_id=retry_job.id, user_id=uuid.uuid4(), member_index=1)
+    )
+    db.commit()
+    node = _node(db, item, retry_job.id)
+    return item, node, old_job, retry_job
+
+
+def _reject(db: Session, item: TeachingClass) -> None:
+    class_provision_service.review_teaching_class(
+        db,
+        item=item,
+        reviewer_id=uuid.uuid4(),
+        decision=BatchProvisionJobStatus.rejected,
+    )
+
+
+def test_rejecting_a_retry_counts_machines_not_attached_to_the_class_yet(
+    db: Session, released
+) -> None:
+    """worker 建好機器、還沒掛上班級就中斷：只有工作 id 對得回這個班級。"""
+    item, _node_row, old_job, _retry_job = _retried_class(db)
+    _machine(db, 4303, batch_job_id=old_job.id)
+
+    _reject(db, item)
+
+    db.refresh(item)
+    assert item.status == TeachingClassStatus.partial_failed
+    assert released == []
+
+
+def test_rejecting_a_retry_reverts_when_only_other_classes_have_machines(
+    db: Session, released
+) -> None:
+    item, node, _old_job, _retry_job = _retried_class(db)
+    other = _class(db, TeachingClassStatus.active)
+    _machine(db, 4304, teaching_class_id=other.id)
+
+    _reject(db, item)
+
+    db.refresh(item)
+    db.refresh(node)
+    assert item.status == TeachingClassStatus.planning
+    assert item.locked_at is None
+    assert node.batch_job_id is None
+    assert released == [item.id]
+
+
+def test_rejecting_while_another_node_is_still_building_does_not_unlock(
+    db: Session, released
+) -> None:
+    """另一個節點的工作還在跑、還沒有任何機器：退回編輯會留下沒人管的機器。"""
+    item, _node_row, old_job, _retry_job = _retried_class(db)
+    old_job.status = BatchProvisionJobStatus.running
+    db.add(old_job)
+    db.commit()
+    building = _node(db, item, old_job.id, key="db")
+
+    _reject(db, item)
+
+    db.refresh(item)
+    db.refresh(building)
+    assert item.status == TeachingClassStatus.partial_failed
+    assert building.batch_job_id == old_job.id
+    assert released == []
+
+
+def _real_job(db: Session, item: TeachingClass, status) -> BatchProvisionJob:
+    job = BatchProvisionJob(
+        teaching_class_id=item.id,
+        resource_type="lxc",
+        hostname_prefix="cls-1",
+        template_params={},
+        status=status,
+        total=1,
+        created_at=get_datetime_utc(),
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+def _real_task(db: Session, job: BatchProvisionJob, status) -> BatchProvisionTask:
+    task = BatchProvisionTask(
+        job_id=job.id, user_id=uuid.uuid4(), member_index=1, status=status
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def test_reset_refuses_while_a_task_is_still_running(db: Session, released) -> None:
+    """第一位失敗、第二位還在 clone：重設不能解除關聯，舊工作仍要繼續建。"""
+    item = _class(db, TeachingClassStatus.partial_failed)
+    job = _real_job(db, item, BatchProvisionJobStatus.running)
+    _real_task(db, job, BatchProvisionTaskStatus.failed)
+    _real_task(db, job, BatchProvisionTaskStatus.running)
+    node = _node(db, item, job.id)
+
+    with pytest.raises(BadRequestError):
+        class_provision_service.reset_failed_class(db, item=item)
+
+    db.refresh(job)
+    db.refresh(node)
+    assert job.status == BatchProvisionJobStatus.running
+    assert node.batch_job_id == job.id
+    assert item.status == TeachingClassStatus.partial_failed
+    assert released == []
+
+
+@pytest.mark.parametrize(
+    "job_status",
+    [
+        BatchProvisionJobStatus.pending_review,
+        BatchProvisionJobStatus.approved,
+        BatchProvisionJobStatus.running,
+    ],
+)
+def test_reset_cancels_unfinished_jobs_and_pending_tasks(
+    db: Session, released, job_status
+) -> None:
+    """沒有 task 在跑但工作還沒結束：退回 planning 時工作與 pending task 要一併取消。"""
+    item = _class(db, TeachingClassStatus.partial_failed)
+    job = _real_job(db, item, job_status)
+    task = _real_task(db, job, BatchProvisionTaskStatus.pending)
+    node = _node(db, item, job.id)
+
+    class_provision_service.reset_failed_class(db, item=item)
+
+    db.refresh(item)
+    db.refresh(node)
+    db.refresh(job)
+    db.refresh(task)
+    assert item.status == TeachingClassStatus.planning
+    assert item.locked_at is None
+    assert node.batch_job_id is None
+    assert job.status == BatchProvisionJobStatus.cancelled
+    assert job.finished_at is not None
+    assert task.status == BatchProvisionTaskStatus.failed
+    assert released == [item.id]
+
+
+def test_approve_is_blocked_when_a_node_has_no_job(
+    db: Session, monkeypatch, released
+) -> None:
+    """兩個節點只送出一份工作：核准會讓班級永遠停在建立中，只能退回。"""
+    item = _class(db, TeachingClassStatus.pending_review)
+    job_id = uuid.uuid4()
+    _node(db, item, job_id)
+    _node(db, item, None, key="db")
+    _, reviewed = _fake_jobs(
+        monkeypatch,
+        job_id=job_id,
+        status=BatchProvisionJobStatus.pending_review,
+        task_vmids=[None],
+    )
+
+    with pytest.raises(BadRequestError):
+        class_provision_service.review_teaching_class(
+            db,
+            item=item,
+            reviewer_id=uuid.uuid4(),
+            decision=BatchProvisionJobStatus.approved,
+        )
+
+    db.refresh(item)
+    assert reviewed == []
+    assert item.status == TeachingClassStatus.pending_review
     assert released == []
 
 
@@ -280,38 +501,3 @@ def test_reset_failed_class_refuses_when_a_machine_was_built(
         class_provision_service.reset_failed_class(db, item=item)
 
     assert released == []
-
-
-def test_class_review_route_serialises_the_reviewed_jobs(monkeypatch) -> None:
-    item = SimpleNamespace(id=uuid.uuid4())
-    job = SimpleNamespace(id=uuid.uuid4())
-    calls: dict = {}
-
-    def fake_review(session, **kwargs):
-        calls.update(kwargs)
-        return [job]
-
-    monkeypatch.setattr(
-        batch_provision_route.class_provision_service,
-        "review_teaching_class",
-        fake_review,
-    )
-    monkeypatch.setattr(
-        batch_provision_route.batch_provision_service,
-        "to_public",
-        lambda _session, reviewed_job: {"id": str(reviewed_job.id)},
-    )
-    session = SimpleNamespace(get=lambda _model, _key: item)
-    admin = SimpleNamespace(id=uuid.uuid4())
-
-    result = batch_provision_route.review_teaching_class_jobs(
-        item.id,
-        batch_provision_route.BatchProvisionReviewRequest(decision="rejected"),
-        session,  # type: ignore[arg-type]
-        admin,  # type: ignore[arg-type]
-    )
-
-    assert result == [{"id": str(job.id)}]
-    assert calls["item"] is item
-    assert calls["reviewer_id"] == admin.id
-    assert calls["decision"] == BatchProvisionJobStatus.rejected

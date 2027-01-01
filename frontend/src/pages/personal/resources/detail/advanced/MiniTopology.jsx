@@ -29,7 +29,7 @@ import { ThemeContext } from "../../../../../contexts/ThemeContext";
 const NODE_TYPES = { gateway: GatewayNode, vm: VMNode };
 const EDGE_TYPES = { connection: ConnectionEdge };
 const EMPTY_TOPOLOGY = Object.freeze({ nodes: [], edges: [] });
-const FIT_OPTIONS = { padding: 0.25 };
+const FIT_OPTIONS = { padding: "10%" };
 
 const toDialogKey = (nodeId) => (nodeId === GATEWAY_KEY ? INTERNET_KEY : String(nodeId));
 
@@ -141,6 +141,7 @@ export default function MiniTopology({
         onInit={(instance) => { rfInstance.current = instance; }}
         fitView
         fitViewOptions={FIT_OPTIONS}
+        elevateEdgesOnSelect={false}
         nodesDraggable
         nodesConnectable={canManage}
         elementsSelectable
@@ -150,7 +151,7 @@ export default function MiniTopology({
         panOnDrag
         minZoom={0.4}
         maxZoom={1.4}
-        colorMode={theme}
+        forceColorMode={theme}
         proOptions={{ hideAttribution: true }}
       >
         <Background variant={BackgroundVariant.Dots} gap={18} size={1} />

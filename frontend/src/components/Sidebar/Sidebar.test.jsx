@@ -86,12 +86,21 @@ test("logout proceeds once leaving is confirmed", async () => {
   expect(logout).toHaveBeenCalledTimes(1);
 });
 
-/* 管理員只有一個首頁（/dashboard 管理首頁），管理員設定側欄裡不再另放首頁 */
+/* 管理員只有一個首頁（/dashboard 管理首頁），管理員設定側欄裡不再另放首頁，改用唯一的返回入口 */
 test.each(["/dashboard", "/admin"])("admin sees at most one home entry at %s", async (path) => {
   auth.user = { ...auth.user, role: "admin" };
   await renderAt(path);
   expect(buttons("topDashboard").length).toBe(path === "/dashboard" ? 1 : 0);
-  expect(buttons("generalPages").length).toBe(0);
+  expect(buttons("backToConsole").length).toBe(path === "/admin" ? 1 : 0);
+});
+
+test("管理員設定側欄的返回入口按下後回到 /dashboard", async () => {
+  auth.user = { ...auth.user, role: "admin" };
+  confirmLeave.mockResolvedValue(true);
+  await renderAt("/admin");
+  expect(buttons("backToConsole")).toHaveLength(1);
+  await act(async () => buttons("backToConsole")[0].click());
+  expect(host.querySelector("output").textContent).toBe("/dashboard");
 });
 
 test("管理者的課程入口可開啟學生課程頁", async () => {
@@ -248,4 +257,158 @@ test("側欄收合時回報問題只剩圖示，名稱放在提示", async () =>
   const [button] = buttons("reportProblem");
   expect(button.getAttribute("title")).toBe("Sidebar.reportProblem");
   expect(button.textContent).not.toContain("Sidebar.reportProblem");
+});
+
+const groupHeader = (label) => host.querySelector(`button[aria-label="Sidebar.${label}"]`);
+const groupItems = (header) => header.parentElement.children[1];
+
+test("建立班級的設定頁亮在班級管理，教學分類展開", async () => {
+  auth.user = { ...auth.user, role: "teacher" };
+  await renderAt("/class-setup");
+  expect(buttons("itemClassManagement")[0].className).toContain("active");
+  expect(groupHeader("groupTeaching").getAttribute("aria-expanded")).toBe("true");
+});
+
+test("站內換頁到分類內時分類自動展開，看得到反白項目", async () => {
+  confirmLeave.mockResolvedValue(true);
+  expect(groupHeader("groupResource").getAttribute("aria-expanded")).toBe("false");
+  await act(async () => buttons("itemMyResources")[0].click());
+  expect(host.querySelector("output").textContent).toBe("/my-resources");
+  expect(groupHeader("groupResource").getAttribute("aria-expanded")).toBe("true");
+  expect(groupItems(groupHeader("groupResource")).hasAttribute("inert")).toBe(false);
+});
+
+test("收合的分類內容 inert，展開的分類不 inert", async () => {
+  expect(groupItems(groupHeader("groupResource")).hasAttribute("inert")).toBe(true);
+  /* 學生的教學分類預設展開 */
+  expect(groupItems(groupHeader("groupTeaching")).hasAttribute("inert")).toBe(false);
+});
+
+test("品牌列是按鈕：桌機寬度可切換收合，窄版不動作", async () => {
+  const originalWidth = window.innerWidth;
+  const onToggle = vi.fn();
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+  await act(async () => {
+    root.render(withQueryClient(
+      <MemoryRouter initialEntries={["/dashboard"]}><Sidebar collapsed={false} mobileOpen={false} onToggle={onToggle} /></MemoryRouter>,
+    ));
+  });
+  const collapseBtn = host.querySelector('button[aria-label="Sidebar.collapseSidebar"]');
+  expect(collapseBtn).not.toBeNull();
+  expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+  await act(async () => collapseBtn.click());
+  expect(onToggle).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    root.render(withQueryClient(
+      <MemoryRouter initialEntries={["/dashboard"]}><Sidebar collapsed mobileOpen={false} onToggle={onToggle} /></MemoryRouter>,
+    ));
+  });
+  const expandBtn = host.querySelector('button[aria-label="Sidebar.expandSidebar"]');
+  expect(expandBtn.getAttribute("aria-expanded")).toBe("false");
+  await act(async () => expandBtn.click());
+  expect(onToggle).toHaveBeenCalledTimes(2);
+
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 800 });
+  await act(async () => {
+    root.render(withQueryClient(
+      <MemoryRouter initialEntries={["/dashboard"]}><Sidebar collapsed={false} mobileOpen={false} onToggle={onToggle} /></MemoryRouter>,
+    ));
+  });
+  await act(async () => host.querySelector('button[aria-label="Sidebar.collapseSidebar"]').click());
+  expect(onToggle).toHaveBeenCalledTimes(2);
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+});
+
+test("側欄收合時語言鈕的提示走語系 key", async () => {
+  await act(async () => {
+    root.render(withQueryClient(
+      <MemoryRouter initialEntries={["/dashboard"]}><Sidebar collapsed mobileOpen={false} /></MemoryRouter>,
+    ));
+  });
+  const langBtn = host.querySelector('button[aria-label="語言 / Language"]');
+  expect(langBtn.getAttribute("title")).toBe("Sidebar.language");
+});
+
+test("窄版抽屜關著時 inert，打開時移焦進抽屜並可用 Esc 關閉", async () => {
+  const originalMatchMedia = window.matchMedia;
+  window.matchMedia = (query) => ({ matches: true, media: query, addEventListener() {}, removeEventListener() {} });
+  act(() => root.unmount());
+  host.remove();
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  const onClose = vi.fn();
+  await act(async () => {
+    root.render(withQueryClient(
+      <MemoryRouter initialEntries={["/dashboard"]}><Sidebar collapsed={false} mobileOpen={false} onClose={onClose} /></MemoryRouter>,
+    ));
+  });
+  const aside = host.querySelector("aside");
+  expect(aside.hasAttribute("inert")).toBe(true);
+
+  await act(async () => {
+    root.render(withQueryClient(
+      <MemoryRouter initialEntries={["/dashboard"]}><Sidebar collapsed={false} mobileOpen onClose={onClose} /></MemoryRouter>,
+    ));
+  });
+  expect(aside.hasAttribute("inert")).toBe(false);
+  expect(document.activeElement).toBe(aside);
+
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  expect(onClose).toHaveBeenCalledTimes(1);
+  window.matchMedia = originalMatchMedia;
+});
+
+async function renderOpenDrawer() {
+  const originalMatchMedia = window.matchMedia;
+  window.matchMedia = (query) => ({ matches: true, media: query, addEventListener() {}, removeEventListener() {} });
+  act(() => root.unmount());
+  host.remove();
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  const onClose = vi.fn();
+  await act(async () => {
+    root.render(withQueryClient(
+      <MemoryRouter initialEntries={["/dashboard"]}><Sidebar collapsed={false} mobileOpen onClose={onClose} /></MemoryRouter>,
+    ));
+  });
+  return { onClose, restoreMatchMedia: () => { window.matchMedia = originalMatchMedia; } };
+}
+
+async function pressDrawerEscape() {
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+}
+
+test("窄版抽屜：document 上已有監聽先 preventDefault 時，Esc 不關抽屜", async () => {
+  const { onClose, restoreMatchMedia } = await renderOpenDrawer();
+  const preventer = (event) => event.preventDefault();
+  document.addEventListener("keydown", preventer);
+  await pressDrawerEscape();
+  document.removeEventListener("keydown", preventer);
+  restoreMatchMedia();
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+test("窄版抽屜：畫面上有 aria-modal 的對話框時，Esc 不關抽屜", async () => {
+  const { onClose, restoreMatchMedia } = await renderOpenDrawer();
+  const modal = document.createElement("div");
+  modal.setAttribute("aria-modal", "true");
+  document.body.append(modal);
+  await pressDrawerEscape();
+  modal.remove();
+  restoreMatchMedia();
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+test("窄版抽屜：沒有其他彈出層接手時，Esc 仍關閉抽屜", async () => {
+  const { onClose, restoreMatchMedia } = await renderOpenDrawer();
+  await pressDrawerEscape();
+  restoreMatchMedia();
+  expect(onClose).toHaveBeenCalledTimes(1);
 });

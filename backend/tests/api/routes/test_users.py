@@ -1,8 +1,12 @@
 import uuid
 from html import unescape
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
@@ -11,6 +15,7 @@ from app.core.security import get_password_hash, verify_password
 from app.models import User
 from app.repositories import user as user_repo
 from app.schemas import UserCreate
+from tests.utils.sqlite import sqlite_engine
 from tests.utils.user import create_random_user, user_authentication_headers
 from tests.utils.utils import random_email, random_lower_string, random_password
 
@@ -281,15 +286,19 @@ def test_email_change_requires_new_mailbox_verification(
         request = client.post(
             f"{settings.API_V1_STR}/users/me/email-change",
             headers=headers,
-            json={"email": new_email},
+            json={"email": new_email, "current_password": password},
         )
     assert request.status_code == 200
-    assert sent[0]["email_to"] == new_email
+    # 先寄舊信箱的申請通知、再寄新信箱的驗證連結
+    assert sent[0]["email_to"] == old_email
+    assert sent[1]["email_to"] == new_email
     assert db.exec(select(User).where(User.email == old_email)).first()
 
-    link = unescape(sent[0]["html_content"].split('href="')[1].split('"')[0])
+    link = unescape(sent[1]["html_content"].split('href="')[1].split('"')[0])
     assert urlparse(link).path == "/verify-email-change"
-    token = parse_qs(urlparse(link).query)["token"][0]
+    # token 放 # 後面不會送到伺服器，查詢字串必須是空的
+    assert urlparse(link).query == ""
+    token = parse_qs(urlparse(link).fragment)["token"][0]
     confirmed = client.post(
         f"{settings.API_V1_STR}/users/email-change/confirm",
         json={"token": token},
@@ -357,23 +366,35 @@ def test_update_password_me_incorrect_password(
     assert updated_user["detail"] == "密碼錯誤"
 
 
-def test_update_user_me_email_exists(
-    client: TestClient, normal_user_token_headers: dict[str, str], db: Session
-) -> None:
-    username = random_email()
-    password = random_lower_string()
-    user_in = UserCreate(email=username, password=password)
-    user = user_repo.create_user(session=db, user_create=user_in)
-    db.commit()
-    db.refresh(user)
+def test_email_change_to_existing_email_conflict() -> None:
+    """換到已被佔用的信箱要在 email-change 端點回 409（不是 PATCH /users/me
+    的「需要驗證」400：那個端點不查重複）。用隔離 SQLite 直接呼叫路由函式，
+    重複檢查真的對資料表執行。"""
 
-    data = {"email": user.email}
-    r = client.patch(
-        f"{settings.API_V1_STR}/users/me",
-        headers=normal_user_token_headers,
-        json=data,
-    )
-    assert r.status_code == 400
+    from app.api.routes import users as users_route
+    from app.exceptions import ConflictError
+    from app.schemas.user import EmailChangeRequest
+
+    password = "Str0ng!Passw0rd"
+    me = User(email=random_email(), hashed_password=get_password_hash(password))
+    other = User(email=random_email(), hashed_password="x")
+    engine = sqlite_engine(tables=[User.__table__])
+    try:
+        with Session(engine) as session:
+            session.add_all([me, other])
+            session.commit()
+            with pytest.raises(ConflictError) as exc_info:
+                users_route.request_email_change_me(
+                    session=session,
+                    body=EmailChangeRequest(
+                        email=other.email, current_password=password
+                    ),
+                    current_user=me,
+                )
+    finally:
+        engine.dispose()
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.message != "user.emailExistsShort"
 
 
 def test_update_password_me_same_password_error(
@@ -478,7 +499,16 @@ def test_register_user_disabled(client: TestClient, db: Session) -> None:
         "password": random_lower_string(),
         "full_name": random_lower_string(),
     }
-    with patch("app.services.user.user_service.settings.ENABLE_SIGNUP", False):
+    # 讓 SMTP 就緒（local 環境下 _signup_ready 只看信箱可用），
+    # 這樣回 400 的唯一原因就是 ENABLE_SIGNUP=False，而不是環境沒設定。
+    with (
+        patch("app.services.user.user_service.settings.ENABLE_SIGNUP", False),
+        patch("app.services.user.user_service.settings.SMTP_HOST", "smtp.example.test"),
+        patch(
+            "app.services.user.user_service.settings.EMAILS_FROM_EMAIL",
+            "noreply@example.test",
+        ),
+    ):
         r = client.post(
             f"{settings.API_V1_STR}/users/signup",
             json=data,
@@ -796,3 +826,223 @@ def test_login_preflight_allowed_before_forced_totp_enrollment(
     ):
         r = client.get(f"{settings.API_V1_STR}/users/me/preflight", headers=headers)
     assert r.status_code == 200
+
+
+# --- 註冊政策稽核與更換信箱限流（直接呼叫路由／相依，不需資料庫） ---------------
+
+
+def test_write_registration_policy_writes_audit_with_old_and_new_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.routes import users as users_route
+    from app.models import AuditAction
+    from app.schemas.registration import RegistrationPolicyUpdate
+    from app.services.user import audit_service, registration_policy_service
+
+    before = SimpleNamespace(
+        signup_enabled=True,
+        approval_required=True,
+        google_signup_enabled=True,
+        student_email_domain="school.edu.tw",
+    )
+    after = SimpleNamespace(
+        signup_enabled=False,
+        approval_required=False,
+        google_signup_enabled=True,
+        student_email_domain="school.edu.tw",
+    )
+    monkeypatch.setattr(
+        registration_policy_service, "get_stored_policy", lambda _session: before
+    )
+    monkeypatch.setattr(
+        registration_policy_service,
+        "update_policy",
+        lambda _session, **_kw: after,
+    )
+    # 路由回傳的是 get_policy 的生效值，測試替換成與存檔值相同的 after。
+    monkeypatch.setattr(
+        registration_policy_service, "get_policy", lambda _session: after
+    )
+    audited: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        audit_service,
+        "log_action",
+        lambda **kw: audited.append(kw),
+    )
+    actor = SimpleNamespace(id=uuid.uuid4())
+
+    result = users_route.write_registration_policy(
+        session=object(),
+        body=RegistrationPolicyUpdate(
+            signup_enabled=False,
+            approval_required=False,
+            google_signup_enabled=True,
+            student_email_domain="school.edu.tw",
+        ),
+        current_user=actor,
+    )
+
+    assert result is after
+    assert len(audited) == 1
+    assert audited[0]["user_id"] == actor.id
+    assert audited[0]["action"] == AuditAction.config_update
+    assert "signup_enabled: True -> False" in audited[0]["details"]
+    assert "approval_required: True -> False" in audited[0]["details"]
+    assert "google_signup_enabled" not in audited[0]["details"]
+    assert "student_email_domain" not in audited[0]["details"]
+
+
+def test_write_registration_policy_audit_uses_stored_value_not_masked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """前提不成立時 get_policy 會把存檔的開啟遮罩成關閉，稽核舊值仍要用存檔值。"""
+    from app.api.routes import users as users_route
+    from app.schemas.registration import RegistrationPolicyUpdate
+    from app.services.user import audit_service, registration_policy_service
+
+    stored_before = SimpleNamespace(
+        signup_enabled=True,
+        approval_required=False,
+        google_signup_enabled=True,
+        student_email_domain=None,
+    )
+    masked_before = SimpleNamespace(
+        signup_enabled=False,
+        approval_required=False,
+        google_signup_enabled=True,
+        student_email_domain=None,
+    )
+    after = SimpleNamespace(
+        signup_enabled=False,
+        approval_required=False,
+        google_signup_enabled=True,
+        student_email_domain=None,
+    )
+    monkeypatch.setattr(
+        registration_policy_service,
+        "get_stored_policy",
+        lambda _session: stored_before,
+    )
+    monkeypatch.setattr(
+        registration_policy_service, "get_policy", lambda _session: masked_before
+    )
+    monkeypatch.setattr(
+        registration_policy_service,
+        "update_policy",
+        lambda _session, **_kw: after,
+    )
+    audited: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        audit_service,
+        "log_action",
+        lambda **kw: audited.append(kw),
+    )
+
+    users_route.write_registration_policy(
+        session=object(),
+        body=RegistrationPolicyUpdate(
+            signup_enabled=False,
+            approval_required=False,
+            google_signup_enabled=True,
+            student_email_domain=None,
+        ),
+        current_user=SimpleNamespace(id=uuid.uuid4()),
+    )
+
+    assert len(audited) == 1
+    assert "signup_enabled: True -> False" in audited[0]["details"]
+
+
+def test_write_registration_policy_returns_effective_value_not_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """存檔值是開啟但前提不成立時，回應要和 GET 一樣是遮罩後的關閉，稽核不記變動。"""
+    from app.api.routes import users as users_route
+    from app.schemas.registration import RegistrationPolicyUpdate
+    from app.services.user import audit_service, registration_policy_service
+
+    stored = SimpleNamespace(
+        signup_enabled=True,
+        approval_required=False,
+        google_signup_enabled=True,
+        student_email_domain="school.edu.tw",
+    )
+    effective = SimpleNamespace(
+        signup_enabled=False,
+        approval_required=False,
+        google_signup_enabled=True,
+        student_email_domain="school.edu.tw",
+    )
+    monkeypatch.setattr(
+        registration_policy_service, "get_stored_policy", lambda _session: stored
+    )
+    monkeypatch.setattr(
+        registration_policy_service, "get_policy", lambda _session: effective
+    )
+    monkeypatch.setattr(
+        registration_policy_service,
+        "update_policy",
+        lambda _session, **_kw: stored,
+    )
+    audited: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        audit_service,
+        "log_action",
+        lambda **kw: audited.append(kw),
+    )
+
+    result = users_route.write_registration_policy(
+        session=object(),
+        body=RegistrationPolicyUpdate(
+            signup_enabled=False,
+            approval_required=False,
+            google_signup_enabled=True,
+            student_email_domain="school.edu.tw",
+        ),
+        current_user=SimpleNamespace(id=uuid.uuid4()),
+    )
+
+    assert result.signup_enabled is False
+    assert len(audited) == 1
+    assert "signup_enabled" not in audited[0]["details"]
+
+
+async def test_email_change_rate_limit_is_per_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.api.deps import rate_limit as rate_limit_deps
+    from app.api.routes import users as users_route
+
+    calls: list[tuple[str, int, int]] = []
+    counts: dict[str, int] = {}
+
+    async def check(_redis: Any, *, key: str, limit: int, window_seconds: int, scope: str = ""):
+        calls.append((key, limit, window_seconds))
+        current = counts.get(key, 0)
+        if current >= limit:
+            return False, {"current": current, "window_seconds": window_seconds}
+        counts[key] = current + 1
+        return True, {"current": current + 1, "window_seconds": window_seconds}
+
+    async def get_redis() -> object:
+        return object()
+
+    monkeypatch.setattr(rate_limit_deps, "get_redis", get_redis)
+    monkeypatch.setattr(rate_limit_deps, "check_rate_limit_by_key", check)
+
+    dep = users_route._EMAIL_CHANGE_RATE_LIMIT.dependency
+    first = SimpleNamespace(id=uuid.uuid4())
+    second = SimpleNamespace(id=uuid.uuid4())
+
+    for _ in range(5):
+        await dep(current_user=first)
+    with pytest.raises(HTTPException) as caught:
+        await dep(current_user=first)
+    assert caught.value.status_code == 429
+    # 另一位使用者不受同一出口的前一位影響
+    await dep(current_user=second)
+
+    assert {key for key, _limit, _window in calls} == {
+        f"user:email-change:{first.id}",
+        f"user:email-change:{second.id}",
+    }
+    # 比照改密碼：依帳號每 15 分鐘 5 次
+    assert {(limit, window) for _key, limit, window in calls} == {(5, 900)}

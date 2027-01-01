@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -6,10 +8,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi import HTTPException
-from sqlmodel import Session, select
 
 from app.api.routes import ai_monitoring
-from app.core.db import engine
 from app.models import USAGE_SOURCE_API_KEY, USAGE_SOURCE_PLATFORM
 from app.services.llm_gateway import ai_gateway_service
 
@@ -70,7 +70,37 @@ def test_ai_usage_export_requires_timezone() -> None:
         )
 
     assert error.value.status_code == 422
-    assert "timezone" in str(error.value.detail)
+    # 預設語言是 zh-TW：訊息要走語系，不能是寫死的英文。
+    assert error.value.detail == "start_date 必須包含時區偏移。"
+
+
+def test_ai_monitoring_error_keys_exist_in_all_languages() -> None:
+    from pathlib import Path
+
+    locales = Path(__file__).resolve().parents[1] / "app" / "locales"
+    for language in ("zh-TW", "en", "ja"):
+        catalog = json.loads(
+            (locales / language / "routes_b.json").read_text(encoding="utf-8")
+        )
+        for key in (
+            "aiMonitoring.datetimeRequiresTimezone",
+            "aiMonitoring.exportStartAfterEnd",
+            "aiMonitoring.exportTooManyRows",
+        ):
+            assert catalog.get(key), f"{language} 缺少 {key}"
+    # 參數佔位符要在三個語系都保留，否則 t() 會回傳未填值的模板。
+    assert (
+        "{parameter}"
+        in json.loads((locales / "en" / "routes_b.json").read_text(encoding="utf-8"))[
+            "aiMonitoring.datetimeRequiresTimezone"
+        ]
+    )
+    assert (
+        "{max_rows}"
+        in json.loads((locales / "ja" / "routes_b.json").read_text(encoding="utf-8"))[
+            "aiMonitoring.exportTooManyRows"
+        ]
+    )
 
 
 def test_ai_usage_export_rejects_over_limit_before_streaming(
@@ -173,6 +203,8 @@ def test_monitoring_overview_aggregates_total_tokens_per_model(
             "failed_calls": 0,
             "error_rate": 0.0,
             "avg_latency_ms": 100,
+            "proxy_calls": 2,
+            "template_calls": 3,
         }
     ]
 
@@ -251,6 +283,8 @@ def test_monitoring_overview_can_exclude_template_usage(
     assert overview["summary"]["total_calls"] == 2
     assert overview["series"][0]["template_calls"] == 0
     assert overview["model_breakdown"][0]["model_name"] == "key-model"
+    assert overview["model_breakdown"][0]["proxy_calls"] == 2
+    assert overview["model_breakdown"][0]["template_calls"] == 0
 
 
 @pytest.mark.asyncio
@@ -412,18 +446,75 @@ async def test_runtime_snapshot_runs_independent_probes_concurrently(
     assert max_active == 5
 
 
-def test_failed_usage_record_leaves_session_usable(db: Session) -> None:
-    """用量寫入失敗只記 log；同一個 session 之後的查詢不能被 PendingRollbackError 打壞。"""
-    from app.ai.monitoring import record_ai_template_call
+def test_failed_usage_record_leaves_session_usable(monkeypatch, caplog) -> None:
+    """用量寫入失敗只記 log；寫入在背景執行緒用自己的 Session，不碰呼叫端 session。"""
+    from app.ai import monitoring
+    from app.core import metrics
+    from app.services.llm_gateway import usage_writer
 
-    with Session(engine) as session:
-        # 不存在的 user_id 會觸發外鍵錯誤，模擬 commit 失敗
-        record_ai_template_call(
-            session=session,
-            user_id=uuid.uuid4(),
-            call_type="chat",
-            model_name="test-model",
-            metrics={"prompt_tokens": 1, "completion_tokens": 1},
+    class IndependentSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    independent = IndependentSession()
+    monkeypatch.setattr(monitoring, "Session", lambda _engine: independent)
+
+    writer = usage_writer.UsageWriter()
+    futures = []
+
+    class CapturingWriter:
+        def submit(self, operation, *, source, count=1):
+            future = writer.submit(operation, source=source, count=count)
+            futures.append(future)
+            return future
+
+    monkeypatch.setattr(monitoring, "get_usage_writer", lambda: CapturingWriter())
+
+    seen = []
+
+    def failing_record(**kwargs):
+        seen.append(kwargs)
+        raise RuntimeError("foreign key violation")
+
+    monkeypatch.setattr(
+        monitoring.ai_gateway_service, "record_template_call", failing_record
+    )
+
+    failed_before = float(
+        metrics.AI_USAGE_WRITES.labels(source="platform", result="failed")._value.get()
+    )
+    caller_session = object()
+    try:
+        with caplog.at_level(
+            logging.ERROR, logger="app.services.llm_gateway.usage_writer"
+        ):
+            monitoring.record_ai_template_call(
+                session=caller_session,
+                user_id=uuid.uuid4(),
+                call_type="chat",
+                model_name="test-model",
+                metrics={"prompt_tokens": 1, "completion_tokens": 1},
+            )
+        assert len(futures) == 1 and futures[0] is not None
+        # 背景寫入把失敗吞掉只記 log；等它完成才能斷言 log 與指標。
+        futures[0].result(timeout=5)
+    finally:
+        writer.executor.shutdown(wait=True, cancel_futures=True)
+
+    assert len(seen) == 1
+    assert seen[0]["session"] is independent
+    assert seen[0]["session"] is not caller_session
+    assert any(
+        "AI usage write failed" in record.getMessage() for record in caplog.records
+    )
+    assert (
+        float(
+            metrics.AI_USAGE_WRITES.labels(
+                source="platform", result="failed"
+            )._value.get()
         )
-
-        assert session.exec(select(1)).one() == 1
+        == failed_before + 1
+    )

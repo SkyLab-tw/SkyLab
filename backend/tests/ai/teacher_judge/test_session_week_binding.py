@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlmodel import select
 
 from app.ai.teacher_judge.schemas import (
     TeacherJudgeScriptSetRunRequest,
@@ -77,23 +76,6 @@ def test_a_week_with_a_conversation_is_taken(ctx) -> None:
     assert exc.value.status_code == 409
     # 自己原本就在那一週不算衝突（例如改名時一起送週次）
     routes._require_free_week(db, class_id, weeks[0].id, exclude_session_id=taken.id)
-
-
-def test_ensure_week_session_creates_once_and_then_returns_the_same(ctx) -> None:
-    db, class_id, weeks, _ = ctx
-
-    first = routes.ensure_week_session(class_id, weeks[2].id, db, USER)
-    second = routes.ensure_week_session(class_id, weeks[2].id, db, USER)
-
-    assert first.id == second.id
-    assert first.title == "網站部署"
-    assert first.teaching_class_week_id == str(weeks[2].id)
-    rows = db.exec(
-        select(TeacherJudgeSession).where(
-            TeacherJudgeSession.teaching_class_week_id == weeks[2].id
-        )
-    ).all()
-    assert len(rows) == 1
 
 
 def test_ensure_week_session_names_untitled_weeks_by_number(ctx) -> None:

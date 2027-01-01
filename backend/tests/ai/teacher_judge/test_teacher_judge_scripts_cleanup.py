@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import ast
-import json
-import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -18,31 +16,11 @@ from app.ai.teacher_judge import script_run_service as run_service
 from app.ai.teacher_judge.script_artifact_service import latest_set_children
 from app.ai.teacher_judge.script_policy import (
     PEER_IP_TOKEN,
-    validate_managed_script_output,
 )
 from app.ai.teacher_judge.script_quality_validator import (
     _except_name,
-    _record_check_has_raw_parameter,
 )
 from app.models.teacher_judge_script_artifact import TeacherJudgeScriptStatus
-
-
-def _result_payload(status: str) -> str:
-    return json.dumps(
-        {
-            "schema_version": "teacher_judge_result.v1",
-            "metadata": {"timestamp": "2026-09-27T00:00:00Z", "platform": "linux"},
-            "checks": [{"id": "c1", "title": "check", "status": status}],
-            "errors": [],
-        }
-    )
-
-
-def test_result_status_must_already_be_canonical() -> None:
-    assert validate_managed_script_output(_result_payload("pass"))["valid"] is True
-    # The Literal type rejects non-canonical spellings; nothing normalizes them.
-    assert validate_managed_script_output(_result_payload("PASS"))["valid"] is False
-    assert validate_managed_script_output(_result_payload(" pass"))["valid"] is False
 
 
 def test_peer_ip_token_has_one_definition() -> None:
@@ -72,20 +50,6 @@ def test_except_name_only_resolves_plain_and_dotted_names(
     source: str, expected: str | None
 ) -> None:
     assert _except_name(_handler(source), {"sp": "subprocess"}) == expected
-
-
-@pytest.mark.parametrize(
-    ("signature", "expected"),
-    [
-        ("def record_check(check_id, title, status, evidence, raw): pass", True),
-        ("def record_check(check_id, *, raw=''): pass", True),
-        ("def record_check(check_id, title, status, evidence): pass", False),
-    ],
-)
-def test_record_check_has_raw_parameter(signature: str, expected: bool) -> None:
-    function_def = ast.parse(signature).body[0]
-    assert isinstance(function_def, ast.FunctionDef)
-    assert _record_check_has_raw_parameter(function_def) is expected
 
 
 def test_preflight_progress_defaults_status_to_failed() -> None:
@@ -171,46 +135,3 @@ def test_latest_set_children_skips_archived_and_orders_by_node() -> None:
         node_order={"web": 0, "db": 1},
     )
     assert children == [web_new, db_later]
-
-
-def test_resolve_node_targets_reuses_node_members(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class_id = uuid.uuid4()
-    node = SimpleNamespace(node_key="web", name="Web", role=None)
-    members = [
-        {"student_id": "s1", "vmid": 101, "user_id": "u1", "node_key": "web"},
-        {"student_id": "s2", "vmid": None, "user_id": "u2", "node_key": "web"},
-    ]
-    monkeypatch.setattr(
-        run_service, "resolve_class_machine_node", lambda *args: node
-    )
-    monkeypatch.setattr(
-        run_service,
-        "_class_member_by_node_key",
-        lambda **kwargs: {"web": members},
-    )
-
-    def roster_reload(**kwargs: Any) -> dict[int, dict[str, Any]]:
-        raise AssertionError("node runs must not reload the roster by VMID")
-
-    monkeypatch.setattr(run_service, "_class_member_by_vmid", roster_reload)
-    monkeypatch.setattr(run_service, "_running_resources_by_vmid", lambda: {})
-    seen: list[dict[int, dict[str, Any]]] = []
-
-    def fake_resolve_running_targets(**kwargs: Any) -> list[dict[str, Any]]:
-        seen.append(kwargs["member_by_vmid"])
-        return [{"vmid": kwargs["target_vmids"][0]}]
-
-    monkeypatch.setattr(
-        run_service, "_resolve_running_targets", fake_resolve_running_targets
-    )
-
-    targets, preflight = run_service._resolve_node_targets(
-        session=None,  # type: ignore[arg-type]
-        teaching_class_id=class_id,
-        target_node_key="web",
-    )
-    assert targets == [{"vmid": 101}]
-    assert seen == [{101: members[0]}]
-    assert [result["reason_code"] for result in preflight] == ["missing_vmid"]

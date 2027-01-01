@@ -1,5 +1,13 @@
 # Workflows and the scripts the self-hosted runner executes need a maintainer's review:
 # the "default" ruleset on main requires code owner review.
 # See website/guides/deployment.md, "Restricting the runner".
-/.github/  @jerry102039 @mebius-gits @1Ray0 @young878787
-/scripts/  @jerry102039 @mebius-gits @1Ray0 @young878787
+# Besides the workflows and scripts/, this covers what they hand over to on the runner:
+# the AI stack tool, the Compose files, the image builds and the smoke credential script.
+/.github/  @jerry102039 @mebius-gits @1Ray0 @young878787 @lianqianyi
+/scripts/  @jerry102039 @mebius-gits @1Ray0 @young878787 @lianqianyi
+/docker-compose.yml  @jerry102039 @mebius-gits @1Ray0 @young878787 @lianqianyi
+/vllm-service/tools/  @jerry102039 @mebius-gits @1Ray0 @young878787 @lianqianyi
+/vllm-service/litellm/  @jerry102039 @mebius-gits @1Ray0 @young878787 @lianqianyi
+/backend/Dockerfile  @jerry102039 @mebius-gits @1Ray0 @young878787 @lianqianyi
+/backend/scripts/  @jerry102039 @mebius-gits @1Ray0 @young878787 @lianqianyi
+/frontend/Dockerfile  @jerry102039 @mebius-gits @1Ray0 @young878787 @lianqianyi

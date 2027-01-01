@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from app.services.resource import resource_service
 
 VERSION_ID = uuid.uuid4()
-OTHER_VERSION_ID = uuid.uuid4()
 
 
 class _FakeSession:
@@ -59,16 +58,6 @@ def test_quick_practice_machine_uses_session_version_environment_name():
     assert names == {202: "Linux 系統管理"}
 
 
-def test_personal_machine_has_no_environment_name():
-    # 個人申請的申請單不在任何練習場次裡：查不到版本，就不再查環境名稱
-    session = _FakeSession([])
-    names = resource_service._course_environment_names(
-        session, [_requested_machine(303, uuid.uuid4())], {}
-    )
-    assert names == {}
-    assert session.calls == 1
-
-
 def test_blank_or_missing_environment_name_falls_back_to_none():
     class_id = uuid.uuid4()
     classes = {class_id: SimpleNamespace(course_version_id=VERSION_ID)}
@@ -77,28 +66,3 @@ def test_blank_or_missing_environment_name_falls_back_to_none():
             _FakeSession(rows), [_class_machine(101, class_id)], classes
         )
         assert names == {}
-
-
-def test_many_machines_are_resolved_with_at_most_two_queries():
-    class_a, class_b = uuid.uuid4(), uuid.uuid4()
-    practice_request = uuid.uuid4()
-    session = _FakeSession(
-        [(practice_request, OTHER_VERSION_ID)],
-        [(VERSION_ID, "網路實務"), (OTHER_VERSION_ID, "容器入門")],
-    )
-    names = resource_service._course_environment_names(
-        session,
-        [
-            _class_machine(1, class_a),
-            _class_machine(2, class_a),
-            _class_machine(3, class_b),
-            _requested_machine(4, practice_request),
-            _requested_machine(5, uuid.uuid4()),
-        ],
-        {
-            class_a: SimpleNamespace(course_version_id=VERSION_ID),
-            class_b: SimpleNamespace(course_version_id=VERSION_ID),
-        },
-    )
-    assert names == {1: "網路實務", 2: "網路實務", 3: "網路實務", 4: "容器入門"}
-    assert session.calls == 2

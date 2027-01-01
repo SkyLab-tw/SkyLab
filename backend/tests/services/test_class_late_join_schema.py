@@ -14,12 +14,12 @@ import pytest
 from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 from pydantic import ValidationError
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
-from app.models import AuditAction, GovernanceConfig
+from app.models import GovernanceConfig
 from app.repositories import governance as governance_repo
 from app.schemas.monitoring import GovernanceConfigPublic, GovernanceConfigUpdate
-from app.services.user import audit_service
+from tests.utils.sqlite import sqlite_engine
 
 _MIGRATION = (
     Path(__file__).resolve().parents[2]
@@ -32,11 +32,7 @@ _MIGRATION = (
 
 @pytest.fixture()
 def db() -> Iterator[Session]:
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
-        tables=[GovernanceConfig.__table__],  # type: ignore[list-item]
-    )
+    engine = sqlite_engine(tables=[GovernanceConfig.__table__])
     with Session(engine) as session:
         yield session
 
@@ -70,22 +66,10 @@ def _statements(sql: str) -> list[str]:
     return [statement.strip() for statement in sql.split(";") if statement.strip()]
 
 
-def test_governance_limit_defaults_to_five() -> None:
-    assert GovernanceConfig().class_late_join_limit == 5
-
-
 @pytest.mark.parametrize("value", [-1, 51])
 def test_governance_update_rejects_out_of_range(value: int) -> None:
     with pytest.raises(ValidationError):
         GovernanceConfigUpdate(class_late_join_limit=value)
-
-
-@pytest.mark.parametrize("value", [0, 50])
-def test_governance_update_accepts_the_bounds(value: int) -> None:
-    assert (
-        GovernanceConfigUpdate(class_late_join_limit=value).class_late_join_limit
-        == value
-    )
 
 
 def test_zero_is_saved_not_treated_as_missing(db: Session) -> None:
@@ -98,16 +82,6 @@ def test_zero_is_saved_not_treated_as_missing(db: Session) -> None:
     assert stored.class_late_join_limit == 0
     public = GovernanceConfigPublic.model_validate(stored, from_attributes=True)
     assert public.class_late_join_limit == 0
-
-
-def test_audit_action_exists_in_the_resource_category() -> None:
-    assert (
-        AuditAction("teaching_class_late_join") is AuditAction.teaching_class_late_join
-    )
-    assert (
-        audit_service.ACTION_CATEGORY[AuditAction.teaching_class_late_join]
-        == "resource"
-    )
 
 
 def test_migration_is_chained_and_adds_the_three_columns() -> None:

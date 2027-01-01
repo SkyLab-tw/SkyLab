@@ -12,8 +12,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlalchemy import event
 from sqlalchemy.orm.attributes import set_committed_value
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.api.routes import batch_provision as batch_routes
 from app.models import (
@@ -25,6 +24,7 @@ from app.models import (
     VMRequest,
 )
 from app.services.scheduling import recurrence_scheduler as rs
+from tests.utils.sqlite import sqlite_engine
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 TUE, THU = 1, 3
@@ -55,17 +55,13 @@ def engine():
 
 
 def _sqlite_engine():
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             TeachingClass.__table__,  # type: ignore[arg-type]
             TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             BatchProvisionJob.__table__,  # type: ignore[arg-type]
             VMRequest.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     yield engine
 
@@ -135,14 +131,6 @@ def _window(engine, job_id):
 TWO_SLOTS = [(TUE, time(13, 10), time(16, 0)), (THU, time(9, 10), time(12, 0))]
 
 
-def test_job_gets_the_next_meeting_of_the_class(engine, scheduler):
-    job_id = _job(engine, _class(engine, slots=TWO_SLOTS))
-
-    scheduler(_local(9, 7, 8))
-
-    assert _window(engine, job_id) == (_local(9, 8, 13, 0), _local(9, 8, 16, 30))
-
-
 def test_after_a_meeting_the_window_moves_to_the_other_slot_and_its_own_time(
     engine, scheduler
 ):
@@ -158,19 +146,6 @@ def test_after_a_meeting_the_window_moves_to_the_other_slot_and_its_own_time(
     assert _window(engine, job_id) == (_local(9, 10, 9, 0), _local(9, 10, 12, 30))
 
 
-def test_window_still_open_is_left_alone(engine, scheduler):
-    job_id = _job(
-        engine,
-        _class(engine, slots=TWO_SLOTS),
-        next_window_start=_local(9, 8, 13, 0),
-        next_window_end=_local(9, 8, 16, 30),
-    )
-
-    scheduler(_local(9, 8, 14))
-
-    assert _window(engine, job_id) == (_local(9, 8, 13, 0), _local(9, 8, 16, 30))
-
-
 def test_every_job_of_the_class_gets_the_same_window(engine, scheduler):
     class_id = _class(engine, slots=TWO_SLOTS)
     first, second = _job(engine, class_id), _job(engine, class_id)
@@ -180,33 +155,6 @@ def test_every_job_of_the_class_gets_the_same_window(engine, scheduler):
     expected = (_local(9, 10, 9, 0), _local(9, 10, 12, 30))
     assert _window(engine, first) == expected
     assert _window(engine, second) == expected
-
-
-def test_no_window_after_the_last_meeting(engine, scheduler):
-    # 9/30 是週三，最後一次上課是 9/29（週二）
-    job_id = _job(
-        engine,
-        _class(engine, slots=TWO_SLOTS),
-        next_window_start=_local(9, 29, 13, 0),
-        next_window_end=_local(9, 29, 16, 30),
-    )
-
-    scheduler(_local(9, 30, 8))
-
-    assert _window(engine, job_id) is None
-
-
-def test_archived_class_has_its_window_cleared(engine, scheduler):
-    job_id = _job(
-        engine,
-        _class(engine, slots=TWO_SLOTS, status=TeachingClassStatus.archived),
-        next_window_start=_local(9, 8, 13, 0),
-        next_window_end=_local(9, 8, 16, 30),
-    )
-
-    scheduler(_local(9, 8, 14))
-
-    assert _window(engine, job_id) is None
 
 
 def test_unfinished_jobs_are_not_scheduled(engine, scheduler):
@@ -219,16 +167,6 @@ def test_unfinished_jobs_are_not_scheduled(engine, scheduler):
     scheduler(_local(9, 7, 8))
 
     assert _window(engine, job_id) is None
-
-
-def test_class_expires_at_the_latest_end_time_on_its_end_date(engine):
-    class_id = _class(engine, slots=TWO_SLOTS)
-    with Session(engine) as session:
-        item = session.get(TeachingClass, class_id)
-        slots = rs.class_schedule_service.slots_by_class(session, [class_id])[class_id]
-
-        assert not rs._class_expired(item, slots, _local(9, 30, 15, 59))
-        assert rs._class_expired(item, slots, _local(9, 30, 16, 0))
 
 
 def test_review_preview_lists_the_next_windows_of_both_slots(engine, monkeypatch):

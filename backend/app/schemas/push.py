@@ -11,6 +11,8 @@ from pydantic import BaseModel, Field, field_validator
 from urllib3.exceptions import LocationParseError
 from urllib3.util import parse_url
 
+from app.core.i18n import t
+
 _NUMERIC_IPV4_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
 
 # 各瀏覽器實際使用的推播服務：Chrome／Edge(Chromium) 走 FCM、Firefox 走
@@ -56,18 +58,25 @@ def _validate_push_endpoint(value: str) -> str:
     # fcm.googleapis.com，urllib3 卻會連到 127.0.0.1。真正的推播 endpoint 不會
     # 有這些內容，一律拒絕，讓下面的主機判斷與實際連線對象一致。
     if any(c == "\\" or c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in value):
-        raise ValueError("push endpoint contains invalid characters")
-    parts = urlsplit(value)
+        raise ValueError(t("push.endpoint_invalid_characters"))
+    try:
+        parts = urlsplit(value)
+    except ValueError as exc:
+        raise ValueError(t("push.endpoint_invalid")) from exc
     if parts.scheme != "https":
-        raise ValueError("push endpoint must use https")
+        raise ValueError(t("push.endpoint_requires_https"))
     if "@" in parts.netloc:
-        raise ValueError("push endpoint must not contain credentials")
+        raise ValueError(t("push.endpoint_no_credentials"))
     # 結尾的點（FQDN 寫法）不影響解析，先拿掉再判斷，免得 "localhost." 繞過
     host = (parts.hostname or "").lower().rstrip(".")
     if not host or host == "localhost" or host.endswith((".localhost", ".local")):
-        raise ValueError("push endpoint host is not allowed")
-    if parts.port not in (None, 443):
-        raise ValueError("push endpoint must use port 443")
+        raise ValueError(t("push.endpoint_host_not_allowed"))
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(t("push.endpoint_invalid")) from exc
+    if port not in (None, 443):
+        raise ValueError(t("push.endpoint_port_443"))
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:
@@ -76,11 +85,11 @@ def _validate_push_endpoint(value: str) -> str:
         # 只認標準四段十進位；這類非標準寫法一律拒絕，不讓它繞過私有位址檢查。
         last_label = host.rsplit(".", 1)[-1]
         if _NUMERIC_IPV4_LABEL.fullmatch(last_label):
-            raise ValueError("push endpoint host is not allowed") from None
+            raise ValueError(t("push.endpoint_host_not_allowed")) from None
         if not is_allowed_push_host(host):
-            raise ValueError("push endpoint host is not a known push service") from None
+            raise ValueError(t("push.endpoint_unknown_service")) from None
         if not _sender_sees_same_host(value, host):
-            raise ValueError("push endpoint host is ambiguous") from None
+            raise ValueError(t("push.endpoint_ambiguous")) from None
         return value
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped  # ::ffff:127.0.0.1 依內嵌的 IPv4 判斷
@@ -92,9 +101,9 @@ def _validate_push_endpoint(value: str) -> str:
         or addr.is_reserved
         or addr.is_unspecified
     ):
-        raise ValueError("push endpoint host is not allowed")
+        raise ValueError(t("push.endpoint_host_not_allowed"))
     # 推播服務一律用網域名稱，直接寫 IP 的 endpoint（即使是公網）不接受
-    raise ValueError("push endpoint host is not a known push service")
+    raise ValueError(t("push.endpoint_unknown_service"))
 
 
 def is_allowed_push_endpoint(endpoint: str) -> bool:

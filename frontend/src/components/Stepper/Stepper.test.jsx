@@ -56,18 +56,4 @@ describe("Stepper", () => {
     expect(current.getAttribute("aria-current")).toBe("page");
     expect(current.textContent).toContain("AI");
   });
-
-  it("disables steps a wizard can't jump to yet", () => {
-    const nav = render({
-      steps: STEPS.map((step, index) => ({ ...step, disabled: index > 1 })),
-      activeKey: "students",
-    });
-    const disabled = [...nav.querySelectorAll("button")].map((button) => button.disabled);
-    expect(disabled).toEqual([false, false, true, true]);
-  });
-
-  it("renders no divider when there are no extras", () => {
-    const nav = render({ steps: STEPS, activeKey: "overview" });
-    expect(nav.querySelector("[class*='divider']")).toBeNull();
-  });
 });

@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
-from app.ai.teacher_judge.automation_support import (
-    get_script_generation_blockers,
-    missing_step_information,
-)
+from app.ai.teacher_judge.automation_support import get_script_generation_blockers
 from app.ai.teacher_judge.check_plan_contract import (
     TYPED_STEP_REPAIR_HINT,
     typed_item_issues,
@@ -117,22 +115,28 @@ def duplicate_title_owner(
     return None
 
 
-_PARAMETER_GAP_FIELD_HINTS: dict[str, str] = {
-    "要檢查的檔案、服務或記錄範圍": "argv（單一非空的命令字串 list）",
-    "實際 Python 命令與參數": "argv（python.run_entrypoint 的完整命令 list）",
-}
+# normalize_rubric_items adds this gap only when an otherwise complete
+# auto candidate omits detection_method; the model can fill it itself.
+# Step-parameter gaps from missing_step_information are deliberately not
+# handled here: candidate_contract_error (typed_item_issues) rejects such
+# candidates before this function runs, so a recoverable-parameter branch
+# built on them was unreachable.
+_MODEL_ONLY_GAP = "腳本取證方式"
 
 
-def _recoverable_parameter_gaps(item: TeacherJudgeRubricItem) -> list[str]:
-    """Return step-parameter gaps the model can fix itself by re-calling the tool."""
-    gaps: list[str] = []
-    for step in item.check_steps:
-        gaps.extend(
-            gap
-            for gap in missing_step_information(step)
-            if not has_gap_marker(gap, ("工作目錄", "路徑"))
-        )
-    return list(dict.fromkeys(gaps))
+def _is_detection_method_only_gap(normalized: TeacherJudgeRubricItem) -> bool:
+    """True when the only remaining gap is the model-supplied detection_method.
+
+    Requires complete check_steps, so a retry that only adds
+    detection_method can actually become ready; a missing step is a
+    different (teacher-facing or contract) problem.
+    """
+    return (
+        bool(normalized.check_steps)
+        and not (normalized.detection_method or "").strip()
+        and bool(normalized.missing_information)
+        and set(normalized.missing_information) == {_MODEL_ONLY_GAP}
+    )
 
 
 def proposal_candidate_rejection(
@@ -167,17 +171,23 @@ def proposal_candidate_rejection(
         )
     if normalized.detectable != "auto":
         missing = list(normalized.missing_information)
-        parameter_gaps = _recoverable_parameter_gaps(normalized)
-        if missing and parameter_gaps and set(missing) <= set(parameter_gaps):
-            hints = "；".join(
-                _PARAMETER_GAP_FIELD_HINTS.get(gap, gap) for gap in missing
-            )
+        if _is_detection_method_only_gap(normalized):
+            # Clear the model-only gap from the candidate: the caller
+            # (proposal_dispatch._rejection_result) derives
+            # teacher_input_required/retryable from whether
+            # missing_information is empty, so clearing it here is what
+            # makes the returned message's "retry without asking the
+            # teacher" instruction match the flags sent to the model.
+            # The candidate is only ever stored in rejected_ops, never
+            # staged or persisted, so this does not hide a real gap.
+            normalized.missing_information[:] = []
             return (
-                f"「{normalized.title}」的提案只缺少可由你自行補齊的欄位：{hints}。"
+                f"「{normalized.title}」的檢查步驟已完整，只缺少 detection_method"
+                "（一句話說明系統如何取證）。"
                 "請重新呼叫 create_checklist_item（修改既有項目則用 "
-                "edit_checklist_item），把上述欄位填進 check_steps[].collector "
-                "後重試；這些欄位由你依需求語意判斷即可，不需要老師補充，"
-                "也不要改在 reply 中說明缺少內容。"
+                "edit_checklist_item），補上 detection_method 後重試；"
+                "這欄位由你依需求語意判斷即可，不需要老師補充，"
+                "也不要在 reply 中說明缺少內容。"
             )
         missing_text = "、".join(missing) or "缺少可自動取證的完整檢查步驟"
         return (
@@ -296,7 +306,21 @@ TEACHER_INTERNAL_GAP_MARKERS = (
 
 
 def has_gap_marker(value: str, markers: tuple[str, ...]) -> bool:
-    return any(marker.casefold() in value.casefold() for marker in markers)
+    for marker in markers:
+        if marker.isascii():
+            # ASCII markers must stand alone: a bare substring match made
+            # "AI" hit container/main/email/domain and "Port" hit report.
+            # Letter-only boundaries keep "timeout" matching
+            # "timeout_seconds" and "argv" matching "collector.argv".
+            if re.search(
+                rf"(?<![A-Za-z]){re.escape(marker)}(?![A-Za-z])",
+                value,
+                re.IGNORECASE,
+            ):
+                return True
+        elif marker.casefold() in value.casefold():
+            return True
+    return False
 
 
 def canonicalize_proposal_machine_fields(

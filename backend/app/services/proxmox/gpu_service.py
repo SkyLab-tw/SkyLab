@@ -18,8 +18,15 @@ from typing import Any, NamedTuple
 from sqlmodel import Session, select
 
 from app.core.db import engine
+from app.core.i18n import t
 from app.domain.placement.window import open_ended_window_end
-from app.exceptions import BadRequestError, ConflictError, NotFoundError, ProxmoxError
+from app.exceptions import (
+    AppError,
+    BadRequestError,
+    ConflictError,
+    NotFoundError,
+    ProxmoxError,
+)
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
     get_nodes_for_connection,
@@ -29,7 +36,6 @@ from app.infrastructure.proxmox import (
 from app.infrastructure.proxmox.operations import (
     create_pci_mapping,
     delete_pci_mapping,
-    get_pci_mapping,
     get_qemu_config_via,
     iter_connection_clients,
     list_cluster_vm_resources,
@@ -38,6 +44,7 @@ from app.infrastructure.proxmox.operations import (
     list_pci_mdev_types,
 )
 from app.models import Resource
+from app.models.trash import with_trashed
 from app.repositories import proxmox_connection as connection_repo
 from app.repositories import proxmox_node as node_repo
 from app.repositories import vm_request as vm_request_repo
@@ -83,25 +90,41 @@ class UsageScan(NamedTuple):
 class _UsageMapCache:
     """模組層快取狀態；用屬性而非 global 重新綁定，測試可直接重置 ``entry``。
 
-    讀不到的節點和用量放在同一筆，同一個時間過期。
+    讀不到的節點和用量放在同一筆，同一個時間過期。``generation`` 每清一次快取加
+    一：掃描要好幾秒，中間被清過的結果可能是掛卡前讀的，不可再存進來。
+    ``started_at`` 是產生 ``entry`` 那次掃描開始時的 ``time.monotonic()``：
+    ``fresh`` 的呼叫者只能共用開始時間不早於自己進入函式的掃描，否則那次
+    掃描可能在別台掛上顯卡之前就讀過 VM 設定。
     """
 
     entry: tuple[float, UsageScan] | None = None
+    generation: int = 0
+    started_at: float | None = None
 
 
 _usage_map_cache = _UsageMapCache()
 _usage_map_cache_lock = threading.Lock()
+# 掃描本身不在快取鎖內（掃描要好幾秒）；single-flight 用這把鎖串行化
+# 「過期時的掃描」，等在鎖外的人進來後重新檢查快取，共用同一份結果。
+_usage_scan_lock = threading.Lock()
 
 # mdev 探測同樣是每個 mapping 一次 HTTP；creatable 旗標會變動，只做短期快取。
 _MDEV_TYPES_CACHE_TTL_SECONDS = 15
 _mdev_types_cache: dict[tuple[str, str], tuple[float, dict[str, "MdevProfile"] | None]] = {}
 _mdev_types_cache_lock = threading.Lock()
+# 每個 (node, path) 一把鎖：快取過期時同一裝置只探測一次，其他請求
+# 等待後共用結果；不同裝置仍可並行探測。
+_mdev_types_fetch_locks: dict[tuple[str, str], threading.Lock] = {}
+_MDEV_TYPES_MISS = object()
 
-# 累積式 vGPU profile 目錄（type → 規格）。NVIDIA 驅動只回報「目前還建立得
-# 起來」的 profile：記憶體吃緊時大 profile 會從清單消失，但已佔用 VM 的
-# used VRAM 仍需要它們的規格。規格對同一驅動版本是靜態的，process 存活期間
-# 看過一次就永久記住。
-_mdev_profile_catalog: dict[str, "MdevProfile"] = {}
+# 累積式 vGPU profile 目錄，依裝置分開記（裝置鍵 → type → 規格）。
+# NVIDIA 驅動只回報「目前還建立得起來」的 profile：記憶體吃緊時大
+# profile 會從清單消失，但已佔用 VM 的 used VRAM 仍需要它們的規格。
+# 規格對同一驅動版本是靜態的，process 存活期間看過一次就永久記住；
+# 依裝置分開是為了不把別種卡的規格混進這張卡的總 VRAM 與可選清單。
+# 裝置鍵是 map entry 的 (vendor:device id, subsystem-id)；沒有 id 時
+# 退回 (node, 正規化後的 path)。
+_mdev_profile_catalog: dict[tuple[str, str | None], dict[str, "MdevProfile"]] = {}
 
 # PVE PCI mapping id 的格式（pve-configid）。id 會被 proxmoxer 當成 URL 路徑片段
 # （'/' 會被拆開、'..' 會被 urllib3 消去），也會被組進 hostpci 的
@@ -126,11 +149,18 @@ def _get_managed_vmids() -> set[int]:
     """Return the set of VMIDs that are tracked in the SkyLab DB."""
     try:
         with Session(engine) as session:
-            rows = session.exec(select(Resource.vmid)).all()
+            rows = session.exec(with_trashed(select(Resource.vmid))).all()
             return {int(v) for v in rows if v is not None}
     except Exception as e:
         logger.error("Failed to load managed VMIDs from DB: %s", e)
         return set()
+
+
+def _parse_iommu_group(raw: str) -> int:
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"Invalid iommu group '{raw}'") from None
 
 
 def _parse_map_entry(entry: str) -> GPUDeviceMap:
@@ -142,12 +172,19 @@ def _parse_map_entry(entry: str) -> GPUDeviceMap:
             parts[key.strip()] = val.strip()
     # mdev=1 or mdev=true indicates mediated device (SR-IOV / vGPU)
     is_mdev = parts.get("mdev", "0") in ("1", "true")
+    # PVE 的 map 字串用 iommugroup；建立路徑歷史上也接受 iommu_group，兩者都要
+    # 驗證成整數，否則建立路徑的呼叫端會把 ValueError 轉成 BadRequestError。
+    raw_iommu = (
+        parts["iommugroup"]
+        if "iommugroup" in parts
+        else parts.get("iommu_group")
+    )
     return GPUDeviceMap(
         node=parts.get("node", ""),
         path=parts.get("path", ""),
         id=parts.get("id", ""),
         subsystem_id=parts.get("subsystem-id"),
-        iommu_group=int(parts["iommu_group"]) if "iommu_group" in parts else None,
+        iommu_group=_parse_iommu_group(raw_iommu) if raw_iommu is not None else None,
         description=parts.get("description"),
         is_mdev=is_mdev,
     )
@@ -161,16 +198,18 @@ def _parse_mapping_maps(mapping: Any) -> list[GPUDeviceMap]:
     return [_parse_map_entry(m) for m in raw_maps if isinstance(m, str)]
 
 
-def _mapping_target_node(map_entries: list[str]) -> str | None:
-    """Return the first named node for legacy callers; never select a client."""
-    return next(
-        (
-            item.node
-            for item in (_parse_map_entry(str(entry)) for entry in map_entries)
-            if item.node
-        ),
-        None,
-    )
+def _mapping_is_mdev(mapping: Any) -> bool:
+    """PVE mapping 頂層的 ``mdev`` 旗標（布林屬性，不在 map 的每一筆裡）。"""
+    if not isinstance(mapping, dict):
+        return False
+    value = mapping.get("mdev")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes")
+    return False
 
 
 def _bus_key(path: str) -> str:
@@ -225,13 +264,14 @@ def _count_physical_gpus(maps: list[GPUDeviceMap]) -> tuple[int, bool]:
 
     Returns (physical_gpu_count, is_sriov).
     """
-    buses: set[str] = set()
+    # 同一 PCI 位址在不同節點是不同的實體卡，鍵必須帶節點。
+    buses: set[tuple[str, str]] = set()
     for m in maps:
         path = m.path.strip()
         if not path:
             continue
         # Extract domain:bus portion (e.g. "0000:15" from "0000:15:01.3")
-        buses.add(_bus_key(path))
+        buses.add((m.node, _bus_key(path)))
 
     physical = max(len(buses), 1) if maps else 0
     is_sriov = len(maps) > len(buses) if buses else False
@@ -271,7 +311,8 @@ def _parse_mdev_entry(mdev: dict) -> MdevProfile:
     Modern NVIDIA SR-IOV vGPU (Ampere/Hopper) returns a key=value description:
       name: "NVIDIA H200-4C"
       description: "class=Compute\\nmax-instances=32\\n...\\nframebuffer-size=4096MiB\\n..."
-    Legacy GRID drivers put the profile name in the description instead.
+    Legacy GRID drivers put the profile name in the description instead, and
+    older drivers spell the instance limit ``max_instance`` (singular).
     """
     name = str(mdev.get("name", "") or "")
     description = str(mdev.get("description", "") or "")
@@ -294,20 +335,72 @@ def _parse_mdev_entry(mdev: dict) -> MdevProfile:
             description
         )
 
-    try:
-        max_instances = int(props.get("max-instances", "0"))
-    except ValueError:
-        max_instances = 0
+    max_instances = 0
+    for key in ("max-instances", "max_instance"):
+        if key not in props:
+            continue
+        try:
+            max_instances = int(props[key])
+        except ValueError:
+            continue
+        break
 
     return MdevProfile(name=name, vram_mb=vram_mb, max_instances=max_instances)
 
 
+def _normalize_mdev_probe_path(path: str) -> str | None:
+    """把 map 的 path 正規化成 mdev 端點接受的位址。
+
+    PVE 的 ``/nodes/{node}/hardware/pci/{pci-id-or-mapping}/mdev`` 只接受帶
+    function 的完整位址或 mapping 名稱；map 省略 function（整張裝置直通，
+    例如 ``0000:01:00``）時補上 ``.0``。分號列出的多路徑裝置 PVE 不支援
+    mdev，回傳 None 表示不要探測、直接視為沒有 mdev（空 dict）。
+    """
+    stripped = path.strip()
+    if not stripped or ";" in stripped:
+        return None
+    parts = stripped.split(":")
+    if len(parts) < 3 or "." in parts[-1]:
+        return stripped
+    return f"{stripped}.0"
+
+
+def _mdev_catalog_keys(item: GPUDeviceMap) -> tuple[tuple[str, str | None], ...]:
+    """這個 map entry 要查／寫目錄的裝置鍵：裝置 id 鍵與位址鍵。
+
+    有裝置 id 時裝置鍵是 (id, subsystem-id)；位址鍵 (node, 正規化後的
+    path) 是 ``_fetch_mdev_types`` 只知道節點與位址時寫入的鍵。兩個鍵
+    都查，寫入探測結果時裝置 id 鍵優先（見 ``_remember_mdev_probe``）。
+    """
+    keys: list[tuple[str, str | None]] = []
+    if item.id:
+        keys.append((item.id, item.subsystem_id))
+    normalized = _normalize_mdev_probe_path(item.path) if item.path.strip() else None
+    if normalized is not None:
+        keys.append((item.node, normalized))
+    return tuple(dict.fromkeys(keys))
+
+
+def _remember_mdev_probe(item: GPUDeviceMap, probe: dict[str, MdevProfile]) -> None:
+    """把一次成功的 mdev 探測寫進該裝置的目錄（只有裝置 id 鍵）。
+
+    位址鍵只由 ``_fetch_mdev_types`` 寫；這裡只寫裝置 id 鍵，避免
+    沒有裝置 id 的 mapping 在不同測試／呼叫之間藉由位址鍵互相污染。
+    """
+    if not item.id or not probe:
+        return
+    _mdev_profile_catalog.setdefault((item.id, item.subsystem_id), {}).update(probe)
+
+
 def _fetch_mdev_types(node: str, pci_path: str) -> dict[str, MdevProfile] | None:
     """Query available mdev types for a PCI device from PVE (uncached)."""
+    normalized = _normalize_mdev_probe_path(pci_path)
+    if normalized is None:
+        return {}
     try:
-        mdev_list = list_pci_mdev_types(node, pci_path)
+        mdev_list = list_pci_mdev_types(node, normalized)
     except Exception as e:
-        logger.error("Cannot get mdev types for %s on %s: %s", pci_path, node, e)
+        logger.error("Cannot get mdev types for %s on %s: %s", normalized, node, e)
         return None
 
     result: dict[str, MdevProfile] = {}
@@ -315,7 +408,10 @@ def _fetch_mdev_types(node: str, pci_path: str) -> dict[str, MdevProfile] | None
         mdev_type = mdev.get("type", "")
         if mdev_type:
             result[mdev_type] = _parse_mdev_entry(mdev)
-    _mdev_profile_catalog.update(result)
+    if result:
+        # 這裡只知道節點與位址，寫位址鍵；知道裝置 id 時由
+        # _resolve_vram_for_mapping 另外寫裝置 id 鍵。
+        _mdev_profile_catalog.setdefault((node, normalized), {}).update(result)
     return result
 
 
@@ -331,26 +427,49 @@ def _get_mdev_types(node: str, pci_path: str) -> dict[str, MdevProfile] | None:
     creatable 旗標會變動，所以只快取數秒，足以讓同一次列表與緊接著的
     自動刷新共用結果。
     """
-    key = (node, pci_path)
-    now = time.time()
-    with _mdev_types_cache_lock:
-        cached = _mdev_types_cache.get(key)
-        if cached and now - cached[0] < _MDEV_TYPES_CACHE_TTL_SECONDS:
-            return dict(cached[1]) if cached[1] is not None else None
+    normalized = _normalize_mdev_probe_path(pci_path)
+    if normalized is None:
+        return {}
+    key = (node, normalized)
 
-    result = _fetch_mdev_types(node, pci_path)
+    def cached_result() -> dict[str, MdevProfile] | None | object:
+        with _mdev_types_cache_lock:
+            cached = _mdev_types_cache.get(key)
+        if cached and time.time() - cached[0] < _MDEV_TYPES_CACHE_TTL_SECONDS:
+            return dict(cached[1]) if cached[1] is not None else None
+        return _MDEV_TYPES_MISS
+
+    hit = cached_result()
+    if hit is not _MDEV_TYPES_MISS:
+        return hit  # type: ignore[return-value]
+
     with _mdev_types_cache_lock:
-        _mdev_types_cache[key] = (time.time(), result)
+        fetch_lock = _mdev_types_fetch_locks.setdefault(key, threading.Lock())
+    with fetch_lock:
+        # 等在鎖外的人進來後重新檢查：先到的那個已經探測完並寫回快取時
+        # 共用同一份結果，不可各自再探測一次。
+        hit = cached_result()
+        if hit is not _MDEV_TYPES_MISS:
+            return hit  # type: ignore[return-value]
+        result = _fetch_mdev_types(node, normalized)
+        with _mdev_types_cache_lock:
+            _mdev_types_cache[key] = (time.time(), result)
     return dict(result) if result is not None else None
 
 
 def _prefetch_mdev_types(maps_per_mapping: list[list[GPUDeviceMap]]) -> None:
     """並行預熱 mdev 探測快取，讓後續逐 mapping 的解析不再各自等待 HTTP。"""
-    targets = {
-        (maps[0].node, maps[0].path)
-        for maps in maps_per_mapping
-        if maps and maps[0].node and maps[0].path
-    }
+    targets: set[tuple[str, str]] = set()
+    for maps in maps_per_mapping:
+        seen: set[tuple[str, str]] = set()
+        for item in maps:
+            if not item.node or not item.path.strip():
+                continue
+            physical_key = (item.node, _bus_key(item.path.strip()))
+            if physical_key in seen:
+                continue
+            seen.add(physical_key)
+            targets.add((item.node, item.path))
     if len(targets) <= 1:
         return
     with ThreadPoolExecutor(max_workers=min(len(targets), _VM_CONFIG_FETCH_WORKERS)) as pool:
@@ -399,6 +518,8 @@ def _resolve_vram_for_mapping(
     description: str,
     mapping_id: str,
     used_by: list[GPUUsageInfo],
+    *,
+    mapping_is_mdev: bool = False,
 ) -> MappingVramInfo:
     """Calculate VRAM totals and vGPU instance capacity for a mapping.
 
@@ -411,38 +532,84 @@ def _resolve_vram_for_mapping(
     Also sets allocated_vram_mb on each used_by entry.
 
     mdev 模式判定：PVE 的 map entry 通常**不帶** mdev 旗標，必須實際查詢
-    mdev endpoint，或看 map／已掛載 VM 是否帶 mdev type。probe 失敗回 unknown，
-    成功空清單且沒有其他訊號才視為 passthrough。
+    mdev endpoint，或看 mapping 頂層的 ``mdev`` 旗標、map／已掛載 VM 是否
+    帶 mdev type。probe 失敗回 unknown，成功空清單且沒有其他訊號才視為
+    passthrough。
     """
     _, _, per_card_vram_mb = _extract_gpu_info(description, mapping_id)
 
-    # Query mdev types from the first available device on the first node.
+    # 每張實體卡（node, bus）至少探測一個裝置再合併：只看第一張時，第一個
+    # 節點離線或第一張卡已滿，會把其他卡的狀態誤判成 unknown／滿載。
     # None（探測失敗）與 {}（查詢成功但沒有可建立 profile）不能混為一談。
-    probed: dict[str, MdevProfile] | None = None
-    if maps:
-        first_map = maps[0]
-        probed = _get_mdev_types(first_map.node, first_map.path)
-    if probed is None or not maps:
+    if not maps:
         return _unknown_vram_info(per_card_vram_mb * physical_gpu_count)
-    profiles = probed
+    representatives: dict[tuple[str, str], GPUDeviceMap] = {}
+    for item in maps:
+        if not item.node or not item.path.strip():
+            continue
+        representatives.setdefault((item.node, _bus_key(item.path.strip())), item)
+    if not representatives:
+        return _unknown_vram_info(per_card_vram_mb * physical_gpu_count)
+    probes = {
+        key: _get_mdev_types(rep.node, rep.path)
+        for key, rep in representatives.items()
+    }
+    successful = {key: probe for key, probe in probes.items() if probe is not None}
+    if not successful:
+        return _unknown_vram_info(per_card_vram_mb * physical_gpu_count)
+    for key, probe in successful.items():
+        _remember_mdev_probe(representatives[key], probe)
+    failed_keys = [key for key, probe in probes.items() if probe is None]
+    # 有卡探測失敗時只算探測成功的卡；失敗的卡算 0，不可假設它也放得下。
+    effective_physical = (
+        physical_gpu_count if not failed_keys else len(successful)
+    )
+    # 某節點所有實體卡都探測失敗時，那節點上的機器不計入成功卡的帳：
+    # total／used VRAM、已用插槽與規格實例數都要用同一批卡。同一節點
+    # 只有部分卡失敗時分不出機器掛在哪張卡，維持保守地全算。
+    _probe_ok_by_node: dict[str, list[bool]] = {}
+    for (probe_node, _bus), probe in probes.items():
+        _probe_ok_by_node.setdefault(probe_node, []).append(probe is not None)
+    fully_failed_nodes = {
+        probe_node
+        for probe_node, oks in _probe_ok_by_node.items()
+        if not any(oks)
+    }
+    counted_used_by = [
+        u for u in used_by if (u.node or "") not in fully_failed_nodes
+    ]
+    profiles: dict[str, MdevProfile] = {}
+    for probe in successful.values():
+        profiles.update(probe)
 
     mdev_signal = (
         bool(profiles)
+        or mapping_is_mdev
         or any(m.is_mdev for m in maps)
         or any(u.mdev_type for u in used_by)
     )
+    if not profiles and failed_keys and mdev_signal:
+        # 有 map／VM 的 mdev 訊號但沒有任何 profile 可用時，失敗的卡使容量不可知。
+        return _unknown_vram_info(per_card_vram_mb * effective_physical)
     # 成功空 dict 且沒有其他 mdev 訊號時，代表非 vGPU 裝置，才是 passthrough。
     # 有 map／VM 訊號時則是 mdev，即使目前沒有可建立的 profile。
     has_mdev = mdev_signal
 
     if has_mdev:
-        # 累積目錄補足規格：creatable 清單可能已隱藏被佔滿的大 profile
-        catalog = {**_mdev_profile_catalog, **profiles}
+        # 只併入這個 mapping 各張卡自己裝置的目錄：creatable 清單可能已
+        # 隱藏被佔滿的大 profile，但別種卡的規格不可混進總 VRAM、容量
+        # 上限與可選清單。已掛載 VM 正在用的規格若先前探測過，也在這些
+        # 裝置目錄裡。本次探測結果優先（覆寫目錄裡的舊值）。
+        catalog: dict[str, MdevProfile] = {}
+        for item in maps:
+            for key in _mdev_catalog_keys(item):
+                catalog.update(_mdev_profile_catalog.get(key, {}))
+        catalog.update(profiles)
 
         # 逐 VM 標記配置量；used VRAM 只累計 running（關機設定不佔 framebuffer）
         used_vram_mb = 0
         used_vram_known = True
-        for u in used_by:
+        for u in counted_used_by:
             profile = catalog.get(u.mdev_type) if u.mdev_type else None
             if profile and profile.vram_mb > 0:
                 u.allocated_vram_mb = profile.vram_mb
@@ -453,7 +620,7 @@ def _resolve_vram_for_mapping(
 
         # 顯示用 profile：所有已掛載 VM 同一種 → 用它；沒掛載且目錄唯一 → 用它；
         # 混合 profile → 不顯示單一規格
-        used_types = {u.mdev_type for u in used_by if u.mdev_type}
+        used_types = {u.mdev_type for u in counted_used_by if u.mdev_type}
         display: MdevProfile | None = None
         if len(used_types) == 1:
             display = catalog.get(next(iter(used_types)))
@@ -467,12 +634,12 @@ def _resolve_vram_for_mapping(
         sized = [p for p in catalog.values() if p.vram_mb > 0 and p.max_instances > 0]
         if sized:
             total_vram_mb = (
-                max(p.vram_mb * p.max_instances for p in sized) * physical_gpu_count
+                max(p.vram_mb * p.max_instances for p in sized) * effective_physical
             )
         elif display and display.vram_mb > 0:
-            total_vram_mb = display.vram_mb * physical_gpu_count
+            total_vram_mb = display.vram_mb * effective_physical
         elif per_card_vram_mb:
-            total_vram_mb = per_card_vram_mb * physical_gpu_count
+            total_vram_mb = per_card_vram_mb * effective_physical
         else:
             total_vram_mb = 0
 
@@ -482,26 +649,66 @@ def _resolve_vram_for_mapping(
         if capacity_profile is None and sized:
             capacity_profile = max(sized, key=lambda p: p.max_instances)
 
-        if probed is not None and not probed:
-            # 查詢成功但驅動回報無任何可建立的 profile：
+        if not profiles:
+            # 全部探測成功但驅動回報無任何可建立的 profile：
             # 記憶體已滿（NVIDIA 只列出「還放得下」的 profile），不可再指派
-            instance_capacity = len(used_by)
+            instance_capacity = len(counted_used_by)
         elif capacity_profile is not None:
-            instance_capacity = capacity_profile.max_instances * physical_gpu_count
+            instance_capacity = capacity_profile.max_instances * effective_physical
         else:
             instance_capacity = 0
 
-        # 混合 profile：實例上限無單一答案，改以剩餘 VRAM ÷ 最小可建 profile 估可用數
+        # 有已掛載 VM 時不論規格是一種還是多種，都逐規格算可用數取最大值：
+        # 單一規格時若直接用該規格的 max-instances 減全部 used_by（含關機的
+        # VM），會把已關機的大規格 VM 當成佔滿整張卡，連其他可建規格也
+        # 顯示已滿。逐規格算法與 gpu_assignment_service._profile_free_slots
+        # 一致：只把 running 的 VM 算進 used VRAM（關機不佔 framebuffer），
+        # 但掛載點與該規格的 instance 上限仍算全部已掛載 VM。
         available_override: int | None = None
-        if len(used_types) > 1 and used_vram_known and total_vram_mb > 0:
-            creatable_sizes = [p.vram_mb for p in profiles.values() if p.vram_mb > 0]
-            if creatable_sizes:
-                smallest = min(creatable_sizes)
+        # 有探測失敗的卡時即使成功卡上沒人用，也要算 override：否則
+        # _build_mapping_detail 會用全部 device_count 與全部 used_by
+        # 扣成功卡的容量，把成功卡的空位算沒了。
+        if (counted_used_by or failed_keys) and used_vram_known and total_vram_mb > 0:
+            sized_profiles = [
+                p for p in profiles.values() if p.vram_mb > 0 and p.max_instances > 0
+            ]
+            if sized_profiles:
+                if failed_keys:
+                    successful_map_count = sum(
+                        1
+                        for item in maps
+                        if (item.node, _bus_key(item.path.strip())) in successful
+                    )
+                else:
+                    successful_map_count = len(maps)
+                # 只有同一實體卡有多個 PCI 位址（SR-IOV）時，位址數才是
+                # 掛載點上限；單一位址的 mdev 卡能同時建多個實例，不可用
+                # 位址數扣已掛載數，否則第一台掛上後就顯示已滿。
+                is_sriov = successful_map_count > len(successful)
                 remaining = max(0, total_vram_mb - used_vram_mb)
-                free_vf = max(0, len(maps) - len(used_by))
-                available_override = min(free_vf, remaining // smallest)
+                used_by_type: dict[str, int] = {}
+                for u in counted_used_by:
+                    if u.mdev_type:
+                        used_by_type[u.mdev_type] = used_by_type.get(u.mdev_type, 0) + 1
+                available_override = max(
+                    0,
+                    max(
+                        min(
+                            *(
+                                (max(0, successful_map_count - len(counted_used_by)),)
+                                if is_sriov
+                                else ()
+                            ),
+                            p.max_instances * effective_physical
+                            - used_by_type.get(type_name, 0),
+                            remaining // p.vram_mb,
+                        )
+                        for type_name, p in profiles.items()
+                        if p.vram_mb > 0 and p.max_instances > 0
+                    ),
+                )
 
-        # 可選 profile 清單：目錄全集，creatable 以本次探測結果即時標記
+        # 可選 profile 清單：本卡相關的規格，creatable 以本次探測結果即時標記
         profile_options = sorted(
             (
                 GPUProfileOption(
@@ -530,10 +737,21 @@ def _resolve_vram_for_mapping(
         )
 
     # Passthrough: each used device consumes the full card VRAM
-    total_vram_mb = per_card_vram_mb * physical_gpu_count
-    used_vram_mb = per_card_vram_mb * len(used_by)
-    for u in used_by:
+    total_vram_mb = per_card_vram_mb * effective_physical
+    used_vram_mb = per_card_vram_mb * len(counted_used_by)
+    for u in counted_used_by:
         u.allocated_vram_mb = per_card_vram_mb
+    passthrough_override: int | None = None
+    if failed_keys:
+        # 探測失敗的卡算 0：用 available_override 讓 _build_mapping_detail 只
+        # 算探測成功卡的位子，否則 device_count 會把失敗的卡也算進去。
+        # 整節點探測失敗的機器不扣成功卡的位子（見 counted_used_by）。
+        successful_map_count = sum(
+            1
+            for item in maps
+            if (item.node, _bus_key(item.path.strip())) in successful
+        )
+        passthrough_override = max(0, successful_map_count - len(counted_used_by))
     return MappingVramInfo(
         total_vram_mb=total_vram_mb,
         used_vram_mb=used_vram_mb,
@@ -542,7 +760,7 @@ def _resolve_vram_for_mapping(
         per_instance_vram_mb=0,
         mdev_profile="",
         has_mdev=False,
-        available_override=None,
+        available_override=passthrough_override,
         profiles=[],
         mdev_status="passthrough",
     )
@@ -619,8 +837,64 @@ def _mapping_scope_nodes(
     return result
 
 
+def _foreign_mapping_nodes(
+    records: list[Any], nodes: list[Any], scope_id: int | None
+) -> set[str]:
+    """Nodes known to belong to another connection than ``scope_id``.
+
+    A mapping id is unique only within one cluster, so a VM on these nodes uses
+    its own cluster's mapping of that name.  Nodes without a known owner (not
+    registered, or on a disabled connection) are left out: their usage keeps
+    counting, which can only make a mapping look fuller than it is.
+    """
+    return {
+        node.name
+        for node in nodes
+        if _mapping_node_connection_id(node, records, strict=False)
+        not in (scope_id, _DISABLED_MAPPING_SCOPE)
+    }
+
+
+def _mapping_read_scopes(
+    records: list[Any], node_records: list[Any], node: str | None
+) -> list[int | None]:
+    """Connections a read has to ask: the one ``node`` is on, or every enabled one.
+
+    Usage comes from enabled connections only, so mappings are read from the
+    same set.  A ``node`` without a node record could be anywhere.
+    """
+    if node is not None:
+        record = next((item for item in node_records if item.name == node), None)
+        if record is not None:
+            return [_mapping_node_connection_id(record, records, strict=True)]
+    if not records:
+        return [None]
+    scopes = [record.id for record in records if record.enabled]
+    if not scopes:
+        raise ProxmoxError("No enabled Proxmox connections to inspect")
+    return scopes
+
+
+def _read_pci_mappings(proxmox: Any) -> list[dict]:
+    """Every PCI mapping of one connection, each entry with its ``id``.
+
+    Only ``GET /cluster/mapping/pci`` can tell which mappings a cluster has.
+    ``GET /cluster/mapping/pci/{id}`` returns the entry without an ``id``, and a
+    missing mapping is a plain HTTP 500, the same as any other failure.
+    """
+    mappings = list_pci_mappings(proxmox)
+    if not isinstance(mappings, list) or not all(
+        isinstance(mapping, dict) and mapping.get("id") for mapping in mappings
+    ):
+        raise ProxmoxError("Invalid PCI mapping list response")
+    return mappings
+
+
 def _all_mapping_clients() -> list[tuple[int | None, Any]]:
     """Return clients for every registered connection, or fail closed.
+
+    For creating and deleting mappings only; reads go through
+    ``_mapping_read_scopes`` and must not depend on unrelated connections.
 
     Disabled connections are still owners of existing PCI mappings.  They must
     be probed too: skipping one could hide a duplicate and allow a write on an
@@ -654,34 +928,26 @@ def _all_mapping_clients() -> list[tuple[int | None, Any]]:
     return clients
 
 
-def _is_mapping_not_found(exc: Exception) -> bool:
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(getattr(exc, "response", None), "status_code", None)
-    try:
-        return int(status) == 404
-    except (TypeError, ValueError):
-        # Error text is not evidence of absence: transport errors can contain
-        # arbitrary PVE output, including "404" and "no such".
-        return False
-
-
 def _mapping_owners(mapping_id: str) -> list[tuple[int | None, Any, dict]]:
-    """Find mapping owners without hiding an unavailable or duplicate cluster."""
+    """Find mapping owners without hiding an unavailable or duplicate cluster.
+
+    Required before creating or deleting a mapping.  Absence is proven by a
+    connection's complete list; a list that cannot be read is an error, never
+    "not found".
+    """
     owners: list[tuple[int | None, Any, dict]] = []
     errors: list[str] = []
     for key, proxmox in _all_mapping_clients():
         try:
-            mapping = get_pci_mapping(proxmox, mapping_id)
+            mappings = _read_pci_mappings(proxmox)
         except Exception as exc:
-            if _is_mapping_not_found(exc):
-                continue
             errors.append(f"connection {key}: {exc}")
             continue
-        if not isinstance(mapping, dict) or mapping.get("id") != mapping_id:
-            errors.append(f"connection {key}: invalid mapping response")
-            continue
-        owners.append((key, proxmox, mapping))
+        owners.extend(
+            (key, proxmox, mapping)
+            for mapping in mappings
+            if mapping["id"] == mapping_id
+        )
     if errors:
         raise ProxmoxError(
             f"Cannot determine every owner of GPU mapping '{mapping_id}'; "
@@ -764,7 +1030,10 @@ def _validate_mapping_entries(
     if node_records is None:
         node_records = _mapping_node_records()
     by_name = {record.name: record for record in node_records}
-    parsed = [_parse_map_entry(str(entry)) for entry in map_entries]
+    try:
+        parsed = [_parse_map_entry(str(entry)) for entry in map_entries]
+    except ValueError as exc:
+        raise BadRequestError(str(exc)) from exc
     for entry in parsed:
         record = by_name.get(entry.node)
         if (
@@ -784,49 +1053,67 @@ def _validate_mapping_entries(
     return parsed
 
 
-def list_gpu_mappings() -> list[GPUMappingDetail]:
-    """List all PCI hardware mappings across all Proxmox connections."""
-    raw_mappings: list[dict] = []
+def list_gpu_mappings(*, node: str | None = None) -> list[GPUMappingDetail]:
+    """列出 PCI mapping 與使用狀況：每一條啟用中的 PVE 連線，或只有 ``node`` 所在
+    的那一條。
+
+    這是讀取路徑，一條連線讀不到不影響其他連線：記 ERROR、清單裡少掉它的 mapping。
+    要問的連線全部讀不到時才拋 ``ProxmoxError``。需要完整歸屬檢查的只有建立與刪除
+    （``_mapping_owners``）。
+
+    mapping id 只在單一叢集內唯一。兩條連線有同名的就各列一筆，用量各算各的
+    （從 ``maps`` 的節點看得出是哪一條）。
+    """
+    records = _mapping_connection_records()
+    node_records = _mapping_node_records()
+    raw_mappings: list[tuple[int | None, dict]] = []
     errors: list[str] = []
-    owners: dict[str, int | None] = {}
-    for key, proxmox in _all_mapping_clients():
+    scopes = _mapping_read_scopes(records, node_records, node)
+    for scope_id in scopes:
         try:
-            mappings = list_pci_mappings(proxmox)
+            mappings = _read_pci_mappings(get_proxmox_api(scope_id))
         except Exception as exc:
-            errors.append(f"connection {key}: {exc}")
+            logger.error(
+                "Failed to list GPU mappings on Proxmox connection %s: %s",
+                scope_id,
+                exc,
+            )
+            errors.append(f"connection {scope_id}: {exc}")
             continue
-        for mapping in mappings:
-            mapping_id = str(mapping.get("id", ""))
-            if mapping_id in owners:
-                raise ConflictError(
-                    f"GPU mapping '{mapping_id}' exists on multiple Proxmox connections"
-                )
-            owners[mapping_id] = key
-            raw_mappings.append(mapping)
-    if errors:
-        raise ProxmoxError(
-            "Failed to list GPU mappings from every Proxmox connection; "
-            + "; ".join(errors)
-        )
+        raw_mappings.extend((scope_id, mapping) for mapping in mappings)
+    if len(errors) == len(scopes):
+        raise ProxmoxError(t("gpu.mapping_list_failed", error="; ".join(errors)))
 
     # Get all VM configs to find GPU usage
     usage_map = _build_usage_map()
     managed_vmids = _get_managed_vmids()
+    foreign_nodes = {
+        scope_id: _foreign_mapping_nodes(records, node_records, scope_id)
+        for scope_id in scopes
+    }
 
-    parsed = [(mapping, _parse_mapping_maps(mapping)) for mapping in raw_mappings]
+    parsed = [
+        (scope_id, mapping, _parse_mapping_maps(mapping))
+        for scope_id, mapping in raw_mappings
+    ]
 
     # 逐 mapping 探測 mdev 會串成一長串 HTTP，先併發預熱共用快取。
-    _prefetch_mdev_types([maps for _mapping, maps in parsed])
+    _prefetch_mdev_types([maps for _scope_id, _mapping, maps in parsed])
 
     return [
         _build_mapping_detail(
-            mapping_id=mapping.get("id", ""),
+            mapping_id=mapping["id"],
             description=mapping.get("description", ""),
             maps=maps,
-            used_by=usage_map.get(mapping.get("id", ""), []),
+            used_by=[
+                item
+                for item in usage_map.get(mapping["id"], [])
+                if item.node not in foreign_nodes[scope_id]
+            ],
             managed_vmids=managed_vmids,
+            mapping_is_mdev=_mapping_is_mdev(mapping),
         )
-        for mapping, maps in parsed
+        for scope_id, mapping, maps in parsed
     ]
 
 
@@ -837,6 +1124,7 @@ def _build_mapping_detail(
     maps: list[GPUDeviceMap],
     used_by: list,
     managed_vmids: set[int],
+    mapping_is_mdev: bool = False,
 ) -> GPUMappingDetail:
     """把一個 PCI mapping 的原始資料算成 API 回傳的容量／VRAM 明細。"""
     physical_gpu_count, is_sriov = _count_physical_gpus(maps)
@@ -846,13 +1134,18 @@ def _build_mapping_detail(
     # Compute VRAM totals based on the FULL usage list (so counts stay correct
     # regardless of whether VMs are SkyLab-managed or external).
     vram_info = _resolve_vram_for_mapping(
-        maps, physical_gpu_count, description, mapping_id, used_by,
+        maps,
+        physical_gpu_count,
+        description,
+        mapping_id,
+        used_by,
+        mapping_is_mdev=mapping_is_mdev,
     )
     if vram_info.available_override is not None:
         available_count = vram_info.available_override
         capacity_count = used_count + available_count
     else:
-        capacity_count = _effective_capacity(device_count, vram_info)
+        capacity_count = _effective_capacity(device_count, vram_info, is_sriov=is_sriov)
         available_count = max(0, capacity_count - used_count)
     if vram_info.has_mdev and not vram_info.used_vram_known:
         available_count = 0
@@ -880,12 +1173,16 @@ def _build_mapping_detail(
     )
 
 
-def _effective_capacity(device_count: int, vram_info: MappingVramInfo) -> int:
+def _effective_capacity(
+    device_count: int, vram_info: MappingVramInfo, *, is_sriov: bool = True
+) -> int:
     """實際可指派上限：SR-IOV vGPU 受 framebuffer（max-instances）限制。
 
-    VF 插槽數只是掛載點上限；vGPU 實例數同時受 profile 的 max-instances
-    （= 卡上 framebuffer ÷ profile 大小）限制，取兩者較小值。
-    unknown 或 used VRAM 不明時回 0，不可退回 VF 數。
+    SR-IOV 時每個 VF 是一個掛載點，位址數是上限；vGPU 實例數同時受
+    profile 的 max-instances（= 卡上 framebuffer ÷ profile 大小）限制，
+    取兩者較小值。非 SR-IOV 的 mdev 卡只有一個 PCI 位址，卻能同時建
+    多個實例，位址數不是上限，以 ``instance_capacity``（max-instances
+    × 實體卡數）為準。unknown 或 used VRAM 不明時回 0，不可退回 VF 數。
     """
     if vram_info.mdev_status == "unknown":
         return 0
@@ -893,18 +1190,39 @@ def _effective_capacity(device_count: int, vram_info: MappingVramInfo) -> int:
         return 0
     if vram_info.has_mdev:
         # mdev 但沒有可計算的 profile 上限時，不可退回完整 VF 數。
-        return min(device_count, vram_info.instance_capacity) if vram_info.instance_capacity > 0 else 0
+        if vram_info.instance_capacity <= 0:
+            return 0
+        if is_sriov:
+            return min(device_count, vram_info.instance_capacity)
+        return vram_info.instance_capacity
     return device_count
 
 
 def get_gpu_node_counts(
-    mapping_id: str | None = None, *, mdev_profile: str | None = None
+    mapping_id: str | None = None,
+    *,
+    mdev_profile: str | None = None,
+    raise_on_unreadable: bool = False,
 ) -> dict[str, int]:
     """Return assignable GPU capacity by node, optionally for one mdev profile.
 
-    Each node is probed independently. For mdev, VF slots, physical-card
-    ``max_instances`` and aggregate VRAM are all upper bounds; an unknown probe
-    returns zero instead of treating every VF as assignable.
+    Each node is probed independently. For mdev, physical-card
+    ``max_instances`` and aggregate VRAM are upper bounds; SR-IOV VF slots
+    are an additional upper bound only when one physical card exposes
+    several PCI addresses. An unknown probe returns zero instead of
+    treating every VF as assignable.
+
+    讀取一律走清單端點再本地篩選：單筆端點找不到時回 HTTP 500，和其他
+    失敗分不開，用它無法證明「這條連線沒有這張卡」。清單讀得到卻沒有這個
+    id 才是真的沒有；清單讀不到就記 ERROR 並帶原因。``iter_connection_clients``
+    會略過 ``get_proxmox_api`` 失敗的連線，那些連線和清單讀不到的一樣算失敗
+    （和 ``list_connection_keys()`` 比對找出沒交出 client 的連線），任一連線
+    失敗時不寫快取，避免把缺一塊的結果當成完整結果。指定 ``mapping_id``、或
+    ``raise_on_unreadable`` 為真，而且有連線失敗卻沒有讀到任何 mapping 時拋
+    ``ProxmoxError``：無法證明沒有這張卡／沒有有 GPU 的節點，不可讓呼叫端
+    把讀不到誤判成「沒有可行節點」。不指定 mapping 且不要求嚴格時全部讀不到
+    仍回空字典（選節點的即時容量要能用 CPU／記憶體照常選非 GPU 機器），
+    但已記 ERROR 且不寫快取。
     """
     if mapping_id and not is_valid_mapping_id(mapping_id):
         logger.warning("Rejected malformed GPU mapping id: %r", mapping_id)
@@ -916,20 +1234,46 @@ def get_gpu_node_counts(
         if cached and now - cached[0] <= _GPU_NODE_COUNTS_CACHE_TTL_SECONDS:
             return dict(cached[1])
 
-    raw_mappings = []
+    raw_mappings: list[dict] = []
+    failures: list[str] = []
+    seen_keys: set[int | None] = set()
     for _key, proxmox in iter_connection_clients():
+        seen_keys.add(_key)
         try:
-            if mapping_id:
-                raw_mappings.append(get_pci_mapping(proxmox, str(mapping_id)))
-            else:
-                raw_mappings.extend(list_pci_mappings(proxmox))
+            mappings = list_pci_mappings(proxmox)
         except Exception as e:
-            logger.debug(
-                "GPU mapping node counts unavailable on connection %s: %s", _key, e
+            logger.error(
+                "Failed to load GPU mappings on Proxmox connection %s: %s", _key, e
             )
+            failures.append(f"connection {_key}: {e}")
+            continue
+        if mapping_id:
+            raw_mappings.extend(
+                mapping
+                for mapping in mappings
+                if isinstance(mapping, dict) and mapping.get("id") == mapping_id
+            )
+        else:
+            raw_mappings.extend(mappings)
+    # iter_connection_clients 會略過連不上的連線（get_proxmox_api 拋錯），
+    # 沒交出 client 的連線同樣讀不到，不可當成「那條連線沒有卡」。
+    for key in list_connection_keys():
+        if key in seen_keys:
+            continue
+        logger.error(
+            "Failed to load GPU mappings on Proxmox connection %s: "
+            "connection did not yield a client",
+            key,
+        )
+        failures.append(f"connection {key}: unavailable")
+    if failures and not raw_mappings and (mapping_id or raise_on_unreadable):
+        raise ProxmoxError(
+            t("gpu.mapping_list_failed", error="; ".join(failures))
+        )
     if not raw_mappings:
-        logger.warning("Failed to load GPU mapping node counts: no data")
         return {}
+
+    usage_map = _build_usage_map()
 
     counts: dict[str, int] = {}
     for mapping in raw_mappings:
@@ -944,29 +1288,47 @@ def get_gpu_node_counts(
 
         for node, maps in node_maps.items():
             physical_count = len(node_buses[node])
+            # 傳入同一 mapping、同一節點的實際使用清單當 mdev 訊號：探測回空
+            # 清單且 map 不帶旗標時，已掛 mdev 的 VM 仍能讓它判成 mdev 而不是
+            # 直通卡。容量語意仍是總量（下面 passthrough／mdev 分支用
+            # profile 上限，不扣已用），只是用來判定模式。
+            used_by = [
+                item
+                for item in usage_map.get(
+                    str(mapping.get("id", mapping_id or "")), []
+                )
+                if item.node == node
+            ]
             info = _resolve_vram_for_mapping(
                 maps,
                 physical_count,
                 mapping.get("description", ""),
                 str(mapping.get("id", mapping_id or "")),
-                [],
+                used_by,
+                mapping_is_mdev=_mapping_is_mdev(mapping),
             )
             if info.mdev_status == "unknown":
                 capacity = 0
             elif info.mdev_status == "passthrough":
                 capacity = 0 if mdev_profile is not None else len(maps)
             else:
+                # 指定規格時也必須現在建得出來（creatable），否則卡已放滿
+                # 卻仍回正容量，與不指定規格時的問法互相矛盾。
                 candidates = [
                     profile
                     for profile in info.profiles
                     if profile.vram_mb > 0
                     and profile.max_instances > 0
+                    and profile.creatable
                     and (mdev_profile is None or profile.mdev_type == mdev_profile)
-                    and (mdev_profile is not None or profile.creatable)
                 ]
+                # 只有同一實體卡有多個 PCI 位址（SR-IOV）時位址數才是
+                # 上限；單一位址的 mdev 卡以 max-instances × 實體卡數
+                # 與總 VRAM 決定，不可用 len(maps) 把容量壓成 1。
+                is_sriov = len(maps) > len(node_buses[node])
                 capacities = [
                     min(
-                        len(maps),
+                        *((len(maps),) if is_sriov else ()),
                         physical_count * profile.max_instances,
                         info.total_vram_mb // profile.vram_mb,
                     )
@@ -976,37 +1338,11 @@ def get_gpu_node_counts(
                 capacity = max(capacities, default=0)
             counts[node] = counts.get(node, 0) + capacity
 
-    with _gpu_node_counts_cache_lock:
-        _gpu_node_counts_cache[cache_key] = (now, dict(counts))
+    if not failures:
+        with _gpu_node_counts_cache_lock:
+            _gpu_node_counts_cache[cache_key] = (now, dict(counts))
 
     return counts
-
-
-def get_gpu_used_slots_by_node(mapping_id: str | None = None) -> dict[str, int]:
-    """已被 VM 佔用的 GPU mapping 插槽數（依節點）。
-
-    PVE 沒有「這張卡還剩幾個位子」的 API，唯一可靠的來源是掃 VM config 的
-    hostpci（``_build_usage_map`` 已做並快取數秒）。DB 端拿不到完整答案 ——
-    克隆路徑掛的 GPU 不會留在任何申請單上 —— 所以一律以 PVE 現況為準。
-
-    placement 用它把 ``allocatable_gpu_slots`` 扣成真正可分配的數量，
-    否則 GPU 容量會一直顯示成全新的，直到建機當下才失敗。
-    """
-    used: dict[str, int] = {}
-    try:
-        usage = _build_usage_map()
-    except Exception as exc:
-        logger.warning("Failed to load GPU usage for placement: %s", exc)
-        return used
-    for mid, items in usage.items():
-        if mapping_id and mid != mapping_id:
-            continue
-        for item in items:
-            node = str(item.node or "").strip()
-            if not node:
-                continue
-            used[node] = used.get(node, 0) + 1
-    return used
 
 
 def get_gpu_mapping(
@@ -1015,35 +1351,54 @@ def get_gpu_mapping(
     node: str | None = None,
     connection_id: int | None = None,
 ) -> GPUMappingDetail:
-    """Get a mapping only within an explicit, fully checked connection scope."""
+    """Get a mapping within an explicit connection scope.
+
+    Only the scope's own connection is asked.  Whether other connections are
+    reachable, or have a mapping of the same name, does not matter for a read.
+    """
     if not is_valid_mapping_id(mapping_id):
         raise NotFoundError(f"GPU mapping '{mapping_id}' not found")
-    scope_id, _scoped_client, _scope_nodes = _resolve_mapping_scope(
+    scope_id, client, _scope_nodes = _resolve_mapping_scope(
         node=node, connection_id=connection_id
     )
-    owners = _mapping_owners(mapping_id)
-    if not owners or owners[0][0] != scope_id:
+    try:
+        mappings = _read_pci_mappings(client)
+    except Exception as exc:
+        logger.error(
+            "Failed to read GPU mapping '%s' on Proxmox connection %s: %s",
+            mapping_id,
+            scope_id,
+            exc,
+        )
+        raise ProxmoxError(
+            t("gpu.mapping_read_failed", mapping_id=mapping_id, error=exc)
+        ) from exc
+    mapping = next((item for item in mappings if item["id"] == mapping_id), None)
+    if mapping is None:
         raise NotFoundError(
             f"GPU mapping '{mapping_id}' not found in the selected connection"
         )
-    _owner_id, _owner_client, mapping = owners[0]
     maps = _parse_mapping_maps(mapping)
-    if node is not None:
-        maps = [item for item in maps if item.node == node]
     used_by = _build_usage_map().get(mapping_id, [])
     if node is not None:
+        maps = [item for item in maps if item.node == node]
         used_by = [item for item in used_by if item.node == node]
-    # A connection-wide mapping has one owner after the complete ownership
-    # scan.  Do not discard usage merely because node inventory is incomplete
-    # or a node is disabled: counting it is conservative, while dropping it
-    # would inflate available capacity.  Stale cross-connection references can
-    # only make this view more conservative; a real duplicate is rejected above.
+    else:
+        # Leave out usage of a same-named mapping on another connection.  Do
+        # not discard usage merely because node inventory is incomplete or a
+        # node is disabled: counting it is conservative, while dropping it
+        # would inflate available capacity.
+        foreign_nodes = _foreign_mapping_nodes(
+            _mapping_connection_records(), _mapping_node_records(), scope_id
+        )
+        used_by = [item for item in used_by if item.node not in foreign_nodes]
     return _build_mapping_detail(
         mapping_id=mapping_id,
         description=mapping.get("description", ""),
         maps=maps,
         used_by=used_by,
         managed_vmids=_get_managed_vmids(),
+        mapping_is_mdev=_mapping_is_mdev(mapping),
     )
 
 
@@ -1131,11 +1486,15 @@ def list_gpu_options(node: str | None = None) -> list[GPUSummary]:
     """Return a simplified list of available GPUs for form selection.
 
     Cross-references mappings with current VM assignments to determine
-    availability.  ``node`` 指定範本所在節點時，只回傳同一個 PVE
-    連線（叢集）上的 GPU mapping。
+    availability.  ``node`` 指定範本所在節點時，只問同一個 PVE 連線（叢集），
+    也只回傳它的 GPU mapping；別的連線連不上不影響結果。
     """
-    mappings = list_gpu_mappings()
     allowed_nodes = _cluster_nodes_for_node(node)
+    mappings = (
+        list_gpu_mappings()
+        if allowed_nodes is None
+        else list_gpu_mappings(node=node)
+    )
     options: list[GPUSummary] = []
 
     for mapping in mappings:
@@ -1187,6 +1546,27 @@ def _reservation_parts(key: tuple[Any, ...]) -> tuple[int | None, str, str, str 
     raise ValueError(f"Invalid GPU reservation key: {key!r}")
 
 
+def auto_profile(
+    profiles: Iterable[GPUProfileOption], *, creatable_only: bool = False
+) -> GPUProfileOption | None:
+    """沒指定規格的 vGPU 需求會拿到哪一種規格；規格都不明時是 None。
+
+    建機與顯卡調整都自動配現在建得出來、顯存最小的那種，替還沒掛上的需求預留名額
+    也要用同一條：拿最大的規格（常常就是整張卡）去預留的話，只要有一張沒指定規格的
+    申請，整張空卡就被當成用完；有兩張時還會互相擋住，誰都建不出來。
+
+    現在什麼都建不出來（卡滿了）時，預留用目錄裡最小的。``creatable_only`` 是現在
+    就要掛上去的需求，這時沒有規格可以給它。
+    """
+    known = [item for item in profiles if item.vram_mb > 0 and item.max_instances > 0]
+    candidates = [item for item in known if item.creatable]
+    if not candidates and not creatable_only:
+        candidates = known
+    return min(
+        candidates, key=lambda item: (item.vram_mb, item.mdev_type), default=None
+    )
+
+
 def _without_gpu_availability(option: GPUSummary) -> GPUSummary:
     return option.model_copy(
         update={
@@ -1203,7 +1583,16 @@ def _node_option_for_reservation(option: GPUSummary, node: str) -> GPUSummary | 
     """Build one node's option from PVE data and the full usage scan."""
     try:
         detail = get_gpu_mapping(option.mapping_id, node=node)
-    except Exception:
+    except AppError as exc:
+        # 只接預期的平台錯誤（節點停用、mapping 不存在、PVE 讀不到）並記
+        # ERROR；程式錯誤往上拋，不可藏起來。回 None 時呼叫端把該節點
+        # 可用量設成 0，是保守結果，但日誌必須留得下原因。
+        logger.error(
+            "Failed to build GPU option for mapping '%s' on node %s: %s",
+            option.mapping_id,
+            node,
+            exc,
+        )
         return None
     usage = [
         item
@@ -1373,12 +1762,10 @@ def apply_profile_reservations(
                     valid = False
                     break
             else:
-                if not specs:
+                spec = auto_profile(option.profiles)
+                if spec is None:
                     valid = False
                     break
-                # Existing auto reservations did not store a profile; use the
-                # largest known framebuffer rather than under-reserving VRAM.
-                spec = max(specs.values(), key=lambda item: (item.vram_mb, item.mdev_type))
                 reserved_profile = spec.mdev_type
             profile_counts[reserved_profile] += count
             reserved_vram += spec.vram_mb * count
@@ -1467,34 +1854,6 @@ def reservation_window_reservations(
             )
         )
     return reservations
-
-
-def apply_reservation_window(
-    session: Session,
-    options: list[GPUSummary],
-    *,
-    start_at: datetime,
-    end_at: datetime | None,
-) -> list[GPUSummary]:
-    """把時段內「已核准但尚未開機」的申請預留扣進 GPU 可用量。"""
-    if end_at is not None and end_at <= start_at:
-        return options
-    reservations = reservation_window_reservations(
-        session, start_at=start_at, end_at=end_at
-    )
-    connection_ids = (
-        {
-            name.strip(): get_connection_id_for_node(name.strip())
-            for option in options
-            for name in option.node.split(",")
-            if name.strip()
-        }
-        if reservations
-        else None
-    )
-    return apply_profile_reservations(
-        options, reservations, connection_ids=connection_ids
-    )
 
 
 def _describe_failures(failures: list[tuple[dict[str, Any], Exception]]) -> str:
@@ -1590,7 +1949,8 @@ def _scan_usage_map() -> UsageScan:
 
         vmid = resource["vmid"]
         node = resource["node"]
-        vm_name = resource.get("name", "")
+        # 機器清單的名稱是節點定期回報的，剛建好的機器還沒有；設定裡的才是現在的
+        vm_name = config.get("name") or resource.get("name", "")
         status = resource.get("status", "")
 
         # Check hostpci0..hostpci15 for mapping= references
@@ -1621,22 +1981,45 @@ def _scan_usage_map() -> UsageScan:
     return UsageScan(usage, unreadable, listed_connections)
 
 
-def _cached_usage_scan() -> UsageScan:
+def _cached_usage_scan(*, fresh: bool = False) -> UsageScan:
     """TTL 快取版的 ``_scan_usage_map``；整次掃描失敗時例外往上拋。
 
     掃描成本正比於叢集 VM 數，而列表頁與 /gpu/options 會在短時間內重複要同
     一份資料（自動刷新、申請表單），因此快取數秒。回傳深拷貝，避免呼叫端
     在 ``_resolve_vram_for_mapping`` 內寫入 allocated_vram_mb 污染快取。
+    ``fresh`` 必須用「自己進入函式之後才開始」的掃描：掛卡前的最後檢查
+    不可共用在自己進來之前就開始、之後才完成的掃描，那次掃描可能在
+    別台掛上顯卡之前就讀過 VM 設定。等待掃描鎖期間若已有一份在自己
+    進來之後開始的掃描寫回，就共用那份，不必再掃一次。
     """
     now = time.time()
+    entered_at = time.monotonic()
     with _usage_map_cache_lock:
         cached = _usage_map_cache.entry
-    if cached and now - cached[0] < _USAGE_MAP_CACHE_TTL_SECONDS:
+    if not fresh and cached and now - cached[0] < _USAGE_MAP_CACHE_TTL_SECONDS:
         scan = cached[1]
     else:
-        scan = _scan_usage_map()
-        with _usage_map_cache_lock:
-            _usage_map_cache.entry = (time.time(), scan)
+        # 快取過期時同時進來的請求共用一次掃描：拿到掃描鎖後重新檢查，
+        # 先到的那個已經掃完寫回時就用那份結果，不可各自掃一次。
+        # ``fresh`` 的呼叫者只接受開始時間不早於自己進入函式的掃描；
+        # 寫回時間晚不代表開始時間晚，開始就早的掃描仍要自己重掃。
+        with _usage_scan_lock:
+            with _usage_map_cache_lock:
+                cached = _usage_map_cache.entry
+                started_at = _usage_map_cache.started_at
+                generation = _usage_map_cache.generation
+            if cached and (
+                (not fresh and now - cached[0] < _USAGE_MAP_CACHE_TTL_SECONDS)
+                or (fresh and started_at is not None and started_at >= entered_at)
+            ):
+                scan = cached[1]
+            else:
+                scan_started_at = time.monotonic()
+                scan = _scan_usage_map()
+                with _usage_map_cache_lock:
+                    if _usage_map_cache.generation == generation:
+                        _usage_map_cache.entry = (time.time(), scan)
+                        _usage_map_cache.started_at = scan_started_at
     return scan._replace(
         usage={
             mid: [u.model_copy() for u in items] for mid, items in scan.usage.items()
@@ -1674,7 +2057,7 @@ def _unlisted_nodes_around(node: str, listed: frozenset[int | None]) -> frozense
     return frozenset(members | {node})
 
 
-def usage_scan(node: str) -> UsageScan:
+def usage_scan(node: str, *, fresh: bool = False) -> UsageScan:
     """顯卡調整算空位用的嚴格版：用量，加上用量不明的節點。``node`` 是要調整的
     機器所在的節點。
 
@@ -1682,13 +2065,14 @@ def usage_scan(node: str) -> UsageScan:
     不到），以及 ``node`` 所在的連線這次沒列出機器（連不上或列清單失敗）時那條
     連線的每個節點（別的連線列不出機器不算；``node`` 不知道在哪條連線上時的
     算法見 ``_unlisted_nodes_around``）。
-    整次掃描失敗時例外往上拋，不像 ``get_gpu_used_slots_by_node`` 那樣當成沒人
-    在用。呼叫端要把 ``unreadable_nodes`` 上的空位當成 0。
+    整次掃描失敗時例外往上拋，不可當成沒人在用。呼叫端要把
+    ``unreadable_nodes`` 上的空位當成 0。
 
     用量和 ``_build_usage_map`` 同一份快取；哪些連線沒列出機器、``node`` 屬於
-    哪條連線每次呼叫時另外查（連線清單與節點紀錄各有自己的短期快取）。
+    哪條連線每次呼叫時另外查（連線清單與節點紀錄各有自己的短期快取）。``fresh``
+    不用那份快取：別的行程掛上的卡不會讓這個行程的快取失效。
     """
-    scan = _cached_usage_scan()
+    scan = _cached_usage_scan(fresh=fresh)
     unlisted = _unlisted_nodes_around(node, scan.listed_connections)
     if not unlisted:
         return scan
@@ -1708,6 +2092,8 @@ def invalidate_caches() -> None:
     """
     with _usage_map_cache_lock:
         _usage_map_cache.entry = None
+        _usage_map_cache.started_at = None
+        _usage_map_cache.generation += 1
     with _gpu_node_counts_cache_lock:
         _gpu_node_counts_cache.clear()
     with _mdev_types_cache_lock:

@@ -32,16 +32,21 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ai-api/monitoring", tags=["ai-monitoring"])
 
 
-def _normalise_export_datetime(
+def _normalise_datetime(
     value: datetime | None, parameter: str
 ) -> datetime | None:
-    """Require an explicit timezone and normalise export boundaries to UTC."""
+    """Require an explicit timezone and normalise the boundary to UTC.
+
+    Every monitoring endpoint passes its dates through here so naive values
+    are rejected with 422 instead of being compared (or read by the database)
+    in whatever timezone the session happens to use.
+    """
     if value is None:
         return None
     if value.tzinfo is None or value.utcoffset() is None:
         raise HTTPException(
             status_code=422,
-            detail=f"{parameter} must include a timezone offset",
+            detail=t("aiMonitoring.datetimeRequiresTimezone", parameter=parameter),
         )
     return value.astimezone(timezone.utc)
 
@@ -59,15 +64,17 @@ def get_overview(
     bucket: Literal["hour", "day"] = "hour",
     compare: bool = True,
     source: Literal["all", "api_key"] = "all",
+    tz: str | None = None,
 ):
     """提供管理員首頁使用的時間序列與模型聚合資料。"""
     return ai_gateway_service.get_monitoring_overview(
         session=session,
-        start_date=start_date,
-        end_date=end_date,
+        start_date=_normalise_datetime(start_date, "start_date"),
+        end_date=_normalise_datetime(end_date, "end_date"),
         bucket=bucket,
         compare=compare,
         include_template=source == "all",
+        tz=tz,
     )
 
 
@@ -85,8 +92,8 @@ def get_stats(
     """全局 AI 使用統計（Admin only）"""
     return ai_gateway_service.get_monitoring_stats(
         session=session,
-        start_date=start_date,
-        end_date=end_date,
+        start_date=_normalise_datetime(start_date, "start_date"),
+        end_date=_normalise_datetime(end_date, "end_date"),
     )
 
 
@@ -112,8 +119,8 @@ def list_api_calls(
         user_id=user_id,
         model_name=model_name,
         call_status=status,
-        start_date=start_date,
-        end_date=end_date,
+        start_date=_normalise_datetime(start_date, "start_date"),
+        end_date=_normalise_datetime(end_date, "end_date"),
         skip=skip,
         limit=limit,
     )
@@ -130,6 +137,7 @@ def list_template_calls(
     user_id: uuid.UUID | None = None,
     call_type: str | None = Query(default=None, max_length=30),
     preset: str | None = Query(default=None, max_length=50),
+    model_name: str | None = Query(default=None, max_length=255),
     status: str | None = Query(default=None, max_length=50),
     start_date: datetime | None = None,
     end_date: datetime | None = None,
@@ -142,9 +150,10 @@ def list_template_calls(
         user_id=user_id,
         call_type=call_type,
         preset=preset,
+        model_name=model_name,
         call_status=status,
-        start_date=start_date,
-        end_date=end_date,
+        start_date=_normalise_datetime(start_date, "start_date"),
+        end_date=_normalise_datetime(end_date, "end_date"),
         skip=skip,
         limit=limit,
     )
@@ -167,8 +176,8 @@ def list_users_usage(
     """每個使用者的 AI 用量彙總（Admin only）"""
     return ai_gateway_service.list_users_usage(
         session=session,
-        start_date=start_date,
-        end_date=end_date,
+        start_date=_normalise_datetime(start_date, "start_date"),
+        end_date=_normalise_datetime(end_date, "end_date"),
         skip=skip,
         limit=limit,
         include_template=source == "all",
@@ -185,7 +194,7 @@ def export_ai_usage(
     start_date: datetime | None = None,
     end_date: datetime | None = None,
     source: Literal["all", "api_key", "platform"] = Query(default="all"),
-    status: Literal["success", "error", "cancelled"] | None = Query(default=None),
+    status: Literal["success", "error", "cancelled", "failed"] | None = Query(default=None),
     model_name: str | None = Query(default=None, max_length=255),
     call_type: str | None = Query(default=None, max_length=50),
     user_id: uuid.UUID | None = None,
@@ -195,14 +204,14 @@ def export_ai_usage(
     The cutoff is fixed before the count and reused by the keyset stream, so a
     request cannot include records written after the export was accepted.
     """
-    start = _normalise_export_datetime(start_date, "start_date")
-    requested_end = _normalise_export_datetime(end_date, "end_date")
+    start = _normalise_datetime(start_date, "start_date")
+    requested_end = _normalise_datetime(end_date, "end_date")
     cutoff = datetime.now(timezone.utc)
     effective_end = min(requested_end, cutoff) if requested_end else cutoff
     if start is not None and start > effective_end:
         raise HTTPException(
             status_code=422,
-            detail="start_date must be earlier than or equal to the effective end date",
+            detail=t("aiMonitoring.exportStartAfterEnd"),
         )
 
     row_count = ai_usage_export.count_rows(
@@ -218,9 +227,9 @@ def export_ai_usage(
     if row_count > ai_usage_export.EXPORT_MAX_ROWS:
         raise HTTPException(
             status_code=413,
-            detail=(
-                f"匯出結果超過 {ai_usage_export.EXPORT_MAX_ROWS:,} 筆，"
-                "請縮小日期區間"
+            detail=t(
+                "aiMonitoring.exportTooManyRows",
+                max_rows=f"{ai_usage_export.EXPORT_MAX_ROWS:,}",
             ),
         )
 
@@ -287,12 +296,14 @@ async def get_litellm_runtime_snapshot(_current_user: AIAPIViewAllUser):
         async def _get_probe(
             path: str, *, authenticated: bool = False
         ) -> httpx.Response | None:
-            # 連線錯誤一律回 None，由下方統一轉成 503
+            # 連線錯誤一律回 None，由下方統一轉成 503；記 ERROR 保留是哪一支、
+            # 以及是 DNS、拒絕連線還是逾時，免得只剩一句 request failed
             try:
                 return await client.get(
                     f"{base_url}{path}", headers=headers if authenticated else None
                 )
             except httpx.RequestError:
+                logger.exception("LiteLLM runtime probe %s failed", path)
                 return None
 
         # All runtime probes are independent.  Keep model discovery from
@@ -317,12 +328,37 @@ async def get_litellm_runtime_snapshot(_current_user: AIAPIViewAllUser):
             status_code=503, detail=t("aiMonitoring.runtimeUnavailable")
         )
 
-    try:
-        deployment_health = deployments.json() if deployments.is_success else {}
-    except ValueError:
+    # 探測失敗只回空值（容忍壞內容），但要記 ERROR：部署數歸零時管理員分得出
+    # 是真的沒有部署，還是 /health 沒回來。只記端點與狀態碼，不記回應內容。
+    # 同時把可用性標進回應，讓前端把「不知道」跟真的 0 分開顯示。
+    deployment_health_available = True
+    if not deployments.is_success:
+        logger.error(
+            "LiteLLM /health probe failed (status=%s); deployment health "
+            "is unavailable, not empty",
+            deployments.status_code,
+        )
         deployment_health = {}
+        deployment_health_available = False
+    else:
+        try:
+            deployment_health = deployments.json()
+        except ValueError:
+            logger.error(
+                "LiteLLM /health probe returned a non-JSON body (status=%s); "
+                "deployment health is unavailable, not empty",
+                deployments.status_code,
+            )
+            deployment_health = {}
+            deployment_health_available = False
     if not isinstance(deployment_health, dict):
+        logger.error(
+            "LiteLLM /health probe returned an unexpected payload type "
+            "(status=%s); deployment health is unavailable, not empty",
+            deployments.status_code,
+        )
         deployment_health = {}
+        deployment_health_available = False
 
     # `/health` has changed shape across LiteLLM versions. Preserve only the
     # status counts here, never a raw upstream response that could reveal an
@@ -342,12 +378,29 @@ async def get_litellm_runtime_snapshot(_current_user: AIAPIViewAllUser):
             return cleaned
         return None
 
-    def _data_entries(response: httpx.Response | None) -> list[dict[str, object]]:
-        if response is None or not response.is_success:
+    def _data_entries(
+        response: httpx.Response | None, *, path: str
+    ) -> list[dict[str, object]]:
+        # 失敗回空清單是刻意的容忍，但要記 ERROR：模型清單變空時分得出是
+        # 上游沒回來，而不是真的沒有模型
+        if response is None:
+            logger.error(
+                "LiteLLM %s probe failed: request error (no response)", path
+            )
+            return []
+        if not response.is_success:
+            logger.error(
+                "LiteLLM %s probe failed (status=%s)", path, response.status_code
+            )
             return []
         try:
             payload = response.json()
         except ValueError:
+            logger.error(
+                "LiteLLM %s probe returned a non-JSON body (status=%s)",
+                path,
+                response.status_code,
+            )
             return []
         entries = payload.get("data", []) if isinstance(payload, dict) else []
         if not isinstance(entries, list):
@@ -356,9 +409,10 @@ async def get_litellm_runtime_snapshot(_current_user: AIAPIViewAllUser):
 
     # `/health` entries only carry the upstream `model` and the deployment hash
     # (`model_id`); `/model/info` maps that hash back to the public alias.
+    # 探測失敗由 _data_entries 記 ERROR，映射表因此建不起來、模型狀態會變 unknown。
     alias_by_deployment_id: dict[str, str] = {}
     advertised_names: set[str] = set()
-    for entry in _data_entries(model_info_response):
+    for entry in _data_entries(model_info_response, path="/model/info"):
         alias = _clean_name(entry.get("model_name"))
         if not alias:
             continue
@@ -367,13 +421,7 @@ async def get_litellm_runtime_snapshot(_current_user: AIAPIViewAllUser):
         deployment_id = model_info.get("id") if isinstance(model_info, dict) else None
         if isinstance(deployment_id, str) and deployment_id:
             alias_by_deployment_id[deployment_id] = alias
-    if model_info_response is None or not model_info_response.is_success:
-        logger.error(
-            "LiteLLM /model/info probe failed (status=%s); deployment health "
-            "cannot be mapped to public model names",
-            getattr(model_info_response, "status_code", None),
-        )
-    for entry in _data_entries(models_response):
+    for entry in _data_entries(models_response, path="/v1/models"):
         alias = _clean_name(entry.get("id"))
         if alias:
             advertised_names.add(alias)
@@ -459,4 +507,5 @@ async def get_litellm_runtime_snapshot(_current_user: AIAPIViewAllUser):
         "healthy_deployment_count": len(healthy),
         "unhealthy_deployment_count": len(unhealthy),
         "deployment_status_code": deployments.status_code,
+        "deployment_health_available": deployment_health_available,
     }

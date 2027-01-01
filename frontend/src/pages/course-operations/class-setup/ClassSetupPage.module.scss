@@ -1009,17 +1009,8 @@
     padding-inline: $spacing-16;
   }
 
-  .templatePauseCard {
-    grid-template-columns: minmax(0, 1fr);
-    margin: $spacing-16;
-  }
-
-  .templatePauseActions {
-    grid-column: 1 / -1;
-  }
-
-  .templatePauseActions button {
-    width: 100%;
+  .templatePause {
+    padding-inline: $spacing-16;
   }
 
   .publishToggle {

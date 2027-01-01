@@ -22,7 +22,7 @@ Every signed-in user: students, teachers and administrators.
 
 1. Look at the **My resource quota** card at the top. It shows four meters: **CPU** (cores), **Memory** (GB), **Disk** (GB) and **Instances**.
 2. Each meter reads "used / limit". When there is no limit (for example for administrators) it shows "(unlimited)".
-3. When any meter reaches 90% it turns red and a hint appears with a **View my requests** link. To get more resources, request a spec change on an existing machine or free up a machine you no longer need.
+3. When any meter reaches 90% it turns red and a hint appears. To get more resources, delete machines you no longer need and permanently delete them from the Recycle Bin, or ask an administrator to adjust your quota.
 
 Only personal machines count toward the quota. Class and course machines do not. A machine you deleted still counts while it is in the Recycle Bin, until it is deleted permanently (see [Recycle Bin](/manual/recycle-bin)).
 
@@ -65,9 +65,9 @@ If the machine is still not up after about 90 seconds, you are asked to click **
 The console window shows the VM's screen, titled with the machine's name. Its title bar shows **Connecting** or **Connected**. Once connected it offers these buttons:
 
 1. **Ctrl+Alt+Del**: sends the key combination to the VM (for example to reach the Windows sign-in screen).
-2. **Paste text**: types the text on your computer's clipboard into the VM. You can also press Ctrl+Shift+V on the screen.
+2. **Paste text**: types the text on your computer's clipboard into the VM. You can also press Ctrl+Shift+V on the screen (Cmd+V on macOS).
    1. The text is typed in one character at a time, as if from a keyboard. The button shows **Typing xx%** and your keyboard pauses meanwhile; click the button again to stop.
-   2. If the browser won't let the page read the clipboard when you click the button, you are asked to click the screen and press Ctrl+Shift+V instead.
+   2. If the browser won't let the page read the clipboard when you click the button, you are asked to click the screen and press Ctrl+Shift+V instead (Cmd+V on macOS).
    3. Only letters, numbers and symbols are supported; characters such as Chinese are skipped. Switch the VM's input method to English first, and use a US keyboard layout in the VM so symbols come out right.
    4. Editors that auto-indent may mess up the indentation of pasted code; in vim, run `:set paste` first.
    5. Text only goes from your computer into the VM; text copied inside the VM can't be copied out. For copy and paste in both directions, use the [connection app](#download-the-connection-app).
@@ -98,7 +98,7 @@ The terminal window is a shell inside the container, titled with the machine's n
    - **Shutdown**: asks the operating system to shut down cleanly. Available while running.
    - **Reboot**: restarts the machine cleanly. Available while running.
    - **Force stop**: cuts the power immediately. Available while running or starting (useful when boot hangs).
-   - **Force reset**: hard-resets the machine. Available while running.
+   - **Force reset**: hard-resets the machine. Available while running. LXC containers have no **Force reset**; use **Reboot** instead.
 3. The status changes right away; after **Start** and **Reboot** the row shows **Starting** until boot finishes.
 
 Prefer **Shutdown** and **Reboot**; the forced actions can lose unsaved data inside the machine.

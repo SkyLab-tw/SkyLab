@@ -278,49 +278,6 @@ async def test_missing_path_rejects_proposal_and_asks_even_when_model_does_not(
     assert result.conversation_focus["requirements"][0]["missing_information"]
 
 
-async def test_followup_encodes_known_directory_as_absolute_path(
-    monkeypatch,
-) -> None:
-    raw = _candidate(_typed({"type": "command", "argv": ["python3", "main.py"]}))
-    raw["detectable"] = "partial"
-    raw["missing_information"] = ["main.py 所在的工作目錄"]
-    calls, fake = scripted_vllm(
-        [
-            tool_call_message("get_checklist_item", {"id": "program"}),
-            tool_call_message(
-                "edit_checklist_item",
-                {
-                    "id": "program",
-                    "detectable": "auto",
-                    "missing_information": [],
-                    "check_steps": [
-                        _typed(
-                            {
-                                "type": "command",
-                                "argv": ["python3", "/srv/student/main.py"],
-                            }
-                        )
-                    ],
-                },
-            ),
-            reply_message("已補上絕對路徑，請確認提案。", "ready"),
-        ]
-    )
-    monkeypatch.setattr(chat_transport, "call_vllm_message", fake)
-    patch_teacher_judge_vllm_settings(monkeypatch)
-    result = await service.chat_with_rubric(
-        messages=[SimpleNamespace(role="user", content="程式在 /srv/student")],
-        rubric_context=json.dumps({"items": [raw]}),
-        template_key="linux",
-        rubric_available=True,
-    )
-    assert len(calls) == 3
-    assert result.proposal[0]["detectable"] == "auto"
-    assert result.proposal[0]["missing_information"] == []
-    assert result.proposal[0]["check_steps"][0]["collector"]["argv"] == ["python3", "/srv/student/main.py"]
-    assert "cwd" not in result.proposal[0]["check_steps"][0]["collector"]
-
-
 @pytest.mark.parametrize("refine", [False, True])
 async def test_file_directory_followup_clears_old_gap_in_chat_and_finalizer(monkeypatch, refine):
     from app.ai.teacher_judge.session_service import (
@@ -458,3 +415,49 @@ def test_compile_contract_error_keeps_specific_reason_in_chat(monkeypatch) -> No
     assert saved[0]["metadata"]["status"] == "analysis_error"
     assert saved[0]["metadata"]["stage"] == "script_generation"
     assert saved[0]["metadata"]["reason_code"] == "teacher_judge_check_plan_invalid"
+
+
+def _teacher_result_gap_raw(
+    *,
+    judgement_mode: str = "teacher",
+    detectable: str = "auto",
+    missing_information: list[str] | None = None,
+) -> dict:
+    return {
+        "id": "hostname",
+        "title": "檢查主機名稱",
+        "detectable": detectable,
+        "judgement_mode": judgement_mode,
+        "detection_method": "讀取 /etc/hostname 供老師核查",
+        "missing_information": (
+            list(missing_information) if missing_information is not None else ["預期結果"]
+        ),
+        "target_node_key": "n1",
+        "check_steps": [_typed({"type": "file_text", "path": "/etc/hostname"})],
+    }
+
+
+def test_teacher_item_reported_partial_with_only_result_gap_becomes_auto() -> None:
+    normalized = rubric_normalization.normalize_rubric_items(
+        [_teacher_result_gap_raw(detectable="partial")]
+    )[0]
+
+    assert normalized.detectable == "auto"
+    assert normalized.missing_information == []
+
+
+def test_stored_teacher_partial_with_only_result_gap_enters_typed_plan() -> None:
+    # Stored items normalized before result gaps were filtered can still be
+    # partial; script generation must treat a complete one as auto.
+    analysis = TeacherJudgeRubricAnalysis(
+        items=[_teacher_result_gap_raw(detectable="partial")]
+    )
+
+    assert (
+        get_script_generation_blockers(
+            analysis, [], require_target_node=True, require_typed_plan=True
+        )
+        == []
+    )
+    assert analysis.items[0].detectable == "auto"
+    assert analysis.items[0].missing_information == []

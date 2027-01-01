@@ -70,6 +70,29 @@ def test_set_exemption_updates_resource_and_audits(
     assert word in audit["details"]
 
 
+def test_list_exempt_resources_returns_query_rows() -> None:
+    exempt = SimpleNamespace(vmid=205, mining_exempt=True)
+
+    class _Result:
+        def all(self) -> list:
+            return [exempt]
+
+    class _Session:
+        def __init__(self) -> None:
+            self.statements: list = []
+
+        def exec(self, statement):  # type: ignore[no-untyped-def]
+            self.statements.append(statement)
+            return _Result()
+
+    session = _Session()
+
+    result = mining_service.list_exempt_resources(session=session)  # type: ignore[arg-type]
+
+    assert result == [exempt]
+    assert len(session.statements) == 1
+
+
 def test_set_exemption_missing_resource_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

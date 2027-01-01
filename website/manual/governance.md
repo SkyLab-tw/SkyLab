@@ -31,7 +31,7 @@ When a node's or machine's CPU, memory or disk usage crosses its threshold, an a
 2. Set **Warn Before Expiry (days)** and **Deletion Grace Period (days)**.
 3. Click **Save Governance Settings**.
 
-The lifecycle is: notify before expiry → shut down at expiry → delete after the grace period. Owners are emailed the set number of days before their machine expires; the machine shuts down automatically when it expires; it is deleted only after the deletion grace period, which counts from the expiry shutdown.
+The lifecycle is: notify before expiry → shut down at expiry → delete after the grace period. Owners are emailed the set number of days before their machine expires; the machine shuts down automatically when it expires. Deletion only happens after the deletion grace period, counted from the expiry notice — the email that says the machine will shut down, or, when the machine is already stopped, that it has expired and will be deleted after the grace period — and the expiry date plus the grace period must also have passed. A machine that is already stopped at expiry is not scheduled to shut down again; it gets the already-expired wording instead. With a grace period of 0, an expired machine is queued for deletion without waiting for that notice, relying on the pre-expiry warning instead. A machine that has already expired when it is restored from the Recycle Bin is kept for a new period counted from the restore, the longer of the two values above; see [Recycle Bin](/manual/recycle-bin#restore-an-item).
 
 ![Configure expiry reclamation (TTL lifecycle) (numbers match the steps above)](/manual-shots/en/governance/s02.webp)
 
@@ -61,7 +61,7 @@ When it is off, people filling in a request form must choose the machine type th
 3. Tick **Auto Snapshot & Suspend** to have suspected machines snapshotted and suspended; untick it to only record an incident.
 4. Click **Save Governance Settings**.
 
-Machines whose CPU stays above the threshold throughout the observation window are treated as suspected mining. Accounts are never suspended automatically: an administrator reviews the incident and confirms any account suspension under Resource Monitoring → Mining Incidents (see [Resource Monitoring](/manual/monitoring)).
+Machines whose CPU stays above the threshold throughout the observation window are treated as suspected mining. Accounts are never suspended automatically: an administrator reviews the incident and confirms any account suspension under Resource Monitoring → Mining Incidents (see [Resource Monitoring](/manual/monitoring)). Once a machine has been suspended automatically, only an administrator can start it again, unless the incident is dismissed as a false positive; see [Handle a mining incident](/manual/monitoring#handle-a-mining-incident).
 
 ![Configure anti-mining detection (numbers match the steps above)](/manual-shots/en/governance/s05.webp)
 
@@ -139,7 +139,7 @@ Once a class is ready for class, its teacher can add students to it without revi
 | Check Interval (seconds) | How often usage is checked for alerts | 15–3600, default 60 |
 | Enable TTL Reclamation | Run the expiry lifecycle | Default on |
 | Warn Before Expiry (days) | When the expiry email is sent | 1–30, default 3; email only, the student UI warning is set on [Resource Scheduling](/manual/scheduler) |
-| Deletion Grace Period (days) | Days after the expiry shutdown before deletion | 0–90, default 7 |
+| Deletion Grace Period (days) | Days after the expiry notice before deletion (the expiry date plus the grace period must also have passed) | 0–90, default 7 |
 | Enable Idle Detection | Run idle detection | Default on |
 | Idle CPU Threshold (%) | Average CPU below which a machine is idle | 0.1–20, default 1 |
 | Observation Window (hours) | How long a machine must stay idle to count as idle | 1–720, default 48 |

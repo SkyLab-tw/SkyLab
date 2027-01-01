@@ -19,10 +19,12 @@ import SegmentedControl from "../../../components/SegmentedControl/SegmentedCont
 import ErrorState from "../../../components/ErrorState/ErrorState";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { RecycleBinService } from "../../../services/recycleBin";
+import { isNotFound } from "../../../services/api";
 import { useRecycleBinCacheUpdater, useRecycleBinQuery } from "../../../queries/recycleBin";
 import { useLoadFailureMessage, useQueryView } from "../../../hooks/useQueryLoadState";
 import useRowSelection from "../../../hooks/useRowSelection";
 import useTableFit from "../../../hooks/useTableFit";
+import { useRestoreNoticeToast } from "../../../hooks/useRestoreNoticeToast";
 import { useToast } from "../../../hooks/useToast";
 import BreakAtSign from "../../../components/BreakAtSign/BreakAtSign";
 import { formatDate, formatDateTime } from "../../../utils/formatDate";
@@ -39,6 +41,11 @@ const BATCH_NAME_PREVIEW = 5;
 /* 一頁幾筆：管理員看得到所有人刪的東西，量大時分頁（跟使用者管理、稽核日誌一樣 50 筆） */
 const PAGE_SIZE = 50;
 const EMPTY = Object.freeze([]);
+/* 會被上層連帶永久刪除的附屬種類：上層先送出時它們在後端一併消失，
+   後續送出時回 404 只代表「已不在回收桶裡」、目標已達成，不算失敗。
+   其他種類的 404 不代表已刪：例如備份的 PVE 連線斷線、或機器已不在 PVE，
+   後端也會回 404 但項目仍留在回收桶，所以一律算失敗並顯示原因 */
+const CASCADE_PURGED_KINDS = new Set(["course_environment_file", "judge_script", "template_attachment"]);
 
 /** 來源（被刪的東西原本在哪個功能）：下拉選單的順序照這裡 */
 const KIND_ORDER = Object.freeze([
@@ -93,20 +100,20 @@ function matchesQuery(item, needle, withDeleter) {
    欄寬只寫在這裡：完整日期時間（2026/12/08 14:20:00）要 170px；操作欄靠右，兩顆 32px 列按鈕加左 16＋右 24px 內距，
    中文排得下一列，日文、英文（Restore／Delete forever）在 180px 會換成上下兩顆。
    名稱欄 grow：表格比欄寬合計寬時多出來的寬度全給名稱（長主機名稱、檔名少折幾行），其他欄固定。
-   管理員多刪除者一欄，全部 1018px：1366 筆電（約 944px）收掉刪除時間剩 848px；
+   管理員多刪除者一欄，全部 1088px：1366 筆電（約 944px）收掉刪除時間剩 918px；
    1440 開著 AI 助手（約 567px）收到只剩勾選、名稱、剩餘、操作 538px 也放得下。
    手機（約 448px）收到底仍放不下，改成一筆一張卡片：勾選框在左上，第一行名稱＋剩餘天數，
    名稱底下照樣是來源徽章與刪除者、剩餘底下是刪除日期，最底下一行還原／永久刪除 */
 const BASE_FIT_COLUMNS = [
   { id: "select", width: 48, select: true },
   { id: "name", width: 190, grow: true },
-  { id: "kind", width: 140, fold: 3 },
+  { id: "kind", width: 210, fold: 3 },
   { id: "trashed_at", width: 170, fold: 1 },
   { id: "remaining", width: 120 },
   { id: "actions", width: 180 },
 ];
-const FIT_COLUMNS = Object.freeze(BASE_FIT_COLUMNS);
-const ADMIN_FIT_COLUMNS = Object.freeze([
+export const FIT_COLUMNS = Object.freeze(BASE_FIT_COLUMNS);
+export const ADMIN_FIT_COLUMNS = Object.freeze([
   ...BASE_FIT_COLUMNS.slice(0, 3),
   { id: "trashed_by", width: 170, fold: 2 },
   ...BASE_FIT_COLUMNS.slice(3),
@@ -217,25 +224,27 @@ function RowActions({ item, busy, onRestore, onPurge }) {
   );
 }
 
-function SelectAllHeader({ checked, indeterminate, onToggle }) {
+function SelectAllHeader({ checked, indeterminate, disabled, onToggle }) {
   const { t } = useTranslation("personal");
   return (
     <SelectCheckbox
       cell
       checked={checked}
       indeterminate={indeterminate}
+      disabled={disabled}
       onToggle={onToggle}
       ariaLabel={t("RecycleBinPage.selectAllAria")}
     />
   );
 }
 
-function RowSelectCell({ item, selected, onToggle }) {
+function RowSelectCell({ item, selected, disabled, onToggle }) {
   const { t } = useTranslation("personal");
   return (
     <SelectCheckbox
       cell
       checked={selected}
+      disabled={disabled}
       onToggle={(shiftKey) => onToggle(item.key, shiftKey)}
       ariaLabel={t("RecycleBinPage.selectRowAria", { name: item.name })}
     />
@@ -253,6 +262,7 @@ const selectColumn = columnHelper.display({
     <RowSelectCell
       item={row.original}
       selected={table.options.meta.isSelected(row.original.key)}
+      disabled={table.options.meta.selectionDisabled}
       onToggle={table.options.meta.onToggleSelect}
     />
   ),
@@ -327,6 +337,7 @@ function selectBin(data) {
 export default function RecycleBinPage() {
   const { t } = useTranslation("personal");
   const toast = useToast();
+  const restoreNotice = useRestoreNoticeToast();
   const confirm = useConfirm();
   const binQuery = useRecycleBinQuery({ select: selectBin });
   const binCache = useRecycleBinCacheUpdater();
@@ -385,6 +396,7 @@ export default function RecycleBinPage() {
   const selection = useRowSelection(paged.map((item) => item.key));
   const selectedItems = paged.filter((item) => selection.isSelected(item.key));
   const [batchProgress, setBatchProgress] = useState(null); // { action, done, total }
+  const batchRunning = batchProgress != null;
   /* 單筆還原／永久刪除進行中的列（key）：那一列的按鈕先停用 */
   const [pendingKeys, setPendingKeys] = useState(() => new Set());
 
@@ -408,9 +420,11 @@ export default function RecycleBinPage() {
     markPending(item.key, true);
     let succeeded = 0;
     try {
-      await RecycleBinService.restore(item.kind, item.id);
+      const restored = await RecycleBinService.restore(item.kind, item.id);
       succeeded = 1;
-      toast.success(t("RecycleBinPage.restored"));
+      /* 還原的機器已到期或快到期：不申請延期會被永久刪除，換成警告講清楚 */
+      if (restored?.notice) restoreNotice.showNotice(restored.notice);
+      else toast.success(t("RecycleBinPage.restored"));
     } catch (e) {
       toast.error(e?.message ?? t("Error.generic", { ns: "common" }));
     }
@@ -465,13 +479,27 @@ export default function RecycleBinPage() {
     setBatchProgress({ action, done: 0, total: targets.length });
     const res = await runBatch(
       targets,
-      (item) => (restoring
-        ? RecycleBinService.restore(item.kind, item.id)
-        : RecycleBinService.purge(item.kind, item.id)),
+      async (item) => {
+        if (restoring) return RecycleBinService.restore(item.kind, item.id);
+        try {
+          return await RecycleBinService.purge(item.kind, item.id);
+        } catch (error) {
+          /* 上層先刪時附屬項目會被連帶刪除（例如環境刪掉時文件一併消失），
+             這幾種的 404 只代表已經不在回收桶裡、目標已達成，不算失敗；
+             其他種類的 404 可能只是 PVE 讀不到，項目還在回收桶，照舊算失敗 */
+          if (isNotFound(error) && CASCADE_PURGED_KINDS.has(item.kind)) return null;
+          throw error;
+        }
+      },
       {
         concurrency: 1,
         onProgress: ({ done, total }) => setBatchProgress({ action, done, total }),
       },
+    );
+    /* 還原的機器裡有已到期或快到期的：另外說是哪幾台要申請延期。永久刪除的回應沒有 notice。
+       先跳這則再跳結果：結果會疊在上面、4 秒後收起，這則留得比較久 */
+    restoreNotice.showSummary(
+      res.results.filter((result) => result.ok && result.value?.notice).map((result) => result.item.name),
     );
     if (res.failed === 0) {
       toast.success(t(restoring ? "RecycleBinPage.batchRestoredToast" : "RecycleBinPage.batchPurgedToast", { count: res.succeeded }));
@@ -498,10 +526,12 @@ export default function RecycleBinPage() {
       selectAll: {
         checked: selection.allSelected,
         indeterminate: selection.someSelected,
-        onToggle: selection.toggleAll,
+        disabled: batchRunning,
+        onToggle: () => { if (!batchRunning) selection.toggleAll(); },
       },
       isSelected: selection.isSelected,
-      onToggleSelect: selection.toggle,
+      onToggleSelect: (key, shiftKey) => { if (!batchRunning) selection.toggle(key, shiftKey); },
+      selectionDisabled: batchRunning,
       isBusy: (key) => batchProgress != null || pendingKeys.has(key),
       onRestore: restoreOne,
       onPurge: purgeOne,
@@ -513,10 +543,10 @@ export default function RecycleBinPage() {
   const rowClassName = (row) => [
     styles.tr,
     selection.isSelected(row.original.key) ? styles.trSelected : "",
-    selection.selecting ? styles.trClickable : "",
+    selection.selecting && !batchRunning ? styles.trClickable : "",
   ].filter(Boolean).join(" ");
   const rowProps = (row) => ({
-    onClick: (event) => { selection.rowClick(row.original.key, event); },
+    onClick: (event) => { if (!batchRunning) selection.rowClick(row.original.key, event); },
   });
 
   return (
@@ -531,10 +561,10 @@ export default function RecycleBinPage() {
           回收桶是空的就不出現（沒有東西可篩） */}
       {items.length > 0 && (
         <DataToolbar
-          selecting={selectedItems.length > 0}
+          selecting={batchRunning || selectedItems.length > 0}
           batch={(
             <BatchBar
-              countLabel={t("RecycleBinPage.selectedCount", { count: selectedItems.length })}
+              countLabel={t("RecycleBinPage.selectedCount", { count: batchProgress?.total ?? selectedItems.length })}
               onClear={selection.clear}
               progress={batchProgress && {
                 text: t(batchProgress.action === "restore" ? "RecycleBinPage.batchRestoring" : "RecycleBinPage.batchPurging", batchProgress),
@@ -598,12 +628,12 @@ export default function RecycleBinPage() {
                 rowProps={rowProps}
               />
             </div>
-            {totalPages > 1 && (
+            {totalPages > 1 && !batchRunning && (
               <Pagination
                 page={currentPage}
                 totalPages={totalPages}
                 info={t("RecycleBinPage.paginationInfo", { count: shown.length })}
-                onChange={setPage}
+                onChange={(nextPage) => { if (!batchRunning) setPage(nextPage); }}
               />
             )}
           </>

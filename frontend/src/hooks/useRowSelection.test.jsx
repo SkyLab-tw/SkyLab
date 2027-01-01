@@ -84,10 +84,19 @@ describe("useRowSelection", () => {
     expect(handled).toBe(false);
   });
 
-  test("replace 只留指定的那幾筆（批量失敗的保留勾選）", async () => {
-    await render([1, 2, 3]);
+  test("批量執行期間換頁後 replace 只留目前看得到的失敗筆", async () => {
+    await render(["a", "b", "c"]);
     await act(async () => api.toggleAll());
-    await act(async () => api.replace([2]));
-    expect([...api.selected]).toEqual([2]);
+    /* 批量執行期間翻到下一頁：勾選先被清掉 */
+    await render(["d", "e"]);
+    expect(api.count).toBe(0);
+    /* 批量結束：失敗筆 a、c 在上一頁，d 在這一頁 */
+    await act(async () => api.replace(["a", "c", "d"]));
+    expect([...api.selected]).toEqual(["d"]);
+    /* 切回上一頁時 a、c 不會重新出現 */
+    await render(["a", "b", "c"]);
+    expect(api.isSelected("a")).toBe(false);
+    expect(api.isSelected("c")).toBe(false);
+    expect(api.count).toBe(0);
   });
 });

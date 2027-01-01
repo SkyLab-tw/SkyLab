@@ -38,7 +38,7 @@ You can drag the borders between the columns to resize them; the widths are reme
 ### Ask the assistant for check items
 
 1. In the **AI Check** panel on the right, describe what to check. Say **which machine**, **what to check** (a service is running, a file contains something, a program prints something, another machine is reachable, and so on), and **where the file is** when the check reads or runs a file.
-2. To start from a rubric document, click **+** next to the input box or drag a file onto the panel. Accepted types: `.md`, `.txt`, `.doc`, `.docx`, `.pdf`; up to 5 attachments at a time. Each attachment shows **Processing** and then **Read**; click **×** on it to remove it before sending.
+2. To start from a rubric document, click **+** next to the input box or drag a file onto the panel. Accepted types: `.md`, `.txt`, `.docx`, `.pdf`; up to 5 attachments at a time. Save legacy `.doc` files as `.docx` before uploading. Each attachment shows **Processing** and then **Read**; click **×** on it to remove it before sending.
 3. Press Enter (or the send button) to send. Shift+Enter adds a new line.
 4. The assistant replies in the chat. When information that only you know is missing (the machine, a file location, a service name, the pass condition), it asks instead of guessing. Answer in the chat.
 5. When the request is complete, a proposal appears above the checklist.
@@ -114,7 +114,7 @@ The button looks dimmed while a proposal is waiting or the checklist is empty; c
 
 1. Under the student's results, type **This week's reply to the student** (optional). The student sees it on this week's page.
 2. Click **Save** (or press Ctrl+Enter in the reply box). Your pass/fail decisions and the reply for that student are saved together.
-3. If new results arrive while you have unsaved decisions, a notice asks you to save first; **Discard unsaved reviews and load** drops the drafts and loads the new results.
+3. If new results arrive while you have unsaved decisions or replies, a notice asks you to save first; **Discard unsaved reviews or replies and load** drops the drafts and loads the new results.
 
 ![Reply to a student and save (numbers match the steps above)](/manual-shots/en/ai-judge/s09.webp)
 
@@ -141,7 +141,7 @@ The button looks dimmed while a proposal is waiting or the checklist is empty; c
 | Field | Meaning | Notes |
 | --- | --- | --- |
 | Message to the assistant | What to check, on which machine, where the file is | Enter sends; Shift+Enter is a new line |
-| Attachment | Rubric document for the assistant to read | `.md`, `.txt`, `.doc`, `.docx`, `.pdf`; up to 5 at a time |
+| Attachment | Rubric document for the assistant to read | `.md`, `.txt`, `.docx`, `.pdf`; up to 5 at a time |
 | Checkpoint | Title of a check item | Editable in the table |
 | Passed / Failed | Your decision for a check that needs teacher review | Saved with **Save** |
 | This week's reply to the student | Feedback the student sees on the week's page | Optional; up to 4000 characters |
@@ -158,7 +158,7 @@ These are the rules of the AI Check workflow (the full rules, in Chinese, are in
 - **Checks only look; they do not change the machine.** Starting, restarting or enabling a service is not part of a check. Reading a file collects its text up to a size limit; it is not a download of binary files or whole directories.
 - **Scripts are built only when no item is Missing info or Teacher review / can't run.** Items are rechecked as a whole every time you build.
 - **The active script set stays until a new build succeeds.** If you change the checklist after building, the notice says the changes await a successful build and runs keep using the previous set. If any machine's script fails to build or fails validation, no part of the new set is kept.
-- Runs require a published week and an active script set. Machines must be on; students whose machines are off are marked as not run.
+- Runs require a published week and an active script set. Machines must be on; a powered-off machine is skipped and marked **Error: powered off**.
 - If you switch tabs, change week, or go back to class management with an unsaved proposal, message, attachment or review, you are asked before leaving.
 
 ## Related

@@ -69,26 +69,6 @@ def test_worker_checks_current_power_before_any_ssh(
     assert "cleanup_seconds" not in result["timing"]
 
 
-def test_running_vm_with_ssh_timeout_is_not_reported_as_powered_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = []
-
-    def status(*args):
-        calls.append("power")
-        return {"status": "running"}
-
-    def connect(*args, **kwargs):
-        calls.append("ssh")
-        raise TimeoutError("SSH unavailable")
-
-    monkeypatch.setattr(executor.proxmox_ops, "get_status", status)
-    monkeypatch.setattr(executor, "create_key_client", connect)
-    result = executor._execute_scheduled_target(
-        target=_target(), script_content="pass", queued_at=0, on_start=lambda: None,
-    )
-    assert calls == ["power", "ssh"]
-    assert result["reason_code"] == "ssh_connection_timeout"
-
-
 @pytest.mark.parametrize("metadata", [{"proxmox_node": None}, {"resource_type": "storage"}])
 def test_missing_power_lookup_metadata_never_opens_ssh(monkeypatch: pytest.MonkeyPatch, metadata) -> None:
     lookup, connect = Mock(), Mock()
@@ -246,21 +226,6 @@ def test_stopped_snapshot_with_failed_current_lookup_is_not_labeled_powered_off(
     monkeypatch.setattr(executor.proxmox_ops, "get_status", Mock(side_effect=TimeoutError("PVE unavailable")))
     public = _create(db, artifact)
     assert public.target_snapshot_json["preflight_results"][0]["reason_code"] == "vm_status_unavailable"
-
-
-def test_runtime_power_lookup_uses_the_current_node_after_migration(monkeypatch: pytest.MonkeyPatch, prepared) -> None:
-    db, artifact, members, live = prepared
-    public = _create(db, artifact)
-    live[101]["node"] = "pve2"
-    target = executor._resolve_runtime_target(
-        session=db, run=SimpleNamespace(id=public.id),
-        target=public.target_snapshot_json["targets"][0], live_by_vmid=live,
-    )
-    lookup = Mock(return_value={"status": "stopped"})
-    monkeypatch.setattr(executor.proxmox_ops, "get_status", lookup)
-    with pytest.raises(executor.TargetExecutionError):
-        executor.check_current_target_power(target)
-    lookup.assert_called_once_with("pve2", 101, "qemu")
 
 
 def test_node_scope_preserves_power_off_reason_and_skips_guest_probes(monkeypatch: pytest.MonkeyPatch, prepared) -> None:

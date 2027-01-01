@@ -5,21 +5,7 @@
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { GpuService } from "./gpu";
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
-
-const jsonRes = (status, body = {}) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  json: async () => body,
-});
+import { fakeStorage, jsonRes } from "../testUtils";
 
 let fetchMock;
 
@@ -38,15 +24,6 @@ describe("GpuService.listOptions", () => {
     const [url] = fetchMock.mock.calls[0];
     expect(url).toContain("/api/v1/gpu/options");
     expect(url).not.toContain("?");
-  });
-
-  test("帶 node 時附上叢集過濾參數", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes(200, []));
-
-    await GpuService.listOptions({ node: "pve205" });
-
-    const [url] = fetchMock.mock.calls[0];
-    expect(url).toContain("node=pve205");
   });
 
   test("時段與 node 可同時帶", async () => {

@@ -10,7 +10,7 @@
 
 ### 改了 `SECRET_KEY` 之後存好的憑證全部失效
 
-`SECRET_KEY` 衍生出加密 PVE、LDAP 與閘道憑證、TOTP 祕密與系統代發機器密碼的金鑰。手動改掉會讓這些全部解不開。先把舊值放回去，再正規輪替：
+`SECRET_KEY` 衍生出加密 PVE、LDAP 與閘道憑證、TOTP 祕密與系統代發機器密碼的金鑰。手動改掉會讓這些全部解不開。先把舊值放回去，再正規輪替。執行 `--apply` 前先停掉 `backend` 與 `worker`，因為執行中的服務仍以舊金鑰加密：
 
 ```bash
 cd backend
@@ -18,7 +18,7 @@ uv run python -m scripts.rotate_secret_key            # 預覽
 uv run python -m scripts.rotate_secret_key --apply    # 重新加密並更新 ../.env
 ```
 
-之後重新啟動後端與 worker，所有人要重新登入。
+之後用 `docker compose up -d backend worker` 重建後端與 worker：`docker compose restart` 會沿用舊容器與它的環境變數，所以仍會用舊金鑰。所有人要重新登入。
 
 ### 入口起不來在 80 埠
 
@@ -30,7 +30,7 @@ uv run python -m scripts.rotate_secret_key --apply    # 重新加密並更新 ..
 
 ### 開發時 MailCatcher 收不到任何郵件
 
-從伺服器複製來的 `.env` 帶著 `SMTP_PORT=587` 與 `SMTP_TLS=True`，而 MailCatcher 聽的是 1025 且不走 TLS。拿掉那幾行，或設 `SMTP_HOST=mailcatcher`、`SMTP_PORT=1025`、`SMTP_TLS=False`。
+從伺服器複製來的 `.env` 帶著 `SMTP_PORT=587` 與 `SMTP_TLS=True`，而 MailCatcher 聽的是 1025 且不走 TLS。Compose 不會自動改用 MailCatcher，要在 `.env` 設齊四個值：`SMTP_HOST=mailcatcher`、`SMTP_PORT=1025`、`SMTP_TLS=False` 與 `EMAILS_FROM_EMAIL`。
 
 ### 在主機上跑後端出現「SSH backend is unavailable」
 

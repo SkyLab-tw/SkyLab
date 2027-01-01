@@ -1,10 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import AdminPage from "./AdminPage";
-import { withQueryClient } from "../../../queries/testing";
+import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { userGroupKeys } from "../../../queries/userGroups";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -44,17 +45,6 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: ({ children }) => <div>{children}</div> }));
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 
-let root;
-let host;
-
-/* TanStack Query 以 macrotask 批次通知，先等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 const user = (id) => ({
   id, email: `${id}@example.edu`, full_name: `user-${id}`, role: "student", is_active: true, created_at: "2026-09-01T00:00:00Z",
 });
@@ -88,18 +78,17 @@ async function click(el) {
   await flush();
 }
 
+let client;
+
 async function render() {
-  await act(async () => { root.render(withQueryClient(<AdminPage />)); });
+  await act(async () => { root.render(withQueryClient(<AdminPage />, client)); });
   await flush();
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
-  mocks.listAll.mockResolvedValue([user("a"), user("b"), user("c")]);
+  client = createTestQueryClient();
+  mocks.listAll.mockResolvedValue({ data: [user("a"), user("b"), user("c")], count: 3, truncated: false });
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: false, approval_required: false, google_signup_enabled: false });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [], count: 0 });
   mocks.groupList.mockResolvedValue({ data: [group("g1", 2)], count: 1 });
@@ -108,10 +97,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   document.body.innerHTML = "";
+  client?.clear();
 });
+
+setupRoot();
 
 describe("AdminPage user groups", () => {
   test("choosing a group lists only its members, and All groups lists everyone again", async () => {
@@ -150,6 +140,20 @@ describe("AdminPage user groups", () => {
     expect(mocks.toast.error).toHaveBeenCalledTimes(1);
     expect(filterSelect().value).toBe("");
     expect(listedNames()).toEqual(["user-a", "user-b", "user-c"]);
+  });
+
+  test("a background members refresh failure keeps the group filter and the loaded members", async () => {
+    await render();
+    await choose(filterSelect(), "g1");
+    expect(listedNames()).toEqual(["user-a", "user-c"]);
+
+    mocks.groupMembers.mockRejectedValueOnce(new Error("members down"));
+    await act(async () => { await client.refetchQueries({ queryKey: userGroupKeys.members("g1") }); });
+    await flush();
+
+    expect(mocks.toast.error).toHaveBeenCalledWith("members down");
+    expect(filterSelect().value).toBe("g1");
+    expect(listedNames()).toEqual(["user-a", "user-c"]);
   });
 
   test("adding the ticked users to a group sends their ids and refreshes the group counts", async () => {

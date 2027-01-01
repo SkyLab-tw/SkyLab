@@ -45,7 +45,7 @@ def _stubbed_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
     # 另外配額也會把同一使用者尚未佈建的申請單算進去（2026-09-22 稽核），
     # 同一帳號連送 200 張單必然超限；本測試量的是提交吞吐，整個停用配額。
     monkeypatch.setattr(
-        quota_service.proxmox_service, "list_all_resources", lambda: []
+        quota_service.proxmox_service, "list_all_resources", lambda **_kw: []
     )
     monkeypatch.setattr(quota_service, "check_quota", lambda *a, **k: None)
     monkeypatch.setattr(

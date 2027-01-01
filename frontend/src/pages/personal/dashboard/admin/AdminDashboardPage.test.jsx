@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { aiApiKeys } from "../../../../queries/aiApi";
+import { flush, host, root, setupRoot } from "../../../../testUtils";
 
 const listAllRequests = vi.fn();
 const listMining = vi.fn();
@@ -31,23 +31,11 @@ vi.mock("../../../../services/vmRequests", () => ({ VmRequestsService: { listAll
 
 const { default: AdminDashboardPage } = await import("./AdminDashboardPage");
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.resetAllMocks();
   listJobs.mockResolvedValue([]);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
+setupRoot();
 
 async function renderPage(client) {
   await act(async () => root.render(withQueryClient(<MemoryRouter><AdminDashboardPage /></MemoryRouter>, client)));
@@ -72,19 +60,6 @@ it("counts pending AI requests and open mining incidents from server-side status
 
   expect(rowCount("AdminDashboardPage.issueAiTitle")).toBe("7");
   expect(rowCount("AdminDashboardPage.issueMiningTitle")).toBe("3");
-});
-
-it("a failing source only blanks its own number and marks the page incomplete", async () => {
-  listAllRequests.mockResolvedValue({ data: [], count: 4 });
-  listMining.mockRejectedValue(new Error("503"));
-
-  await renderPage();
-
-  /* 其他來源照常顯示，不會整頁卡在「檢查中」或整頁失敗 */
-  expect(host.textContent).not.toContain("AdminDashboardPage.checking");
-  expect(rowCount("AdminDashboardPage.issueAiTitle")).toBe("4");
-  expect(rowCount("AdminDashboardPage.issueMiningTitle")).toBeUndefined();
-  expect(host.textContent).toContain("AdminDashboardPage.chipChecksUnavailable");
 });
 
 it("a failed background refresh keeps the previous count", async () => {

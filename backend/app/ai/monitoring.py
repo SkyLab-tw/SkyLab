@@ -123,6 +123,25 @@ class AIWorkflowObservation:
             pass
 
 
+def _parse_token_count(value: Any) -> int | None:
+    """Convert one token-count value, returning ``None`` when conversion fails.
+
+    Falsy values (missing, ``None``, ``0``) are treated as 0, matching the
+    previous ``value or 0`` behaviour; only a truthy value that cannot be
+    converted to ``int`` yields ``None`` so callers can tell a malformed
+    report apart from a legitimately absent one.
+    """
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _token_count(metrics: Mapping[str, Any], key: str) -> int:
+    parsed = _parse_token_count(metrics.get(key))
+    return parsed if parsed is not None else 0
+
+
 def usage_metrics(
     response_data: dict[str, Any],
     elapsed: float,
@@ -132,32 +151,34 @@ def usage_metrics(
 ) -> dict[str, Any]:
     """從 OpenAI 相容回應的 ``usage`` 區塊整理 token 數與耗時（缺值一律視為 0）。"""
     raw_usage = response_data.get("usage")
-    usage_reported = isinstance(raw_usage, dict)
     usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
-    prompt_tokens = int(usage.get("prompt_tokens") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or 0)
+    prompt_parsed = _parse_token_count(usage.get("prompt_tokens"))
+    completion_parsed = _parse_token_count(usage.get("completion_tokens"))
+    total_parsed = _parse_token_count(usage.get("total_tokens"))
+    conversion_failed = (
+        prompt_parsed is None or completion_parsed is None or total_parsed is None
+    )
+    prompt_tokens = prompt_parsed if prompt_parsed is not None else 0
+    completion_tokens = completion_parsed if completion_parsed is not None else 0
+    # Keep the historical fallback: a missing/falsy or unconvertible
+    # ``total_tokens`` is derived from the other two fields.
+    if not usage.get("total_tokens") or total_parsed is None:
+        total_tokens = prompt_tokens + completion_tokens
+    else:
+        total_tokens = total_parsed
     completed_at = datetime.now(timezone.utc)
     effective_elapsed = max(elapsed, 0.0)
     return {
         "request_id": request_id,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
-        "total_tokens": int(
-            usage.get("total_tokens") or prompt_tokens + completion_tokens
-        ),
+        "total_tokens": total_tokens,
         "elapsed_seconds": round(effective_elapsed, 3),
-        "usage_reported": usage_reported,
+        "usage_reported": isinstance(raw_usage, dict) and not conversion_failed,
         "response_model": str(response_data.get("model") or "")[:255] or None,
         "started_at": started_at or completed_at - timedelta(seconds=effective_elapsed),
         "completed_at": completed_at,
     }
-
-
-def _token_count(metrics: Mapping[str, Any], key: str) -> int:
-    try:
-        return int(metrics.get(key) or 0)
-    except (TypeError, ValueError):
-        return 0
 
 
 def _duration_ms(metrics: Mapping[str, Any] | None) -> int | None:

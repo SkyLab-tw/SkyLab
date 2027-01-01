@@ -125,9 +125,11 @@ export function useTeachingClassCacheUpdater() {
       void queryClient.invalidateQueries({ queryKey: teachingClassKeys.list });
       void queryClient.invalidateQueries({ queryKey: teachingClassKeys.capacityPreview(updated.id) });
     },
-    /** 只換詳情（建置進度輪詢回來的整個班級）：不動清單與預覽，每 3 秒一次不必讓別的快取跟著過期 */
-    setDetail(updated) {
+    /** 只換詳情（建置進度輪詢回來的整個班級）：不動清單與預覽，每 3 秒一次不必讓別的快取跟著過期。
+     * 先取消還在路上的詳情重抓：進度回來的那份比詳情重抓新，重抓在寫入前送出、晚回來會把剛換的蓋回舊的 */
+    async setDetail(updated) {
       if (updated?.id == null) return;
+      await queryClient.cancelQueries({ queryKey: teachingClassKeys.detail(updated.id), exact: true });
       queryClient.setQueryData(teachingClassKeys.detail(updated.id), updated);
     },
     /** 指定班級：詳情、清單與該班的預覽／用量／建置進度都重抓；不帶 id：所有班級相關快取都重抓 */

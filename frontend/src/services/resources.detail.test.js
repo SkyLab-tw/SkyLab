@@ -4,24 +4,8 @@
  */
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { ResourcesService } from "./resources";
-
-/** 假 localStorage */
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
-
-/** 模擬 fetch Response */
-const jsonRes = (status, body = {}) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  json: async () => body,
-});
+import { PVE_TASK_TIMEOUT_MS, ResourcesService } from "./resources";
+import { fakeStorage, jsonRes } from "../testUtils";
 
 let fetchMock;
 
@@ -30,6 +14,30 @@ beforeEach(() => {
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
 });
+
+/** 讓 fetch 在 delayMs 後才回應；被逾時中止時照 abort 拒絕。 */
+function mockDelayedResponse(delayMs) {
+  fetchMock.mockImplementation((_url, init) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(jsonRes(200, {})), delayMs);
+    init.signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(new DOMException("aborted", "AbortError"));
+    });
+  }));
+}
+
+async function expectResolvesAfterDelay(call, delayMs) {
+  vi.useFakeTimers();
+  try {
+    mockDelayedResponse(delayMs);
+    const pending = call();
+    pending.catch(() => {});
+    await vi.advanceTimersByTimeAsync(delayMs);
+    await expect(pending).resolves.toEqual({});
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 describe("ResourcesService 詳情端點", () => {
   test("getStats 組出 RRD 路徑與 timeframe", async () => {
@@ -190,6 +198,26 @@ describe("ResourcesService 詳情端點", () => {
     });
     /* 202 的回應原樣交回 */
     expect(result).toEqual(accepted);
+  });
+
+  test.each([
+    ["start", () => ResourcesService.start(105)],
+    ["stop", () => ResourcesService.stop(105)],
+    ["shutdown", () => ResourcesService.shutdown(105)],
+    ["reboot", () => ResourcesService.reboot(105)],
+    ["reset", () => ResourcesService.reset(105)],
+    ["createSnapshot", () => ResourcesService.createSnapshot(105, { snapname: "s1", description: "", vmstate: false })],
+    ["deleteSnapshot", () => ResourcesService.deleteSnapshot(105, "s1")],
+    ["rollbackSnapshot", () => ResourcesService.rollbackSnapshot(105, "s1")],
+    ["createInitSnapshot", () => ResourcesService.createInitSnapshot(105)],
+    ["updateSpecDirect", () => ResourcesService.updateSpecDirect(105, { cores: 4, memory: 8192 })],
+  ])("%s 20 秒才回也不算逾時（後端要等 PVE 任務結束）", async (_name, call) => {
+    expect(PVE_TASK_TIMEOUT_MS).toBe(120_000);
+    await expectResolvesAfterDelay(call, 20_000);
+  });
+
+  test("逐台 sessionStatus 已移除，改用批次的 mySessionStatuses", () => {
+    expect(ResourcesService.sessionStatus).toBeUndefined();
   });
 
   test("mySessionStatuses 一次取回本人所有機器的 session 狀態", async () => {

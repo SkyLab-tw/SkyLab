@@ -13,7 +13,7 @@
 
 import { KIND_META, resolveKind } from "../../../../components/MachineKindBadge/machineKind";
 import { GATEWAY_KEY, isOutboundEdge } from "./buildFlow";
-import { NODE_GAP } from "./nodeSpacing";
+import { NODE_GAP, makeRoomFor } from "./nodeSpacing";
 
 /** 機器數達到這個量才預設分組 */
 export const GROUP_THRESHOLD = 12;
@@ -44,23 +44,74 @@ export const GROUP_LAYOUT = {
 };
 
 /* 群組節點 id 會再被拿去組合併邊的 id，進而變成 ConnectionEdge 的 marker id（`url(#arrow-<id>)`）：
-   班級名稱裡的空白、引號、括號會讓 CSS url() 解析失敗、箭頭畫不出來，所以 key 先完整百分號編碼
-   （encodeURIComponent 不會編 !'()*，補上） */
-const encodeKey = (key) => encodeURIComponent(key).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+   Chrome 解析 url(#…) 時會先把片段百分號解碼再找元素 id，所以 id 裡不能有 %：
+   百分號編碼後的 %3A 會被解成冒號，與留著字面 %3A 的 marker id 對不上，箭頭就畫不出來。
+   改用只含英數字元與底線的可逆編碼：非英數字元換成 _ 加四位十六進位（底線本身也編，
+   否則解碼分不出原本的底線與編碼標記）；前綴的冒號是字面寫的，不經百分號解碼 */
+const encodeKey = (key) => {
+  let out = "";
+  for (let i = 0; i < String(key).length; i += 1) {
+    const ch = String(key)[i];
+    out += /[A-Za-z0-9]/.test(ch)
+      ? ch
+      : `_${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  }
+  return out;
+};
+const decodeKey = (encoded) => {
+  let out = "";
+  for (let i = 0; i < encoded.length; i += 1) {
+    if (encoded[i] !== "_") {
+      out += encoded[i];
+      continue;
+    }
+    out += String.fromCharCode(Number.parseInt(encoded.slice(i + 1, i + 5), 16));
+    i += 4;
+  }
+  return out;
+};
 export const groupNodeId = (key) => `${GROUP_PREFIX}${encodeKey(key)}`;
 export const isGroupNodeId = (id) => String(id).startsWith(GROUP_PREFIX);
 /** 群組節點 id → 群組 key（groupNodeId 的反向） */
-export const groupKeyOfId = (id) => decodeURIComponent(String(id).slice(GROUP_PREFIX.length));
+export const groupKeyOfId = (id) => decodeKey(String(id).slice(GROUP_PREFIX.length));
 
-/** 機器所屬群組：有班級名稱依班級，否則依機器類型（與 MachineKindBadge 同一套分類） */
+/* 班級 key 的分段分隔符：班級名稱沒有唯一限制，分組要靠 id，
+   顯示用的名稱、代碼與學期也一起編進 key，groupLabelOf 只拿到 key 也能消歧 */
+const CLASS_KEY_SEP = "\u001f";
+
+/** 機器所屬群組：有班級依班級 id，否則依機器類型（與 MachineKindBadge 同一套分類）。
+ *  後端沒帶 id 時退回只用名稱（舊資料），同名班級仍會併在一起 */
 export function groupKeyOf(node) {
+  if (node?.teaching_class_id) {
+    return `class:${[
+      String(node.teaching_class_id),
+      node.teaching_class_name ?? "",
+      node.teaching_class_code ?? "",
+      node.teaching_class_term ?? "",
+    ].join(CLASS_KEY_SEP)}`;
+  }
   if (node?.teaching_class_name) return `class:${node.teaching_class_name}`;
   return `kind:${resolveKind({ kind: node?.machine_kind, classRelation: node?.class_relation })}`;
 }
 
-/** 群組 key → 顯示用描述：班級直接用名稱；類型給翻譯 key（components 命名空間的 MachineKind.*）與圖示 */
+/** 群組 key → 顯示用描述：班級用名稱（有 id 時附上代碼／學期，分得清同名班級）；類型給翻譯 key（components 命名空間的 MachineKind.*）與圖示 */
 export function groupLabelOf(key) {
-  if (key.startsWith("class:")) return { type: "class", name: key.slice("class:".length), icon: "school" };
+  if (key.startsWith("class:")) {
+    const rest = key.slice("class:".length);
+    if (rest.includes(CLASS_KEY_SEP)) {
+      const [id, name, code, term] = rest.split(CLASS_KEY_SEP);
+      const disambiguator = [code, term].filter(Boolean).join(" · ");
+      return {
+        type: "class",
+        id,
+        name: disambiguator ? `${name || id} (${disambiguator})` : name || id,
+        code: code || undefined,
+        term: term || undefined,
+        icon: "school",
+      };
+    }
+    return { type: "class", name: rest, icon: "school" };
+  }
   const kind = key.slice("kind:".length);
   const meta = KIND_META[kind] ?? KIND_META.personal;
   return { type: "kind", kind, labelKey: meta.labelKey, icon: meta.icon };
@@ -87,11 +138,13 @@ export function vmidsWithRules(edges) {
   return set;
 }
 
-/** 依 key 排序：班級在前（依名稱），類型在後 */
+/** 依 key 排序：班級在前（依顯示名稱），類型在後；id 只是 tie-breaker */
 function compareGroupKeys(a, b) {
   const ca = a.startsWith("class:") ? 0 : 1;
   const cb = b.startsWith("class:") ? 0 : 1;
-  return ca - cb || a.localeCompare(b, "zh-Hant");
+  return ca - cb
+    || (groupLabelOf(a).name ?? "").localeCompare(groupLabelOf(b).name ?? "", "zh-Hant")
+    || a.localeCompare(b, "zh-Hant");
 }
 
 /**
@@ -127,12 +180,12 @@ export function defaultCollapsed(group, totalVms) {
   return totalVms > COLLAPSE_THRESHOLD && group.exposed === 0;
 }
 
-/** 搜尋字串比對名稱或 IP（不分大小寫） */
+/** 搜尋字串比對名稱或 IP（不分大小寫）；班級機卡片主標題是擁有者姓名，也要比對得著 */
 function matchesQuery(node, query) {
   if (!query) return true;
   const q = query.trim().toLowerCase();
   if (!q) return true;
-  return [node.data.name, node.data.ip_address, String(node.data.vmid ?? "")]
+  return [node.data.name, node.data.ip_address, String(node.data.vmid ?? ""), node.data.owner_name, node.data.teaching_class_name, node.data.teaching_class_code, node.data.teaching_class_term]
     .some((value) => String(value ?? "").toLowerCase().includes(q));
 }
 
@@ -178,21 +231,31 @@ function gridSlot(i) {
 
 /**
  * 框內每台機器的位置（相對於群組框）：拖過的用存下來的位置，
- * 其他的依序補進下一個沒被拖過的機器佔走的格子。都沒拖過就是原本的格狀排列。
+ * 其他的依序補進下一個沒被佔走的格子。都沒拖過就是原本的格狀排列。
+ *
+ * 補位要避開存檔裡所有仍存在的機器的位置，不只這次要畫的：篩選中沒畫出來的機器
+ * 雖然不在 vmNodes 裡，它的存檔位置仍佔著那格，補進去等於兩台疊在同一格。
+ * existingIds 給了就只認裡面的機器（已刪除的機器不擋格子），沒給就認 saved 裡的全部。
  *
  * @param {Array<{ id: string }>} vmNodes 群組內要畫的機器（已排序）
  * @param {Record<string, { x: number, y: number }>} [saved] 這個群組存下來的機器位置
+ * @param {Set<string> | string[]} [existingIds] 這個群組仍存在的機器 id
  * @returns {Map<string, { x: number, y: number }>}
  */
-export function placeGroupMembers(vmNodes, saved = {}) {
+export function placeGroupMembers(vmNodes, saved = {}, existingIds = null) {
   const L = GROUP_LAYOUT;
   const placed = new Map();
   const taken = [];
+  const existing = existingIds ? new Set(existingIds) : null;
+  for (const [id, position] of Object.entries(saved ?? {})) {
+    if (!position || typeof position.x !== "number" || typeof position.y !== "number") continue;
+    if (existing && !existing.has(id)) continue;
+    taken.push(position);
+  }
   for (const vm of vmNodes) {
     const position = saved?.[vm.id];
     if (!position) continue;
     placed.set(vm.id, { x: position.x, y: position.y });
-    taken.push(position);
   }
   const blocked = (slot) => taken.some((p) => (
     slot.x < p.x + L.cardW + NODE_GAP && p.x - NODE_GAP < slot.x + L.cardW
@@ -278,6 +341,8 @@ export function applyGroupRefits(nodes, refits) {
     if (frame) {
       /* width／height 也要寫：拖曳中 expandParent 寫進去的屬性比 style 優先，不覆蓋框會停在撐大的尺寸 */
       /* measured 也先換成新尺寸：接著要拿它算讓位（makeRoomFor），ReactFlow 量到後會再覆蓋 */
+      /* memberShift 換算已算進這次的 savedOffset，套完就歸零：不歸零的話，沒重建畫布時
+         連續拖第二次會把同一筆位移再減一次，沒畫出來的機器存的位置就偏掉 */
       return {
         ...node,
         position: frame.position,
@@ -285,6 +350,7 @@ export function applyGroupRefits(nodes, refits) {
         height: frame.height,
         measured: { width: frame.width, height: frame.height },
         style: { ...node.style, width: frame.width, height: frame.height },
+        data: { ...node.data, memberShift: { x: 0, y: 0 } },
       };
     }
     const position = members.get(node.id);
@@ -343,15 +409,19 @@ export function applyView(flow, rawEdges, {
   const searching = Boolean(filter.query?.trim());
   /* 本來就只有一台的群組（看全部機器，不看篩選後）不畫框：框只會多佔一層、沒有分組意義。
      篩選後只剩一台的仍保留框，才看得出它屬於哪個班級 */
-  const singleKeys = new Set(buildGroups(vmNodes).filter((g) => g.total === 1).map((g) => g.key));
+  const allGroups = buildGroups(vmNodes);
+  const singleKeys = new Set(allGroups.filter((g) => g.total === 1).map((g) => g.key));
+  /* 未篩選時每個群組的全部成員：補位要避開被篩掉但仍存在的機器的存檔位置 */
+  const allMemberIds = new Map(allGroups.map((g) => [g.key, new Set(g.vmNodes.map((n) => n.id))]));
   const groups = buildGroups(visible, rawEdges).map((group) => ({
     ...group,
     single: singleKeys.has(group.key),
     collapsed: searching || singleKeys.has(group.key) ? false : Boolean(isCollapsed(group)),
   }));
 
-  const nodes = [];
+  let nodes = [];
   const owner = new Map(); // vm id → 收合時代表它的群組節點 id
+  const expandedFrameIds = [];
   let cursorY = L.originY;
   let maxWidth = 0;
 
@@ -368,7 +438,10 @@ export function applyView(flow, rawEdges, {
     }
     const id = groupNodeId(group.key);
     /* 展開：框內機器先定位，框再貼著它們算大小；收合只是一張固定大小的摘要卡 */
-    const members = group.collapsed ? null : placeGroupMembers(group.vmNodes, positions.members?.[group.key]);
+    const members = group.collapsed ? null : placeGroupMembers(
+      group.vmNodes, positions.members?.[group.key], allMemberIds.get(group.key),
+    );
+    if (!group.collapsed) expandedFrameIds.push(id);
     const frame = members
       ? fitGroupFrame(members.values())
       : { shift: { x: 0, y: 0 }, width: L.collapsedW, height: L.collapsedH };
@@ -432,6 +505,22 @@ export function applyView(flow, rawEdges, {
         y: L.originY + (totalHeight - L.gatewaySize) / 2,
       },
     });
+  }
+
+  /* 展開的框比收合卡寬很多，照存的座標放的單機、其他群組與網際網路節點可能被蓋住：
+     逐個展開框讓位（只改這次畫出來的畫面，不寫回存檔）。只在真的重疊時才推，
+     間距不足但沒碰到的存檔位置照放；推開後仍留 gap 的距離 */
+  if (expandedFrameIds.length) {
+    /* 網際網路節點還沒量到尺寸：給 makeRoomFor 正確的尺寸，否則會用機器卡的備援尺寸判斷 */
+    let sized = nodes.map((node) => (node.id === GATEWAY_KEY
+      ? { ...node, width: L.gatewaySize, height: L.gatewaySize }
+      : node));
+    for (const frameId of expandedFrameIds) {
+      const moves = makeRoomFor(sized, [frameId], { gap: L.gap, touchGap: 0 });
+      if (!moves.size) continue;
+      sized = sized.map((node) => (moves.has(node.id) ? { ...node, position: moves.get(node.id) } : node));
+      nodes = nodes.map((node) => (moves.has(node.id) ? { ...node, position: moves.get(node.id) } : node));
+    }
   }
 
   /* 邊：端點落在收合群組裡就改接到群組節點；同一對端點的併成一條並記條數 */

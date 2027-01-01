@@ -45,7 +45,7 @@ export function formatDateTime(value, fallback = "—") {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   });
 }
 
@@ -56,7 +56,7 @@ export function formatShortDateTime(value, fallback = "—") {
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   });
 }
 
@@ -93,7 +93,7 @@ export function formatExpiryDate(value) {
     title: i18n.t("ExpiryDate.cutoffTitle", {
       ns: "common",
       datetime: format(cutoffAt, "", {
-        year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+        year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
       }),
     }),
     text: i18n.t("ExpiryDate.inline", { ns: "common", date, cutoff }),
@@ -111,6 +111,6 @@ export function formatTime(value, fallback = "—", { seconds = false } = {}) {
     hour: "2-digit",
     minute: "2-digit",
     ...(seconds ? { second: "2-digit" } : {}),
-    hour12: false,
+    hourCycle: "h23",
   });
 }

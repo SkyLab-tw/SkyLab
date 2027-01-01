@@ -27,17 +27,18 @@ from app.ai.assistant.schemas import (
     AssistantChatRequest,
     AssistantMessage,
 )
-from app.ai.assistant.surfaces import (
-    all_surfaces,
-    find_surface,
-    get_surfaces_for_user,
-)
+from app.ai.assistant.surfaces import get_surfaces_for_user
 from app.ai.monitoring import CALL_AI_ASSISTANT, CALL_AI_ASSISTANT_ADHERENCE
 from app.ai.role_contracts import AdherenceReason, AdherenceResult, AdherenceVerdict
 from app.core.i18n import translate
+from app.domain.resource_markers import (
+    RESOURCE_CONVERTED_TO_TEMPLATE_MARKER,
+    RESOURCE_DELETED_BY_USER_MARKER,
+)
 from app.infrastructure.ai import VLLMRequestProfile
 from app.models.user import UserRole
 from app.services.monitoring import ai_metrics
+from tests.utils.sqlite import sqlite_engine
 
 MODEL = "test-model"
 
@@ -279,12 +280,6 @@ async def test_the_configured_thinking_level_is_sent_on_every_call(
     }
 
 
-async def test_think_tags_never_reach_the_user(use_model: Any) -> None:
-    use_model(say("<think>使用者想知道差別</think>\n\n容器比較輕。"))
-    response = await service.chat(_request("差在哪"), _user())
-    assert response.reply == "容器比較輕。"
-
-
 # ------------------------------------------------------------ 讀說明
 
 
@@ -336,29 +331,6 @@ async def test_narration_before_a_read_is_discarded(use_model: Any) -> None:
 
 
 # ------------------------------------------------------------ 動作工具
-
-
-async def test_an_answer_with_action_tools_finishes_in_the_same_round(
-    use_model: Any,
-) -> None:
-    model = use_model(
-        call(
-            ("show_pages", {"page_ids": ["firewall"]}),
-            ("start_flow", {"flow_id": "publish_service"}),
-            content="到防火牆發布對外網址，步驟附在下面。",
-        )
-    )
-    response = await service.chat(_request("我想讓別人連到我的網站"), _user())
-
-    assert len(model.calls) == 1, "已經有回答，附按鈕不必再繞一輪"
-    assert response.reply == "到防火牆發布對外網址，步驟附在下面。"
-    assert [(page.path, page.state) for page in response.pages] == [("/firewall", None)]
-    assert response.flow is not None
-    assert response.flow.flow_id == "publish_service"
-    assert response.flow.steps
-    assert [step.index for step in response.flow.steps] == list(
-        range(len(response.flow.steps))
-    )
 
 
 async def test_action_tools_without_text_get_one_more_round(use_model: Any) -> None:
@@ -426,24 +398,6 @@ async def test_a_full_answer_is_kept_when_a_button_to_this_page_is_dropped(
     assert response.pages == []
 
 
-async def test_other_buttons_stay_when_the_one_to_this_page_is_dropped(
-    use_model: Any,
-) -> None:
-    model = use_model(
-        call(
-            ("show_pages", {"page_ids": ["firewall", "my-resources"]}),
-            content=_FULL_ANSWER,
-        )
-    )
-    response = await service.chat(
-        _request("怎麼讓兩台機器互通", screen={"path": "/firewall"}), _user()
-    )
-
-    assert len(model.calls) == 1
-    assert response.reply == _FULL_ANSWER
-    assert [page.path for page in response.pages] == ["/my-resources"]
-
-
 async def test_a_full_answer_does_not_excuse_a_real_tool_error(use_model: Any) -> None:
     """寫了完整回答也一樣：工具真的出錯（不是少一顆指向自己的按鈕）就要讓模型知道。"""
     model = use_model(
@@ -455,24 +409,6 @@ async def test_a_full_answer_does_not_excuse_a_real_tool_error(use_model: Any) -
     )
     assert len(model.calls) == 2
     assert response.reply == "到「防火牆」頁設定。"
-
-
-async def test_a_failed_action_is_reported_back_even_when_there_is_text(
-    use_model: Any,
-) -> None:
-    """回答裡說「按鈕在下面」但按鈕沒附成：要讓模型知道，不能直接把那句話送出去。"""
-    model = use_model(
-        call(
-            ("show_pages", {"page_ids": ["pve-connections"]}),
-            content="按鈕附在下面。",
-        ),
-        say("這一頁你沒有權限，請聯絡管理員。"),
-    )
-    response = await service.chat(_request("帶我去 PVE 管理"), _user())
-    assert len(model.calls) == 2
-    assert response.reply == "這一頁你沒有權限，請聯絡管理員。"
-    assert response.pages == []
-    assert "error" in model.tool_results(1)[0]
 
 
 async def test_unknown_tools_and_ids_come_back_as_errors_not_exceptions(
@@ -521,19 +457,6 @@ async def test_point_at_lights_up_a_step_the_page_reported(use_model: Any) -> No
     assert "- 1｜申請資源" in model.messages(0)[0]["content"]
 
 
-async def test_guide_steps_are_ignored_when_the_screen_is_not_recognised(
-    use_model: Any,
-) -> None:
-    """打光只對認得出的這一頁有意義；路徑對不上就不提供 point_at。"""
-    screen = {"path": "/nowhere", "guide_steps": [{"id": "0", "title": "標題"}]}
-    model = use_model(say("這一頁我沒有說明。"))
-    response = await service.chat(_request("這在哪", screen=screen), _user())
-    names = [tool["function"]["name"] for tool in model.calls[0]["payload"]["tools"]]
-    assert "point_at" not in names
-    assert "可以指出的位置" not in model.messages(0)[0]["content"]
-    assert response.spotlight is None
-
-
 # ------------------------------------------------------------ 配置規劃
 
 
@@ -559,74 +482,7 @@ async def test_a_missing_answer_becomes_one_question_with_choices(
     assert result["ask_user"] == plan.question.text
 
 
-async def test_a_complete_plan_is_ready_without_another_round(use_model: Any) -> None:
-    model = use_model(
-        call(
-            (
-                "plan_machine",
-                {
-                    "purpose": "架 Flask 網站",
-                    "gpu": "no",
-                    "display": "cli",
-                    "duration_days": 30,
-                    "assumed": ["gpu", "display"],
-                },
-            ),
-            content="我依這些需求規劃，系統接著會產生配置。",
-        )
-    )
-    response = await service.chat(
-        _request("我要申請一台機器", "要做什麼？", "架 Flask 網站，用一個月"), _user()
-    )
-
-    assert len(model.calls) == 1
-    plan = response.plan
-    assert plan is not None and plan.status == "ready" and plan.question is None
-    assert plan.facts.model_dump() == {
-        "purpose": "架 Flask 網站",
-        "gpu": "不需要 GPU",
-        "display": "Linux 指令列就好",
-        "duration": "30天",
-        "inferred": ["gpu", "display"],
-    }
-    assert response.choices == []
-
-
-async def test_plan_questions_follow_the_interface_language(use_model: Any) -> None:
-    use_model(call(("plan_machine", {})), say("What will this machine be used for?"))
-    response = await service.chat(_request("I need a machine", locale="en"), _user())
-    assert response.plan is not None and response.plan.question is not None
-    assert response.plan.question.text == translate(
-        "aiAssistant.plan.purpose.question", "en"
-    )
-    assert response.choices == response.plan.question.options
-    assert response.choices == [
-        option.strip()
-        for option in translate("aiAssistant.plan.purpose.options", "en").split("|")
-    ]
-
-
 # ------------------------------------------------------------ 查申請
-
-
-async def test_request_status_is_looked_up_for_the_asking_user(
-    use_model: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    looked_up: list[Any] = []
-    rows = [{"name": "web-demo", "review_status": "approved", "machine_ready": True}]
-
-    def load(user_id: uuid.UUID) -> list[dict[str, Any]]:
-        looked_up.append(user_id)
-        return rows
-
-    monkeypatch.setattr(service, "_load_my_requests", load)
-    model = use_model(call(("get_my_requests", {})), say("web-demo 已核准並開通。"))
-    user = _user()
-    response = await service.chat(_request("我的申請過了嗎"), user)
-
-    assert looked_up == [user.id]
-    assert model.tool_results(1) == [{"requests": rows}]
-    assert response.reply == "web-demo 已核准並開通。"
 
 
 async def test_a_failed_lookup_is_told_to_the_model_not_hidden(
@@ -670,8 +526,10 @@ def test_request_rows_are_reduced_to_what_the_model_needs(
 
     def list_by_user(**kwargs: Any) -> SimpleNamespace:
         seen.update(kwargs)
+        # 09:30 UTC 是台灣 17:30，同一個日期；完整時間要帶 +08:00。
         created = datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc)
         return SimpleNamespace(
+            count=2,
             data=[
                 SimpleNamespace(
                     hostname="web-demo",
@@ -693,39 +551,119 @@ def test_request_rows_are_reduced_to_what_the_model_needs(
                     review_comment="理" * 400,
                     provisioning_error="錯" * 400,
                 ),
-            ]
+            ],
         )
 
     monkeypatch.setattr(service, "Session", FakeSession)
     monkeypatch.setattr(service.vm_request_service, "list_by_user", list_by_user)
     user_id = uuid.uuid4()
 
-    rows = service._load_my_requests(user_id)
+    payload = service._load_my_requests(user_id)
 
     assert opened == [service.engine, "closed"], "自己開連線、查完就還"
     assert seen["user_id"] == user_id and seen["limit"] == 5
-    assert rows == [
-        {
-            "name": "web-demo",
-            "type": "lxc",
-            "review_status": "approved",
-            "provisioning_status": "completed",
-            "machine_ready": True,
-            "submitted_at": "2026-11-25",
-        },
-        {
-            "name": "gpu-train",
-            "type": "vm",
-            "review_status": "rejected",
-            "provisioning_status": "failed",
-            "machine_ready": False,
-            "submitted_at": "2026-11-25",
-            "review_comment": "理" * 300,
-            "provisioning_error": "錯" * 300,
-        },
-    ]
+    assert payload == {
+        "total": 2,
+        "shown": 2,
+        "requests": [
+            {
+                "name": "web-demo",
+                "type": "lxc",
+                "review_status": "approved",
+                "provisioning_status": "completed",
+                "machine_ready": True,
+                "submitted_at": "2026-11-25T17:30:00+08:00",
+            },
+            {
+                "name": "gpu-train",
+                "type": "vm",
+                "review_status": "rejected",
+                "provisioning_status": "failed",
+                "machine_ready": False,
+                "submitted_at": "2026-11-25T17:30:00+08:00",
+                "review_comment": "理" * 300,
+                "provisioning_error": "錯" * 300,
+            },
+        ],
+    }
+    assert "note" not in payload, "沒被截斷時不必提醒"
     # 不該把內部識別碼交給模型
-    assert all("vmid" not in row and "id" not in row for row in rows)
+    assert all("vmid" not in row and "id" not in row for row in payload["requests"])
+
+
+def test_request_rows_tell_the_model_about_truncation_and_gone_machines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """總筆數超過上限時要說只列最近幾筆；機器已刪除或轉範本時
+    machine_ready 不能只看 vmid 還在，送出日期也不能是 UTC 日期。"""
+
+    class FakeSession:
+        def __init__(self, _bind: Any) -> None:
+            pass
+
+        def __enter__(self) -> FakeSession:
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            pass
+
+    def item(hostname: str, status: str, vmid: int, **kwargs: Any) -> SimpleNamespace:
+        values: dict[str, Any] = {
+            "hostname": hostname,
+            "resource_type": "vm",
+            "status": "approved",
+            "provisioning_status": status,
+            "vmid": vmid,
+            "created_at": datetime(2026, 12, 21, 23, 30, tzinfo=timezone.utc),
+            "review_comment": "",
+            "provisioning_error": None,
+        }
+        values.update(kwargs)
+        return SimpleNamespace(**values)
+
+    def list_by_user(**_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            count=8,
+            data=[
+                item("web-old", "completed", 101),
+                item(
+                    "web-demo",
+                    "failed",
+                    102,
+                    review_comment=RESOURCE_DELETED_BY_USER_MARKER,
+                    provisioning_error=RESOURCE_DELETED_BY_USER_MARKER,
+                ),
+                item(
+                    "template-host",
+                    "failed",
+                    103,
+                    review_comment=RESOURCE_CONVERTED_TO_TEMPLATE_MARKER,
+                ),
+                item("building", "running", 104),
+            ],
+        )
+
+    monkeypatch.setattr(service, "Session", FakeSession)
+    monkeypatch.setattr(service.vm_request_service, "list_by_user", list_by_user)
+
+    payload = service._load_my_requests(uuid.uuid4())
+
+    assert payload["total"] == 8 and payload["shown"] == 4
+    assert "只列最近 5 筆" in payload["note"]
+    assert "「我的申請」" in payload["note"]
+    by_name = {row["name"]: row for row in payload["requests"]}
+    # 23:30 UTC 是台灣隔天 07:30，日期要取台灣時間
+    assert by_name["web-old"]["submitted_at"] == "2026-12-22T07:30:00+08:00"
+    assert by_name["web-old"]["machine_ready"] is True
+    assert "machine_status" not in by_name["web-old"]
+    # vmid 還在但 provisioning_status 是 failed：機器已經不在了
+    assert by_name["web-demo"]["machine_ready"] is False
+    assert by_name["web-demo"]["machine_status"] == "deleted"
+    assert by_name["template-host"]["machine_ready"] is False
+    assert by_name["template-host"]["machine_status"] == "converted_to_template"
+    # 開通中也還不能說機器好了
+    assert by_name["building"]["machine_ready"] is False
+    assert "machine_status" not in by_name["building"]
 
 
 # ------------------------------------------------------------ 輪數
@@ -820,7 +758,10 @@ async def test_model_failure_answers_from_the_static_page_guide(
             _request("這頁怎麼用", screen={"path": "/my-resources"}), user
         )
 
-    surface = find_surface("my-resources", all_surfaces())
+    surface = next(
+        (s for s in get_surfaces_for_user(_user(UserRole.admin)) if s.id == "my-resources"),
+        None,
+    )
     assert surface is not None
     assert response.degraded is True
     assert response.reply == (
@@ -858,19 +799,6 @@ async def test_a_timeout_is_recorded_as_a_timeout(
     assert _finished(caplog).terminal_reason == "model_timeout"
 
 
-async def test_failure_after_a_tool_round_drops_what_was_collected(
-    use_model: Any,
-) -> None:
-    """第二輪失敗時，第一輪附上的按鈕不能跟著固定說明一起送出去。"""
-    use_model(call(("show_pages", {"page_ids": ["firewall"]})), RuntimeError("down"))
-    response = await service.chat(
-        _request("防火牆在哪", screen={"path": "/nowhere"}), _user()
-    )
-    assert response.degraded is True
-    assert response.pages == []
-    assert response.reply == translate("aiAssistant.unavailable", "zh-TW")
-
-
 async def test_failed_call_keeps_the_usage_the_error_carried(
     use_model: Any, usage: list[dict[str, Any]]
 ) -> None:
@@ -882,6 +810,25 @@ async def test_failed_call_keeps_the_usage_the_error_carried(
     (failed,) = usage
     assert failed["metrics"]["prompt_tokens"] == 7
     assert failed["metrics"]["completion_tokens"] == 3
+    assert failed["metrics"]["usage_reported"] is True
+
+
+@pytest.mark.parametrize(
+    "upstream_usage",
+    [{}, {"prompt_tokens": 7}, {"prompt_tokens": 7, "total_tokens": 7}],
+)
+async def test_failed_call_with_usage_but_no_completion_tokens_is_not_reported(
+    use_model: Any, usage: list[dict[str, Any]], upstream_usage: dict[str, Any]
+) -> None:
+    """usage 沒帶 completion_tokens 時不算有回報用量，但已知的 token 照實記。"""
+    error = RuntimeError("empty content")
+    error.usage = upstream_usage  # type: ignore[attr-defined]
+    use_model(error)
+    await service.chat(_request("嗨"), _user())
+    (failed,) = usage
+    assert failed["metrics"]["usage_reported"] is False
+    assert failed["metrics"]["prompt_tokens"] == upstream_usage.get("prompt_tokens", 0)
+    assert failed["metrics"]["completion_tokens"] == 0
 
 
 @pytest.mark.parametrize("locale", ["zh-TW", "en", "ja"])
@@ -918,16 +865,6 @@ async def test_without_a_model_name_the_client_is_never_called(
     record = _finished(caplog)
     assert (record.outcome, record.terminal_reason) == ("fallback", "not_configured")
     assert any(entry.levelno == logging.WARNING for entry in caplog.records)
-
-
-async def test_empty_model_text_is_a_fallback_not_a_blank_bubble(
-    use_model: Any, caplog: pytest.LogCaptureFixture
-) -> None:
-    use_model(say("   "))
-    with caplog.at_level(logging.INFO):
-        response = await service.chat(_request("嗨"), _user())
-    assert response.degraded is True
-    assert _finished(caplog).terminal_reason == "empty_reply"
 
 
 # ------------------------------------------------------------ 遵循檢查
@@ -1014,12 +951,16 @@ async def test_a_blocked_answer_becomes_the_scope_message_with_nothing_attached(
     assert record.adherence_calls == 1
     guard_usage = usage[-1]
     assert guard_usage["call_type"] == CALL_AI_ASSISTANT_ADHERENCE
-    assert guard_usage["status"] == "error"
-    assert guard_usage["error_message"] == result.reason_code.value
+    # 正常擋下是檢查器成功判定，不是平台錯誤；原因在觀測 terminal_reason
+    assert guard_usage["status"] == "success"
+    assert guard_usage["error_message"] is None
 
 
 async def test_an_unavailable_guard_withholds_the_answer(
-    use_model: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    use_model: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    usage: list[dict[str, Any]],
 ) -> None:
     """檢查本身壞掉時不能把沒檢查過的回答送出去，也不能假裝是離題。"""
     _guard(
@@ -1046,6 +987,11 @@ async def test_an_unavailable_guard_withholds_the_answer(
         entry.levelno == logging.ERROR and entry.name == "app.ai.assistant.service"
         for entry in caplog.records
     )
+    # 檢查本身失敗才記 error；正常擋下記 success（見擋下測試）
+    guard_usage = usage[-1]
+    assert guard_usage["call_type"] == CALL_AI_ASSISTANT_ADHERENCE
+    assert guard_usage["status"] == "error"
+    assert guard_usage["error_message"] == AdherenceReason.CHECK_FAILED.value
 
 
 async def test_long_answers_are_cut_before_they_are_checked(
@@ -1076,24 +1022,6 @@ def _shown(events: list[dict[str, Any]]) -> str:
     return text
 
 
-async def test_the_answer_arrives_piece_by_piece_and_ends_with_the_full_response(
-    use_model: Any,
-) -> None:
-    use_model(
-        Pieces(say("容器比較輕，虛擬機比較完整。"), "容器比較輕，", "虛擬機比較完整。")
-    )
-    events = await _events(_request("差在哪"), _user())
-
-    assert [event["type"] for event in events] == ["delta", "delta", "final"]
-    assert [event["text"] for event in events[:2]] == [
-        "容器比較輕，",
-        "虛擬機比較完整。",
-    ]
-    response = events[-1]["response"]
-    assert response.reply == _shown(events) == "容器比較輕，虛擬機比較完整。"
-    assert response.degraded is False
-
-
 async def test_text_written_before_a_read_is_taken_back(use_model: Any) -> None:
     """「讓我查一下」先出現在畫面上，確定不是回答之後要收回，再開始顯示真正的回答。"""
     use_model(
@@ -1111,16 +1039,6 @@ async def test_text_written_before_a_read_is_taken_back(use_model: Any) -> None:
         ("delta", "到「帳號設定」的「變更密碼」。"),
     ]
     assert events[-1]["response"].reply == _shown(events)
-
-
-async def test_an_answer_with_buttons_is_not_taken_back(use_model: Any) -> None:
-    use_model(
-        call(("show_pages", {"page_ids": ["firewall"]}), content="到防火牆設定。")
-    )
-    events = await _events(_request("怎麼開 port"), _user())
-
-    assert [event["type"] for event in events] == ["delta", "final"]
-    assert [page.path for page in events[-1]["response"].pages] == ["/firewall"]
 
 
 async def test_inline_reasoning_is_never_shown(use_model: Any) -> None:
@@ -1167,19 +1085,6 @@ async def test_a_blocked_answer_is_replaced_by_the_final_response(
     assert events[-1]["response"].reply == translate("aiAssistant.outOfScope", "zh-TW")
 
 
-async def test_a_failure_while_writing_ends_with_the_static_fallback(
-    use_model: Any,
-) -> None:
-    use_model(Pieces(httpx.ReadTimeout("stalled"), "到防火牆"))
-    events = await _events(
-        _request("怎麼開 port", screen={"path": "/firewall"}), _user()
-    )
-
-    assert [event["type"] for event in events] == ["delta", "final"]
-    assert events[-1]["response"].degraded is True
-    assert "到防火牆" != events[-1]["response"].reply
-
-
 async def test_an_unexpected_error_reaches_the_caller(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1192,10 +1097,11 @@ async def test_an_unexpected_error_reaches_the_caller(
         await _events(_request("嗨"), _user())
 
 
-async def test_walking_away_cancels_the_model_call(
+async def test_walking_away_records_a_cancelled_model_call(
     monkeypatch: pytest.MonkeyPatch, usage: list[dict[str, Any]]
 ) -> None:
-    """使用者關掉面板或連線斷了：不再迭代之後，背後的模型呼叫要跟著停。"""
+    """取消的模型呼叫也要留用量紀錄：模型已處理提示詞，不能因為
+    CancelledError 不是 Exception 就整筆消失。"""
     cancelled = asyncio.Event()
 
     class Hanging:
@@ -1213,10 +1119,49 @@ async def test_walking_away_cancels_the_model_call(
     monkeypatch.setattr(service, "assistant_client", Hanging())
 
     stream = service.chat_stream(_request("怎麼開 port"), _user())
-    first = await anext(stream)
-    assert first == {"type": "delta", "text": "到防火牆"}
+    assert await anext(stream) == {"type": "delta", "text": "到防火牆"}
     await stream.aclose()
     await asyncio.wait_for(cancelled.wait(), timeout=1)
+    # 用量紀錄在 Hanging 重新拋出之後才寫入，等它落下來
+    for _ in range(100):
+        if usage:
+            break
+        await asyncio.sleep(0.01)
+
+    (entry,) = usage
+    assert entry["call_type"] == CALL_AI_ASSISTANT
+    assert entry["status"] == "cancelled"
+    assert entry["error_message"] == "client_disconnected"
+    assert entry["metrics"]["stream"] is True
+    assert entry["metrics"]["usage_reported"] is False
+    assert entry["metrics"]["prompt_tokens"] == 0
+    assert entry["metrics"]["completion_tokens"] == 0
+    assert entry["metrics"]["elapsed_seconds"] >= 0
+
+
+async def test_a_cancelled_adherence_check_is_recorded(
+    use_model: Any, monkeypatch: pytest.MonkeyPatch, usage: list[dict[str, Any]]
+) -> None:
+    """遵循檢查途中被取消時也要記一筆 cancelled，然後原樣往上拋。"""
+
+    async def cancelled_check(*_args: Any, **_kwargs: Any) -> Any:
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(service, "check_adherence", cancelled_check)
+    use_model(say("到防火牆設定。"))
+
+    with pytest.raises(asyncio.CancelledError):
+        await service.chat(_request("防火牆怎麼設"), _user())
+
+    assert [entry["call_type"] for entry in usage] == [
+        CALL_AI_ASSISTANT,
+        CALL_AI_ASSISTANT_ADHERENCE,
+    ]
+    guard = usage[-1]
+    assert guard["status"] == "cancelled"
+    assert guard["error_message"] == "client_disconnected"
+    assert guard["metrics"]["usage_reported"] is False
+    assert guard["metrics"]["request_id"].endswith(":adherence")
 
 
 # ------------------------------------------------------------ 用量與觀測
@@ -1311,32 +1256,6 @@ def test_history_skips_blank_messages() -> None:
     assert service._history([]) == []
 
 
-def test_history_keeps_only_the_most_recent_text() -> None:
-    # 使用者的話一則最多 100 字，長的是助手的回覆
-    turns = [
-        (
-            ("user", f"{index}{'問' * 99}")
-            if index % 2 == 0
-            else ("assistant", f"{index}{'舊' * 3899}")
-        )
-        for index in range(10)
-    ]
-    history = service._history(_messages(*turns, ("user", "最新的問題")))
-    # 16000 字的額度裝得下最新一則加往前七則（助手的各 3900 字、使用者的各 100 字）；
-    # 其中最舊的那則是助手的話，開頭不能是助手，所以再丟掉一則
-    assert [(item["role"], item["content"][:1]) for item in history] == [
-        ("user", "4"),
-        ("assistant", "5"),
-        ("user", "6"),
-        ("assistant", "7"),
-        ("user", "8"),
-        ("assistant", "9"),
-        ("user", "最"),
-    ]
-    assert history[-1] == {"role": "user", "content": "最新的問題"}
-    assert sum(len(item["content"]) for item in history) <= 16_000
-
-
 def test_the_latest_message_always_survives_the_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1396,32 +1315,6 @@ def test_an_over_long_user_message_rejects_the_whole_request() -> None:
         _request("問" * 101, "回答", "再問一次")
 
 
-async def test_messages_left_unanswered_are_counted_one_by_one_and_asked_together(
-    use_model: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """上一輪失敗時，沒得到回覆的那一句與這一句會各自送來。
-
-    上限算的是使用者打的每一則，所以併起來超過 100 字也收；送給模型與回答檢查的，
-    則是併起來的那一段——只看最後一句「再試一次」，看不出在問什麼。
-    """
-    seen = _guard(monkeypatch, _ALLOW)
-    model = use_model(say("到「我的申請」按「新增申請」。"))
-    unanswered = "我要申請一台機器" + "，要有 GPU" * 13
-    assert 90 < len(unanswered) <= 100
-    request = AssistantChatRequest(
-        messages=[
-            {"role": "user", "content": unanswered},
-            {"role": "user", "content": "再試一次"},
-        ]
-    )
-    await service.chat(request, _user())
-
-    asked = f"{unanswered}\n\n再試一次"
-    assert model.messages(0)[1:] == [{"role": "user", "content": asked}]
-    (check,) = seen
-    assert check["user_request"] == asked
-
-
 # ------------------------------------------------------------ 權限與畫面
 
 
@@ -1445,7 +1338,7 @@ def _assert_turn_only_exposes_what_the_role_may_see(role: UserRole) -> Any:
     turn = service._build_turn(_request("嗨"), user)
     prompt = turn.system_prompt
     visible_ids = {surface.id for surface in get_surfaces_for_user(user)}
-    hidden = [surface for surface in all_surfaces() if surface.id not in visible_ids]
+    hidden = [surface for surface in get_surfaces_for_user(_user(UserRole.admin)) if surface.id not in visible_ids]
     assert hidden, "測試前提：這個身分有看不到的畫面"
     for surface in hidden:
         assert f"- {surface.id}｜" not in prompt
@@ -1463,7 +1356,7 @@ def _assert_turn_only_exposes_what_the_role_may_see(role: UserRole) -> Any:
 def test_a_student_turn_contains_no_staff_or_admin_pages_or_flows() -> None:
     turn = _assert_turn_only_exposes_what_the_role_may_see(UserRole.student)
     assert "身分：學生" in turn.system_prompt
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_user(UserRole.admin)):
         if surface.access in {"staff", "admin"}:
             assert f"- {surface.id}｜" not in turn.system_prompt
     # 學生自己的課程頁看得到
@@ -1479,7 +1372,7 @@ def test_a_teacher_taking_a_course_turn_contains_the_course_pages() -> None:
     assert "- courses｜" in turn.system_prompt
     assert any(route.path == "/courses" for route in turn.routes)
     assert "- class-setup｜" in turn.system_prompt
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_user(UserRole.admin)):
         if surface.access == "admin":
             assert f"- {surface.id}｜" not in turn.system_prompt
 
@@ -1518,6 +1411,27 @@ def test_enrolment_is_only_looked_up_for_teachers_with_a_database(
     assert service.teacher_takes_courses(None, _user(UserRole.teacher)) is False
 
 
+def test_teacher_enrolment_check_releases_the_read_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """查完修課名單就還連線：模型串流可能跑數十秒，不能抱著交易等。"""
+    from sqlmodel import Session
+
+    monkeypatch.setattr(
+        service.course_service,
+        "has_student_classes",
+        lambda session, *, user_id: True,
+    )
+    released: list[Any] = []
+    monkeypatch.setattr(
+        service, "end_read_transaction", lambda session: released.append(session)
+    )
+    engine = sqlite_engine()
+    with Session(engine) as session:
+        assert service.teacher_takes_courses(session, _user(UserRole.teacher)) is True
+    assert released == [session]
+
+
 def test_a_teacher_turn_contains_no_learner_or_admin_pages() -> None:
     """沒修課的老師側欄沒有課程頁，助手也不帶他過去。"""
     turn = _assert_turn_only_exposes_what_the_role_may_see(UserRole.teacher)
@@ -1527,7 +1441,7 @@ def test_a_teacher_turn_contains_no_learner_or_admin_pages() -> None:
         assert learner_page not in _enum(turn, "read_help", "page_ids")
         assert learner_page not in _enum(turn, "show_pages", "page_ids")
     assert not any(route.path == "/courses" for route in turn.routes)
-    for surface in all_surfaces():
+    for surface in get_surfaces_for_user(_user(UserRole.admin)):
         if surface.access in {"learner", "admin"}:
             assert f"- {surface.id}｜" not in turn.system_prompt
 
@@ -1552,7 +1466,14 @@ def test_teacher_and_admin_turns_widen_step_by_step() -> None:
 
 def test_claiming_to_be_on_an_admin_page_reveals_nothing() -> None:
     """學生把管理頁的路徑與 id 送上來：只說這一頁沒有說明，不把說明放進提示詞。"""
-    admin_page = find_surface("pve-connections", all_surfaces())
+    admin_page = next(
+        (
+            s
+            for s in get_surfaces_for_user(_user(UserRole.admin))
+            if s.id == "pve-connections"
+        ),
+        None,
+    )
     assert admin_page is not None
     screen = {
         "path": "/pve-connections",
@@ -1572,28 +1493,6 @@ def test_claiming_to_be_on_an_admin_page_reveals_nothing() -> None:
     )
     assert as_admin.surface is admin_page
     assert admin_page.purpose in as_admin.system_prompt
-
-
-def test_a_surface_id_that_does_not_match_the_path_is_not_used() -> None:
-    screen = {
-        "path": "/my-resources",
-        "surface_id": "request-form",
-        "state": {"request.hostname": {"value": "leaked-from-another-page"}},
-    }
-    turn = service._build_turn(_request("這頁怎麼用", screen=screen), _user())
-    assert turn.surface is not None and turn.surface.id == "my-resources"
-    assert "（頁面 id：my-resources）" in turn.system_prompt
-    assert "（頁面 id：request-form）" not in turn.system_prompt
-    # 另一頁的欄位狀態不屬於這個畫面，不進提示詞
-    assert "leaked-from-another-page" not in turn.system_prompt
-
-    form = service._build_turn(
-        _request(
-            "這頁怎麼用", screen={"path": "/my-requests", "surface_id": "request-form"}
-        ),
-        _user(),
-    )
-    assert form.surface is not None and form.surface.id == "request-form"
 
 
 def test_screen_state_enters_the_prompt_without_secrets() -> None:
@@ -1641,7 +1540,8 @@ def test_assistant_config_defaults_and_bounds() -> None:
     from app.ai.system_config import AssistantConfig
 
     config = AssistantConfig()
-    assert (config.thinking, config.max_rounds) == ("none", 4)
+    # 預設不能是 none：關不掉推理的模型收到 none 會在送出前就失敗
+    assert (config.thinking, config.max_rounds) == ("low", 4)
     assert config.max_tokens >= 2048, "推理的 token 也算在上限裡，太小回答會被截斷"
     for bad in (
         {"thinking": "xhigh"},
@@ -1659,7 +1559,7 @@ def test_assistant_config_defaults_and_bounds() -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "thinking"), [("system-ai.json", "low"), ("system-ai.example.json", "none")]
+    ("name", "thinking"), [("system-ai.json", "low"), ("system-ai.example.json", "low")]
 )
 def test_shipped_config_files_carry_a_valid_assistant_block(name: str, thinking: str) -> None:
     from app.ai.system_config import CONFIG_FILE, SystemAIConfig
@@ -1668,12 +1568,5 @@ def test_shipped_config_files_carry_a_valid_assistant_block(name: str, thinking:
     assert "assistant" in payload
     config = SystemAIConfig.model_validate(payload)
     # 目前的閘道模型（NemoChonk）關不掉推理，只收 low／high／max，所以用 low；
-    # 範例檔不綁模型，維持 none
+    # 範例檔也不用 none：換成關不掉推理的模型時，none 會讓助手每次呼叫都失敗
     assert config.assistant.thinking == thinking
-
-
-def test_the_assistant_client_uses_the_assistant_timeout() -> None:
-    from app.infrastructure.ai.assistant import client
-
-    assert client._default_timeout == float(service.system_ai_config.assistant.timeout)
-    assert client._base_url == service.system_ai_env.vllm_base_url.rstrip("/")

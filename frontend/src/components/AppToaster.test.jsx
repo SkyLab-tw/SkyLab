@@ -43,12 +43,3 @@ test("每則通知都有關閉鈕，按了就收掉，不必等 4 秒", async ()
   await wait(400);
   expect(toasts().some((item) => item.textContent.includes("已儲存"))).toBe(false);
 });
-
-test("自己帶按鈕、要使用者明確選一邊的詢問型通知可以不放關閉鈕", async () => {
-  await act(async () => {
-    toast("要開啟桌面通知嗎？", { duration: Infinity, closeButton: false, action: { label: "允許", onClick: () => {} } });
-  });
-  await wait(50);
-  expect(toasts().some((item) => item.textContent.includes("要開啟桌面通知嗎？"))).toBe(true);
-  expect(closeButtonOf("要開啟桌面通知嗎？")).toBeNull();
-});

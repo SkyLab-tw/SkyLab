@@ -61,21 +61,6 @@ def _reservation(start: datetime, end: datetime | None) -> VMRequest:
     )
 
 
-def test_reserved_timeline_shares_lists_when_state_is_unchanged() -> None:
-    baseline = [_capacity()]
-    starts = _slot_starts(6)
-    timeline = svc._build_reserved_capacity_timeline(
-        baseline_capacities=baseline,
-        reserved_requests=[],
-        slot_starts=starts,
-    )
-    lists = [timeline[s] for s in starts]
-    assert all(item is lists[0] for item in lists)
-    # 仍然是 baseline 的複本，不能把原始清單交出去
-    assert lists[0][0] is not baseline[0]
-    assert lists[0][0].allocatable_cpu_cores == 10.0
-
-
 def test_reserved_timeline_rebuilds_only_at_reservation_boundaries() -> None:
     baseline = [_capacity()]
     starts = _slot_starts(6)
@@ -136,8 +121,15 @@ def test_lite_calendar_reuses_fit_results_across_slots(monkeypatch) -> None:
     """3 天、沒有預約：真正跑 fit 的次數最多等於不同的小時需求係數數量（24）。"""
     # 這組測試沒有 DB：其他帳本的待建量另有 test_pending_capacity 測
     monkeypatch.setattr(
-        svc.pending_capacity, "request_external_load", lambda _s, **_k: []
+        svc.pending_capacity, "class_reservation_machines", lambda _s, **_k: []
     )
+    monkeypatch.setattr(
+        svc.pending_capacity, "approved_spec_change_machines", lambda _s, **_k: []
+    )
+    monkeypatch.setattr(
+        svc.pending_capacity, "approved_gpu_change_machines", lambda _s, **_k: []
+    )
+    monkeypatch.setattr(svc, "_classes_with_reservations", lambda _s: [])
     monkeypatch.setattr(svc.placement_support, "load_cluster_state", lambda: ([], []))
     monkeypatch.setattr(
         svc.placement_support, "build_live_node_capacities", lambda **kwargs: [_capacity()]

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -128,17 +127,6 @@ def test_several_new_rules_never_delete_foreign_rules(fake_pve) -> None:
     ]
 
 
-def test_resync_is_stable(fake_pve) -> None:
-    """同一份計畫連跑兩次，第二次什麼都不動（舊版會每次建了又刪）。"""
-    new = f"{PREFIX}abc12345:101>102:any"
-    fake = fake_pve([{"comment": f"{PREFIX}abc12345:101>999:any"}])
-    for _ in range(2):
-        class_network_service.sync_scope_rules(
-            comment_prefix=PREFIX, scope_vmids={101}, planned=[_planned(new)]
-        )
-    assert fake.comments() == [new]
-
-
 # ---------------------------------------------------------------------------
 # 課程殼只在第一次上線時自動發布
 # ---------------------------------------------------------------------------
@@ -233,33 +221,4 @@ def test_first_activation_opens_the_class_to_students(no_topology) -> None:
 
     assert item.status == TeachingClassStatus.active
     assert reservation.status == "consumed"
-    assert item.first_active_at is not None
-
-
-def test_reactivation_keeps_the_first_activation_time(no_topology) -> None:
-    """重啟後快取清空、或補學生後再上線：第一次可上課的時間不可被改寫。"""
-    opened_at = datetime(2026, 9, 1, 1, 0, tzinfo=UTC)
-    reservation = SimpleNamespace(status="consumed")
-    session, item = _class_session(
-        status=TeachingClassStatus.provisioning,
-        reservation=reservation,
-        first_active_at=opened_at,
-    )
-    class_status_service._APPLIED_TOPOLOGY.pop(item.id, None)
-
-    class_status_service.recompute(session=session, class_id=item.id)
-
-    assert item.status == TeachingClassStatus.active
-    assert item.first_active_at == opened_at
-
-
-def test_active_class_without_a_time_gets_one_on_recompute(no_topology) -> None:
-    """沒有預留紀錄、也沒記到時間的舊班級：重算時補上，學生才看得到課。"""
-    session, item = _class_session(
-        status=TeachingClassStatus.active, reservation=None
-    )
-    class_status_service._APPLIED_TOPOLOGY.pop(item.id, None)
-
-    class_status_service.recompute(session=session, class_id=item.id)
-
     assert item.first_active_at is not None

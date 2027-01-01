@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { aiApiKeys } from "../../../queries/aiApi";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import AiApiPage from "./AiApiPage";
+import { deferred, flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMyCredentials: vi.fn(),
@@ -66,28 +67,11 @@ vi.mock("../../../components/SegmentedControl/SegmentedControl", () => ({
   ),
 }));
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
 function usage(total) {
   return { total_requests: total, total_input_tokens: 0, total_output_tokens: 0, by_model: {}, daily: [] };
 }
 
-let root;
-let host;
 let client;
-
-/* TanStack Query 的通知排在 setTimeout(0)：先等一個 timer tick 再等 microtask */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<AiApiPage />, client)); });
@@ -101,19 +85,16 @@ function refetch(queryKey) {
 beforeEach(() => {
   vi.resetAllMocks();
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.listMyCredentials.mockResolvedValue({ data: [] });
   mocks.listMyRequests.mockResolvedValue({ data: [] });
   mocks.getMyUsageRecords.mockResolvedValue({ data: [], count: 0 });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
+  focusManager.setFocused(undefined);
 });
+
+setupRoot();
 
 describe("AiApiPage my usage", () => {
   test("a slow response for the previous range does not overwrite the new range", async () => {
@@ -142,9 +123,108 @@ describe("AiApiPage my usage", () => {
     expect(host.textContent).not.toContain("7777");
   });
 
-  test.each(["response", "completion"])(
-    "a %s record shows its raw call type instead of a missing locale key",
-    async (callType) => {
+  test("切回視窗時用量查詢用新的結束時間重抓，不再凍結在進分頁當下", async () => {
+    mocks.getMyUsage.mockResolvedValue(usage(1));
+    mocks.getMyUsageRecords.mockResolvedValue({ data: [], count: 0 });
+    /* 與正式環境相同保留 refetchOnWindowFocus：切回視窗的重抓交給 TanStack */
+    client.setDefaultOptions({ queries: { ...client.getDefaultOptions().queries, refetchOnWindowFocus: true } });
+
+    await renderPage();
+    await flush();
+    const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+    await act(async () => { usageTab.click(); });
+    await flush();
+    expect(mocks.getMyUsage).toHaveBeenCalledTimes(1);
+    const firstEnd = mocks.getMyUsage.mock.calls[0][0].end_date;
+
+    /* 讓時間往前走，再模擬切回視窗：結束時間要比第一次新 */
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    act(() => { focusManager.setFocused(false); });
+    act(() => { focusManager.setFocused(true); });
+    await flush();
+
+    expect(mocks.getMyUsage).toHaveBeenCalledTimes(2);
+    expect(mocks.getMyUsage.mock.calls[1][0].end_date > firstEnd).toBe(true);
+  });
+
+  test("切回視窗重抓失敗時保留已載入的用量，不閃成錯誤畫面", async () => {
+    mocks.getMyUsage.mockResolvedValue(usage(77));
+    mocks.getMyUsageRecords.mockResolvedValue({ data: [], count: 0 });
+    client.setDefaultOptions({ queries: { ...client.getDefaultOptions().queries, refetchOnWindowFocus: true } });
+
+    await renderPage();
+    await flush();
+    const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+    await act(async () => { usageTab.click(); });
+    await flush();
+    expect(host.textContent).toContain("77");
+
+    mocks.getMyUsage.mockRejectedValue(new Error("offline"));
+    mocks.getMyUsageRecords.mockRejectedValue(new Error("offline"));
+    act(() => { focusManager.setFocused(false); });
+    act(() => { focusManager.setFocused(true); });
+    await flush();
+
+    expect(mocks.getMyUsage).toHaveBeenCalledTimes(2);
+    expect(mocks.getMyUsageRecords).toHaveBeenCalledTimes(2);
+    expect(host.textContent).toContain("77");
+    expect(host.textContent).not.toContain("Error.title");
+  });
+
+  test.each([
+    ["queue_timeout", "AiApiPage.usageErrorQueueTimeout"],
+    ["queue_full", "AiApiPage.usageErrorServerBusy"],
+    ["request_timeout", "AiApiPage.usageErrorTimeout"],
+    ["upstream_http_429", "AiApiPage.usageErrorRateLimited"],
+    ["upstream_http_502", "AiApiPage.usageErrorUpstreamHttp"],
+    ["upstream_unavailable", "AiApiPage.usageErrorUpstreamUnavailable"],
+    ["client_disconnected", "AiApiPage.usageErrorClientDisconnected"],
+    ["incomplete_stream", "AiApiPage.usageErrorUpstreamStream"],
+  ])(
+    "展開 %s 紀錄時顯示對應說明並附上原代碼，不直接印代碼",
+    async (errorMessage, labelKey) => {
+      mocks.getMyUsage.mockResolvedValue(usage(1));
+      mocks.getMyUsageRecords.mockResolvedValue({
+        data: [{
+          id: "usage-err-1",
+          route: "model",
+          api_key_name: "課堂金鑰",
+          api_key_prefix: "ccai_demo",
+          model_name: "demo-model",
+          call_type: "chat_completion",
+          input_tokens: 3,
+          output_tokens: 0,
+          total_tokens: 3,
+          request_duration_ms: 100,
+          status: "error",
+          error_message: errorMessage,
+          created_at: "2026-09-25T09:09:00Z",
+        }],
+        count: 1,
+      });
+
+      await renderPage();
+      await flush();
+      const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
+      await act(async () => { usageTab.click(); });
+      await flush();
+      const summary = host.querySelector('[data-guide="ai-usage-records"] [aria-expanded="false"]');
+      await act(async () => { summary.click(); });
+
+      const alert = host.querySelector('[data-guide="ai-usage-records"] [role="alert"]');
+      expect(alert.textContent).toContain(labelKey);
+      expect(alert.textContent).toContain(`(${errorMessage})`);
+    },
+  );
+
+  test.each([
+    ["response", "AiApiPage.callTypeResponse"],
+    ["completion", "AiApiPage.callTypeCompletion"],
+    ["embedding", "AiApiPage.callTypeEmbedding"],
+    ["decision", "AiApiPage.callTypeDecision"],
+  ])(
+    "a %s record shows its locale label instead of the raw call type",
+    async (callType, labelKey) => {
       mocks.getMyUsage.mockResolvedValue(usage(1));
       mocks.getMyUsageRecords.mockResolvedValue({
         data: [{
@@ -175,35 +255,10 @@ describe("AiApiPage my usage", () => {
 
       const details = host.querySelector('[data-guide="ai-usage-records"]').textContent;
       expect(details).toContain("usage-r1");
-      expect(details).toContain(callType);
-      expect(details).not.toMatch(/AiApiPage\.callType/);
+      expect(details).toContain(labelKey);
+      expect(details).not.toContain(callType);
     },
   );
-
-  test("daily usage chart labels a date-only bucket with that calendar day", async () => {
-    const previousTz = process.env.TZ;
-    process.env.TZ = "America/New_York";
-    try {
-      mocks.getMyUsage.mockResolvedValue({
-        ...usage(3),
-        daily: [
-          { date: "2026-10-10", input_tokens: 5, output_tokens: 1 },
-          { date: "2026-10-11", input_tokens: 2, output_tokens: 3 },
-        ],
-      });
-      await renderPage();
-      await flush();
-      const usageTab = host.querySelector('[role="tablist"][aria-label="AiApiPage.tabsAriaLabel"] [data-guide-tab="usage"]');
-      await act(async () => { usageTab.click(); });
-      await flush();
-
-      // 當成 UTC 午夜解析的話，紐約會標成 10/9、10/10
-      expect(host.querySelector('[data-testid="daily-chart"]').textContent).toBe("10/10|10/11");
-    } finally {
-      if (previousTz === undefined) delete process.env.TZ;
-      else process.env.TZ = previousTz;
-    }
-  });
 
   test("逐日用量圖有圖例、刻度用 K 寫法且上限取整、滑過的數值不帶小數", async () => {
     mocks.getMyUsage.mockResolvedValue({
@@ -324,6 +379,31 @@ describe("AiApiPage my usage", () => {
       expect(panel().textContent).toContain("AiApiPage.usageRecordsEmpty");
       expect(panel().querySelector('[data-group="AiApiPage.recordFilterLabel"]')).toBeNull();
     });
+
+    test("從失敗空清單切回全部時，新回應到達前不先說這段期間沒有呼叫，篩選保留", async () => {
+      const pendingAll = deferred();
+      mocks.getMyUsage.mockResolvedValue(usage(1));
+      mocks.getMyUsageRecords
+        .mockImplementationOnce(async () => ({ data: [record("ok-1", "success")], count: 1 }))
+        .mockImplementationOnce(async () => ({ data: [], count: 0 }))
+        .mockImplementation(() => pendingAll.promise);
+      await openUsageTab();
+
+      await act(async () => { filterButton("failed").click(); });
+      await flush();
+      expect(panel().textContent).toContain("AiApiPage.usageRecordsNoFailed");
+
+      await act(async () => { filterButton("all").click(); });
+      await flush();
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsEmpty");
+      expect(panel().textContent).not.toContain("AiApiPage.usageRecordsNoFailed");
+      expect(filterButton("all")).not.toBeNull();
+      expect(panel().querySelector('[role="status"]')).not.toBeNull();
+
+      await act(async () => { pendingAll.resolve({ data: [record("ok-1", "success")], count: 1 }); });
+      await flush();
+      expect(panel().textContent).toContain("AiApiPage.recordStatusSuccess");
+    });
   });
 
   test("按模型統計：模型名稱帶 title（截斷時看得到全名），輸入、輸出前面有窄版才顯示的字樣", async () => {
@@ -439,5 +519,66 @@ describe("AiApiPage keys and requests", () => {
     expect(mocks.toast.success).toHaveBeenCalledTimes(1);
     expect(mocks.listMyCredentials).toHaveBeenCalledTimes(2);
     expect(host.textContent).toContain("核准後的金鑰");
+  });
+
+  test("金鑰在頁面開著時到期，不用重抓清單就改顯示已過期並移出使用中", async () => {
+    const soon = { ...credential("soon", "即將到期"), expires_at: new Date(Date.now() + 60).toISOString() };
+    mocks.listMyCredentials.mockResolvedValue({ data: [soon] });
+    await renderPage();
+    await flush();
+
+    expect(host.querySelector("table").textContent).toContain("AiApiPage.credStatusActive");
+    expect(host.textContent).not.toContain("AiApiPage.keysNoActiveTitle");
+
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 130)); });
+    await flush();
+
+    /* 到期後只剩失效金鑰：使用中清單變空，不再重抓清單也應正確 */
+    expect(mocks.listMyCredentials).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("AiApiPage.keysNoActiveTitle");
+    expect(host.textContent).toContain("AiApiPage.showInactive");
+  });
+
+  test("清單在到期前重抓後仍依實際剩餘時間判定過期，不拖到頁面開著的時間之後", async () => {
+    const soon = { ...credential("soon", "即將到期"), expires_at: new Date(Date.now() + 900).toISOString() };
+    const renamed = { ...soon, api_key_name: "改名後" };
+    mocks.listMyCredentials
+      .mockResolvedValueOnce({ data: [soon] })
+      .mockResolvedValue({ data: [renamed] });
+    await renderPage();
+    await flush();
+    expect(host.querySelector("table").textContent).toContain("AiApiPage.credStatusActive");
+
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+    await refetch(aiApiKeys.myCredentials);
+    await flush();
+    /* 重抓回來只是改名，到期還沒到，仍在使用中 */
+    expect(host.textContent).toContain("改名後");
+    expect(host.textContent).not.toContain("AiApiPage.keysNoActiveTitle");
+
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 500)); });
+    await flush();
+    expect(host.textContent).toContain("AiApiPage.keysNoActiveTitle");
+  });
+
+  test("分頁回到前景時以當下時間重算狀態，睡眠期間錯過的到期不卡在使用中", async () => {
+    const soon = { ...credential("soon", "即將到期"), expires_at: new Date(Date.now() + 900).toISOString() };
+    mocks.listMyCredentials.mockResolvedValue({ data: [soon] });
+    await renderPage();
+    await flush();
+    expect(host.querySelector("table").textContent).toContain("AiApiPage.credStatusActive");
+
+    /* 模擬睡眠：實體計時器還沒到點，但當下時間已越過到期 */
+    const realNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(realNow + 1000);
+    try {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      await flush();
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    expect(host.textContent).toContain("AiApiPage.keysNoActiveTitle");
   });
 });

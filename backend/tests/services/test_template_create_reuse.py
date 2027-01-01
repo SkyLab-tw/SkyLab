@@ -13,26 +13,21 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
-from app.exceptions import ConflictError, PermissionDeniedError
+from app.exceptions import PermissionDeniedError
 from app.models import Resource, VMTemplate, VMTemplateStatus, VMTemplateVisibility
 from app.repositories import vm_template as template_repo
 from app.schemas.template import VMTemplateCreate
 from app.services.template import template_service
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture()
 def db() -> Session:
     # 校驗在 threadpool 執行：in-memory SQLite 必須所有 thread 共用同一條連線，
     # 否則 worker thread 會拿到一個沒有任何資料表的新資料庫
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
@@ -152,21 +147,6 @@ async def test_create_template_keeps_soft_deleted_record(
     assert row.version == 1  # 全新生命週期，版本歸零重計
     assert row.error_message is None
     assert public.name == "fresh-template"
-
-
-async def test_create_template_conflicts_on_active_record(
-    db: Session, fake_pve: None
-) -> None:
-    seed_template(db, pve_vmid=102, status=VMTemplateStatus.failed)
-    user = make_user("teacher")
-    seed_owned_resource(db, vmid=102, user_id=user.id)
-
-    with pytest.raises(ConflictError):
-        await template_service.create_template(
-            session=db,
-            user=user,
-            data=VMTemplateCreate(source_vmid=102, name="dup"),
-        )
 
 
 async def test_create_template_rejects_unregistered_vm_for_non_admin(

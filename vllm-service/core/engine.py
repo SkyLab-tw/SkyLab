@@ -30,6 +30,27 @@ LOGS_DIR = Path(__file__).resolve().parent.parent / "logs"
 _LEFTOVER_GRACE_SECONDS = 10.0
 
 
+def _public_serve_args(args: list[str]) -> list[str]:
+    """移除 ``--api-key`` 及其值（或 ``--api-key=...`` 形式）。
+
+    金鑰改由子程序環境變數 ``VLLM_API_KEY`` 傳入：放進命令列參數會讓
+    ``ps`` 看得到、印出啟動指令時也會寫進日誌。
+    """
+    result: list[str] = []
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--api-key":
+            skip_next = True
+            continue
+        if arg.startswith("--api-key="):
+            continue
+        result.append(arg)
+    return result
+
+
 class VLLMEngine:
     """vLLM 伺服器引擎管理器"""
 
@@ -70,7 +91,8 @@ class VLLMEngine:
             return
 
         self.settings.inject_env_vars()
-        args = self.settings.build_vllm_serve_args()
+        # 金鑰不進命令列參數（見 _public_serve_args），改由環境變數傳入。
+        args = _public_serve_args(self.settings.build_vllm_serve_args())
         cmd = [sys.executable, "-m", "vllm.entrypoints.openai.api_server"] + args
 
         print(f"[Engine] 啟動指令: {' '.join(cmd)}")
@@ -81,7 +103,10 @@ class VLLMEngine:
         env = os.environ.copy()
         for env_key in _VLLM_ENV_VARS_TO_STRIP:
             env.pop(env_key, None)
-        
+        api_key = getattr(self.settings, "api_key", "") or ""
+        if api_key:
+            env["VLLM_API_KEY"] = api_key
+
         # 建立日誌目錄和日誌檔案
         if self.alias:
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -208,6 +233,7 @@ class VLLMEngine:
                 pass
             self._http_client = None
         
+        interrupted: BaseException | None = None
         if self._process and self._process.poll() is None:
             print("[Engine] 正在停止 vLLM 伺服器...")
 
@@ -221,27 +247,20 @@ class VLLMEngine:
                     pass
             else:
                 self._process.send_signal(signal.SIGTERM)
-            
+
             try:
                 # 等待最多 30 秒
                 self._process.wait(timeout=30)
                 print("[Engine] 伺服器已正常停止")
             except subprocess.TimeoutExpired:
                 # 如果超時，強制終止 (SIGKILL)
-                print("[Engine] 温和停止超時，強制終止...")
-                if os.name != "nt":
-                    try:
-                        os.killpg(os.getpgid(pid), signal.SIGKILL)
-                    except ProcessLookupError:
-                        # Process already terminated
-                        pass
-                else:
-                    self._process.kill()
-                try:
-                    self._process.wait(timeout=5)
-                    print("[Engine] 伺服器已強制停止")
-                except subprocess.TimeoutExpired:
-                    print("[Engine] 警告: 無法停止進程，可能成為僵屍進程")
+                interrupted = self._force_kill(self._process, pid)
+            except (KeyboardInterrupt, SystemExit) as exc:
+                # 等待期間收到信號（例如 SIGTERM 轉成的 KeyboardInterrupt）：
+                # 先完成 SIGKILL，再把中斷丟出，否則不理會 SIGTERM 的
+                # vLLM 會殘留佔著 GPU 與 port。
+                interrupted = exc
+                self._force_kill(self._process, pid)
 
         elif self._process is not None and os.name != "nt":
             # 主程序已自行結束（例如崩潰）：同一程序群組裡可能還留著 vLLM 的 worker，
@@ -250,9 +269,9 @@ class VLLMEngine:
             self._kill_leftover_group(self._process.pid)
         else:
             print("[Engine] 伺服器未運行或已停止")
-        
+
         self._process = None
-        
+
         # 關閉日誌檔案句柄
         if self._log_handle is not None:
             try:
@@ -261,6 +280,30 @@ class VLLMEngine:
                 # 日誌檔關閉失敗可忽略
                 pass
             self._log_handle = None
+
+        if interrupted is not None:
+            raise interrupted
+
+    def _force_kill(self, process: subprocess.Popen, pid: int) -> BaseException | None:
+        """送出 SIGKILL 並等待程序結束；回傳等待期間收到的中斷（若有）。"""
+        print("[Engine] 温和停止超時，強制終止...")
+        if os.name != "nt":
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except ProcessLookupError:
+                # Process already terminated
+                pass
+        else:
+            process.kill()
+        try:
+            process.wait(timeout=5)
+            print("[Engine] 伺服器已強制停止")
+        except subprocess.TimeoutExpired:
+            print("[Engine] 警告: 無法停止進程，可能成為僵屍進程")
+        except (KeyboardInterrupt, SystemExit) as exc:
+            # SIGKILL 已送出，清理仍要繼續；呼叫端會把中斷重新丟出
+            return exc
+        return None
 
     @staticmethod
     def _kill_leftover_group(pgid: int) -> None:
@@ -296,7 +339,9 @@ class VLLMEngine:
             client = self._get_http_client()
             resp = client.get(self.health_url, timeout=5)
             return resp.status_code == 200
-        except (httpx.ConnectError, httpx.ReadTimeout):
+        except httpx.HTTPError:
+            # 只做狀態探測：所有傳輸錯誤（連線重置、逾時、協定錯誤等）
+            # 都視為未就緒，不可往外拋讓 print_status 把整批服務停掉。
             return False
 
     def print_status(self) -> None:

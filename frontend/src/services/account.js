@@ -3,14 +3,21 @@ import { turnstileHeaders } from "./auth";
 
 const BASE = "/api/v1/users/me";
 
+/** 登入服務檢查的逾時：比後端探測上限（15 秒）長一倍，見 preflight() */
+export const PREFLIGHT_TIMEOUT_MS = 30_000;
+
 export const AccountService = {
   /** 更新個人資料（full_name / email / avatar_url，皆選填，只送有變更的欄位） */
   update(payload) {
     return apiPatch(BASE, payload);
   },
 
-  requestEmailChange(email) {
-    return apiPost(`${BASE}/email-change`, { email });
+  /** 申請更換 Email：local 帳號要附目前的密碼，已啟用兩步驟驗證時還要附驗證碼 */
+  requestEmailChange({ email, currentPassword, totpCode }) {
+    const payload = { email };
+    if (currentPassword) payload.current_password = currentPassword;
+    if (totpCode) payload.totp_code = totpCode;
+    return apiPost(`${BASE}/email-change`, payload);
   },
 
   confirmEmailChange(token) {
@@ -65,9 +72,13 @@ export const AccountService = {
   /**
    * 登入後的服務檢查：{ ok, detailed, checks: [{ key, status, components? }] }。
    * 非管理員只有 key／status；refresh 只對管理員有效（略過後端快取重新探測）。
+   * 後端要等 Gateway／AI 各自的探測上限（15 秒）做完才回應，逾時放寬到
+   * 30 秒，否則前端會在後端還沒算完時先逾時、把正常的服務說成壞掉。
    */
   preflight({ refresh = false } = {}) {
-    return apiGet(`${BASE}/preflight${refresh ? "?refresh=true" : ""}`);
+    return apiGet(`${BASE}/preflight${refresh ? "?refresh=true" : ""}`, {
+      timeoutMs: PREFLIGHT_TIMEOUT_MS,
+    });
   },
 
   /*

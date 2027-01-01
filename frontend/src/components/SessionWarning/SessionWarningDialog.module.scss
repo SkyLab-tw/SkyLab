@@ -1,7 +1,7 @@
 @use "../../assets/styles/variables" as *;
 @use "../../assets/styles/mixins" as *;
 
-/* 外框（遮罩、毛玻璃卡、標題、說明、按鈕列）由共用 Modal 提供，這裡只放提醒自己的圖示、強調字與勾選列 */
+/* 外框（遮罩、毛玻璃卡、標題、說明、按鈕列）由共用 Modal 提供，這裡只放提醒自己的圖示與強調字 */
 
 .iconAutoStop {
   @include flex-center;
@@ -16,23 +16,6 @@
 /* 說明裡的剩餘時間 */
 .emphasis {
   color: var(--color-text-primary);
-}
-
-%btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px $spacing-16;
-  border-radius: $radius-8;
-  font-size: $font-size-14;
-  font-weight: $font-weight-500;
-  cursor: pointer;
-  transition: background $transition-base;
-
-  &:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
 }
 
 .btnPrimary {

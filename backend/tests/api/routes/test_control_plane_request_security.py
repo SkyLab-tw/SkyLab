@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+from pathlib import Path
+
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
+import app.api.request_body as request_body_module
 from app.api.deps import get_current_user, get_db
 from app.api.deps import rate_limit as rate_limit_deps
-from app.api.request_body import parse_limited_json
+from app.api.request_body import parse_limited_json, read_limited_body
 from app.api.routes import ai_api as ai_api_routes
 from app.api.routes import users as user_routes
 from app.models import User, UserRole
@@ -51,6 +56,80 @@ async def test_invalid_json_keeps_fastapi_body_validation_location() -> None:
     with pytest.raises(RequestValidationError) as exc_info:
         await parse_limited_json(_request(b"{"), AIAPIRequestCreate)
     assert exc_info.value.errors()[0]["loc"][0] == "body"
+
+
+def _disconnecting_request() -> Request:
+    """送出一個分塊後就斷線的請求，模擬上傳途中用戶端關閉連線。"""
+    sent = False
+
+    async def receive() -> dict[str, object]:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": b'{"partial": ', "more_body": True}
+        return {"type": "http.disconnect"}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_disconnect_during_upload_returns_499() -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await read_limited_body(_disconnecting_request(), max_bytes=1024)
+    assert exc_info.value.status_code == 499
+    assert exc_info.value.detail == "用戶端已中斷連線。"
+
+
+@pytest.mark.asyncio
+async def test_client_disconnect_in_parse_limited_json_returns_499() -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await parse_limited_json(_disconnecting_request(), AIAPIRequestCreate)
+    assert exc_info.value.status_code == 499
+
+
+@pytest.mark.asyncio
+async def test_slow_upload_timeout_returns_localized_408(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def receive() -> dict[str, object]:
+        await asyncio.sleep(1)
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+    )
+    monkeypatch.setattr(request_body_module, "REQUEST_BODY_TIMEOUT_SECONDS", 0.05)
+    with pytest.raises(HTTPException) as exc_info:
+        await read_limited_body(request, max_bytes=1024)
+    assert exc_info.value.status_code == 408
+    assert exc_info.value.detail == "請求內容上傳逾時。"
+
+
+def test_request_body_error_keys_exist_in_all_languages() -> None:
+    locales = Path(__file__).resolve().parents[3] / "app" / "locales"
+    for language in ("zh-TW", "en", "ja"):
+        catalog = json.loads(
+            (locales / language / "routes_c.json").read_text(encoding="utf-8")
+        )
+        for key in (
+            "error.request_body_upload_timed_out",
+            "error.request_body_client_disconnected",
+        ):
+            assert catalog.get(key), f"{language} 缺少 {key}"
 
 
 def _no_db() -> object:

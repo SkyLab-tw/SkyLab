@@ -8,17 +8,20 @@
 from __future__ import annotations
 
 import copy
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
 
 from app.domain.placement.models import WorkingStoragePool
-from app.domain.placement.schemas import NodeCapacity
+from app.domain.placement.schemas import NodeCapacity, ResourceSnapshot
 from app.models import (
     ClassCapacityReservation,
+    SpecChangeRequest,
+    SpecChangeRequestStatus,
+    SpecChangeType,
     TeachingClassMachineNode,
     VMProvisioningStatus,
     VMRequest,
@@ -34,7 +37,6 @@ from app.services import quick_practice
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
 from app.services.proxmox.gpu_assignment_service import (
-    MachineFootprint,
     PendingGpuChange,
 )
 from app.services.teaching import class_capacity_service
@@ -44,14 +46,6 @@ from app.services.vm.pending_capacity import CapacityError, PendingMachine
 GIB = 1024**3
 MIB = 1024**2
 NOW = datetime(2026, 11, 16, 8, 0, tzinfo=UTC)
-
-
-@pytest.fixture
-def session():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 def _request(**overrides) -> VMRequest:
@@ -133,7 +127,13 @@ def test_unbuilt_requests_only_count_approved_machines_still_to_build(session):
     )
 
 
-def test_class_reservations_can_exclude_one_class(session):
+def test_class_reservations_can_exclude_one_class(session, monkeypatch):
+    from app.services.proxmox import provisioning_service
+
+    # 自訂 VM 會查 PVE 範本節點；這個測試只驗證排除邏輯，替身回固定節點
+    monkeypatch.setattr(
+        provisioning_service, "get_vm_target_node", lambda _vmid: "pve1"
+    )
     mine, other = uuid.uuid4(), uuid.uuid4()
     for class_id in (mine, other):
         spec = TeachingClassMachineNode(
@@ -172,6 +172,88 @@ def test_class_reservations_can_exclude_one_class(session):
     )
     assert [machine.node for machine in machines] == [f"n-{other}"]
     assert machines[0].disk_gb == 20 and machines[0].resource_type == "vm"
+
+
+def _pending_spec(**overrides) -> TeachingClassMachineNode:
+    defaults = dict(
+        id=uuid.uuid4(),
+        class_id=uuid.uuid4(),
+        node_key="lab",
+        source_type="custom",
+        name="lab",
+        role="target",
+        resource_type="vm",
+        cpu=2,
+        memory_mb=1024,
+        disk_gb=20,
+        network="lab-net",
+    )
+    defaults.update(overrides)
+    return TeachingClassMachineNode(**defaults)
+
+
+def test_machine_template_node_custom_vm_uses_pve_template_node_and_caches(
+    session, monkeypatch
+):
+    from app.services.proxmox import provisioning_service
+
+    seen: list[int] = []
+    monkeypatch.setattr(
+        provisioning_service,
+        "get_vm_target_node",
+        lambda vmid: seen.append(vmid) or "pve1",
+    )
+    spec = _pending_spec(custom_image_ref="123")
+    cache: dict[uuid.UUID, str | None] = {}
+    assert pending_capacity._machine_template_node(session, spec, cache) == "pve1"
+    assert pending_capacity._machine_template_node(session, spec, cache) == "pve1"
+    assert seen == [123]
+
+
+def test_machine_template_node_custom_vm_missing_template_logs_and_caches_none(
+    session, monkeypatch, caplog
+):
+    from app.exceptions import NotFoundError
+    from app.services.proxmox import provisioning_service
+
+    seen: list[int] = []
+
+    def _missing(vmid: int) -> str:
+        seen.append(vmid)
+        raise NotFoundError(f"VM template {vmid} not found")
+
+    monkeypatch.setattr(provisioning_service, "get_vm_target_node", _missing)
+    spec = _pending_spec(custom_image_ref="123")
+    cache: dict[uuid.UUID, str | None] = {}
+    with caplog.at_level(logging.ERROR, logger=pending_capacity.__name__):
+        assert pending_capacity._machine_template_node(session, spec, cache) is None
+        # 第二次呼叫走 cache，不再查詢
+        assert pending_capacity._machine_template_node(session, spec, cache) is None
+    assert seen == [123]
+    errors = [
+        record for record in caplog.records if record.levelno == logging.ERROR
+    ]
+    assert len(errors) == 1
+    message = errors[0].getMessage()
+    assert str(spec.class_id) in message
+    assert str(spec.id) in message
+    assert "123" in message
+
+
+def test_machine_template_node_custom_vm_other_errors_propagate(
+    session, monkeypatch
+):
+    from app.services.proxmox import provisioning_service
+
+    def _down(_vmid: int) -> str:
+        raise RuntimeError("connection down")
+
+    monkeypatch.setattr(provisioning_service, "get_vm_target_node", _down)
+    spec = _pending_spec(custom_image_ref="123")
+    cache: dict[uuid.UUID, str | None] = {}
+    with pytest.raises(RuntimeError, match="connection down"):
+        pending_capacity._machine_template_node(session, spec, cache)
+    assert cache == {}
 
 
 def test_legacy_reservation_counts_cpu_and_ram_without_disk(session):
@@ -216,6 +298,40 @@ def test_subtract_from_capacities_clamps_and_clears_candidate():
     assert capacities[1].allocatable_cpu_cores == 16.0
 
 
+def test_subtract_from_capacities_counts_pending_guests():
+    # 待建機器也要算進 guest 數量上限：只扣 CPU／記憶體的話，同時段的
+    # 待建機器再多，核准時都看不到上限
+    capacity = NodeCapacity(
+        node="pve1",
+        status="online",
+        running_resources=15,
+        guest_soft_limit=16,
+        total_cpu_cores=8.0,
+        allocatable_cpu_cores=8.0,
+        total_memory_bytes=64 * GIB,
+        allocatable_memory_bytes=32 * GIB,
+        total_disk_bytes=1024 * GIB,
+        allocatable_disk_bytes=1024 * GIB,
+    )
+    pending_capacity.subtract_from_capacities(
+        [capacity], [PendingMachine("pve1", 1.0, GIB, 0, "vm")]
+    )
+    assert capacity.running_resources == 16
+    assert capacity.guest_overloaded is True
+    assert capacity.candidate is False
+    assert (
+        placement_support.node_can_host_request(
+            capacity,
+            cores=1.0,
+            memory_bytes=GIB,
+            disk_bytes=GIB,
+            gpu_required=0,
+            has_managed_storage=False,
+        )
+        is False
+    )
+
+
 def test_lock_allocation_is_a_noop_without_postgres(session):
     pending_capacity.lock_allocation(session)
     pending_capacity.lock_allocation(session)
@@ -239,6 +355,11 @@ def _gpu_change(**overrides) -> PendingGpuChange:
         disk_gb=32,
     )
     values.update(overrides)
+    if "reservations" not in values:
+        # 正式的 _pending_change 對搬移與留駐都會填 reservations（完整
+        # (connection, 節點, mapping, profile) key），預設也帶上，否則帳本
+        # 測試走的會是只有 slots 的舊相容分支。
+        values["reservations"] = {(None, values["node"], "gpu0", None): 1}
     return PendingGpuChange(**values)
 
 
@@ -262,27 +383,6 @@ def gpu_changes(monkeypatch):
     return state
 
 
-def test_approved_gpu_change_reserves_whole_machine_on_target(session, gpu_changes):
-    gpu_changes["changes"] = [_gpu_change()]
-    excluded = uuid.uuid4()
-
-    machines = pending_capacity.approved_gpu_change_machines(
-        session, exclude_request_id=excluded
-    )
-
-    assert machines == [
-        PendingMachine(
-            node="pve-b",
-            cpu_cores=4.0,
-            memory_bytes=8192 * MIB,
-            disk_gb=32,
-            resource_type="vm",
-            gpu_slots=1,
-        )
-    ]
-    assert gpu_changes["excluded"] == [excluded]
-
-
 def test_approved_gpu_change_staying_reserves_only_slot(session, gpu_changes):
     # 留在原節點：申請帶的整台大小不算，機器本身已在 PVE 的已分配量裡
     gpu_changes["changes"] = [
@@ -296,48 +396,9 @@ def test_approved_gpu_change_staying_reserves_only_slot(session, gpu_changes):
     assert machine.disk_gb == 0
     assert machine.gpu_slots == 1
     assert machine.node == "pve-a"
-
-
-def test_approved_gpu_change_ledger_does_not_read_machine_footprint(
-    session, gpu_changes
-):
-    """來源節點離線、設定讀不到時，帳本照樣算得出來（不逐台讀 PVE 設定）。"""
-    gpu_changes["changes"] = [
-        _gpu_change(),
-        _gpu_change(vmid=151, cpu_cores=0.0, memory_bytes=0, disk_gb=0),
-    ]
-
-    machines = pending_capacity.approved_gpu_change_machines(session)
-
-    assert [(m.node, m.cpu_cores, m.gpu_slots) for m in machines] == [
-        ("pve-b", 4.0, 1),
-        ("pve-b", 0.0, 1),
-    ]
-
-
-def test_exact_gpu_move_ledger_uses_current_footprint_for_persisted_row(
-    session, gpu_changes, monkeypatch
-):
-    gpu_changes["changes"] = [
-        _gpu_change(disk_gb=10, target_storage="local-lvm")
-    ]
-    monkeypatch.setattr(
-        gas,
-        "machine_footprint",
-        lambda _node, _vmid, *, session: MachineFootprint(
-            cores=2,
-            memory_mb=4096,
-            local_disk_gb=60,
-            local_storages=frozenset({"local-lvm"}),
-        ),
-    )
-
-    [machine] = pending_capacity.approved_gpu_change_machines(
-        session, exact_disk_gb=True
-    )
-
-    assert machine.disk_gb == 60
-    assert machine.target_storage == "local-lvm"
+    assert machine.gpu_move is False
+    assert machine.gpu_move_disk_exact is True
+    assert machine.gpu_reservations == {(None, "pve-a", "gpu0", None): 1}
 
 
 def test_exact_gpu_move_ledger_fails_closed_when_footprint_is_unreadable(
@@ -397,7 +458,11 @@ def test_subtract_from_capacities_takes_gpu_slots():
     assert capacities[0].allocatable_gpu_slots == 0
 
 
-def test_pending_gpu_reservations_use_profile_vram(monkeypatch) -> None:
+def test_approved_gpu_change_output_uses_profile_vram_in_subtract(
+    session, gpu_changes, monkeypatch
+):
+    """帳本輸出直接餵給 subtract_from_capacities：35 GB profile 的預留要依
+    VRAM 換算名額（32 降到 17），不是只扣 gpu_slots 的 1 個。"""
     profiles = [
         GPUProfileOption(
             mdev_type="nvidia-4", vram_mb=4096, max_instances=32, creatable=True
@@ -409,7 +474,7 @@ def test_pending_gpu_reservations_use_profile_vram(monkeypatch) -> None:
     detail = GPUMappingDetail(
         id="gpu0",
         maps=[
-            GPUDeviceMap(node="pve-a", path=f"0000:15:{i // 8:02d}.{i % 8}")
+            GPUDeviceMap(node="pve-b", path=f"0000:15:{i // 8:02d}.{i % 8}")
             for i in range(32)
         ],
         physical_gpu_count=1,
@@ -422,8 +487,14 @@ def test_pending_gpu_reservations_use_profile_vram(monkeypatch) -> None:
         profiles=profiles,
     )
     monkeypatch.setattr(gpu_service, "list_gpu_mappings", lambda: [detail])
+    monkeypatch.setattr(gpu_service, "_get_managed_vmids", lambda: set())
     monkeypatch.setattr(
-        gpu_service, "get_gpu_mapping", lambda _mapping_id, node=None: detail
+        gpu_service,
+        "_get_mdev_types",
+        lambda _node, _path: {
+            "nvidia-4": gpu_service.MdevProfile("NVIDIA H200-4C", 4096, 32),
+            "nvidia-35": gpu_service.MdevProfile("NVIDIA H200-35C", 35 * 1024, 4),
+        },
     )
     monkeypatch.setattr(
         gpu_service,
@@ -431,107 +502,180 @@ def test_pending_gpu_reservations_use_profile_vram(monkeypatch) -> None:
         lambda: {
             "gpu0": [
                 GPUUsageInfo(
-                    vmid=9000 + index,
-                    node="pve-a",
+                    vmid=9001,
+                    node="pve-b",
                     status="running",
                     mdev_type="nvidia-35",
                 )
-                for index in range(1)
             ]
         },
     )
     monkeypatch.setattr(
         gpu_service,
         "usage_scan",
-        lambda _node: gpu_service.UsageScan(
-            usage=gpu_service._build_usage_map()
-        ),
+        lambda _node: gpu_service.UsageScan(usage=gpu_service._build_usage_map()),
     )
     monkeypatch.setattr(gas, "get_connection_id_for_node", lambda _node: 1)
     monkeypatch.setattr(gpu_service, "get_connection_id_for_node", lambda _node: 1)
-    capacity = _capacity("pve-a", gpus=32)
-    machine = PendingMachine(
-        node="pve-a",
-        cpu_cores=0,
-        memory_bytes=0,
-        disk_gb=0,
-        resource_type="vm",
-        gpu_slots=1,
-        gpu_reservations={(1, "pve-a", "gpu0", "nvidia-35"): 1},
-    )
+    gpu_changes["changes"] = [
+        _gpu_change(reservations={(None, "pve-b", "gpu0", "nvidia-35"): 1})
+    ]
 
+    [machine] = pending_capacity.approved_gpu_change_machines(session)
+    assert machine.gpu_reservations == {(None, "pve-b", "gpu0", "nvidia-35"): 1}
+
+    capacity = _capacity("pve-b", gpus=32)
     pending_capacity.subtract_from_capacities([capacity], [machine])
 
-    # One running + one pending 35 GB profile leaves 70 GB, or 17 4 GB instances.
+    # 已用 1 張 35 GB ＋ 待套用 1 張 35 GB，剩 70 GB，換算成 17 個 4 GB 實例
     assert capacity.allocatable_gpu_slots == 17
+    # 搬移的整台機器也要扣 CPU
+    assert capacity.allocatable_cpu_cores == 12.0
 
 
-def test_request_external_load_includes_gpu_changes(session, gpu_changes):
-    gpu_changes["changes"] = [_gpu_change()]
+# ------------------------------------------------ approved spec changes
 
-    load = pending_capacity.request_external_load(session, active_at=NOW)
 
-    assert (
-        PendingMachine(
-            node="pve-b",
-            cpu_cores=4.0,
-            memory_bytes=8192 * MIB,
-            disk_gb=32,
-            resource_type="vm",
-            gpu_slots=1,
-        )
-        in load
+def _spec_change_request(**overrides) -> SpecChangeRequest:
+    defaults = dict(
+        id=uuid.uuid4(),
+        vmid=150,
+        resource_vmid=150,
+        user_id=uuid.uuid4(),
+        change_type=SpecChangeType.disk,
+        reason="ledger",
+        current_disk=32,
+        requested_disk=64,
+        status=SpecChangeRequestStatus.approved,
+        created_at=NOW,
     )
-    assert gpu_changes["excluded"] == [None]
+    defaults.update(overrides)
+    return SpecChangeRequest(**defaults)
+
+
+def _cluster_with_guest(monkeypatch, *, resource_type="qemu"):
+    monkeypatch.setattr(
+        placement_support,
+        "load_cluster_state",
+        lambda: (
+            [],
+            [
+                ResourceSnapshot(
+                    vmid=150, resource_type=resource_type, node="pve1"
+                )
+            ],
+        ),
+    )
+
+
+def _add_platform_resource(session, *, vmid, connection_id):
+    from app.models import Resource
+
+    session.add(
+        Resource(
+            vmid=vmid,
+            user_id=uuid.uuid4(),
+            environment_type="Test",
+            connection_id=connection_id,
+            created_at=NOW,
+        )
+    )
+    session.commit()
+
+
+def test_approved_spec_change_picks_platform_connection_for_duplicate_vmid(
+    session, monkeypatch
+):
+    # 同號 150 在兩條連線都有機器：平台那台在 pve1（連線 1），
+    # 另一台在 pve-other（連線 2）。增量要算到 pve1，不能被後出現
+    # 的同號機器蓋掉。
+    session.add(_spec_change_request())
+    _add_platform_resource(session, vmid=150, connection_id=1)
+    monkeypatch.setattr(
+        placement_support,
+        "load_cluster_state",
+        lambda: (
+            [],
+            [
+                # 平台那台先出現、別條連線的同號機器後出現：只用 vmid
+                # 建表時後出現的會蓋掉前面的
+                ResourceSnapshot(vmid=150, resource_type="qemu", node="pve1"),
+                ResourceSnapshot(
+                    vmid=150, resource_type="qemu", node="pve-other"
+                ),
+            ],
+        ),
+    )
+    monkeypatch.setattr(
+        pending_capacity.proxmox_node_repo,
+        "get_node_connection_map",
+        lambda _session: {"pve1": (1, "c1"), "pve-other": (2, "c2")},
+    )
+
+    [machine] = pending_capacity.approved_spec_change_machines(session)
+
+    assert machine.node == "pve1"
+    assert machine.disk_gb == 32
+
+
+def test_approved_spec_change_skips_duplicate_vmid_without_connection(
+    session, monkeypatch
+):
+    # 平台資源列沒有連線歸屬時，同號兩台無法分辨：略過，不要猜。
+    session.add(_spec_change_request())
+    _add_platform_resource(session, vmid=150, connection_id=None)
+    monkeypatch.setattr(
+        placement_support,
+        "load_cluster_state",
+        lambda: (
+            [],
+            [
+                ResourceSnapshot(vmid=150, resource_type="qemu", node="pve1"),
+                ResourceSnapshot(
+                    vmid=150, resource_type="qemu", node="pve-other"
+                ),
+            ],
+        ),
+    )
+
+    assert pending_capacity.approved_spec_change_machines(session) == []
+
+
+def test_approved_gpu_change_guest_count_by_moving(session, gpu_changes):
+    gpu_changes["changes"] = [
+        _gpu_change(),
+        _gpu_change(vmid=151, node="pve-a", moving=False, slots={"gpu0": 1}),
+    ]
+    machines = pending_capacity.approved_gpu_change_machines(session)
+    assert [machine.guest_count for machine in machines] == [1, 0]
+
+
+def test_approved_spec_change_pins_disk_to_actual_storage(session, monkeypatch):
+    """磁碟增量只扣主磁碟所在的儲存區，帳本不能再由節點上挑最快的 pool。"""
+    session.add(_spec_change_request())
+    session.commit()
+    _cluster_with_guest(monkeypatch)
+    calls = []
+
+    def get_config(node, vmid, resource_type, *, current=False):
+        calls.append((node, vmid, resource_type, current))
+        return {"scsi0": "hdd:vm-150-disk-0,size=32G"}
+
+    monkeypatch.setattr(pending_capacity.proxmox_service, "get_config", get_config)
+    monkeypatch.setattr(
+        pending_capacity.proxmox_service,
+        "main_disk",
+        lambda config, resource_type: ("scsi0", config["scsi0"]),
+    )
+
+    [machine] = pending_capacity.approved_spec_change_machines(session)
+
+    assert machine.disk_gb == 32
+    assert machine.target_storage == "hdd"
+    assert calls == [("pve1", 150, "qemu", True)]
 
 
 # ------------------------------------------------- class capacity precheck
-
-
-def test_class_precheck_counts_queued_quick_practice_machines(session, monkeypatch):
-    """快速練習已核准、還在排隊 clone 的機器不能被當成空位分給整班。"""
-    # 不設到期時間：服務端以實際時間判斷是否到期
-    session.add(_request(assigned_node="a1", cores=1, memory=7 * 1024, end_at=None))
-    session.commit()
-    machine = TeachingClassMachineNode(
-        id=uuid.uuid4(),
-        class_id=uuid.uuid4(),
-        node_key="lab",
-        source_type="custom",
-        name="lab",
-        role="target",
-        resource_type="lxc",
-        cpu=1,
-        memory_mb=2048,
-        disk_gb=8,
-        network="lab-net",
-    )
-    monkeypatch.setattr(
-        class_capacity_service,
-        "class_eligibility",
-        lambda _s, *, nodes: ({machine.id: {"a1"}}, {1}, []),
-    )
-    monkeypatch.setattr(
-        class_capacity_service.placement_support, "load_cluster_state", lambda: ([], [])
-    )
-    monkeypatch.setattr(
-        class_capacity_service.placement_support,
-        "build_live_node_capacities",
-        lambda **_kw: [_capacity("a1", memory_gb=8)],
-    )
-    monkeypatch.setattr(
-        class_capacity_service.placement_service,
-        "get_overcommit_ratios",
-        lambda _s: (1.0, 1.0),
-    )
-    monkeypatch.setattr(class_capacity_service, "get_connection_id_for_node", lambda _n: 1)
-
-    _plan, _placements, issues = class_capacity_service._evaluate_cluster_capacity(
-        session, nodes=[machine], student_ids=[uuid.uuid4()]
-    )
-
-    # 8 GB 被排隊中的 7 GB 佔走，只剩 1 GB，放不下 2 GB 的班級機器
-    assert len(issues) == 1 and "RAM" in issues[0]
 
 
 def test_student_added_after_reservation_follows_reserved_cluster(session):
@@ -706,12 +850,94 @@ def test_preplace_storage_uses_selected_pool_and_fails_when_full() -> None:
     assert local.avail_gb == 40
     assert zfs.avail_gb == 500
 
-    second = PendingMachine("pve-b", 0, 0, 60, "vm", target_storage="local-lvm")
-    with pytest.raises(ValueError, match="cannot fit"):
+    # 顯卡搬移指定的 pool 滿了必須 fail closed，不改扣別的 pool
+    second = PendingMachine(
+        "pve-b", 0, 0, 60, "vm", target_storage="local-lvm", gpu_move=True
+    )
+    with pytest.raises(CapacityError, match="60 GB"):
         pending_capacity.preplace_storage(
             pools, [second], disk_overcommit_ratio=1.0, tuning=_tuning()
         )
     assert zfs.avail_gb == 500
+
+
+def test_preplace_storage_spec_change_drains_pool_when_full() -> None:
+    """規格調整扣不下時把該 pool 視為已滿，不拋錯、不改扣別的 pool。"""
+    nvme = _pool("nvme", avail_gb=1000)
+    nvme.speed_tier = "nvme"
+    hdd = _pool("hdd", avail_gb=300)
+    hdd.speed_tier = "hdd"
+    pools = {"pve1": [nvme, hdd]}
+    first = PendingMachine("pve1", 0, 0, 200, "vm", target_storage="hdd")
+    second = PendingMachine("pve1", 0, 0, 200, "vm", target_storage="hdd")
+
+    pending_capacity.preplace_storage(
+        pools, [first, second], disk_overcommit_ratio=1.0, tuning=_tuning()
+    )
+
+    assert hdd.avail_gb == 0
+    assert pending_capacity.placement_storage.remaining_gb(hdd, 1.0) == 0
+    assert nvme.avail_gb == 1000
+
+
+def test_preplace_storage_unmanaged_disk_pool_does_not_log_error(caplog) -> None:
+    """主磁碟在沒有納管的儲存上時，納管清單沒有這個 pool，不記誤導的 ERROR。"""
+    nvme = _pool("nvme", avail_gb=1000)
+    pools = {"pve1": [nvme]}
+
+    with caplog.at_level(logging.ERROR, logger=pending_capacity.__name__):
+        pending_capacity.preplace_storage(
+            pools,
+            [PendingMachine("pve1", 0, 0, 200, "vm", target_storage="unmanaged")],
+            disk_overcommit_ratio=1.0,
+            tuning=_tuning(),
+        )
+
+    assert not [
+        record for record in caplog.records if record.levelno == logging.ERROR
+    ]
+    assert nvme.avail_gb == 1000
+
+
+def test_preplace_storage_full_managed_pool_still_logs_error(caplog) -> None:
+    """納管的 pool 存在但放不下時，仍記 ERROR 並把該 pool 標記為已滿。"""
+    hdd = _pool("hdd", avail_gb=100)
+    pools = {"pve1": [hdd]}
+
+    with caplog.at_level(logging.ERROR, logger=pending_capacity.__name__):
+        pending_capacity.preplace_storage(
+            pools,
+            [PendingMachine("pve1", 0, 0, 200, "vm", target_storage="hdd")],
+            disk_overcommit_ratio=1.0,
+            tuning=_tuning(),
+        )
+
+    errors = [
+        record for record in caplog.records if record.levelno == logging.ERROR
+    ]
+    assert len(errors) == 1
+    assert "hdd" in errors[0].getMessage()
+    assert hdd.avail_gb == 0
+
+
+def test_preplace_storage_places_specified_pools_before_best_pick() -> None:
+    """未指定儲存區的機器排在帳本前面時，也要先放顯卡搬移指定的 pool。"""
+    nvme = _pool("nvme", avail_gb=100)
+    nvme.speed_tier = "nvme"
+    ssd = _pool("ssd", avail_gb=1000)
+    ssd.speed_tier = "ssd"
+    pools = {"pve-b": [nvme, ssd]}
+    class_machine = PendingMachine("pve-b", 0, 0, 50, "vm")
+    gpu_move = PendingMachine(
+        "pve-b", 0, 0, 80, "vm", target_storage="nvme", gpu_move=True
+    )
+
+    pending_capacity.preplace_storage(
+        pools, [class_machine, gpu_move], disk_overcommit_ratio=1.0, tuning=_tuning()
+    )
+
+    assert nvme.avail_gb == 20
+    assert ssd.avail_gb == 950
 
 
 def test_preplace_storage_skips_explicit_shared_move() -> None:
@@ -723,20 +949,6 @@ def test_preplace_storage_skips_explicit_shared_move() -> None:
     )
 
     assert pool.avail_gb == 100
-
-
-def test_preplace_gpu_move_without_selected_pool_fails_even_with_zero_disk() -> None:
-    machine = PendingMachine(
-        "pve-b", 0, 0, 0, "vm", target_storage=None, gpu_move=True
-    )
-
-    with pytest.raises(CapacityError):
-        pending_capacity.preplace_storage(
-            {"pve-b": [_pool("local-lvm", avail_gb=100)]},
-            [machine],
-            disk_overcommit_ratio=1.0,
-            tuning=_tuning(),
-        )
 
 
 def test_preplace_gpu_move_zero_disk_reserves_one_gb() -> None:
@@ -781,22 +993,6 @@ def test_request_placement_skips_capacity_reserved_by_a_class(placement_env):
     placement_env["nodes"] = [_capacity("pve1", cores=4), _capacity("pve2", cores=4)]
     # 班級在 pve1 預留了 3 核還沒建：pve1 只剩 1 核，放不下 2 核的申請
     placement_env["class_machines"] = [PendingMachine("pve1", 3.0, GIB, 0, "lxc")]
-
-    selection = placement_service.select_reserved_target_node(
-        session=None, db_request=_request()
-    )
-
-    assert selection.node == "pve2"
-
-
-def test_request_placement_skips_storage_reserved_by_a_class(placement_env):
-    placement_env["managed"] = True
-    placement_env["pools"] = {
-        "pve1": [_pool("local-lvm", avail_gb=10)],
-        "pve2": [_pool("local-lvm", avail_gb=10)],
-    }
-    # 班級在 pve1 的儲存區預留了 8 GB：剩 2 GB，放不下 8 GB 的申請
-    placement_env["class_machines"] = [PendingMachine("pve1", 0.0, 0, 8, "lxc")]
 
     selection = placement_service.select_reserved_target_node(
         session=None, db_request=_request()

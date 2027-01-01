@@ -3,6 +3,7 @@
 import ipaddress
 import logging
 import socket
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Response, status
@@ -24,6 +25,27 @@ from app.services.notification import web_push_service
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/push", tags=["push"])
+
+# 每位使用者最多保留的推播訂閱數：一個帳號塞入大量假 endpoint
+# 會讓排程對每筆逐一解析與送出，拖慢其他使用者的推播。
+# 超過上限時刪掉 last_seen_at 最舊的（剛存的那筆永遠保留）。
+MAX_SUBSCRIPTIONS_PER_USER = 10
+
+
+def _prune_excess_subscriptions(session: SessionDep, *, user_id, keep_id) -> None:
+    """把使用者的訂閱數壓回上限以內，刪最舊的（剛存的那筆除外）。"""
+    subscriptions = list(
+        push_repo.list_subscriptions_for_user(session=session, user_id=user_id)
+    )
+    excess = len(subscriptions) - MAX_SUBSCRIPTIONS_PER_USER
+    if excess <= 0:
+        return
+    candidates = [sub for sub in subscriptions if sub.id != keep_id]
+    candidates.sort(
+        key=lambda sub: sub.last_seen_at or datetime.min.replace(tzinfo=timezone.utc)
+    )
+    for stale in candidates[:excess]:
+        push_repo.delete_subscription(session=session, subscription=stale)
 
 
 def _resolves_to_internal_address(endpoint: str) -> bool:
@@ -65,7 +87,13 @@ def get_vapid_public_key(session: SessionDep, _: CurrentUser) -> VapidPublicKeyR
     return VapidPublicKeyResponse(enabled=True, public_key=config.vapid_public_key)
 
 
-@router.post("/subscriptions", response_model=PushSubscriptionPublic)
+@router.post(
+    "/subscriptions",
+    response_model=PushSubscriptionPublic,
+    dependencies=[
+        Depends(rate_limit_by_user(scope="push-subscribe", limit=30, window_seconds=60))
+    ],
+)
 def save_subscription(
     session: SessionDep, current_user: CurrentUser, body: PushSubscriptionCreate
 ) -> PushSubscriptionPublic:
@@ -83,6 +111,9 @@ def save_subscription(
         auth=body.keys.auth,
         user_agent=body.user_agent,
         language=language,
+    )
+    _prune_excess_subscriptions(
+        session, user_id=current_user.id, keep_id=subscription.id
     )
     return PushSubscriptionPublic(
         id=subscription.id,

@@ -292,10 +292,6 @@ def test_generated_command_gaps_are_recognised_as_generated(
         assert is_generated_location_gap(gap), gap
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="缺口文字裡的路徑是空字串或含「」」時，is_generated_location_gap 認不出自己產生的缺口",
-)
 @pytest.mark.parametrize(
     "collector",
     [
@@ -303,18 +299,47 @@ def test_generated_command_gaps_are_recognised_as_generated(
         {"type": "command", "argv": ["nginx", "-t", "-c"]},
         # 檔名含全形右引號
         {"type": "file_stat", "path": "作業「一」.py"},
+        # 指令 operand 含全形右引號
+        {"type": "command", "argv": ["cat", "作業「一」.txt"]},
+        # 路徑含換行：辨識的 ``.*`` 要能跨行（re.DOTALL）
+        {"type": "file_stat", "path": "作業\n一.py"},
     ],
 )
-def test_degenerate_gap_text_is_not_recognised(collector: dict[str, Any]) -> None:
-    """空路徑或含「」」的路徑產生的缺口，辨識函式應該也要認得。
+def test_degenerate_gap_text_is_recognised(collector: dict[str, Any]) -> None:
+    """空路徑、含「」」或換行的路徑產生的缺口，辨識函式也要認得。
 
-    ``is_generated_location_gap`` 的 ``「[^」]+」`` 要求路徑非空且不含「」」，
-    但 ``missing_execution_location`` 對兩者都照樣組出缺口文字。
+    ``missing_execution_location`` 對這些路徑都照樣組出缺口文字；
+    辨識函式若認不出，定稿核對就清不掉舊缺口，項目會停在 partial。
     """
     gaps = dc.missing_execution_location(collector)
     assert gaps
     for gap in gaps:
         assert is_generated_location_gap(gap)
+
+
+@pytest.mark.parametrize(
+    "gap",
+    [
+        # 舊格式的路徑也可能是空字串或含「」」
+        "程式／檔案「」的完整路徑，或所在工作目錄與相對路徑",
+        "檔案「作業「一」.py」的完整路徑（或提供工作目錄與相對路徑）",
+    ],
+)
+def test_legacy_gap_text_with_degenerate_path_is_recognised(gap: str) -> None:
+    assert is_generated_location_gap(gap)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "檔案「main.py」的絕對路徑，請老師補上",
+        "檔案「main.py」",
+        "老師說的路徑缺口",
+    ],
+)
+def test_non_generated_text_is_not_recognised(value: str) -> None:
+    """放寬路徑部分後，整句仍要與缺口格式完全相符才算我們產生的。"""
+    assert not is_generated_location_gap(value)
 
 
 # ── 指令白名單（_command_argv_issue）─────────────────────────────────────
@@ -393,6 +418,10 @@ def _probe_argvs(host: str, flags: list[str]) -> list[list[str]]:
         ["redis-cli", "-h", host, "ping"],
         ["psql", f"postgresql://u@{host}/db"],
         ["psql", f"host={host} dbname=x"],
+        ["git", "-C", "/srv/app", "remote", "show", f"http://{host}:8080/"],
+        ["pip", "list", "--outdated", "--index-url", f"http://{host}:8080/"],
+        ["npm", "view", "x", "--registry", f"http://{host}:8080/"],
+        ["npm", "view", f"http://{host}:8080/x.tgz"],
     ]
 
 
@@ -487,9 +516,17 @@ def test_interpreter_inline_code_is_rejected_in_any_flag_cluster(
     assert dc._command_argv_issue([interpreter, cluster, code]) is not None
 
 
+# 直譯器白名單外的長旗標一律拒絕，這裡直接列出要驗證的危險寫法，
+# 不依賴編譯器模組裡的常數。
+_INTERPRETER_DENIED_LONG_OPTIONS = (
+    "--command", "--eval", "--print", "--require", "--import", "--loader",
+    "--experimental-loader", "--exec", "--module", "--run",
+)
+
+
 @given(
     interpreter=st.sampled_from(_INTERPRETERS),
-    option=st.sampled_from(sorted(dc._INTERPRETER_DENY_LONG)),
+    option=st.sampled_from(_INTERPRETER_DENIED_LONG_OPTIONS),
     inline=st.booleans(),
 )
 def test_interpreter_long_eval_options_are_rejected(

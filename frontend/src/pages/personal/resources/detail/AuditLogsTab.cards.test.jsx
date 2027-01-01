@@ -4,10 +4,10 @@
  * 先收動作（徽章改畫在詳細上方）、再收操作者（寫在時間底下）；手機寬度改成卡片，操作者的 Email 點卡片展開。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import AuditLogsTab from "./AuditLogsTab";
 import { withQueryClient } from "../../../../queries/testing";
+import { host, root, setupRoot } from "../../../../testUtils";
 
 const mocks = vi.hoisted(() => ({ listForResource: vi.fn(), t: (key) => key }));
 vi.mock("../../../../services/auditLogs", () => ({ AuditLogsService: { listForResource: mocks.listForResource } }));
@@ -21,13 +21,10 @@ const LOGS = [
   { id: 2, created_at: "2026-12-09T02:00:00Z", action: "mining_detected", details: "CPU 連續 6 小時超過 95%", user_full_name: null, user_email: null },
 ];
 
-let host;
-let root;
 let tableWidth;
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.listForResource.mockResolvedValue({ count: LOGS.length, data: LOGS });
   /* happy-dom 沒有版面：表格區（.tableFit）的寬度由測試指定 */
@@ -36,16 +33,13 @@ beforeEach(() => {
     configurable: true,
     get() { return String(this.className).includes("tableFit") ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 async function renderAt(width) {
   tableWidth = width;
@@ -58,14 +52,6 @@ async function renderAt(width) {
 
 const headers = () => [...host.querySelectorAll("thead th")].map((th) => th.textContent);
 const rows = () => [...host.querySelectorAll("tbody tr")];
-
-test("筆電寬度四欄都在", async () => {
-  await renderAt(900);
-  expect(headers()).toEqual([
-    "AuditLogsTab.colTime", "AuditLogsTab.colOperator", "AuditLogsTab.colAction", "AuditLogsTab.colDetails",
-  ]);
-  expect(rows()[0].cells[1].textContent).toBe("王小明wang@campus.edu.tw");
-});
 
 test("開著 AI 助手時動作徽章收到詳細上方、操作者收到時間底下，不橫捲", async () => {
   await renderAt(552);

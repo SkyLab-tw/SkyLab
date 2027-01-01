@@ -40,6 +40,10 @@ export default {
     },
     // s02 Step 1: Class and schedule
     async (s) => {
+      // With Advanced settings open the form is taller than the 900 px window, and the
+      // fixed bottom button bar would cover the last fields. Each section opens its
+      // own browser context, so the taller window stays in this section.
+      await s.page.setViewportSize({ width: 1440, height: 1100 });
       await s.go("/class-setup", { wait: 800 });
       await s.fill(field(s, "Class name", "班級名稱").locator("input"), s.t("Cloud Native Application Development (IM 3B)", "雲端原生應用開發（資管三乙）"));
       await s.fill(field(s, "Class location", "上課地點").locator("input"), s.t("Information Building B306", "資訊大樓 B306"));
@@ -60,10 +64,10 @@ export default {
       await s.click(s.page.locator('[data-guide="class-setup-advanced"] > button[aria-expanded]'), { wait: 500 });
       await field(s, "Boot lead time", "提前開機").locator("select").selectOption("15");
       await s.settle(200);
-      const crop = MAIN;
+      const crop = { ...MAIN, height: 1100 };
       await s.shot(1, field(s, "Class name", "班級名稱").locator("input"), { crop });
       await s.shot(2, field(s, "Class location", "上課地點").locator("input"), { crop });
-      await s.shot(3, [field(s, "Start date", "開始日期"), field(s, "End date", "結束日期")], { crop });
+      await s.shot(3, [field(s, "Start date", "開始日期"), field(s, "End date", "結束日期"), field(s, "Term", "學期")], { crop });
       await s.shot(4, slots, { crop });
       await s.shot(5, s.page.locator('[data-guide="class-setup-advanced"]'), { crop });
       await s.shot(6, s.page.locator('[data-guide="class-setup-next"]'), { crop });

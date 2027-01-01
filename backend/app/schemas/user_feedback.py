@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -26,16 +27,17 @@ class UserFeedbackCreate(BaseModel):
     )
     app_version: str | None = Field(default=None, max_length=64)
 
-    @field_validator("content")
+    @field_validator("content", mode="before")
     @classmethod
-    def _strip_content(cls, value: str) -> str:
-        """去掉前後空白後再套長度限制：一串空白不算有內容"""
-        stripped = value.strip()
-        if len(stripped) < USER_FEEDBACK_CONTENT_MIN_LENGTH:
-            raise ValueError(
-                f"content must be at least {USER_FEEDBACK_CONTENT_MIN_LENGTH} characters"
-            )
-        return stripped
+    def _normalize_content(cls, value: Any) -> Any:
+        """先把 multipart 編碼產生的 CRLF 還原成 LF、再去掉前後空白。
+
+        欄位上的 min_length 與 max_length 在這個前置驗證之後才套用，
+        所以長度是依還原並去空白後的內容計算，不是依原始字串。
+        """
+        if not isinstance(value, str):
+            return value
+        return value.replace("\r\n", "\n").strip()
 
 
 class UserFeedbackStatusUpdate(BaseModel):

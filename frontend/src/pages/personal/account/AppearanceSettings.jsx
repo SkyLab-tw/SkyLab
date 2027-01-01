@@ -238,7 +238,7 @@ export default function AppearanceSettings() {
                 <SegmentedControl
                   ariaLabel={t("AppearanceTab.backgroundColor")}
                   value={backgroundColor ? "custom" : "follow"}
-                  onChange={(next) => setBackgroundColor(next === "custom" ? primaryColor : "")}
+                  onChange={(next) => setBackgroundColor(next === "custom" ? backgroundColor || primaryColor : "")}
                   options={[
                     { value: "follow", label: t("AppearanceTab.bgColorFollow") },
                     { value: "custom", label: t("AppearanceTab.bgColorCustom") },

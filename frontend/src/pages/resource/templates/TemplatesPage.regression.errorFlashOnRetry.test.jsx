@@ -13,12 +13,12 @@
  */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import TemplatesPage from "./TemplatesPage";
+import { advance, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -52,31 +52,18 @@ vi.mock("../../../components/EmptyState/EmptyState", () => ({ default: () => <di
 vi.mock("./TemplateFormDialog", () => ({ default: () => null }));
 vi.mock("./TemplateCloneDialog", () => ({ default: () => null }));
 
-let root;
-let host;
-
-async function advance(ms) {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms);
-  });
-}
-
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
   notifyManager.setScheduler((cb) => cb());
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   notifyManager.setScheduler((cb) => setTimeout(cb, 0));
   vi.useRealTimers();
 });
+
+setupRoot();
 
 describe("TemplatesPage：範本清單首載失敗後的背景重試", () => {
   test("重試進行中畫面維持空清單，不閃回整頁載入畫面", async () => {

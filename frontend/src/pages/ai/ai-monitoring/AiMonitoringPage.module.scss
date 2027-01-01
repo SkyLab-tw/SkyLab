@@ -265,6 +265,11 @@
   line-height: 1.5;
 }
 
+/* 明細的筆數提示：下方緊接表格，留 8px 間距不貼著表格上緣 */
+.detailDescription {
+  margin-bottom: $spacing-8;
+}
+
 .trendMeta {
   display: flex;
   flex-wrap: wrap;

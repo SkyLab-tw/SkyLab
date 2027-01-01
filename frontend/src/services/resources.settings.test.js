@@ -5,21 +5,7 @@
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { ResourcesService } from "./resources";
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
-
-const jsonRes = (status, body = {}) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  json: async () => body,
-});
+import { fakeStorage, jsonRes } from "../testUtils";
 
 let fetchMock;
 
@@ -32,6 +18,39 @@ beforeEach(() => {
 function lastCall() {
   const [url, init] = fetchMock.mock.calls.at(-1);
   return { url, init, body: init?.body ? JSON.parse(init.body) : undefined };
+}
+
+/** 讓 fetch 在 delayMs 後才回應；被逾時中止時照 abort 拒絕。 */
+function mockDelayedResponse(delayMs) {
+  fetchMock.mockImplementation((_url, init) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(jsonRes(200, {})), delayMs);
+    init.signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      reject(new DOMException("aborted", "AbortError"));
+    });
+  }));
+}
+
+/** 讓 fetch 一直不回應；被逾時中止時照 abort 拒絕。 */
+function mockNeverResponding() {
+  fetchMock.mockImplementation((_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener("abort", () => {
+      reject(new DOMException("aborted", "AbortError"));
+    });
+  }));
+}
+
+async function expectResolvesAfterDelay(call, delayMs) {
+  vi.useFakeTimers();
+  try {
+    mockDelayedResponse(delayMs);
+    const pending = call();
+    pending.catch(() => {});
+    await vi.advanceTimersByTimeAsync(delayMs);
+    await expect(pending).resolves.toEqual({});
+  } finally {
+    vi.useRealTimers();
+  }
 }
 
 describe("ResourcesService 進階設定端點", () => {
@@ -57,6 +76,28 @@ describe("ResourcesService 進階設定端點", () => {
     expect(url).toContain("/api/v1/resources/105/credentials/reset-password");
     expect(init.method).toBe("POST");
     expect(body).toEqual({ password: null });
+  });
+
+  test.each([
+    ["resetPassword", () => ResourcesService.resetPassword(105)],
+    ["regenerateSshKey", () => ResourcesService.regenerateSshKey(105)],
+    ["addAuthorizedKey", () => ResourcesService.addAuthorizedKey(105, "ssh-ed25519 AAAA test")],
+    ["removeAuthorizedKey", () => ResourcesService.removeAuthorizedKey(105, "ssh-ed25519 AAAA test")],
+  ])("%s 20 秒才回也不算逾時（後端可能要等重開機或容器內指令）", async (_name, call) => {
+    await expectResolvesAfterDelay(call, 20_000);
+  });
+
+  test("resetPassword 一直不回應時在 120 秒丟逾時（早於代理的 130 秒上限）", async () => {
+    vi.useFakeTimers();
+    try {
+      mockNeverResponding();
+      const pending = ResourcesService.resetPassword(105);
+      const assertion = expect(pending).rejects.toMatchObject({ status: 408, timeout: true });
+      await vi.advanceTimersByTimeAsync(120_000);
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("removeAuthorizedKey 用 DELETE 帶 JSON body", async () => {

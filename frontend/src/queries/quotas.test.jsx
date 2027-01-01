@@ -6,17 +6,11 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "./queryClient";
 import { withQueryClient } from "./testing";
-import { useGlobalQuotaQuery, useQuotaCacheUpdater, useQuotasQuery } from "./quotas";
+import { quotaKeys, useAiModelLimitsQuery, useGlobalQuotaQuery, useQuotaCacheUpdater, useQuotasQuery } from "./quotas";
+import { flush } from "../testUtils";
 
-const mocks = vi.hoisted(() => ({ list: vi.fn(), getGlobal: vi.fn() }));
+const mocks = vi.hoisted(() => ({ list: vi.fn(), getGlobal: vi.fn(), getAiModelLimits: vi.fn() }));
 vi.mock("../services/quotas", () => ({ QuotasService: mocks }));
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host;
 let root;
@@ -52,10 +46,45 @@ afterEach(() => {
 
 describe("quota queries", () => {
   test("setGlobal stores the saved defaults without refetching", async () => {
-    act(() => { seen.cache.setGlobal({ max_cpu_cores: 16 }); });
+    await act(async () => { await seen.cache.setGlobal({ max_cpu_cores: 16 }); });
     await flush();
     expect(seen.global).toEqual({ max_cpu_cores: 16 });
     expect(mocks.getGlobal).toHaveBeenCalledTimes(1);
+  });
+
+  test("setGlobal() cancels an in-flight refetch so a stale response cannot restore the old defaults", async () => {
+    let resolveStale;
+    mocks.getGlobal.mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }));
+    /* 存檔前就送出的重抓（例如個人配額存檔後整批 invalidate），回應讀到的是存檔前的舊值 */
+    act(() => { client.refetchQueries({ queryKey: quotaKeys.global }); });
+    await act(async () => { await seen.cache.setGlobal({ max_cpu_cores: 16 }); });
+    await act(async () => { resolveStale({ max_cpu_cores: 8 }); });
+    await flush();
+
+    expect(mocks.getGlobal).toHaveBeenCalledTimes(2);
+    expect(seen.global).toEqual({ max_cpu_cores: 16 });
+  });
+
+  test("setAiModelLimits() cancels an in-flight refetch so a stale response cannot restore the old limits", async () => {
+    mocks.getAiModelLimits.mockResolvedValue([{ model: "m1", user_rpm: 10 }]);
+    function LimitsProbe() {
+      const q = useAiModelLimitsQuery();
+      seen = { ...seen, limits: q.data, cache: useQuotaCacheUpdater() };
+      return null;
+    }
+    await act(async () => { root.render(withQueryClient(<LimitsProbe />, client)); });
+    await flush();
+    expect(seen.limits).toEqual([{ model: "m1", user_rpm: 10 }]);
+
+    let resolveStale;
+    mocks.getAiModelLimits.mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }));
+    act(() => { client.refetchQueries({ queryKey: quotaKeys.aiModelLimits }); });
+    await act(async () => { await seen.cache.setAiModelLimits([{ model: "m1", user_rpm: 20 }]); });
+    await act(async () => { resolveStale([{ model: "m1", user_rpm: 10 }]); });
+    await flush();
+
+    expect(mocks.getAiModelLimits).toHaveBeenCalledTimes(2);
+    expect(seen.limits).toEqual([{ model: "m1", user_rpm: 20 }]);
   });
 
   test("the global defaults form is not refetched on window focus, the overrides list is", async () => {

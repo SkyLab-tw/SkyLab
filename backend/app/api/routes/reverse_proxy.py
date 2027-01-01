@@ -7,16 +7,18 @@ import threading
 import time
 import uuid
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.deps import AdminUser, CurrentUser, SessionDep, check_firewall_access
+from app.api.deps.rate_limit import rate_limit_by_user
 from app.core.authorizers import can_bypass_resource_ownership
-from app.core.i18n import t
-from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
+from app.core.i18n import get_current_language, t
+from app.exceptions import AppError, BadRequestError, NotFoundError, ProxmoxError
 from app.models import AuditAction
 from app.repositories import reverse_proxy as rp_repo
 from app.schemas import Message
 from app.schemas.firewall import (
+    PortSpec,
     PublishedServiceCreate,
     PublishedServiceRef,
 )
@@ -193,12 +195,118 @@ def list_reverse_proxy_rules(session: SessionDep, current_user: CurrentUser):
     return [_serialize_rule(rule) for rule in _get_visible_rules(session, current_user)]
 
 
-@router.get("/setup-context", response_model=ReverseProxySetupContext)
-def get_setup_context(session: SessionDep, _: CurrentUser):
-    return reverse_proxy_service.get_reverse_proxy_setup_context(session=session)
+# setup-context 每次都會列一次 Cloudflare active zone，表單重複開啟時
+# 會重複打共用的 API Token；短快取擋掉重複呼叫（管理員與一般使用者共用
+# 原始結果，遮罩在回傳前依角色個別處理）。
+_SETUP_CONTEXT_CACHE_TTL_SECONDS = 15.0
 
 
-@router.get("/domain-availability", response_model=DomainAvailability)
+class _SetupContextCache:
+    """模組層快取狀態；用屬性而非 global 重新綁定，測試可直接重置 ``entries``。
+
+    ``reasons`` 是依請求語言翻好的字，不同語言必須各存一份，否則先用
+    中文快取到的結果會被英文請求沿用，非管理員遮罩比對不到安全文案。
+    """
+
+    entries: dict[str, tuple[float, ReverseProxySetupContext]] = {}
+
+
+_setup_context_cache = _SetupContextCache()
+_setup_context_cache_lock = threading.Lock()
+
+
+def _load_setup_context(session: SessionDep) -> ReverseProxySetupContext:
+    language = get_current_language()
+    now = time.monotonic()
+    with _setup_context_cache_lock:
+        cached = _setup_context_cache.entries.get(language)
+    if cached is not None and now - cached[0] < _SETUP_CONTEXT_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    context = reverse_proxy_service.get_reverse_proxy_setup_context(session=session)
+    with _setup_context_cache_lock:
+        _setup_context_cache.entries[language] = (time.monotonic(), context)
+    return context
+
+
+def _mask_setup_context_for_non_admin(
+    context: ReverseProxySetupContext, current_user: CurrentUser
+) -> ReverseProxySetupContext:
+    """非管理員拿不到 DNS 目標（代理背後的來源位址），也不看原始例外訊息。
+
+    service 層的 reasons 除了固定文案外，Cloudflare 列 zone 失敗時會把
+    ``str(exc)`` 原樣放進來；這裡只放行已知固定文案，其餘一律換成
+    通用的「Cloudflare 暫時無法使用」，詳細原因只記日誌（不記原始內容）。
+    """
+    if getattr(current_user, "is_superuser", False):
+        return context
+    safe_reasons = {
+        t("reverseProxy.gatewayNotConfigured"),
+        t("reverseProxy.cloudflareApiTokenNotConfigured"),
+        t("reverseProxy.cloudflareDefaultDnsTargetNotConfigured"),
+        t("reverseProxy.cloudflareNoActiveZone"),
+    }
+    generic = t("reverseProxy.cloudflareUnavailable")
+    reasons: list[str] = []
+    for reason in context.reasons:
+        if reason in safe_reasons:
+            reasons.append(reason)
+        elif generic not in reasons:
+            logger.warning(
+                "Masking setup-context reason for non-admin user (user=%s)",
+                getattr(current_user, "id", None),
+            )
+            reasons.append(generic)
+    return context.model_copy(
+        update={
+            "reasons": reasons,
+            "default_dns_target_type": None,
+            "default_dns_target_value": None,
+        }
+    )
+
+
+@router.get(
+    "/setup-context",
+    response_model=ReverseProxySetupContext,
+    dependencies=[
+        Depends(
+            rate_limit_by_user(
+                scope="reverse-proxy-setup-context", limit=30, window_seconds=60
+            )
+        )
+    ],
+)
+def get_setup_context(session: SessionDep, current_user: CurrentUser):
+    return _mask_setup_context_for_non_admin(
+        _load_setup_context(session), current_user
+    )
+
+
+# domain-availability 每次都即時打 Cloudflare（列 zone、查 DNS 紀錄），
+# 表單即時檢查重複送同一網域時用短快取擋掉重複呼叫；真的要建規則時
+# 仍走 assert_domain_available，不吃這份快取。
+_DOMAIN_AVAILABILITY_CACHE_TTL_SECONDS = 15.0
+_DOMAIN_AVAILABILITY_CACHE_MAX_ENTRIES = 512
+_domain_availability_cache: dict[
+    tuple[str, str, str | None], tuple[float, DomainAvailability]
+] = {}
+_domain_availability_cache_lock = threading.Lock()
+
+
+@router.get(
+    "/domain-availability",
+    response_model=DomainAvailability,
+    dependencies=[
+        Depends(
+            rate_limit_by_user(
+                scope="reverse-proxy-domain-availability",
+                limit=30,
+                window_seconds=60,
+            )
+        )
+    ],
+)
 def get_domain_availability(
     domain: str,
     session: SessionDep,
@@ -212,9 +320,43 @@ def get_domain_availability(
             exclude = uuid.UUID(exclude_rule_id)
         except ValueError:
             raise HTTPException(status_code=400, detail=t("reverseProxy.invalidRuleId"))
-    return reverse_proxy_service.check_domain_availability(
+    # message 是依請求語言翻好的字，語言不同不能共用同一筆快取；網域
+    # 只差大小寫或空白時視為同一筆查詢。
+    cache_key = (
+        get_current_language(),
+        domain.strip().lower(),
+        str(exclude) if exclude is not None else None,
+    )
+    now = time.monotonic()
+    with _domain_availability_cache_lock:
+        cached = _domain_availability_cache.get(cache_key)
+    if cached is not None and now - cached[0] < _DOMAIN_AVAILABILITY_CACHE_TTL_SECONDS:
+        return cached[1]
+    result = reverse_proxy_service.check_domain_availability(
         session, domain, exclude_rule_id=exclude
     )
+    with _domain_availability_cache_lock:
+        stored_at = time.monotonic()
+        expired_keys = [
+            key
+            for key, (stored, _) in _domain_availability_cache.items()
+            if stored_at - stored >= _DOMAIN_AVAILABILITY_CACHE_TTL_SECONDS
+        ]
+        for key in expired_keys:
+            del _domain_availability_cache[key]
+        if cache_key not in _domain_availability_cache:
+            while (
+                len(_domain_availability_cache)
+                >= _DOMAIN_AVAILABILITY_CACHE_MAX_ENTRIES
+                and _domain_availability_cache
+            ):
+                oldest_key = min(
+                    _domain_availability_cache,
+                    key=lambda key: _domain_availability_cache[key][0],
+                )
+                del _domain_availability_cache[oldest_key]
+        _domain_availability_cache[cache_key] = (stored_at, result)
+    return result
 
 
 @router.post("/rules", response_model=Message)
@@ -226,15 +368,28 @@ def create_reverse_proxy_rule(
     check_firewall_access(vmid=body.vmid, current_user=current_user, session=session)
 
     try:
+        domain = _full_domain(
+            session, zone_id=body.zone_id, hostname_prefix=body.hostname_prefix
+        )
         _publish_domain_service(
             session,
             vmid=body.vmid,
-            domain=_full_domain(
-                session, zone_id=body.zone_id, hostname_prefix=body.hostname_prefix
-            ),
+            domain=domain,
             internal_port=body.internal_port,
             enable_https=body.enable_https,
             allow_indexing=body.allow_indexing,
+        )
+        audit_service.log_action(
+            session=session,
+            user_id=current_user.id,
+            vmid=body.vmid,
+            action=AuditAction.reverse_proxy_rule_update,
+            details=(
+                f"Created reverse proxy rule "
+                f"(vmid={body.vmid} domain={domain} zone={body.zone_id} "
+                f"port={body.internal_port}/tcp enable_https={body.enable_https} "
+                f"allow_indexing={body.allow_indexing})"
+            ),
         )
         return Message(message=t("reverseProxy.ruleCreated"))
     except BadRequestError as exc:
@@ -242,6 +397,10 @@ def create_reverse_proxy_rule(
     except ProxmoxError as exc:
         logger.error("Proxmox error creating reverse proxy rule: %s", exc)
         raise HTTPException(status_code=502, detail=str(exc))
+    except AppError:
+        # Cloudflare 的 404／502／504 等要保留原本狀態碼與訊息，
+        # 交給全域 AppError handler，不可蓋成 500。
+        raise
     except Exception:
         logger.exception("Failed to create reverse proxy rule")
         raise HTTPException(status_code=500, detail=t("reverseProxy.createFailed"))
@@ -266,6 +425,10 @@ def update_reverse_proxy_rule(
     check_firewall_access(vmid=existing_rule.vmid, current_user=current_user, session=session)
     if body.vmid != existing_rule.vmid:
         check_firewall_access(vmid=body.vmid, current_user=current_user, session=session)
+
+    old_vmid = existing_rule.vmid
+    old_domain = existing_rule.domain
+    old_port = existing_rule.internal_port
 
     try:
         # 所有會失敗的檢查都要在撤下舊規則「之前」做完：撤下之後才發現新網域
@@ -313,18 +476,42 @@ def update_reverse_proxy_rule(
                 raise BadRequestError(
                     t("firewall.targetVmNoIpForExternalAccess", vmid=body.vmid)
                 )
-            # 換機器：先撤下舊的（連同它的入站規則）再發布到新機器，不留孤兒規則
-            firewall_service.unpublish_vm_service(
-                existing_rule.vmid, current, session
-            )
-            _publish_domain_service(
+            # 換機器：move_vm_service 會先確認 Gateway 連得上，再撤下舊的
+            # （連同它的入站規則）發布到新機器；撤下或發布失敗時把舊服務
+            # 發布回原機器，不留孤兒規則、也不讓原本正常的網站下線。
+            firewall_service.move_vm_service(
+                old_vmid,
+                PortSpec(
+                    port=existing_rule.internal_port,
+                    protocol="tcp",
+                    domain=existing_rule.domain,
+                    enable_https=existing_rule.enable_https,
+                    allow_indexing=existing_rule.allow_indexing,
+                ),
+                body.vmid,
+                PublishedServiceCreate(
+                    port=body.internal_port,
+                    protocol="tcp",
+                    mode="domain",
+                    domain=domain,
+                    enable_https=body.enable_https,
+                    allow_indexing=body.allow_indexing,
+                ),
                 session,
-                vmid=body.vmid,
-                domain=domain,
-                internal_port=body.internal_port,
-                enable_https=body.enable_https,
-                allow_indexing=body.allow_indexing,
             )
+        audit_service.log_action(
+            session=session,
+            user_id=current_user.id,
+            vmid=body.vmid,
+            action=AuditAction.reverse_proxy_rule_update,
+            details=(
+                f"Updated reverse proxy rule {rule_id} "
+                f"(vmid={old_vmid}->{body.vmid} domain={old_domain}->{domain} "
+                f"port={old_port}->{body.internal_port}/tcp "
+                f"enable_https={body.enable_https} "
+                f"allow_indexing={body.allow_indexing})"
+            ),
+        )
         return Message(message=t("reverseProxy.ruleUpdated"))
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
@@ -333,6 +520,10 @@ def update_reverse_proxy_rule(
     except ProxmoxError as exc:
         logger.error("Proxmox error updating reverse proxy rule %s: %s", rule_id, exc)
         raise HTTPException(status_code=502, detail=str(exc))
+    except AppError:
+        # Cloudflare 的 502／504 等要保留原本狀態碼與訊息，
+        # 交給全域 AppError handler，不可蓋成 500。
+        raise
     except Exception:
         logger.exception("Failed to update reverse proxy rule %s", rule_id)
         raise HTTPException(status_code=500, detail=t("reverseProxy.updateFailed"))
@@ -378,6 +569,8 @@ def delete_reverse_proxy_rule(
         raise HTTPException(
             status_code=502, detail=t("reverseProxy.proxmoxOperationFailed")
         )
+    except AppError:
+        raise
     except Exception:
         logger.exception("Failed to remove reverse proxy rule %s", rule_id)
         raise HTTPException(status_code=500, detail=t("reverseProxy.deleteFailed"))
@@ -401,6 +594,8 @@ def sync_reverse_proxy_rules(session: SessionDep, current_user: AdminUser):
         raise HTTPException(
             status_code=502, detail=t("reverseProxy.proxmoxOperationFailed")
         )
+    except AppError:
+        raise
     except Exception:
         logger.exception("Failed to sync reverse proxy rules")
         raise HTTPException(status_code=500, detail=t("reverseProxy.syncFailed"))

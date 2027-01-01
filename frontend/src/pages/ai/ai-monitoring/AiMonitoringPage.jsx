@@ -13,6 +13,7 @@ import {
 import styles from "./AiMonitoringPage.module.scss";
 import MIcon from "../../../components/MIcon";
 import { formatDateTime, formatTime } from "../../../utils/formatDate";
+import { browserTimeZone } from "../../../utils/timeZone";
 import i18n from "../../../i18n";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import EmptyState from "../../../components/EmptyState/EmptyState";
@@ -22,6 +23,8 @@ import { baseFeatures } from "../../../components/DataTable/features";
 import { useTableFitContext } from "../../../components/DataTable/TableFitContext";
 import useTableFit from "../../../hooks/useTableFit";
 import { MonitoringService } from "../../../services/monitoring";
+import { AiMonitoringService } from "../../../services/aiMonitoring";
+import { downloadBlob } from "../../../services/api";
 import {
   useAiMonitoringOverviewQuery,
   useAiMonitoringRuntimeQuery,
@@ -40,19 +43,25 @@ import {
   formatModelDisplay,
   formatTokenRate,
   formatTokens,
+  formatTokensAxis,
   isOkStatus,
   presetToBucket,
+  presetToRange,
   usageEvidence,
 } from "../aiFormat";
 
 const EMPTY = Object.freeze([]);
 
-/* 明細查詢的清單與筆數（count 缺席時用清單長度） */
-function listRows(listQuery) {
+/* 明細查詢的清單與筆數（count 缺席時用清單長度）。
+   view 有錯誤時（這個 key 還沒拿到資料、背景重試中）回空：keepPreviousData 的佔位資料
+   是上一個區間的，不能在錯誤畫面旁邊露出舊區間的清單 */
+function listRows(listQuery, view) {
+  if (view?.error) return EMPTY;
   return listQuery.data?.data ?? EMPTY;
 }
 
-function listCount(listQuery) {
+function listCount(listQuery, view) {
+  if (view?.error) return 0;
   return listQuery.data?.count ?? listQuery.data?.data?.length ?? 0;
 }
 
@@ -60,7 +69,7 @@ function modelKey(modelName) {
   return formatModelDisplay(modelName).toLocaleLowerCase();
 }
 
-export function mergeModelRows(usageModels = [], runtimeModels = []) {
+export function mergeModelRows(usageModels = [], runtimeModels = [], usageKnown = true, deploymentHealthAvailable = true) {
   const rows = new Map();
 
   usageModels.forEach((model) => {
@@ -69,6 +78,8 @@ export function mergeModelRows(usageModels = [], runtimeModels = []) {
        後面那筆不能蓋掉前面的用量（清單已依呼叫數排序，執行狀態併到第一筆） */
     rows.set(rows.has(key) ? `raw:${model.model_name}` : key, {
       ...model,
+      proxy_calls: model.proxy_calls ?? 0,
+      template_calls: model.template_calls ?? 0,
       runtime_name: null,
       runtime_status: null,
       healthy_deployments: null,
@@ -79,26 +90,38 @@ export function mergeModelRows(usageModels = [], runtimeModels = []) {
   runtimeModels.forEach((runtimeModel) => {
     const key = modelKey(runtimeModel.name);
     const usage = rows.get(key);
+    /* 總覽還沒成功（載入中或失敗）時用量是未知，不是 0：填 null 讓格子顯示「—」；
+       總覽成功、清單裡沒有這個模型時才是真的沒被呼叫，填 0 */
+    const unknownUsage = usage?.total_calls == null && !usageKnown ? null : 0;
     rows.set(key, {
       model_name: usage?.model_name ?? runtimeModel.name,
-      total_calls: usage?.total_calls ?? 0,
-      total_tokens: usage?.total_tokens ?? 0,
-      failed_calls: usage?.failed_calls ?? 0,
+      total_calls: usage?.total_calls ?? unknownUsage,
+      total_tokens: usage?.total_tokens ?? unknownUsage,
+      failed_calls: usage?.failed_calls ?? unknownUsage,
       error_rate: usage?.error_rate ?? null,
       avg_latency_ms: usage?.avg_latency_ms ?? null,
+      proxy_calls: usage?.proxy_calls ?? unknownUsage,
+      template_calls: usage?.template_calls ?? unknownUsage,
       runtime_name: runtimeModel.name,
       runtime_status: runtimeModel.status ?? "unknown",
-      healthy_deployments: runtimeModel.healthy_deployments ?? 0,
-      unhealthy_deployments: runtimeModel.unhealthy_deployments ?? 0,
+      /* /health 探測失敗時部署數是「不知道」，不是 0：填 null 讓格子顯示無法取得 */
+      healthy_deployments: deploymentHealthAvailable ? (runtimeModel.healthy_deployments ?? 0) : null,
+      unhealthy_deployments: deploymentHealthAvailable ? (runtimeModel.unhealthy_deployments ?? 0) : null,
     });
   });
 
-  return Array.from(rows.values()).sort((a, b) => b.total_calls - a.total_calls);
+  return Array.from(rows.values()).sort((a, b) => (b.total_calls ?? 0) - (a.total_calls ?? 0));
 }
 
 function formatNumber(n) {
   if (n == null) return "—";
   return new Intl.NumberFormat(i18n.language).format(n);
+}
+
+/** 匯出檔名用本地日期（不用 UTC 日期，以免跨日） */
+export function exportFileName(now = new Date()) {
+  const pad = (value) => String(value).padStart(2, "0");
+  return `skylab-ai-usage-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}.csv`;
 }
 
 function formatPercent(value) {
@@ -160,7 +183,8 @@ function MetricCard({ icon, tone, label, value, detail, delta, deltaTone }) {
       <div className={styles.metricBody}>
         <span className={styles.metricLabel}>{label}</span>
         <span className={styles.metricValue}>{value}</span>
-        <span className={`${styles.metricDetail} ${deltaTone ? styles[`metricDetail_${deltaTone}`] : ""}`}>
+        {/* 沒有比較值（前期沒有資料或總覽還沒到）時 delta 是 null，只顯示說明文字，不套成功／危險色 */}
+        <span className={`${styles.metricDetail} ${delta && deltaTone ? styles[`metricDetail_${deltaTone}`] : ""}`}>
           {delta || detail}
         </span>
       </div>
@@ -200,13 +224,190 @@ function TrendTooltip({ active, payload, label, bucket, t }) {
 
 const TREND_METRICS = {
   calls: { dataKey: "total_calls", labelKey: "AiMonitoringPage.chartCalls", color: "var(--color-primary)", format: formatNumber, allowDecimals: false },
-  tokens: { dataKey: "total_tokens", labelKey: "AiMonitoringPage.chartTokens", color: "var(--color-info)", format: formatTokens, allowDecimals: false },
+  /* Y 軸刻度用不帶一位小數的寫法（600K 而非 600.0K），提示框維持 formatTokens */
+  tokens: { dataKey: "total_tokens", labelKey: "AiMonitoringPage.chartTokens", color: "var(--color-info)", format: formatTokensAxis, allowDecimals: false },
   failed: { dataKey: "failed_calls", labelKey: "AiMonitoringPage.chartFailed", color: "var(--color-danger)", format: formatNumber, allowDecimals: false },
   error: { dataKey: "error_rate", labelKey: "AiMonitoringPage.chartErrorRate", color: "var(--color-danger)", format: formatPercent, allowDecimals: true },
   latency: { dataKey: "avg_latency_ms", labelKey: "AiMonitoringPage.chartLatency", color: "var(--color-info)", format: formatDuration, allowDecimals: true },
 };
 
-function TrendChart({ series, bucket, loading, metric, t }) {
+/* 後端 series 只含「有呼叫」的 bucket，類別型 X 軸會把空檔壓掉、前後兩點直接連線，
+   看起來像連續使用。依第一筆 bucket_start 為錨點補齊整段時間格：沒有紀錄的格子
+   total_calls、failed_calls、total_tokens 填 0，error_rate、avg_latency_ms 填 null。
+   有 startDate／endDate 時補到包含起訖的格子（首尾的空檔也要看得到），沒有就只補
+   最早與最晚一筆之間的空檔。
+   day bucket 是後端依瀏覽器時區切的當地午夜，跨夏令時間切換後相鄰兩格相差 23 或 25 小時，
+   不能用固定 86,400,000 毫秒步進：改用當地日曆日步進，並以當地日期當 key 對應真實資料。
+   hour bucket 維持固定 3,600,000 毫秒。格子沒有對到的真實資料要併入後依時間排序，不可丟掉。 */
+
+function pad2(value) {
+  return String(value).padStart(2, "0");
+}
+
+function dateKeyOf(parts) {
+  return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
+}
+
+function localDateParts(instantMs, timeZone) {
+  if (!timeZone) {
+    const date = new Date(instantMs);
+    return { year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate() };
+  }
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date(instantMs));
+    const lookup = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+    return { year: Number(lookup.year), month: Number(lookup.month), day: Number(lookup.day) };
+  } catch {
+    const date = new Date(instantMs);
+    return { year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate() };
+  }
+}
+
+function shiftDateKey(key, deltaDays) {
+  const [year, month, day] = key.split("-").map(Number);
+  const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  return `${shifted.getUTCFullYear()}-${pad2(shifted.getUTCMonth() + 1)}-${pad2(shifted.getUTCDate())}`;
+}
+
+/* 把「timeZone 的當地午夜」換算成 UTC 毫秒：先猜 UTC 午夜，再依該時區的偏移修正一次 */
+function localMidnightMs(key, timeZone) {
+  const [year, month, day] = key.split("-").map(Number);
+  if (!timeZone) return new Date(year, month - 1, day).getTime();
+  try {
+    const formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    const offsetAt = (utcMs) => {
+      const parts = Object.fromEntries(
+        formatter.formatToParts(new Date(utcMs)).map((part) => [part.type, part.value]),
+      );
+      return Date.UTC(
+        Number(parts.year),
+        Number(parts.month) - 1,
+        Number(parts.day),
+        Number(parts.hour) % 24,
+        Number(parts.minute),
+        Number(parts.second),
+      ) - utcMs;
+    };
+    const guess = Date.UTC(year, month - 1, day);
+    const corrected = guess - offsetAt(guess);
+    return guess - offsetAt(corrected);
+  } catch {
+    return new Date(year, month - 1, day).getTime();
+  }
+}
+
+function zeroTrendRow(bucketStart) {
+  return {
+    bucket_start: bucketStart,
+    total_calls: 0,
+    successful_calls: 0,
+    failed_calls: 0,
+    total_tokens: 0,
+    error_rate: null,
+    avg_latency_ms: null,
+    proxy_calls: 0,
+    template_calls: 0,
+  };
+}
+
+export function fillTrendSeriesGaps(series, bucket, startDate, endDate, timeZone) {
+  if (!Array.isArray(series) || series.length === 0) return series ?? [];
+  const zone = timeZone ?? browserTimeZone();
+  const validRows = [];
+  for (const row of series) {
+    const time = new Date(row?.bucket_start).getTime();
+    if (!Number.isNaN(time)) validRows.push({ row, time });
+  }
+  if (validRows.length === 0) return series;
+
+  if (bucket === "hour") {
+    const stepMs = 3_600_000;
+    const byTime = new Map();
+    let anchor = Number.POSITIVE_INFINITY;
+    let lastTime = Number.NEGATIVE_INFINITY;
+    const duplicateRows = [];
+    for (const { row, time } of validRows) {
+      if (byTime.has(time)) duplicateRows.push(row);
+      else byTime.set(time, row);
+      anchor = Math.min(anchor, time);
+      lastTime = Math.max(lastTime, time);
+    }
+    const startTime = new Date(startDate).getTime();
+    const endTime = new Date(endDate).getTime();
+    let firstTime = anchor;
+    let lastGridTime = lastTime;
+    if (!Number.isNaN(startTime) && !Number.isNaN(endTime) && endTime >= startTime) {
+      firstTime = anchor - Math.ceil((anchor - startTime) / stepMs) * stepMs;
+      lastGridTime = anchor + Math.floor((endTime - anchor) / stepMs) * stepMs;
+    }
+    const gridTimes = new Set();
+    const filled = [];
+    for (let cursor = firstTime; cursor <= lastGridTime; cursor += stepMs) {
+      gridTimes.add(cursor);
+      filled.push(byTime.get(cursor) ?? zeroTrendRow(new Date(cursor).toISOString()));
+    }
+    /* 對不到小時格或重複時間戳的真實資料併入，不可丟掉 */
+    for (const { row, time } of validRows) {
+      if (!gridTimes.has(time)) filled.push(row);
+    }
+    for (const row of duplicateRows) {
+      if (gridTimes.has(new Date(row.bucket_start).getTime())) filled.push(row);
+    }
+    return filled.sort(
+      (a, b) => new Date(a.bucket_start).getTime() - new Date(b.bucket_start).getTime(),
+    );
+  }
+
+  /* day：以當地日期為 key，依日曆日逐日產生格子 */
+  const byDate = new Map();
+  const unmatched = [];
+  let firstKey = null;
+  let lastKey = null;
+  for (const { row, time } of validRows) {
+    const key = dateKeyOf(localDateParts(time, zone));
+    if (!firstKey || key < firstKey) firstKey = key;
+    if (!lastKey || key > lastKey) lastKey = key;
+    if (byDate.has(key)) unmatched.push(row);
+    else byDate.set(key, row);
+  }
+  const startTime = new Date(startDate).getTime();
+  const endTime = new Date(endDate).getTime();
+  if (!Number.isNaN(startTime) && !Number.isNaN(endTime) && endTime >= startTime) {
+    const startKey = dateKeyOf(localDateParts(startTime, zone));
+    const endKey = dateKeyOf(localDateParts(endTime, zone));
+    if (startKey < firstKey) firstKey = startKey;
+    if (endKey > lastKey) lastKey = endKey;
+  }
+  const filled = [];
+  for (let key = firstKey; ; key = shiftDateKey(key, 1)) {
+    filled.push(byDate.get(key) ?? zeroTrendRow(new Date(localMidnightMs(key, zone)).toISOString()));
+    if (key === lastKey) break;
+  }
+  for (const row of unmatched) filled.push(row);
+  return filled.sort(
+    (a, b) => new Date(a.bucket_start).getTime() - new Date(b.bucket_start).getTime(),
+  );
+}
+
+function TrendChart({ series, bucket, loading, metric, t, startDate, endDate }) {
+  const filledSeries = useMemo(
+    () => fillTrendSeriesGaps(series, bucket, startDate, endDate, browserTimeZone()),
+    [series, bucket, startDate, endDate],
+  );
   if (loading) return <LoadingState text={t("AiMonitoringPage.loadingTrend")} />;
   if (!series?.length) {
     return <EmptyState icon="show_chart" title={t("AiMonitoringPage.emptyTrendTitle")} />;
@@ -216,7 +417,7 @@ function TrendChart({ series, bucket, loading, metric, t }) {
   return (
     <div className={styles.chartFrame}>
       <ResponsiveContainer width="100%" height={300}>
-        <ComposedChart data={series} margin={{ top: 12, right: 12, left: -14, bottom: 4 }}>
+        <ComposedChart data={filledSeries} margin={{ top: 12, right: 12, left: 0, bottom: 4 }}>
           <CartesianGrid stroke="var(--color-border)" strokeDasharray="3 3" vertical={false} />
           <XAxis
             dataKey="bucket_start"
@@ -232,7 +433,9 @@ function TrendChart({ series, bucket, loading, metric, t }) {
             tick={{ fill: "var(--color-text-muted)", fontSize: 11 }}
             axisLine={false}
             tickLine={false}
-            width={52}
+            /* 刻度文字要往左留得下「600K」「10,000」：margin left 為 0、軸寬 64，
+               否則 SVG 左緣會裁掉第一個數字 */
+            width={64}
           />
           <Tooltip
             content={<TrendTooltip bucket={bucket} t={t} />}
@@ -419,7 +622,11 @@ function ModelRuntimeCell({ row }) {
     <>
       <ModelRuntimeBadge status={model.runtime_status} t={t} />
       {fit.isFolded("deployments") && model.runtime_status && (
-        <div className={styles.foldedLine}>{deploymentText(model, t)}</div>
+        <div className={styles.foldedLine}>
+          {model.healthy_deployments == null || model.unhealthy_deployments == null
+            ? t("AiMonitoringPage.deploymentUnavailable")
+            : deploymentText(model, t)}
+        </div>
       )}
       {fit.isFolded("total_calls") && (
         <>
@@ -434,7 +641,11 @@ function ModelRuntimeCell({ row }) {
 function ModelDeploymentsCell({ row }) {
   const { t } = useTranslation("ai");
   const model = row.original;
-  return model.runtime_status ? deploymentText(model, t) : "—";
+  if (!model.runtime_status) return "—";
+  if (model.healthy_deployments == null || model.unhealthy_deployments == null) {
+    return t("AiMonitoringPage.deploymentUnavailable");
+  }
+  return deploymentText(model, t);
 }
 
 function ModelCallsCell({ row }) {
@@ -772,7 +983,7 @@ function DetailTable({ tab, calls, users, modelRows, query, statusFilter, onMode
   if (onRetry) return <ErrorState onRetry={onRetry} />;
   const q = query.trim().toLowerCase();
   /* 搜尋或狀態篩選把資料濾光時，空狀態給一顆清除鈕；本來就沒資料則只說明 */
-  const statusFiltered = tab !== "models" && tab !== "users" && statusFilter !== "all";
+  const statusFiltered = tab === "proxy" && statusFilter !== "all";
   const clearAction = q || statusFiltered ? (
     <button type="button" className={styles.btnSecondary} onClick={onClearFilters}>
       <MIcon name={statusFiltered ? "filter_alt_off" : "search_off"} size={16} />
@@ -801,14 +1012,15 @@ function DetailTable({ tab, calls, users, modelRows, query, statusFilter, onMode
     return <UsersTable users={visibleUsers} />;
   }
 
+  /* 狀態篩選交給後端（查詢帶 status），這裡只做文字搜尋：本來就只拿到最新 100 筆，
+     在瀏覽器裡再按狀態濾一次會把「最新 100 筆都成功、失敗在更舊的」誤說成沒有紀錄 */
   const visibleCalls = (calls ?? []).filter((call) => {
-    if (statusFilter === "success" && !isOkStatus(call.status)) return false;
-    if (statusFilter === "error" && isOkStatus(call.status)) return false;
     if (!q) return true;
     return (call.user_email ?? "").toLowerCase().includes(q)
       || (call.user_full_name ?? "").toLowerCase().includes(q)
       || (call.model_name ?? "").toLowerCase().includes(q)
       || (call.request_type ?? call.call_type ?? "").toLowerCase().includes(q)
+      || (call.preset ?? "").toLowerCase().includes(q)
       || (call.request_id ?? "").toLowerCase().includes(q);
   });
 
@@ -824,24 +1036,71 @@ export default function AiMonitoringPage() {
   const [detailTab, setDetailTab] = useState("models");
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  /* 從模型表點進來的模型：交給後端 model_name 篩選，搜尋框裡留著同一字串只是讓人看得見；
+     使用者改搜尋框或換分頁就回到自由文字搜尋 */
+  const [drillModel, setDrillModel] = useState(null);
   const [detailFocusRequest, setDetailFocusRequest] = useState(0);
   /* 監控 stack 有啟用且目前是管理員才顯示「SkyLab AI」儀表板連結（查詢失敗或 403 就不顯示）；
      同一支 API 會設定 Grafana 免密碼登入的 cookie，頁面開著時定期續期 */
   const [grafanaUrl, setGrafanaUrl] = useState(null);
+  const [exporting, setExporting] = useState(false);
   const detailSectionRef = useRef(null);
 
   /* 五份資料各走一個 TanStack Query，背景 30 秒刷新、分頁隱藏時暫停。
      區間相關的四份以 preset 為 key（起訖在每次抓取時才算，刷新會跟著現在往前滑）：
      快速切換區間時較慢的舊區間回應只會進舊 key，不會蓋掉新區間；換區間時先沿用上一個區間的資料。
      總覽、執行狀態與明細各自獨立：慢或連不上的 gateway 不會讓已到的用量資料卡在載入畫面。 */
+  /* 狀態篩選只屬於金鑰 API 分頁，帶進那份查詢交給後端：後端 status 還有 cancelled（用戶端中途
+     斷線、後端關閉），所以「失敗」要送 failed（所有非成功的狀態），只送 error 會漏掉已取消的呼叫。
+     只在瀏覽器裡對最新 100 筆濾的話，最新 100 筆都成功時失敗篩選會誤說成沒有紀錄。
+     Template 分頁沒有這個控制，查詢不帶 status，免得金鑰 API 選的篩選看不見地套到它上面；
+     模型下鑽兩邊都帶 modelName，免得 Template 分頁只在最新 100 筆裡找 */
+  const statusParam = statusFilter === "all" ? undefined : statusFilter === "error" ? "failed" : statusFilter;
   const overviewQuery = useAiMonitoringOverviewQuery({ preset, bucket: presetToBucket(preset), compare: true, source: "all" });
   const runtimeQuery = useAiMonitoringRuntimeQuery();
-  const proxyQuery = useAiProxyCallsQuery({ preset, limit: 100 });
-  const templateQuery = useAiTemplateCallsQuery({ preset, limit: 100 });
+  const proxyQuery = useAiProxyCallsQuery({
+    preset,
+    limit: 100,
+    ...(statusParam ? { status: statusParam } : {}),
+    ...(drillModel ? { modelName: drillModel } : {}),
+  });
+  const templateQuery = useAiTemplateCallsQuery({
+    preset,
+    limit: 100,
+    ...(drillModel ? { modelName: drillModel } : {}),
+  });
   const usersQuery = useAiUsersUsageQuery({ preset, limit: 100, source: "all" });
 
-  const overview = overviewQuery.data ?? null;
-  const runtime = runtimeQuery.data ?? null;
+  /* keepPreviousData 換篩選時會先顯示上一個篩選的清單：用最後一次成功載入時的篩選
+     記下來，和目前的篩選不同時視為換篩選中（明細區顯示載入中、分頁數字顯示「—」），
+     只換區間時沿用上一個區間的清單。state 記下來而非在 render 期間讀 ref，
+     免得 React Compiler 整個略過這個元件 */
+  const [lastLoadedCallFilters, setLastLoadedCallFilters] = useState({ proxy: null, template: null });
+  useEffect(() => {
+    if (proxyQuery.isPlaceholderData || !proxyQuery.data) return;
+    setLastLoadedCallFilters((prev) => {
+      if (prev.proxy?.status === statusParam && prev.proxy?.modelName === drillModel) return prev;
+      return { ...prev, proxy: { status: statusParam, modelName: drillModel } };
+    });
+  }, [proxyQuery.isPlaceholderData, proxyQuery.data, statusParam, drillModel]);
+  useEffect(() => {
+    if (templateQuery.isPlaceholderData || !templateQuery.data) return;
+    setLastLoadedCallFilters((prev) => {
+      if (prev.template?.modelName === drillModel) return prev;
+      return { ...prev, template: { modelName: drillModel } };
+    });
+  }, [templateQuery.isPlaceholderData, templateQuery.data, drillModel]);
+  const proxyFilterPending = Boolean(
+    proxyQuery.isPlaceholderData
+      && lastLoadedCallFilters.proxy
+      && (lastLoadedCallFilters.proxy.status !== statusParam || lastLoadedCallFilters.proxy.modelName !== drillModel),
+  );
+  const templateFilterPending = Boolean(
+    templateQuery.isPlaceholderData
+      && lastLoadedCallFilters.template
+      && lastLoadedCallFilters.template.modelName !== drillModel,
+  );
+
   /* 還沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，直接看 isPending／isError 會在首載失敗後的
      每次背景重試閃回載入中、告警列一亮一滅；useQueryView 在重試期間維持失敗 */
   const overviewView = useQueryView(overviewQuery);
@@ -849,17 +1108,35 @@ export default function AiMonitoringPage() {
   const proxyView = useQueryView(proxyQuery);
   const templateView = useQueryView(templateQuery);
   const usersView = useQueryView(usersQuery);
+  /* view 有錯誤時一律視為沒有資料：keepPreviousData 在背景重試的 pending 期間會把上一個
+     區間的資料當佔位資料填回 query.data，直接看 data 會讓指標卡、趨勢圖與明細在重試時
+     閃回舊區間、錯誤旗標也跟著熄滅再亮 */
+  const overview = overviewView.error ? null : (overviewQuery.data ?? null);
+  const runtime = runtimeView.error ? null : (runtimeQuery.data ?? null);
   const overviewLoading = overviewView.loading;
   const runtimeLoading = runtimeView.loading;
-  /* 失敗旗標與原本相同：最近一次抓取失敗就亮（沿用畫面上的舊資料），下一次成功才熄 */
-  const overviewError = overview !== null ? overviewQuery.isError : Boolean(overviewView.error);
-  const runtimeError = runtime !== null ? runtimeQuery.isError : Boolean(runtimeView.error);
-  const proxyCalls = listRows(proxyQuery);
-  const templateCalls = listRows(templateQuery);
-  const users = listRows(usersQuery);
-  const counts = { proxy: listCount(proxyQuery), template: listCount(templateQuery), users: listCount(usersQuery) };
-  /* 三份明細都到齊（或失敗）才離開載入畫面（與原本相同） */
-  const detailLoading = proxyView.loading || templateView.loading || usersView.loading;
+  /* 失敗旗標：有真實資料時最近一次重抓失敗就亮（沿用畫面上的舊資料），下一次成功才熄；
+     沒資料時 view.error 在背景重試期間不會先清掉 */
+  const overviewError = Boolean(overviewView.error) || overviewQuery.isError;
+  const runtimeError = Boolean(runtimeView.error) || runtimeQuery.isError;
+  const proxyCalls = listRows(proxyQuery, proxyView);
+  const templateCalls = listRows(templateQuery, templateView);
+  const users = listRows(usersQuery, usersView);
+  const counts = {
+    proxy: listCount(proxyQuery, proxyView),
+    template: listCount(templateQuery, templateView),
+    users: listCount(usersQuery, usersView),
+  };
+  /* 明細分頁各自看自己的資料：模型分頁合併總覽與執行狀態，明細三份先到也不能讓它提早畫出空狀態或 0 */
+  const detailLoadingByTab = {
+    models: overviewView.loading || runtimeView.loading,
+    /* 有錯誤時不算換篩選中：背景重抓的佔位資料會讓 proxyFilterPending／templateFilterPending
+       變回 true，錯誤畫面不該閃回載入中；按重試時 view.error 先清掉，這裡才回到載入中 */
+    proxy: proxyView.loading || (proxyFilterPending && !proxyView.error),
+    template: templateView.loading || (templateFilterPending && !templateView.error),
+    users: usersView.loading,
+  };
+  const detailLoading = detailLoadingByTab[detailTab];
   /* 最後一次有回應（成功或失敗）的時間 */
   const lastUpdatedAt = Math.max(
     ...[overviewQuery, runtimeQuery, proxyQuery, templateQuery, usersQuery]
@@ -869,25 +1146,35 @@ export default function AiMonitoringPage() {
 
   /* 這個區間的總覽一筆都還沒拿到就失敗才跳 toast（與原本的前景載入相同）；背景刷新失敗只亮告警列。
      useQueryView 的錯誤在背景重試期間不會先清掉再出現，同一個區間只提示一次，換區間又失敗才再提示 */
-  const overviewFailedWithoutData = overview === null && Boolean(overviewView.error);
+  const overviewFailedWithoutData = Boolean(overviewView.error);
   useEffect(() => {
     if (overviewFailedWithoutData) toast.error(t("AiMonitoringPage.loadError"));
   }, [overviewFailedWithoutData, toast, t]);
 
+  const overviewReady = overview !== null;
   const modelRows = useMemo(
-    () => mergeModelRows(overview?.model_breakdown, runtime?.models),
-    [overview?.model_breakdown, runtime?.models],
+    /* overview 為 null（還沒拿到或失敗）時用量未知，合併時填 null 而不是 0；
+       /health 探測失敗（deployment_health_available 為 false）時部署數同理填 null */
+    () => mergeModelRows(
+      overview?.model_breakdown,
+      runtime?.models,
+      overviewReady,
+      runtime?.deployment_health_available !== false,
+    ),
+    [overview?.model_breakdown, overviewReady, runtime?.models, runtime?.deployment_health_available],
   );
 
   /* 明細各分頁的資料一筆都還沒拿到就失敗時給重試（分頁數字顯示「—」）；有舊資料就照常顯示，告警列會提示。
-     模型分頁合併總覽與執行狀態兩份，任一份有列就顯示，兩份都沒列且有失敗才算失敗、重試失敗的那份 */
-  const failedRetry = (view, query) => (query.data === undefined && view.error ? view.retry : null);
-  const modelRetries = [failedRetry(overviewView, overviewQuery), failedRetry(runtimeView, runtimeQuery)].filter(Boolean);
+     模型分頁合併總覽與執行狀態兩份，任一份有列就顯示，兩份都沒列且有失敗才算失敗、重試失敗的那份。
+     只看 view.error：佔位資料期間 query.data 仍有舊區間的資料，用 data 判斷會讓錯誤畫面
+     在重試時閃回舊清單 */
+  const failedRetry = (view) => (view.error ? view.retry : null);
+  const modelRetries = [failedRetry(overviewView), failedRetry(runtimeView)].filter(Boolean);
   const detailRetry = {
     models: modelRows.length === 0 && modelRetries.length ? () => modelRetries.forEach((retry) => retry()) : null,
-    proxy: failedRetry(proxyView, proxyQuery),
-    template: failedRetry(templateView, templateQuery),
-    users: failedRetry(usersView, usersQuery),
+    proxy: failedRetry(proxyView),
+    template: failedRetry(templateView),
+    users: failedRetry(usersView),
   };
 
   const PRESETS = [
@@ -930,13 +1217,15 @@ export default function AiMonitoringPage() {
     };
   }, []);
 
+  /* 只在點告警要求聚焦時捲一次：分頁與狀態篩選的 setState 與 detailFocusRequest 在同一次事件一起提交，
+     effect 執行時分頁已經換好，不必再依賴它們，否則之後每換一次分頁或篩選都會再捲 */
   useEffect(() => {
     if (!detailFocusRequest) return undefined;
     const frame = window.requestAnimationFrame(() => {
       detailSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [detailFocusRequest, detailTab, statusFilter]);
+  }, [detailFocusRequest]);
 
   const summary = overview?.summary;
   const comparison = overview?.comparison;
@@ -948,10 +1237,40 @@ export default function AiMonitoringPage() {
     ? t("AiMonitoringPage.searchPlaceholderUsers")
     : detailTab === "models" ? t("AiMonitoringPage.searchPlaceholderModels") : t("AiMonitoringPage.searchPlaceholderCalls");
 
+  async function handleExport() {
+    if (exporting) return;
+    /* 沿用目前的區間（點下時才換算，跟查詢一樣跟著「現在」往前滑），
+       以及明細目前的狀態與模型篩選；搜尋框是表格內部的文字篩選，不套進匯出 */
+    const exportParams = {
+      ...presetToRange(preset),
+      source: "all",
+      /* 匯出同樣要把「失敗」送 failed，否則已取消的呼叫不會匯出、和總覽的失敗數不符 */
+      ...(statusFilter !== "all" ? { status: statusFilter === "error" ? "failed" : statusFilter } : {}),
+      ...(drillModel ? { modelName: drillModel } : {}),
+    };
+    setExporting(true);
+    try {
+      const blob = await AiMonitoringService.exportCsv(exportParams);
+      downloadBlob(blob, exportFileName());
+      toast.success(t("AiMonitoringPage.toastExported"));
+    } catch (err) {
+      toast.error(err?.message ?? t("AiMonitoringPage.toastExportFailed"));
+    }
+    setExporting(false);
+  }
+
   const selectModel = (modelName) => {
-    setDetailTab("proxy");
+    /* 模型表的用量同時含金鑰 API 與平台內建功能：判斷要用總覽的逐來源計數，
+       不能看已載入的最新 100 筆明細——只有內建功能用過、但紀錄不在最新 100 筆裡的模型
+       仍要開 Template 分頁，否則會跳到金鑰 API 分頁看到空狀態；找不到計數時預設金鑰 API */
+    const breakdown = (overview?.model_breakdown ?? []).find((entry) => entry.model_name === modelName)
+      ?? (overview?.model_breakdown ?? []).find((entry) => modelKey(entry.model_name) === modelKey(modelName));
+    const onlyTemplateCalls = breakdown != null && (breakdown.proxy_calls ?? 0) === 0 && (breakdown.template_calls ?? 0) > 0;
+    setDetailTab(onlyTemplateCalls ? "template" : "proxy");
     setStatusFilter("all");
     setQuery(modelName);
+    /* 模型篩選交給後端：只在最新 100 筆裡找的話，使用次數少的模型點進去常常一筆都沒有 */
+    setDrillModel(modelName);
   };
 
   const openAttention = (target) => {
@@ -965,6 +1284,8 @@ export default function AiMonitoringPage() {
       setStatusFilter(target === "api-errors" ? "error" : "all");
     }
     setQuery("");
+    /* 告警跳轉是新的篩選：清掉模型下鑽，否則查詢還帶著上一個模型的 modelName */
+    setDrillModel(null);
     setDetailFocusRequest((current) => current + 1);
   };
 
@@ -982,6 +1303,16 @@ export default function AiMonitoringPage() {
             onChange={setPreset}
             ariaLabel={t("AiMonitoringPage.rangeLabel")}
           />
+          <button
+            type="button"
+            className={styles.btnSecondary}
+            onClick={handleExport}
+            disabled={exporting}
+            data-guide="ai-monitoring-export"
+          >
+            <MIcon name="download" size={16} />
+            {exporting ? t("AiMonitoringPage.exporting") : t("AiMonitoringPage.exportCsv")}
+          </button>
           {grafanaUrl && (
             <a className={styles.linkBtn} href={grafanaUrl} target="_blank" rel="noopener noreferrer">
               <MIcon name="open_in_new" size={16} />
@@ -1036,7 +1367,7 @@ export default function AiMonitoringPage() {
               <SegmentedControl options={TREND_OPTIONS} value={trendMetric} onChange={setTrendMetric} ariaLabel={t("AiMonitoringPage.trendMetricLabel")} />
             </div>
           </div>
-          <TrendChart series={overview?.series} bucket={overview?.bucket ?? presetToBucket(preset)} loading={overviewLoading} metric={trendMetric} t={t} />
+          <TrendChart series={overview?.series} bucket={overview?.bucket ?? presetToBucket(preset)} loading={overviewLoading} metric={trendMetric} t={t} startDate={overview?.start_date} endDate={overview?.end_date} />
         </div>
         {(overviewLoading || runtimeLoading || attentionItems.length > 0) && (
           <CompactHealthPanel items={attentionItems} loading={overviewLoading || runtimeLoading} t={t} onOpen={openAttention} />
@@ -1054,11 +1385,11 @@ export default function AiMonitoringPage() {
               value: item.key,
               label: item.label,
               icon: item.icon,
-              badge: detailRetry[item.key] ? "—" : formatNumber(item.count),
+              badge: (detailRetry[item.key] || detailLoadingByTab[item.key]) ? "—" : formatNumber(item.count),
               buttonProps: item.buttonProps,
             }))}
             value={detailTab}
-            onChange={(key) => { setDetailTab(key); setQuery(""); }}
+            onChange={(key) => { setDetailTab(key); setQuery(""); setDrillModel(null); setStatusFilter("all"); }}
             ariaLabel={t("AiMonitoringPage.detailTitle")}
           />
           <div className={styles.detailToolbar}>
@@ -1070,11 +1401,22 @@ export default function AiMonitoringPage() {
                 ariaLabel={t("AiMonitoringPage.statusFilterLabel")}
               />
             ) : null}
-            <ToolbarSearch value={query} onChange={setQuery} placeholder={detailPlaceholder} clearable className={styles.detailSearch} />
+            <ToolbarSearch value={query} onChange={(value) => { setQuery(value); setDrillModel(null); }} placeholder={detailPlaceholder} clearable className={styles.detailSearch} />
           </div>
         </div>
         <div className={styles.detailContent}>
-          {detailLoading ? <LoadingState /> : <DetailTable tab={detailTab} calls={detailTab === "template" ? templateCalls : proxyCalls} users={users} modelRows={modelRows} query={query} statusFilter={statusFilter} onModelSelect={selectModel} onClearFilters={() => { setQuery(""); setStatusFilter("all"); }} onRetry={detailRetry[detailTab]} t={t} />}
+          {(detailTab === "proxy" || detailTab === "template")
+            && !detailLoading
+            && !detailRetry[detailTab]
+            && counts[detailTab] > (detailTab === "template" ? templateCalls.length : proxyCalls.length) ? (
+            <p className={styles.detailDescription}>
+              {t("AiMonitoringPage.latestOnlyNotice", {
+                shown: formatNumber(detailTab === "template" ? templateCalls.length : proxyCalls.length),
+                total: formatNumber(counts[detailTab]),
+              })}
+            </p>
+          ) : null}
+          {detailLoading ? <LoadingState /> : <DetailTable tab={detailTab} calls={detailTab === "template" ? templateCalls : proxyCalls} users={users} modelRows={modelRows} query={query} statusFilter={statusFilter} onModelSelect={selectModel} onClearFilters={() => { setQuery(""); setStatusFilter("all"); setDrillModel(null); }} onRetry={detailRetry[detailTab]} t={t} />}
         </div>
       </section>
     </div>

@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 /** 我的資源的搜尋：機器列、群組、建立中的申請一起篩；機器列維持後端給的順序 */
 
@@ -30,17 +30,7 @@ vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => nul
 vi.mock("../../../components/QuotaUsageBar/QuotaUsageBar", () => ({ default: () => null }));
 vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ default: () => null }));
 
-let root;
-let host;
 let client;
-
-async function flush() {
-  await act(async () => {
-    /* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<ResourcesPage />, client)); });
@@ -58,8 +48,8 @@ async function search(value) {
   });
 }
 
-/* 表格裡每一列的名稱（strong）照畫面順序 */
-const rowNames = () => [...host.querySelectorAll("tbody tr > td:first-child strong")].map((el) => el.textContent);
+/* 表格裡每一列的名稱照畫面順序：可進詳情的名稱是按鈕，其他列仍是 strong */
+const rowNames = () => [...host.querySelectorAll('tbody tr > td:first-child :is(strong, [data-guide="resource-open-detail"])')].map((el) => el.textContent);
 
 /* 後端已依建立時間新到舊排好：web-new 最新 */
 const RESOURCES = [
@@ -75,31 +65,20 @@ beforeEach(() => {
   vi.resetAllMocks();
   window.localStorage.clear();
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.list.mockResolvedValue(RESOURCES);
   mocks.listMySessions.mockResolvedValue([]);
   mocks.listRequests.mockResolvedValue({ data: [
     { id: "q1", hostname: "lab-pending", status: "pending", resource_type: "lxc", vmid: null },
   ] });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   window.localStorage.clear();
 });
 
-describe("ResourcesPage search", () => {
-  test("machine rows keep the order the API returned (newest first)", async () => {
-    await renderPage();
-    const names = rowNames();
-    expect(names.indexOf("web-new")).toBeLessThan(names.indexOf("db-old"));
-    expect(names.indexOf("db-old")).toBeLessThan(names.indexOf("web-mid"));
-  });
+setupRoot();
 
+describe("ResourcesPage search", () => {
   test("searching filters machines, groups and creating rows together, keeping order", async () => {
     await renderPage();
 

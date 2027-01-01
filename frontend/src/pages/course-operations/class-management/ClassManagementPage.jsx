@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import LoadingState from "../../../components/LoadingState/LoadingState";
 import MIcon from "../../../components/MIcon";
 import EmptyState from "../../../components/EmptyState/EmptyState";
+import ErrorState from "../../../components/ErrorState/ErrorState";
 import { TeachingClassesService } from "../../../services/teachingClasses";
 import { useTeachingClassCacheUpdater, useTeachingClassesQuery } from "../../../queries/teachingClasses";
 import { useToast } from "../../../hooks/useToast";
@@ -161,7 +162,8 @@ export default function ClassManagementPage() {
     if (!targets.length || batchProgress) return;
     const names = targets.map((item) => item.name);
     const rest = names.length - BATCH_NAME_PREVIEW;
-    const machines = targets.reduce((sum, item) => sum + (item.totalMachines || 0), 0);
+    /* totalMachines 是名單人數 × 節點數的預計台數，跟機器有沒有建出來無關：確認框只能用已建好的台數 */
+    const machines = targets.reduce((sum, item) => sum + (item.readyMachines || 0), 0);
     const ok = await confirm({
       title: t("ClassManagementPage.batchArchiveTitle", { count: targets.length }),
       message: `${t("ClassManagementPage.batchArchiveDesc", { machines })}\n${joinList(names.slice(0, BATCH_NAME_PREVIEW))}${rest > 0 ? ` ${t("ClassManagementPage.batchNamesMore", { count: rest })}` : ""}`,
@@ -179,7 +181,10 @@ export default function ClassManagementPage() {
       .filter((result) => result.ok)
       .reduce((sum, result) => sum + (result.value?.reclaim?.failed?.length ?? 0), 0);
     if (res.failed > 0) {
-      toast.error(t("ClassManagementPage.batchArchiveFailedKeptToast", { succeeded: res.succeeded, failed: res.failed }));
+      /* 有班封存失敗時也不能略過回收未送出的提醒：兩種情況合併在同一則訊息裡 */
+      toast.error(reclaimFailed > 0
+        ? t("ClassManagementPage.batchArchiveFailedWithReclaimToast", { succeeded: res.succeeded, failed: res.failed, machines: reclaimFailed })
+        : t("ClassManagementPage.batchArchiveFailedKeptToast", { succeeded: res.succeeded, failed: res.failed }));
     } else if (reclaimFailed > 0) {
       toast.error(t("ClassManagementPage.batchArchivedReclaimFailedToast", { count: res.succeeded, machines: reclaimFailed }));
     } else {
@@ -236,7 +241,7 @@ export default function ClassManagementPage() {
       {archivedCount > 0 && <label className={styles.archivedToggle} data-guide="class-mgmt-archived"><input type="checkbox" checked={showArchived} onChange={(event) => { setShowArchived(event.target.checked); if (!event.target.checked) setStatus("all"); }} />{t("ClassManagementPage.showArchived", { count: archivedCount })}</label>}
     </DataToolbar>
 
-    {loading ? <LoadingState fullPage text={t("ClassManagementPage.loadingText")} /> : rows.length ? <section className={styles.classCardGrid}>
+    {loading ? <LoadingState fullPage text={t("ClassManagementPage.loadingText")} /> : classesView.error ? <ErrorState onRetry={classesView.retry} /> : rows.length ? <section className={styles.classCardGrid}>
       {rows.map((item) => {
         const setupReady = setupChecklist(item).filter(Boolean).length;
         const selectable = item.status !== "archived";
@@ -277,11 +282,17 @@ export default function ClassManagementPage() {
         />}
         </div>;
       })}
-    </section> : <EmptyState
+    </section> : visible.length === 0 && archivedCount > 0 ? <EmptyState
+      /* 全部都已封存、又預設隱藏已結束：不是被搜尋或篩選擋掉的，清除篩選也救不回來 */
       icon="school"
-      title={classes.length ? t("ClassManagementPage.emptyFilteredTitle") : t("ClassManagementPage.emptyTitle")}
-      description={classes.length ? undefined : t("ClassManagementPage.emptyDescription")}
-      action={classes.length
+      title={t("ClassManagementPage.emptyArchivedOnlyTitle")}
+      description={t("ClassManagementPage.emptyArchivedOnlyDescription")}
+      action={<button type="button" className={styles.btnSecondary} onClick={() => { setShowArchived(true); setStatus("all"); setQuery(""); }}><MIcon name="history" size={16} />{t("ClassManagementPage.showArchived", { count: archivedCount })}</button>}
+    /> : <EmptyState
+      icon="school"
+      title={visible.length ? t("ClassManagementPage.emptyFilteredTitle") : t("ClassManagementPage.emptyTitle")}
+      description={visible.length ? undefined : t("ClassManagementPage.emptyDescription")}
+      action={visible.length
         ? <button type="button" className={styles.btnSecondary} onClick={() => { setQuery(""); setStatus("all"); }}><MIcon name="filter_alt_off" size={16} />{t("EmptyState.clearFilters", { ns: "common" })}</button>
         : <button type="button" className={styles.btnPrimary} onClick={() => navigate("/class-setup")}><MIcon name="add" size={17} />{t("ClassManagementPage.createClass")}</button>}
     />}

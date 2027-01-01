@@ -31,6 +31,10 @@ FAIL_CLOSED_SCOPES = frozenset(
         "pwd-recovery",
         "pwd-reset",
         "signup",
+        # 改密碼與停用兩步驟驗證只靠目前密碼／6 位數驗證碼把關，本身沒有
+        # 失敗次數限制；Redis 故障時放行等於把暴力猜碼的唯一防線拿掉。
+        "password-change",
+        "totp-disable",
     }
 )
 

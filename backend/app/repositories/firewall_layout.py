@@ -3,6 +3,8 @@
 import uuid
 from datetime import datetime, timezone
 
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import StaleDataError
 from sqlmodel import Session, and_, select
 
 from app.models import Resource
@@ -33,7 +35,57 @@ def get_node(
             FirewallLayout.node_type == node_type,
         )
     )
-    return session.exec(stmt).first()
+    # 重讀時要拿到資料庫現況：savepoint 回滾後 identity map 裡可能還留著
+    # 已被刪除的佈局物件，populate_existing 讓查詢真的去資料庫取列，
+    # 列已不存在時回傳 None，而不是把舊物件當成還在。
+    return session.exec(stmt.execution_options(populate_existing=True)).first()
+
+
+def _apply_node(
+    *,
+    session: Session,
+    user_id: uuid.UUID,
+    vmid: int | None,
+    node_type: str,
+    position_x: float,
+    position_y: float,
+    now: datetime,
+) -> None:
+    """寫入一個節點並 flush，讓唯一／外鍵衝突在此時就被抓到，而不是等到整批 commit。"""
+    existing = get_node(
+        session=session, user_id=user_id, vmid=vmid, node_type=node_type
+    )
+    if existing:
+        existing.position_x = position_x
+        existing.position_y = position_y
+        existing.updated_at = now
+        session.add(existing)
+    else:
+        session.add(
+            FirewallLayout(
+                user_id=user_id,
+                vmid=vmid,
+                node_type=node_type,
+                position_x=position_x,
+                position_y=position_y,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    session.flush()
+
+
+def _resource_exists_in_db(*, session: Session, vmid: int) -> bool:
+    """直接查資料庫確認機器還在，不用 ``session.get`` 的 identity map 快取。
+
+    檢查與寫入之間機器被另一個交易刪除時，session 裡若還持有該 Resource
+    物件，``session.get`` 會回傳快取、誤以為機器還在；這裡改查
+    ``resources`` 表的現況，列已被刪除就回傳 False。
+    """
+    return (
+        session.exec(select(Resource.vmid).where(Resource.vmid == vmid)).first()
+        is not None
+    )
 
 
 def upsert_layout_batch(
@@ -46,6 +98,11 @@ def upsert_layout_batch(
 
     gateway 節點一律不帶 vmid；VM 節點必須對應現存資源（vmid 是 FK），
     前端送來已不存在的機器座標直接略過。
+
+    每個節點各自包一層 savepoint 並 flush：兩個請求同時新增同一個節點時，
+    後到的那個在 flush 時撞上唯一約束，只回滾自己那一層、重讀既有列後更新，
+    不會把整批其他節點一起回滾；檢查之後機器被刪導致外鍵衝突時，機器已不存在
+    就略過該節點。
     """
     now = datetime.now(timezone.utc)
     for node_data in nodes:
@@ -58,25 +115,39 @@ def upsert_layout_batch(
         position_x = node_data["position_x"]
         position_y = node_data["position_y"]
 
-        existing = get_node(
-            session=session, user_id=user_id, vmid=vmid, node_type=node_type
-        )
-        if existing:
-            existing.position_x = position_x
-            existing.position_y = position_y
-            existing.updated_at = now
-            session.add(existing)
-        else:
-            node = FirewallLayout(
-                user_id=user_id,
-                vmid=vmid,
-                node_type=node_type,
-                position_x=position_x,
-                position_y=position_y,
-                created_at=now,
-                updated_at=now,
-            )
-            session.add(node)
+        try:
+            with session.begin_nested():
+                _apply_node(
+                    session=session,
+                    user_id=user_id,
+                    vmid=vmid,
+                    node_type=node_type,
+                    position_x=position_x,
+                    position_y=position_y,
+                    now=now,
+                )
+        except (IntegrityError, StaleDataError):
+            # 檢查與寫入之間，另一個請求先存了同一個節點，或機器被刪了。
+            # 既有佈局列隨機器刪除而 CASCADE 掉時，更新 0 列會拋
+            # StaleDataError；新增時外鍵違反則拋 IntegrityError，兩種都要接住。
+            if (
+                node_type != "gateway"
+                and vmid is not None
+                and not _resource_exists_in_db(session=session, vmid=vmid)
+            ):
+                continue
+            # 重讀後更新既有列（或重試新增）；仍衝突就往外拋，不吞掉。
+            # get_node 帶 populate_existing，重讀到的是資料庫現況。
+            with session.begin_nested():
+                _apply_node(
+                    session=session,
+                    user_id=user_id,
+                    vmid=vmid,
+                    node_type=node_type,
+                    position_x=position_x,
+                    position_y=position_y,
+                    now=now,
+                )
 
     session.commit()
 

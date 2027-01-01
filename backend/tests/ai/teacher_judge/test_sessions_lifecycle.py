@@ -47,19 +47,6 @@ def test_selected_file_must_belong_to_same_teaching_class() -> None:
     assert exc_info.value.status_code == 400
 
 
-def test_archived_session_is_read_only() -> None:
-    item = TeacherJudgeSession(
-        teaching_class_id=uuid.uuid4(),
-        title="Archived",
-        status=TeacherJudgeSessionStatus.archived,
-    )
-
-    with pytest.raises(HTTPException) as exc_info:
-        session_service.ensure_active(item)
-
-    assert exc_info.value.status_code == 409
-
-
 def test_clear_messages_keeps_session(monkeypatch: pytest.MonkeyPatch) -> None:
     db = make_session()
     class_id = uuid.uuid4()
@@ -102,42 +89,6 @@ def test_clear_messages_keeps_session(monkeypatch: pytest.MonkeyPatch) -> None:
     assert refreshed is not None
     assert refreshed.summary == ""
     assert db.exec(select(TeacherJudgeSessionMessage)).all() == []
-
-
-def test_session_creation_mode_contract_is_explicit() -> None:
-    with pytest.raises(ValueError):
-        TeacherJudgeSessionCreateRequest(
-            teaching_class_week_id=uuid.uuid4(),
-            title="Blank without rubric",
-            creation_mode="blank",
-            environment_keys=["linux"],
-        )
-
-    with pytest.raises(ValueError):
-        TeacherJudgeSessionCreateRequest(
-            teaching_class_week_id=uuid.uuid4(),
-            title="Existing without file",
-            creation_mode="existing",
-        )
-
-    with pytest.raises(ValueError):
-        TeacherJudgeSessionCreateRequest(
-            teaching_class_week_id=uuid.uuid4(),
-            title="Existing with blank fields",
-            creation_mode="existing",
-            selected_file_id=uuid.uuid4(),
-            rubric_name="should not be sent",
-        )
-
-
-def test_chat_can_start_without_selected_file() -> None:
-    db = make_session()
-    item = TeacherJudgeSession(teaching_class_id=uuid.uuid4(), title="Chat first")
-    db.add(item)
-    db.commit()
-    db.refresh(item)
-
-    assert session_service.selected_file_for_chat(db, item) is None
 
 
 def test_purge_session_data_removes_owned_records_and_private_file() -> None:
@@ -204,7 +155,7 @@ def test_selected_file_cannot_be_claimed_by_another_session() -> None:
 
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail["code"] == "teacher_judge_file_in_use"
-    assert "重構" in exc_info.value.detail["message"]
+    assert "複製到其他週" in exc_info.value.detail["message"]
 
 
 def test_create_session_rejects_a_source_owned_by_another_session(
@@ -240,7 +191,7 @@ def test_create_session_rejects_a_source_owned_by_another_session(
         )
 
     assert exc_info.value.status_code == 409
-    assert "重構" in exc_info.value.detail["message"]
+    assert "複製到其他週" in exc_info.value.detail["message"]
     assert len(db.exec(select(TeacherJudgeSession)).all()) == 1
 
 

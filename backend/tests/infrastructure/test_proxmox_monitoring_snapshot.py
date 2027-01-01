@@ -44,8 +44,10 @@ def test_collect_monitoring_snapshot_fetches_each_connection_once(
 
     snapshot = operations.collect_monitoring_snapshot()
 
-    assert snapshot.nodes == [{"node": "pve1", "status": "online"}]
-    assert snapshot.resources == [{"vmid": 100, "pool": "campus", "type": "qemu"}]
+    assert snapshot.nodes == [{"node": "pve1", "status": "online", "connection_id": 1}]
+    assert snapshot.resources == [
+        {"vmid": 100, "pool": "campus", "type": "qemu", "connection_id": 1}
+    ]
     assert snapshot.failed_connections == 0
     assert snapshot.total_connections == 1
     assert client.nodes.calls == 1
@@ -74,7 +76,7 @@ def test_collect_monitoring_snapshot_preserves_partial_connection_failure(
 
     assert snapshot.failed_connections == 1
     assert snapshot.total_connections == 2
-    assert snapshot.nodes == [{"node": "pve1", "status": "online"}]
+    assert snapshot.nodes == [{"node": "pve1", "status": "online", "connection_id": 1}]
 
 
 def test_collect_monitoring_snapshot_raises_when_all_connections_fail(
@@ -84,8 +86,13 @@ def test_collect_monitoring_snapshot_raises_when_all_connections_fail(
     monkeypatch.setattr(
         operations,
         "get_proxmox_api",
-        lambda _key: (_ for _ in ()).throw(RuntimeError("unavailable")),
+        lambda _key: (_ for _ in ()).throw(
+            RuntimeError("TCP connection failed for pve1 (192.168.10.11)")
+        ),
     )
 
-    with pytest.raises(ProxmoxError, match="All Proxmox connections are unavailable"):
+    with pytest.raises(ProxmoxError) as exc_info:
         operations.collect_monitoring_snapshot()
+    # 對外訊息不可把底層例外（節點名稱、內部 IP）帶出去
+    assert "192.168.10.11" not in exc_info.value.message
+    assert "pve1" not in exc_info.value.message

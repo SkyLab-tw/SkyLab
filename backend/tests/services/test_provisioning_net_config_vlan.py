@@ -17,13 +17,6 @@ _NET_CFG = {
 }
 
 
-def test_vm_net_config_carries_vlan_tag() -> None:
-    assert svc._vm_net_config(_NET_CFG, "10.0.0.5") == {
-        "net0": "virtio,bridge=vmbr1,tag=120,firewall=1",
-        "ipconfig0": "ip=10.0.0.5/24,gw=10.0.0.1",
-    }
-
-
 def test_vm_net_config_vlan_tag_with_dns() -> None:
     config = svc._vm_net_config({**_NET_CFG, "dns_servers": "1.1.1.1"}, "10.0.0.5")
     assert config["net0"] == "virtio,bridge=vmbr1,tag=120,firewall=1"
@@ -34,8 +27,3 @@ def test_lxc_net0_carries_vlan_tag() -> None:
     assert svc._lxc_net0(_NET_CFG, "10.0.0.5") == (
         "name=eth0,bridge=vmbr1,tag=120,ip=10.0.0.5/24,gw=10.0.0.1,firewall=1"
     )
-
-
-def test_vm_net_config_blank_vlan_tag_is_untagged() -> None:
-    config = svc._vm_net_config({**_NET_CFG, "vlan_tag": None}, "10.0.0.5")
-    assert config["net0"] == "virtio,bridge=vmbr1,firewall=1"

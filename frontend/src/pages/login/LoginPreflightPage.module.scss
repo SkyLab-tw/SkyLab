@@ -206,11 +206,17 @@
 .ring_fail {
   border-color: var(--color-danger);
   background: var(--color-danger);
-  color: var(--color-text-on-primary);
+  color: var(--color-text-on-danger);
   animation: ring-pop 0.28s ease-out;
 }
 
 .ring_skipped {
+  border-color: var(--color-status-neutral);
+  color: var(--color-status-neutral);
+}
+
+/* 檢查請求本身失敗、沒拿到任何結果：中性灰，不畫成失敗的紅 */
+.ring_unknown {
   border-color: var(--color-status-neutral);
   color: var(--color-status-neutral);
 }
@@ -258,6 +264,11 @@
 }
 
 .rowStatus_skipped {
+  color: var(--color-status-neutral);
+  background: color-mix(in srgb, var(--color-status-neutral) 12%, transparent);
+}
+
+.rowStatus_unknown {
   color: var(--color-status-neutral);
   background: color-mix(in srgb, var(--color-status-neutral) 12%, transparent);
 }

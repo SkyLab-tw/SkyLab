@@ -24,7 +24,7 @@ Class and course machines are assigned by your teacher; you do not request them 
 
 1. Click **Request Resource** at the top right (or **Request Now** when you have no requests yet). **Request Resource** on My Resources opens the same form.
 2. The **Request VM / Container** form opens, with a summary card on the right that updates as you fill it.
-3. To leave without submitting, click **Back** or **Cancel**.
+3. To leave without submitting, click **Back** or **Cancel**. If you have already filled something in, SkyLab asks before discarding it; leaving through the sidebar or reloading the page asks as well.
 
 ![Open the request form (numbers match the steps above)](/manual-shots/en/my-requests/s01.webp)
 
@@ -124,10 +124,10 @@ You can cancel while a request is pending, or approved but not yet created. Once
 
 ### Retry a failed creation
 
-1. A request showing **Setup Failed** has a **Retry** button.
+1. A request showing **Setup Failed** or **Machine Error** has a **Retry** button.
 2. Click it; creation starts again and the status updates by itself.
 
-If the status is **Machine Error**, the machine was created but something went wrong afterwards. Retry is not possible: click **Go to My Resources** and start or delete the machine there.
+If the status is **Machine Error**, the machine was created but something went wrong afterwards. Click **Retry** to start it again; **Go to My Resources** is in the ⋮ menu, where you can start or delete the machine there.
 
 ![Retry a failed creation (numbers match the steps above)](/manual-shots/en/my-requests/s10.webp)
 

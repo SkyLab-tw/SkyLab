@@ -7,8 +7,7 @@ from collections.abc import Iterator
 from datetime import date, time, timedelta
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.exceptions import ConflictError
 from app.models import (
@@ -20,6 +19,7 @@ from app.models import (
 )
 from app.models.base import get_datetime_utc
 from app.services.network import ip_management_service
+from tests.utils.sqlite import sqlite_engine
 
 BASE = {
     "cidr": "10.20.0.0/24",
@@ -31,12 +31,7 @@ BASE = {
 
 @pytest.fixture
 def session() -> Iterator[Session]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     try:
         with Session(engine) as db:
             ip_management_service.upsert_subnet_config(db, **BASE)

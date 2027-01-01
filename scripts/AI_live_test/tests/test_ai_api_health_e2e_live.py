@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 
 import httpx
 from ai_api_live import health_cli
@@ -46,6 +47,15 @@ def build_proxy(*, admin=False, bugs=None) -> FullProxy:
 
 
 def run_main(monkeypatch, tmp_path, proxy, argv):
+    # 只用暫存 env 檔：行程環境的 CCAI_API_KEY_* 會覆蓋檔案的值，
+    # 匯出過真金鑰的 shell 會讓假代理回 401。
+    for name in list(os.environ):
+        if name.startswith("CCAI_API_KEY_") or name in {
+            "AI_API_PUBLIC_BASE_URL",
+            "AI_API_CAPACITY",
+            "AI_API_SEATS",
+        }:
+            monkeypatch.delenv(name, raising=False)
     original_client = httpx.AsyncClient
     monkeypatch.setattr(
         health_cli.httpx,
@@ -67,7 +77,7 @@ def run_main(monkeypatch, tmp_path, proxy, argv):
     code = health_cli.main(
         ["--env-file", str(env), "--report-file", str(report), *SCALED_ARGS, *argv]
     )
-    return code, json.loads(report.read_text())
+    return code, json.loads(report.read_text(encoding="utf-8"))
 
 
 def statuses(report):
@@ -100,6 +110,17 @@ def test_quick_profile_runs_every_selected_check(monkeypatch, tmp_path, capsys):
     assert "ccai_key" not in out + json.dumps(report)
 
 
+def test_run_main_ignores_polluted_process_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("CCAI_API_KEY_01", "ccai_polluted01")
+    monkeypatch.setenv("CCAI_API_KEY_02", "ccai_polluted02")
+    monkeypatch.setenv("AI_API_PUBLIC_BASE_URL", "https://polluted.example/api/v1")
+    code, report = run_main(
+        monkeypatch, tmp_path, build_proxy(), ["--only", "pre.models"]
+    )
+    assert code == 0
+    assert statuses(report)["pre.models"] == "PASS"
+
+
 def test_full_profile_with_admin_key_and_yes(monkeypatch, tmp_path, capsys):
     proxy = build_proxy(admin=True)
     code, report = run_main(
@@ -111,6 +132,8 @@ def test_full_profile_with_admin_key_and_yes(monkeypatch, tmp_path, capsys):
             "full",
             "--yes",
             "--allow-admin",
+            "--unlimited-model",
+            "free",
             "--duration",
             "0.5",
             "--prompt-tokens",

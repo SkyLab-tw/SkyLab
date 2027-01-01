@@ -64,6 +64,13 @@ def validate_proposal_machine_nodes(
     """
     class_nodes = load_class_machine_nodes(session, teaching_class_id)
     valid_node_keys = {node.node_key for node in class_nodes}
+    # A class with exactly one machine has no choice to make: fill the
+    # unique node for auto items the model left blank instead of discarding
+    # the whole turn. With several machines the missing node is a real
+    # teacher decision and is still reported below.
+    only_node_key = (
+        next(iter(valid_node_keys), None) if len(valid_node_keys) == 1 else None
+    )
     invalid_node_keys: set[str] = set()
     missing_target_item_ids: list[str] = []
     machine_contract_issues: dict[str, list[str]] = {}
@@ -73,6 +80,13 @@ def validate_proposal_machine_nodes(
         candidate = raw.get("item")
         candidate = candidate if isinstance(candidate, dict) else raw
         node_key = str(candidate.get("target_node_key") or "").strip()
+        if (
+            only_node_key is not None
+            and not node_key
+            and str(candidate.get("detectable") or "").strip().lower() == "auto"
+        ):
+            candidate["target_node_key"] = only_node_key
+            node_key = only_node_key
         if node_key and node_key not in valid_node_keys:
             invalid_node_keys.add(node_key)
         peer_node_key = str(candidate.get("peer_node_key") or "").strip()

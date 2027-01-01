@@ -1,18 +1,19 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import UserGuide from "./UserGuide";
 import { USER_GUIDE_START_EVENT } from "./routeGuides";
+import { root, setupRoot } from "../../testUtils";
 
 const state = vi.hoisted(() => ({ user: null, updateUser: vi.fn(), markSeen: vi.fn() }));
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => state }));
 vi.mock("../../services/account", () => ({ AccountService: { markUserGuideSeen: state.markSeen } }));
-vi.mock("react-router-dom", () => ({ useLocation: () => ({ pathname: "/my-requests" }) }));
+vi.mock("react-router-dom", () => ({
+  useLocation: () => ({ pathname: "/my-requests" }),
+  useSearchParams: () => [new URLSearchParams(""), () => {}],
+}));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 
-let root;
-let host;
 let back;
 
 /* 申請列表頁：按「建立申請」才把表單（含返回鈕）放進 DOM，跟真的頁面一樣 */
@@ -33,7 +34,6 @@ function mountRequestsPage() {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   localStorage.clear();
   sessionStorage.clear();
@@ -41,16 +41,14 @@ beforeEach(() => {
   state.markSeen.mockReset().mockResolvedValue({ seen_user_guides: ["my-requests"] });
   state.updateUser.mockReset();
   mountRequestsPage();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   vi.useRealTimers();
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 /* 自動開導覽要等頁面目標出現（500ms 起跳），聚光框位置再等 360ms 的定位校正才會畫出面板。
    act 結束時才會重繪，所以分兩段推時間：先讓導覽打開，再讓聚光框定位 */

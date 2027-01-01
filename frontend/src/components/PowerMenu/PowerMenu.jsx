@@ -48,12 +48,20 @@ export default function PowerMenu({
     poweredOn: resource?.status === "running" || resource?.status === "starting",
     stopped: resource?.status === "stopped" || resource?.status === "paused",
   };
-  /* 個人申請的使用時段沒開始／已結束：後端一定擋開機，選單先把開機停用並講原因 */
+  /* 不能開機的原因（班級非 active、到期、時段沒開始／已結束）：後端一定擋開機，選單先把開機停用並講原因 */
   const windowBlocked = resource?.status !== "running" ? resource?.start_blocked_reason ?? null : null;
-  const entries = items ?? ITEMS.map((item) => ({
+  const blockedNoteKey = {
+    class_inactive: "PowerMenu.classInactive",
+    expired: "PowerMenu.expired",
+    window_ended: "PowerMenu.windowEnded",
+    window_not_started: "PowerMenu.windowNotStarted",
+  }[windowBlocked];
+  /* LXC 在 PVE 沒有 reset 端點（只有 qemu 有），給容器列出強制重置按了一定失敗：不列出來，改用重新啟動 */
+  const isLxc = resource?.type === "lxc";
+  const entries = (items ?? ITEMS.map((item) => ({
     ...item,
     disabled: !enabled[item.needs] || (item.action === "start" && Boolean(windowBlocked)),
-  }));
+  }))).filter((entry) => !(isLxc && entry.action === "reset"));
 
   const className = [
     styles.powerMenu,
@@ -75,10 +83,10 @@ export default function PowerMenu({
       onClick={(e) => e.stopPropagation()}
     >
       <div className={styles.powerMenuTitle} aria-hidden="true">{menuTitle}</div>
-      {!items && windowBlocked && (
+      {!items && blockedNoteKey && (
         <div className={styles.powerMenuNote}>
           <MIcon name="event_busy" size={14} />
-          {t(windowBlocked === "window_ended" ? "PowerMenu.windowEnded" : "PowerMenu.windowNotStarted")}
+          {t(blockedNoteKey)}
         </div>
       )}
       <div className={styles.powerMenuGrid}>

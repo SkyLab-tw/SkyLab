@@ -81,6 +81,8 @@ schema 維持在第三正規化（3NF）。每個階段各解決一類問題：
 | `resources.allocation_scope` | 班級連結被清除後仍保持 `teaching_class`，因此不是由 `teaching_class_id` 決定 | 由 resource repository 連同 `control_policy` 一起設定。 |
 | JSON 文件（`task_records.payload / result`、`teacher_judge_*_json`、`batch_provision_jobs.template_params`、`course_environment_versions.draft_data`、`resources.guest_os`） | 整份存取的不透明文件，不會逐項查詢 | 視為單一值；一旦需要逐項查詢就改成子表。 |
 
+`ip_allocation` 也會留著已經沒有機器在用的位址。機器的 IP 釋放後，那一列會以 `purpose = "released"` 留下來，因為其他機器的防火牆規則可能還放行這個位址，不能讓新機器繼承這些存取權。這種列的 `vmid`、`resource_vmid`、`reservation_key` 與 `teaching_class_id` 都是 `NULL`，`allocated_at` 記的是位址釋放的時間，不是配發的時間。`peer_rule_cleanup` 確認那些規則都清完後才刪除這一列，位址到那時才能重新配發。還原成班級或快速練習預留的 IP 不會這樣保留。
+
 單列設定表（`governance_config`、`proxmox_config`、`quota_config`、`ldap_config` 等）欄位很多，但只有一列 `id = 1`，列與列之間不存在相依。
 
 ## schema 變更檢查清單
@@ -126,6 +128,8 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 程序取消、背景執行器拒收與 stale 回收只收尾尚未完成的目標，保留已提交結果。硬中斷仍可能遺失尚未提交的短週期結果；已接受但尚未建立 child runs 的 batch 也由既有 stale 排程回收。AI 分析訊息保存與 `ai_api_usage` 相同的 request ID，可經來源檔案／分析版本連回 artifact、batch、run 與 target。
 
 升級會搬移既有目標快照、前置失敗與結果，不推造未觀察到的 target 完成時間或 batch 請求時間；無結果的歷史終態目標標記 `legacy_result_missing`。舊 JSON 保留原始內容，downgrade 會先將新 target 結果與教師覆核還原到 run JSON。資料仍遵循既有 class／artifact／run 刪除關聯，並非永久保留的稽核封存。
+
+`tjrec02` 修復已經跑過舊版 `tjrec01` 的資料庫：把 `fk_teacher_judge_batches_session_same_class` 刪掉再重建（名稱與內容不變），讓複合外鍵排在單欄的 `ON DELETE SET NULL` 外鍵之後；並從 run 的原始 JSON 補回舊版回填誤寫成 NULL 的 exit_code 0。降版不做任何事：約束定義沒有變，改回舊的建立順序只會把刪對話的錯誤帶回來。
 
 ## 一週多個上課時段的課表（`clsslot01`）
 
@@ -212,14 +216,66 @@ batch 的 `timing.total_seconds` 為接受執行到所有 child runs 進入終�
 
 ## 操作租約與 GPU 搬移預留（`oplease01_vm_ops`、`oplease02_pending_tasks`、`oplease03_legacy_backfill`、`gpustor01_gpu_move_storage`）
 
-`resource_operation_leases` 是跨程式、以 VM 為範圍的 PVE 設定變更互斥鎖。原有欄位為 `vmid`（主鍵）、`operation`、`owner`（本次操作的唯一 token）與 `expires_at`（帶時區），並有 `ix_resource_operation_leases_expires_at` 索引。取得與釋放都是短交易，PVE 呼叫在取得交易 commit 後執行；過期列只有在沒有持久的待處理任務圍欄，且沒有仍在作用中的待處理工作階段時，才可由其他操作接管；舊擁有者也不能釋放別人的租約。
+`resource_operation_leases` 是跨程式、以 VM 為範圍的 PVE 設定變更互斥鎖。原有欄位為 `vmid`（主鍵）、`operation`、`owner`（本次操作的唯一 token）與 `expires_at`（帶時區），並有 `ix_resource_operation_leases_expires_at` 索引。取得與釋放都是短交易，PVE 呼叫在取得交易 commit 後執行；過期列只有在 `pending_tasks`（見下）是空的時候，才可由其他操作接管。還有紀錄的列要先和 PVE 對帳，只要有一筆還沒結清，這台 VM 就算忙碌中。舊擁有者也不能釋放別人的租約。
 
-`oplease02_pending_tasks` 新增 `resource_operation_leases.pending_tasks`，它是不可為 NULL 的 JSON 文字欄位，新插入資料列的預設值是 `[]`。每一筆項目都會紀錄 UPID、節點、擁有者、操作、等待狀態，以及其工作階段是否仍在作用中。每一個任務提交都有唯一的 `fence_id`（包含未知暫存圍欄）；後備寫入與 compare-and-swap 移除都依這個 id 識別，不把空的 task/node 組合當成共享身分。在產生 PVE 任務的呼叫之前，租約會先寫入帶有該 `fence_id` 的未知暫存圍欄；一般或擁有者範圍的寫入其中一項成功後，才允許呼叫 PVE。PVE 回傳的 UPID 會取代同一個暫存項目，因此租約過期或被取代也不會暴露未經圍欄的 UPID。已知的 UPID 只有在 PVE 回報已停止，而且擁有者／操作範圍的 compare-and-swap 仍然相符時，才可以清除。未知或空的 UPID，以及損壞的圍欄資料，都必須 fail closed。僅憑過期不能釋放仍在作用中的工作階段；工作階段停用後，若已知 UPID 已確認停止，才可以重新協調。任務登記失敗時，操作會中止，並嘗試以擁有者範圍的持久化後備寫入，不會只依賴記憶體中的圍欄繼續執行；如果兩個送出前寫入都失敗，則不呼叫 PVE。多個未解析的未知暫存圍欄會保持獨立，互不覆蓋。
+`oplease02_pending_tasks` 新增 `resource_operation_leases.pending_tasks`，它是不可為 NULL 的 JSON 文字欄位，新插入資料列的預設值是 `[]`。每一筆紀錄都是一個圍欄：結清之前擋住這個 VMID，通常是因為 PVE 任務可能還在改動這台機器。`submitted_at` 以下的鍵只有用得到時才會出現：
 
-`oplease02_pending_tasks` 這個 migration 會在新增欄位時，為那個欄位加入前已存在的每一個資料列補上未知的舊版圍欄（`task_id=""`、`node=""`、`unknown=true`、`legacy=true`）。`oplease03_legacy_backfill` 則處理已套用較舊 migration、欄位已存在但資料列仍是 `[]` 的資料庫：它會保守地為那次升版時仍為空的每一個資料列補上圍欄，因為前一個版本只在程式記憶體中保存進行中的 UPID，而且沒有建立時間可證明資料列已閒置。非空的已知或未知圍欄不會被覆寫。這些資料列在管理員檢查 PVE 並明確清除圍欄之前，不能被接管或釋放。內部的 `resource_operation_lease_migration_markers` 會記錄 backfill 狀態，並在降版時記錄修正版本降版邊界的租約資料列快照。沒有中間降版而重複升版時，不會再次為已重新協調或新建立的資料列圍欄。降版到 `oplease02` 會保留 marker 與圍欄，並記錄該邊界；較舊程式隨後可能建立新的 `[]` 資料列或清除現有圍欄。重新升版時，會為快照後新增或變更的 `[]` 資料列補上圍欄，同時保留降版邊界時已閒置或已重新協調的資料列，以及所有非空圍欄。之前 revision 沒有快照的 marker 會觸發保守的整體空列 backfill。新資料列的伺服器預設值仍是 `[]`；`oplease02` 欄位降版仍會刪除該欄位。
+| 鍵 | 意義 |
+| --- | --- |
+| `fence_id` | 這筆紀錄的唯一 id。 |
+| `task_id`、`node` | UPID（還不知道時是空的）與執行任務的節點。 |
+| `unknown` | 還沒有 UPID 時是 `true`：請求正要送出，或送出後沒收到回應。 |
+| `active_wait` | 有程式正在等這個任務結束。 |
+| `owner`、`operation` | 寫下這筆紀錄的那一次租約。 |
+| `context_active` | 寫下這筆紀錄的操作還沒有結束。 |
+| `submitted_at` | 寫下這筆紀錄的時間；有任務時就是送出請求的前一刻。 |
+| `creates` | 只有任務要建立的正是租約這個 VMID 的機器時才有：機器的 `resource_type` 與 `name`，複製的話還有 `source_vmid`。 |
+| `abandoned` | 機器建出來了，但操作後來失敗，把機器交出來等著刪除。 |
+| `started` | PVE 已經確認機器建好，而且平台正要開機，或已經把它開機。 |
+| `reclaim_attempts` | 對帳已經試過幾次刪除這台機器。 |
+| `ip_only` | 沒有任務，只記著這個 VMID 的 IP 還沒釋放。它的 `creates` 裡名稱是空的，所以永遠不會導致刪除機器。 |
+| `legacy` | 由下面說明的 migration 寫入。 |
+
+每一個任務提交都有唯一的 `fence_id`（包含未知暫存圍欄）；後備寫入與 compare-and-swap 移除都依這個 id 識別，不把空的 task/node 組合當成共享身分。在產生 PVE 任務的呼叫之前，租約會先寫入帶有該 `fence_id` 的未知暫存圍欄；一般或擁有者範圍的寫入其中一項成功後，才允許呼叫 PVE。PVE 回傳的 UPID 會取代同一個暫存項目，因此租約過期或被取代也不會暴露未經圍欄的 UPID。確定 PVE 拒絕了請求時，暫存圍欄會再拿掉。紀錄一律用 compare-and-swap 修改，擁有者與操作都要仍然相符；損壞的圍欄資料一律 fail closed。任務登記失敗時，操作會中止，並嘗試以擁有者範圍的持久化後備寫入，不會只依賴記憶體中的圍欄繼續執行；如果兩個送出前寫入都失敗，則不呼叫 PVE。多個未解析的未知暫存圍欄會保持獨立，互不覆蓋。
+
+**圍欄什麼時候拿掉。** 沒有 `creates` 的圍欄，PVE 一回報 UPID 已停止就拿掉。帶 `creates` 的圍欄即使 PVE 已經做完任務，也會留到租約的工作階段結束：程式如果在登記機器之前被中止，這個圍欄就是那台機器與它的 IP 唯一的線索。操作正常結束時，任務已結束的圍欄會拿掉，沒有剩下任何紀錄就釋放這一列。操作因例外結束時，除非確認新機器已經不在，否則這一列會留著它的紀錄：它的建立圍欄，或是收尾時刪不掉機器而另外寫下的一筆。PVE 已經成功建立機器的，紀錄會標成 `abandoned`；租約也會立刻到期，讓對帳可以接手。只要某次建立的結果還不明，同一份租約就拒絕再建立一次這個 VMID（409）。
+
+**對帳**會自動結清操作已經不在的圍欄，不需要管理員處理（`operation_lease_service`、`lease_reconcile_service`）。執行的時機有三個：其他操作要用這個 VMID 時；`create_lxc`、`create_vm` 與 `execute_provision` 建立機器之前；以及排程的刪除任務（`process_pending_deletions_task`）每五分鐘做一次，這一步失敗只記日誌。後兩者以隨機順序處理最多五筆過期的列，超過 15 秒就不再開始下一筆。工作階段從來沒有交代結束的列，要等租約到期十分鐘後才會處理；還活著的工作階段會一直續約，所以到那時它已經不能再用這份租約做任何事。程式等待任務時，每次最多只把租約往後續 15 分鐘，所以程式被中止不會讓一台 VM 被擋住好幾個小時。接著逐一向 PVE 確認每個圍欄的任務結束了沒：
+
+- 有 UPID：PVE 回報任務已停止，或 PVE 已經沒有這筆任務，而且它也不在執行中的清單上。
+- 沒有 UPID：`submitted_at` 之後已經過了十分鐘，而且節點上除了開著的主控台，沒有任何執行中的任務和這個 VMID 有關，也沒有任務正在複製它的來源機器。沒有 `creates` 的圍欄，PVE 上沒有這個 VMID 的機器時也算結束。`ip_only` 的紀錄只需要等滿十分鐘。
+
+問不到 PVE 時圍欄保留，並記一則 WARNING。全部圍欄都結清後，這一列就刪除。
+
+**建到一半的機器。** 帶 `creates` 的圍欄光是任務結束還不夠，因為機器可能已經建出來卻沒有人知道：
+
+| 狀態 | 處理 |
+| --- | --- |
+| PVE 上沒有這個 VMID 的機器 | 圍欄結清。平台上沒有東西登記這個 VMID 時，IP 也一併釋放。 |
+| 平台上有東西登記這個 VMID（資源，包含在回收桶裡的；範本；已核准的申請） | 圍欄結清，其他都不動。 |
+| 節點離線 | 圍欄保留。 |
+| 機器類型相符，但沒有名稱，又被 `create`、`clone` 或 `destroyed` 鎖住 | 永遠不會自動刪除。圍欄保留，VMID 與 IP 繼續擋著，每次都記一則 WARNING，直到 PVE 把機器建完，或管理員在 PVE 上移除它。 |
+| 名稱與類型都和 `creates` 完全相同、不是 PVE 範本，而且已關機，或圍欄標了 `abandoned` 或 `started` | 刪除這台機器，前提是這一列的其他圍欄都已結清，或指向同一台半成品。 |
+| 其他情況，例如機器開著，卻不是平台開的 | 記一則 WARNING、拿掉圍欄，機器與它的 IP 留給管理員處理。 |
+
+名稱、範本標記、鎖與電源狀態都直接向機器所在的節點讀，因為叢集資源清單上的名稱與狀態會落後。開著的機器會先關掉，之後的一輪才刪除。圍欄會留到 PVE 上確實沒有這台機器為止；沒刪成的十分鐘後再試，間隔每次加倍，最長六小時。
+
+**建機失敗時的 IP** 只有在確定 PVE 上沒有留下機器時才會馬上釋放。否則 IP 會一直保留到對帳確認機器不在，再和刪除這一列放在同一個交易裡釋放，這樣已經重新配發出去的 VMID 就不會失去它的新 IP。建機程式如果在取得租約之後、寫下第一個圍欄之前被中止，會留下一筆沒有紀錄的過期列；到期十分鐘後，這個 VMID 如果還佔著沒人登記的 IP，對帳就替這一列加上一筆 `ip_only` 紀錄。原本是班級或快速練習預留的 IP 會還原成預留，讓重試拿回同一個位址；但主人已經放掉預留時就不還原：快速練習已回收，或班級已封存，或班級退回規劃中而且沒有鎖定。`release_ip` 做這項檢查時會鎖住主人那一列，`class_capacity_service` 在保留或放掉位址之前也會先鎖班級那一列。`provision_class` 拿到這把鎖之後會重讀班級，如果這段期間班級已經被送出或封存就拒絕。
+
+**重複使用 VMID。** 租約列還沒過期或還有紀錄的 VMID，不會配給新機器，申請單也不會把它底下的機器認領成自己的。因此，程式如果在新機器開機之後、登記之前被中止，申請單可能會另外再建一台。原本那台不論有沒有開機都由對帳刪除，確認機器不在之後釋放它的 IP。程式如果只是停頓太久，登記機器之前會再確認一次租約，所以不會登記到一台已經被刪掉的機器。
+
+`oplease02_pending_tasks` 這個 migration 會在新增欄位時，為那個欄位加入前已存在的每一個資料列補上未知的舊版圍欄（`task_id=""`、`node=""`、`unknown=true`、`legacy=true`）。`oplease03_legacy_backfill` 則處理已套用較舊 migration、欄位已存在但資料列仍是 `[]` 的資料庫：它會保守地為那次升版時仍為空的每一個資料列補上圍欄，因為前一個版本只在程式記憶體中保存進行中的 UPID，而且沒有建立時間可證明資料列已閒置。非空的已知或未知圍欄不會被覆寫。這些圍欄同樣由對帳結清，不需要有人手動清除。舊版圍欄沒有寫入時間，也看不出任務在做什麼，所以十分鐘從租約到期起算，節點上任何執行中的複製任務都當成有關，而且永遠不會因為它而刪除機器。內部的 `resource_operation_lease_migration_markers` 會記錄 backfill 狀態，並在降版時記錄修正版本降版邊界的租約資料列快照。沒有中間降版而重複升版時，不會再次為已對帳或新建立的資料列圍欄。降版到 `oplease02` 會保留 marker 與圍欄，並記錄該邊界；較舊程式隨後可能建立新的 `[]` 資料列或清除現有圍欄。重新升版時，會為快照後新增或變更的 `[]` 資料列補上圍欄，同時保留降版邊界時已閒置或已對帳的資料列，以及所有非空圍欄。之前 revision 沒有快照的 marker 會觸發保守的整體空列 backfill。新資料列的伺服器預設值仍是 `[]`；`oplease02` 欄位降版仍會刪除該欄位。
 
 `spec_change_requests.target_storage` 是可為 NULL、最長 255 字元的文字欄位。對 GPU 搬移而言，`NULL` 是舊資料尚未 backfill 的狀態（不搬移的申請也會維持 NULL）；`""` 是明確的共用磁碟 sentinel，表示搬移沒有本機磁碟、也不需要目標 pool；非空值是實際選定的目標 storage。核准／backfill 與套用會在 allocation transaction 中重新驗證搬移申請。GPU 預留以 `(connection_id, node, mapping_id, mdev_profile)` 為範圍；GPU 搬移的 storage 檢查使用 exact VM 足跡，讀不到時 fail closed，不退回只有開機碟的 `maxdisk`；一般 placement 預覽仍保留既有近似語意。
 
 ## 取消元資料（`cancel01_spec_change`）
 
 `cancel01_spec_change` 新增可為 NULL 的 `cancelled_by_id`（參照 `user.id`、`ON DELETE SET NULL` 並建立索引）、帶時區的 `cancelled_at` 與 `cancel_comment`。透過取消 API 會紀錄取消者、取消時間與取消備註，同時保留原始的 `reviewer_id` 與 `reviewed_at`；為相容舊版用戶端，`review_comment` 會被取消標記覆寫，原始審核備註因此不會保留。部分自動取消路徑可能沒有取消者，因此 `cancelled_by_id` 可為 NULL。migration 可重複執行，父版本是 `gpustor01_gpu_move_storage`。
+
+## 套用後待開機（`specrestart01`）
+
+`specrestart01_apply_restart_pending` 新增 `spec_change_requests.apply_restart_pending`（布林值，`NOT NULL`，伺服器預設值 `false`；既有的列補 `false`）。套用要把執行中的機器關機時，會在送出關機之前把這個欄位設成 `true` 並提交，機器成功開回來、或確認不該開（例如機器已在資源回收桶）之後、或申請被取消時清成 `false`。後端行程中斷或開機失敗後重按套用時，會以這個標記加上目前的電源狀態決定套用完要不要開機，不再只靠上一次嘗試的區域變數 `was_running`。migration 升版、降版都可以重複執行，父版本是 `oplease03_legacy_backfill`。
+
+## 教學環境草稿請求識別（`envdraft01`）
+
+`envdraft01_draft_request_id` 新增 `course_environments.draft_request_id`（UUID，可為 NULL）。這是編輯器替新環境產生的識別碼，重送建立草稿時會再帶同一個，讓第一次回應遺失後的重試續寫同一份草稿，而不是多建一份；主鍵仍由伺服器產生。既有的列補 `NULL`，不回填。唯一索引 `uq_course_environments_owner_draft_request` 只涵蓋未進回收桶且有識別碼的列（`draft_request_id IS NOT NULL AND trashed_at IS NULL`）的 `(owner_id, draft_request_id)`，所以回收桶裡的草稿不擋住用同一個識別碼建新的，還原時若已被新列用掉，由還原路徑拒絕。migration 升版、降版都可以重複執行，父版本是 `specrestart01`。

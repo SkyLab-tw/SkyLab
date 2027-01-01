@@ -44,7 +44,7 @@ const NO_TEMPLATES = Object.freeze([]);
 function ManualDialog({ template, closing = false, onClose }) {
   const { t } = useTranslation("resource");
   const toast = useToast();
-  const [downloadingId, setDownloadingId] = useState(null);
+  const [downloadingIds, setDownloadingIds] = useState(() => new Set());
 
   /* 附件清單走 TanStack Query（與編輯對話框共用同一份快取）；載不到時提示並當成沒有附件，
      已有資料時背景重抓失敗沿用原清單 */
@@ -60,14 +60,18 @@ function ManualDialog({ template, closing = false, onClose }) {
   }, [attachmentsErrorMessage, toast]);
 
   const handleDownload = async (attachment) => {
-    setDownloadingId(attachment.id);
+    setDownloadingIds((prev) => new Set(prev).add(attachment.id));
     try {
       const blob = await TemplatesService.downloadAttachment(template.id, attachment.id);
       downloadBlob(blob, attachment.filename);
     } catch (e) {
       toast.error(e?.message ?? t("Error.generic", { ns: "common" }));
     } finally {
-      setDownloadingId(null);
+      setDownloadingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(attachment.id);
+        return next;
+      });
     }
   };
 
@@ -98,11 +102,11 @@ function ManualDialog({ template, closing = false, onClose }) {
               <button
                 type="button"
                 className={styles.attachBtn}
-                disabled={downloadingId === a.id}
+                disabled={downloadingIds.has(a.id)}
                 onClick={() => handleDownload(a)}
               >
                 <MIcon name="download" size={15} />
-                {downloadingId === a.id ? t("TemplatesPage.downloading") : t("TemplatesPage.download")}
+                {downloadingIds.has(a.id) ? t("TemplatesPage.downloading") : t("TemplatesPage.download")}
               </button>
             </div>
           ))}
@@ -146,7 +150,7 @@ function rowMenuItems({ template, canManage, cycleBusy, onClone, onEdit, onManua
   if (template.status === "updating") {
     cycleItems.push(
       { key: "finishCycle", icon: "sync", label: t("TemplatesPage.menuFinishCycle"), disabled: cycleBusy, onSelect: () => onCycle(template.id, "finish") },
-      { key: "cancelCycle", icon: "cancel", label: t("TemplatesPage.menuCancelCycle"), disabled: cycleBusy, onSelect: () => onCycle(template.id, "cancel") },
+      { key: "cancelCycle", icon: "cancel", label: t("TemplatesPage.menuCancelCycle"), danger: true, disabled: cycleBusy, onSelect: () => onCycle(template.id, "cancel") },
     );
   }
   /* 更新循環這組跟上面隔一條線；建立中、已刪除的範本沒有這組，就只剩刪除前那一條 */
@@ -207,12 +211,14 @@ const TEMPLATE_FIT_COLUMNS = Object.freeze([
   { id: "actions", width: 80 },
 ]);
 
-/* 卡片點開後列出的欄；描述不是一欄（表格裡寫在名稱底下），卡片上不擠，放在展開區最後 */
+/* 卡片點開後列出的欄；描述不是一欄（表格裡寫在名稱底下），卡片上不擠，放在展開區最後；
+   錯誤原因也只在展開區完整列出，表格裡最多三行（title 看全文） */
 function templateCardDetails(t) {
   return [
     "resource_type",
     "visibility",
     "version",
+    { id: "error_message", label: t("TemplatesPage.cardError"), render: ({ row }) => row.original.error_message },
     { id: "description", label: t("TemplatesPage.cardDescription"), render: ({ row }) => row.original.description },
   ];
 }
@@ -254,7 +260,7 @@ function TemplateNameCell({ template }) {
         <p className={styles.nameDesc}>{template.description}</p>
       )}
       {template.error_message && (
-        <p className={styles.nameError}>{template.error_message}</p>
+        <p className={styles.nameError} title={template.error_message}>{template.error_message}</p>
       )}
     </>
   );
@@ -435,6 +441,15 @@ export default function TemplatesPage() {
         title: t("TemplatesPage.finishCycleConfirmTitle"),
         message: t("TemplatesPage.finishCycleConfirmMessage"),
         confirmText: t("TemplatesPage.shutdownAndConvert"),
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    if (action === "cancel") {
+      const ok = await confirm({
+        title: t("TemplatesPage.cancelCycleConfirmTitle"),
+        message: t("TemplatesPage.cancelCycleConfirmMessage"),
+        confirmText: t("TemplatesPage.cancelCycleConfirmButton"),
         danger: true,
       });
       if (!ok) return;

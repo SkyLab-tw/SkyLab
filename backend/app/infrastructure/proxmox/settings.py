@@ -141,7 +141,8 @@ def get_proxmox_settings_for_node(node_name: str | None) -> ProxmoxSettings:
 def list_enabled_connection_ids() -> list[int]:
     """回傳所有啟用連線的 id（依預設優先排序）。
 
-    尚未建立連線資料時回傳空清單。
+    只有查詢成功且真的沒有資料列時才回傳空清單；讀取失敗往外拋，不可
+    偽裝成「尚未建立連線」，否則呼叫端會把空清單解讀成只剩預設連線。
     """
     from sqlmodel import Session
 
@@ -160,9 +161,10 @@ def list_enabled_connection_ids() -> list[int]:
             )
             ids = [conn.id for conn in connections if conn.id is not None]
     except Exception as exc:
-        # 讀取失敗不快取，下一次呼叫再試
-        logger.warning("Unable to list Proxmox connections: %s", exc)
-        return []
+        # 讀取失敗不快取，下一次呼叫再試；往外拋，不回空清單偽裝成
+        # 「沒有連線資料」，讓呼叫端知道清單未知而不是只剩預設連線。
+        logger.error("Unable to list Proxmox connections: %s", exc, exc_info=True)
+        raise RuntimeError("Unable to list Proxmox connections") from exc
     with _cache_lock:
         _enabled_ids_cache.entry = (time.monotonic(), ids)
     return list(ids)

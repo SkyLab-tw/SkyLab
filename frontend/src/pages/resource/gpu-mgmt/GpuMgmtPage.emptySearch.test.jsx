@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 /* 搜尋找不到時的空狀態是「沒有符合的 GPU」，不是「尚未偵測到 GPU」（那句只給真的沒有 GPU 的叢集） */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import GpuMgmtPage from "./GpuMgmtPage";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMappings: vi.fn(),
@@ -22,27 +22,11 @@ vi.mock("../../../components/EmptyState/EmptyState", () => ({ default: ({ title 
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 beforeEach(() => {
   mocks.listMappings.mockReset();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const MAPPING = { id: "a100-lab", description: "A100", maps: [{ node: "pve-01", path: "0000:41:00" }], device_count: 2, used_count: 0 };
 

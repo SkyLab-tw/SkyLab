@@ -6,13 +6,17 @@
 
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
+from starlette.requests import Request
 
+from app.api.deps import rate_limit as rate_limit_deps
 from app.core.config import settings
+from app.core.i18n import t
 from app.models import (
     GatewayConfig,
     PlatformEntryConfig,
@@ -31,6 +35,51 @@ from tests.utils.utils import random_email, random_lower_string
 
 API = f"{settings.API_V1_STR}/setup"
 ADMIN_PASSWORD = "Setup-Wizard-Pass-123"
+
+
+@pytest.fixture(autouse=True)
+def _allow_setup_rate_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本檔所有請求都從同一個 TestClient 位址發出，setup 限流是每分鐘 20 次；
+    開 Redis 時整檔跑完會被 429，所以一律放行，限流本身在其他測試檔驗證。"""
+
+    async def allow(
+        _redis: object,
+        *,
+        key: str,
+        limit: int,
+        window_seconds: int,
+        scope: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        return True, {"current": 0, "window_seconds": window_seconds}
+
+    monkeypatch.setattr(rate_limit_deps, "check_rate_limit_by_key", allow)
+
+
+async def test_setup_rate_limit_fixture_allows_repeated_requests() -> None:
+    """setup 限流是每分鐘 20 次，本檔的 fixture 要讓超過額度的請求也放行。"""
+    dependency = rate_limit_deps.rate_limit_by_ip(
+        scope="setup", limit=20, window_seconds=60
+    )
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+        }
+    )
+    for _ in range(25):
+        await dependency(request)
+
+
+def _login_headers(client: TestClient, email: str, password: str) -> dict:
+    login = client.post(
+        f"{settings.API_V1_STR}/login/access-token",
+        data={"username": email, "password": password},
+    )
+    assert login.status_code == 200, login.text
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
 def _status(client: TestClient) -> dict:
@@ -303,14 +352,21 @@ def test_proxmox_creates_default_connection_and_syncs(
     client: TestClient, db: Session, open_setup: SystemSetup
 ) -> None:
     name = f"setup-test-{random_lower_string()[:8]}"
-    with patch(
-        "app.services.proxmox.connection_sync_service.sync_connection_inventory",
-        return_value=([], 0),
-    ) as sync:
+    # 請求明寫 is_default=False、既有連線查詢回空清單：第一筆連線仍要成為預設連線
+    with (
+        patch(
+            "app.repositories.proxmox_connection.get_all_connections",
+            return_value=[],
+        ),
+        patch(
+            "app.services.proxmox.connection_sync_service.sync_connection_inventory",
+            return_value=([], 0),
+        ) as sync,
+    ):
         r = client.post(
             f"{API}/proxmox",
             json={"name": name, "host": "pve.invalid", "user": "root@pam",
-                  "password": "secret", "pool_name": "SkyLab"},
+                  "password": "secret", "pool_name": "SkyLab", "is_default": False},
         )
     assert r.status_code == 200, r.text
     body = r.json()
@@ -323,6 +379,7 @@ def test_proxmox_creates_default_connection_and_syncs(
         select(ProxmoxConnection).where(ProxmoxConnection.name == name)
     ).one()
     assert conn.enabled is True
+    assert conn.is_default is True
     assert conn.pool_name == "SkyLab"
     assert _status(client)["steps"]["proxmox"] is True
 
@@ -592,18 +649,48 @@ def test_platform_entry_step_https_without_certificate_is_rejected(
 
 
 def test_platform_entry_step_rejects_bad_upstream(
-    client: TestClient, open_setup: SystemSetup, clean_gateway: None
+    client: TestClient, db: Session, open_setup: SystemSetup, clean_gateway: None
 ) -> None:
-    r = client.put(
-        f"{API}/platform-entry",
-        json={
-            "enabled": True,
-            "domain": "skylab.example.com",
-            "upstream_host": "10.0.0.1; reboot",
-            "enable_https": False,
-        },
-    )
+    # 先存好 Gateway 並攔截 Gateway 客戶端：壞上游必須在碰 Gateway 之前就被
+    # 格式檢查擋下，不能只靠「Gateway 未設定」那道 400 蒙混過去
+    saved = client.put(f"{API}/gateway", json={"host": "10.77.0.2"})
+    assert saved.status_code == 200, saved.text
+
+    gateway_calls: list[object] = []
+
+    @contextmanager
+    def fake_client(_session: object) -> Iterator[object]:
+        gateway_calls.append(_session)
+        yield object()
+
+    with (
+        patch(
+            "app.services.network.gateway_service.gateway_client_or_502", fake_client
+        ),
+        patch(
+            "app.services.network.nginx_gateway_service._exec",
+            return_value=(0, "", ""),
+        ),
+        patch("app.services.network.reverse_proxy_service.sync_to_gateway") as sync,
+    ):
+        r = client.put(
+            f"{API}/platform-entry",
+            json={
+                "enabled": True,
+                "domain": "skylab.example.com",
+                "upstream_host": "10.0.0.1; reboot",
+                "enable_https": False,
+            },
+        )
     assert r.status_code == 400, r.text
+    assert r.json()["detail"] == t(
+        "gateway.platformEntryUpstreamInvalid", host="10.0.0.1; reboot"
+    )
+    assert gateway_calls == []
+    sync.assert_not_called()
+
+    db.expire_all()
+    assert db.get(PlatformEntryConfig, 1) is None
 
 
 def test_complete_requires_admin_then_locks_wizard(
@@ -624,7 +711,11 @@ def test_complete_requires_admin_then_locks_wizard(
     )
     assert r.status_code == 200, r.text
 
-    r = client.post(f"{API}/complete")
+    # 管理員建立後，完成也要帶該管理員的登入 token
+    assert client.post(f"{API}/complete").status_code == 403
+    r = client.post(
+        f"{API}/complete", headers=_login_headers(client, settings.FIRST_SUPERUSER, ADMIN_PASSWORD)
+    )
     assert r.status_code == 200, r.text
     assert r.json()["completed"] is True
     assert r.json()["completed_at"]
@@ -654,3 +745,46 @@ def test_complete_requires_admin_then_locks_wizard(
     assert client.put(
         f"{API}/platform-entry", json={"enabled": False}
     ).status_code == 403
+
+
+def test_setup_writes_require_admin_token_after_admin_created(
+    client: TestClient, db: Session, open_setup: SystemSetup
+) -> None:
+    """第一步建好管理員後，匿名不能再寫 PVE／網段／Gateway／平台入口或完成；
+    帶該管理員的 token 才能繼續（讀取用的測試端點也一樣）。"""
+    email = random_email()
+    r = client.post(
+        f"{API}/admin",
+        json={
+            "email": email,
+            "password": ADMIN_PASSWORD,
+            "disable_default_admin": False,
+        },
+    )
+    assert r.status_code == 200, r.text
+
+    assert client.post(
+        f"{API}/proxmox/test",
+        json={"host": "pve.invalid", "user": "root@pam", "password": "x"},
+    ).status_code == 403
+    assert client.post(
+        f"{API}/subnet",
+        json={
+            "cidr": "10.77.0.0/24",
+            "gateway": "10.77.0.1",
+            "bridge_name": "vmbr1",
+            "gateway_vm_ip": "10.77.0.2",
+        },
+    ).status_code == 403
+    assert client.put(f"{API}/gateway", json={"host": "10.77.0.2"}).status_code == 403
+    assert client.put(
+        f"{API}/platform-entry", json={"enabled": False}
+    ).status_code == 403
+    assert client.post(f"{API}/complete").status_code == 403
+
+    headers = _login_headers(client, email, ADMIN_PASSWORD)
+    tested = client.post(f"{API}/gateway/test", headers=headers)
+    assert tested.status_code == 200, tested.text
+    assert tested.json()["success"] is False
+
+    _delete_wizard_admin(db, email)

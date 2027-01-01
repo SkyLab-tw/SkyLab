@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import logging
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import Engine
-from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
 import app.models  # noqa: F401  (register every table for create_all)
+from app.core.i18n import t
+from app.core.security import encrypt_value
 from app.exceptions import ConflictError, ProxmoxError
 from app.infrastructure.proxmox import client as proxmox_client
 from app.infrastructure.proxmox import operations
@@ -25,21 +29,24 @@ from app.models import (
     User,
     UserRole,
 )
+from app.models.mining_incident import MiningIncident, MiningIncidentStatus
 from app.repositories import spec_change_request as spec_repo
 from app.services.resource import operation_lease_service as leases
+from app.services.security import mining_guard
+from app.services.template import clone_service
 from app.services.vm import gpu_change_guard
+from tests.utils.sqlite import sqlite_engine
+
+# conftest 預設把 mining_guard.hold_status 換成永遠沒有扣留；要測真的
+# 扣留判斷的測試在模組載入時先把原函式存起來，再換回去。
+_REAL_HOLD_STATUS = mining_guard.hold_status
 
 pytestmark = pytest.mark.real_operation_lease
 
 
 @pytest.fixture()
 def engine() -> Engine:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     return engine
 
 
@@ -118,6 +125,142 @@ def test_nested_renewal_preserves_operation_ttl(engine: Engine, session: Session
             if expires_at.tzinfo is None:
                 expires_at = expires_at.replace(tzinfo=UTC)
             assert expires_at < datetime.now(UTC) + timedelta(seconds=60)
+
+
+def test_lease_ttl_is_capped_to_poll_ttl(engine: Engine, session: Session) -> None:
+    """呼叫端要 7800 秒的租約也只能拿到輪詢續租的上限：行程死在任務之間時，
+    機器最多被鎖 POLL_TTL_SECONDS，而不是兩個多小時。"""
+    with leases.lease(
+        session, 150, "provision", ttl_seconds=leases.GPU_APPLY_TTL_SECONDS
+    ):
+        with Session(engine) as raw:
+            lease = raw.get(ResourceOperationLease, 150)
+            assert lease is not None
+            expires_at = lease.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            remaining = (expires_at - datetime.now(UTC)).total_seconds()
+            assert 0 < remaining <= leases.POLL_TTL_SECONDS
+        # 後續步驟的續租一樣受上限
+        leases.ensure_current_owner(session, 150)
+        with Session(engine) as raw:
+            lease = raw.get(ResourceOperationLease, 150)
+            assert lease is not None
+            expires_at = lease.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            assert (expires_at - datetime.now(UTC)).total_seconds() <= (
+                leases.POLL_TTL_SECONDS
+            )
+
+
+def test_busy_message_names_the_holder_operation(session: Session) -> None:
+    """租約被占用時說出占用者正在做的事，不再一律顯示規格調整的訊息。"""
+    assert leases.acquire(session, 150, "backup", "owner-a", 60) is True
+    with pytest.raises(ConflictError) as excinfo:
+        with leases.lease(session, 150, "resource_control"):
+            pass
+    assert "備份" in str(excinfo.value)
+    assert "套用作業" not in str(excinfo.value)
+    with pytest.raises(ConflictError) as excinfo:
+        leases.ensure_free(session, 150)
+    assert "備份" in str(excinfo.value)
+    assert "套用作業" not in str(excinfo.value)
+    leases.release(session, 150, "backup", "owner-a")
+
+
+def test_busy_message_says_an_unconfirmed_request_clears_by_itself(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """沒有人在等、又查不到 UPID 的圍欄由對帳解除：不能說有作業正在進行。"""
+    with Session(engine) as raw:
+        raw.add(
+            ResourceOperationLease(
+                vmid=150,
+                operation="snapshot",
+                owner="snapshot:dead-owner",
+                expires_at=datetime.now(UTC) + timedelta(seconds=60),
+                pending_tasks=json.dumps(
+                    [
+                        {
+                            "fence_id": "fence-1",
+                            "task_id": "",
+                            "node": "pve1",
+                            "unknown": True,
+                            "active_wait": False,
+                            "owner": "snapshot:dead-owner",
+                            "operation": "snapshot",
+                            "context_active": False,
+                        }
+                    ]
+                ),
+            )
+        )
+        raw.commit()
+    # 對帳還沒有結論：過了沉澱時間、或 PVE 又查得到時就會解除
+    monkeypatch.setattr(
+        leases, "_reconcile_pending_tasks", lambda *_args, **_kwargs: (False, False)
+    )
+    with pytest.raises(ConflictError) as excinfo:
+        leases.ensure_free(session, 150)
+    message = str(excinfo.value)
+    assert message == t("lease.busy_unconfirmed")
+    assert "正在進行" not in message
+
+
+def _lease_operation_names() -> set[str]:
+    """程式裡傳給 operation_lease_service.lease() 與 leased_writer() 的操作名稱。"""
+    app_dir = Path(leases.__file__).resolve().parents[2]
+    names: set[str] = set()
+    for path in app_dir.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(
+                node.func, ast.Attribute
+            ):
+                continue
+            if not isinstance(node.func.value, ast.Name) or (
+                node.func.value.id != "operation_lease_service"
+            ):
+                continue
+            if node.func.attr == "lease":
+                # lease(session, vmid, operation, ...)
+                positional = node.args[2] if len(node.args) > 2 else None
+            elif node.func.attr == "leased_writer":
+                positional = node.args[0] if node.args else None
+            else:
+                continue
+            keyword = next(
+                (kw.value for kw in node.keywords if kw.arg == "operation"), None
+            )
+            value = keyword if keyword is not None else positional
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                names.add(value.value)
+    return names
+
+
+def test_every_lease_operation_has_a_label_in_every_language() -> None:
+    """租約衝突訊息要說出占用者的操作，缺了語系 key 就只剩通用訊息。"""
+    names = _lease_operation_names()
+    # 掃描不能是空的，也要涵蓋範本與反挖礦停權這些以前缺翻譯的操作。
+    assert {
+        "template_convert",
+        "template_delete",
+        "template_update_clone",
+        "template_update_cancel",
+        "mining_ban",
+    } <= names
+    app_dir = Path(leases.__file__).resolve().parents[2]
+    for lang in ("zh-TW", "en", "ja"):
+        # 直接讀該語系的目錄，不經過 translate() 的預設語系回退，
+        # 否則缺某語系時會誤用其他語系的文字而檢查不到。
+        catalog: dict[str, str] = {}
+        for path in sorted((app_dir / "locales" / lang).glob("*.json")):
+            catalog.update(json.loads(path.read_text(encoding="utf-8")))
+        for operation in sorted(names):
+            key = f"lease.operation.{operation}"
+            assert key in catalog, f"{lang} 缺少 {key}"
+            assert catalog[key].strip(), f"{lang} 的 {key} 是空字串"
 
 
 def test_nested_operations_share_the_current_lease(session: Session) -> None:
@@ -402,12 +545,15 @@ class _FakeTaskResource:
         self.status_calls = 0
         self.config_writes: list[dict] = []
         self.snapshot_calls: list[str] = []
+        self.guest_status = "running"
+        self.cancel_calls: list[str] = []
         self.status = SimpleNamespace(
             start=SimpleNamespace(post=lambda: self.upid),
             reboot=SimpleNamespace(post=lambda: self.upid),
             stop=SimpleNamespace(post=lambda: self.upid),
             shutdown=SimpleNamespace(post=lambda: self.upid),
             reset=SimpleNamespace(post=lambda: self.upid),
+            current=SimpleNamespace(get=lambda: {"status": self.guest_status}),
         )
         self.config = SimpleNamespace(put=lambda **params: self.config_writes.append(params))
         self.snapshot = SimpleNamespace(post=lambda **params: self.upid)
@@ -427,15 +573,26 @@ class _FakeTaskResource:
 class _FakePve:
     def __init__(self, resource: _FakeTaskResource) -> None:
         self.resource = resource
+
+        def _delete_task() -> None:
+            # 取消後任務隨即停下來，不再往佇列裡塞 running
+            resource.cancel_calls.append("delete")
+            resource._statuses = [{"status": "stopped", "exitstatus": "OK"}]
+            resource._on_running = lambda: None
+
         self.task = SimpleNamespace(
             status=SimpleNamespace(get=resource.get_task_status),
             log=SimpleNamespace(get=lambda: []),
+            delete=_delete_task,
         )
 
     def nodes(self, _node: str):
         return self
 
     def qemu(self, _vmid: int):
+        return self.resource
+
+    def lxc(self, _vmid: int):
         return self.resource
 
     def tasks(self, _upid: str):
@@ -482,6 +639,153 @@ def test_control_without_timeout_waits_for_upid_inside_lease(
 
     assert resource.status_calls == 1
     assert resource.config_writes == [{"onboot": 1}]
+
+
+def test_stop_supersedes_submitted_shutdown_inside_lease(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """關機已送出但任務還在跑時，強制停止要能接手，不必等任務做完。"""
+    engine = _lease_engine(tmp_path)
+    # 任務永遠回 running：只有被接手或被清掉才會停
+    resource = _FakeTaskResource(
+        "UPID:shutdown", [{"status": "running"}], lambda: None
+    )
+    resource._on_running = lambda: resource._statuses.append({"status": "running"})
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+
+    with Session(engine) as session:
+        with leases.lease(session, 150, "resource_control", ttl_seconds=60):
+            with pytest.raises(TimeoutError):
+                with operations.task_wait_ceiling(0.05):
+                    operations.control("pve", 150, "qemu", "shutdown")
+        # 沒人等了但任務仍在跑：不帶接手條件的租約還是拿不到
+        with pytest.raises(ConflictError):
+            with leases.lease(session, 150, "resource_control", ttl_seconds=60):
+                pass
+        # 接手後停止任務正常結束
+        resource._statuses = [{"status": "stopped", "exitstatus": "OK"}]
+        resource._on_running = lambda: None
+        with leases.lease(
+            session, 150, "resource_control", ttl_seconds=60, supersede="shutdown"
+        ):
+            operations.control("pve", 150, "qemu", "stop")
+    # 關機等到逾時就放手、沒走到 onboot 同步；接手的 stop 完成後才寫一次
+    assert resource.config_writes == [{"onboot": 0}]
+
+
+def test_shutdown_timeout_reconcile_writes_onboot_zero_when_task_ok_and_stopped(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """關機逾時放手後，任務成功結束且機器已停下來時，對帳要補寫 onboot=0。"""
+    import time
+
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource(
+        "UPID:pve:1:1:qmshutdown:150:root@pam", [{"status": "running"}], lambda: None
+    )
+    resource._on_running = lambda: resource._statuses.append({"status": "running"})
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+
+    with Session(engine) as session:
+        with leases.lease(session, 150, "resource_control", ttl_seconds=60):
+            with pytest.raises(TimeoutError):
+                with operations.task_wait_ceiling(0.05):
+                    operations.control("pve", 150, "qemu", "shutdown")
+    assert resource.config_writes == []
+
+    resource._statuses = [{"status": "stopped", "exitstatus": "OK"}]
+    resource._on_running = lambda: None
+    resource.guest_status = "stopped"
+    deadline = time.monotonic() + 3
+    acquired = False
+    while time.monotonic() < deadline and not acquired:
+        with Session(engine) as other:
+            acquired = leases.acquire(other, 150, "snapshot", "competitor", 60)
+        if not acquired:
+            time.sleep(0.02)
+    assert acquired is True
+    with Session(engine) as other:
+        leases.release(other, 150, "snapshot", "competitor")
+    assert resource.config_writes == [{"onboot": 0}]
+
+
+def test_shutdown_timeout_reconcile_skips_onboot_when_task_failed_and_running(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """關機任務失敗結束、機器仍在執行時，對帳不可補寫 onboot=0。"""
+    import time
+
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource(
+        "UPID:pve:1:1:qmshutdown:150:root@pam", [{"status": "running"}], lambda: None
+    )
+    resource._on_running = lambda: resource._statuses.append({"status": "running"})
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+
+    with Session(engine) as session:
+        with leases.lease(session, 150, "resource_control", ttl_seconds=60):
+            with pytest.raises(TimeoutError):
+                with operations.task_wait_ceiling(0.05):
+                    operations.control("pve", 150, "qemu", "shutdown")
+
+    resource._statuses = [{"status": "stopped", "exitstatus": "Killed"}]
+    resource._on_running = lambda: None
+    resource.guest_status = "running"
+    deadline = time.monotonic() + 3
+    acquired = False
+    while time.monotonic() < deadline and not acquired:
+        with Session(engine) as other:
+            acquired = leases.acquire(other, 150, "snapshot", "competitor", 60)
+        if not acquired:
+            time.sleep(0.02)
+    assert acquired is True
+    with Session(engine) as other:
+        leases.release(other, 150, "snapshot", "competitor")
+    assert resource.config_writes == []
+
+
+def test_stop_superseding_shutdown_cancels_old_task_before_stop(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """接手時舊關機任務還在跑：先取消它、等它停下來，再送 stop。"""
+    engine = _lease_engine(tmp_path)
+    resource = _FakeTaskResource(
+        "UPID:pve:1:1:qmshutdown:150:root@pam", [{"status": "running"}], lambda: None
+    )
+    resource._on_running = lambda: resource._statuses.append({"status": "running"})
+    fake = _FakePve(resource)
+    _install_fake_pve(monkeypatch, fake, 0.001)
+
+    with Session(engine) as session:
+        with leases.lease(session, 150, "resource_control", ttl_seconds=60):
+            with pytest.raises(TimeoutError):
+                with operations.task_wait_ceiling(0.05):
+                    operations.control("pve", 150, "qemu", "shutdown")
+
+    cancel_state_at_stop: list[list[str]] = []
+
+    def record_stop() -> str:
+        cancel_state_at_stop.append(list(resource.cancel_calls))
+        return resource.upid
+
+    resource.status.stop.post = record_stop
+    with Session(engine) as session:
+        with leases.lease(
+            session, 150, "resource_control", ttl_seconds=60, supersede="shutdown"
+        ):
+            operations.control("pve", 150, "qemu", "stop")
+    assert resource.cancel_calls == ["delete"]
+    assert cancel_state_at_stop == [["delete"]]
+    assert resource.config_writes == [{"onboot": 0}]
+
+    # 沒有可接手的關機任務時，一般 stop 不送取消
+    with Session(engine) as session:
+        with leases.lease(session, 150, "resource_control", ttl_seconds=60):
+            operations.control("pve", 150, "qemu", "stop")
+    assert resource.cancel_calls == ["delete"]
 
 
 def test_resize_waits_for_upid_inside_lease(
@@ -660,7 +964,13 @@ def test_timeout_leaves_lease_fenced_until_task_completes(
 def test_unresolved_task_fences_survive_process_loss_and_lease_expiry(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A timeout must leave a durable fence, not only a daemon-local set."""
+    """A process killed mid-wait leaves context_active=True and an expired row.
+
+    The normal timeout path deactivates the context in ``finally``; restore
+    that flag here so the row looks as if the process died before cleanup.
+    Once the grace period has passed, reconciliation must still refuse a
+    takeover while the UPID runs and settle the fence once PVE stops it.
+    """
     engine = _lease_engine(tmp_path)
     resource = _FakeTaskResource(
         "UPID:start",
@@ -670,15 +980,6 @@ def test_unresolved_task_fences_survive_process_loss_and_lease_expiry(
     fake = _FakePve(resource)
     _install_fake_pve(monkeypatch, fake, 0.001)
 
-    class _NoStartThread:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            pass
-
-        def start(self) -> None:
-            # Simulate process loss: no watcher gets a chance to run.
-            pass
-
-    monkeypatch.setattr(leases.threading, "Thread", _NoStartThread)
     with Session(engine) as session:
         with pytest.raises(TimeoutError):
             with leases.lease(session, 150, "resource_control", ttl_seconds=1):
@@ -689,14 +990,32 @@ def test_unresolved_task_fences_survive_process_loss_and_lease_expiry(
     with Session(engine) as raw:
         row = raw.get(ResourceOperationLease, 150)
         assert row is not None
-        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        pending = json.loads(row.pending_tasks)
+        assert any(item.get("task_id") == "UPID:start" for item in pending)
+        for item in pending:
+            item["context_active"] = True
+        row.pending_tasks = json.dumps(pending)
+        row.expires_at = datetime.now(UTC) - timedelta(
+            seconds=leases.CONTEXT_GRACE_SECONDS + 1
+        )
         raw.add(row)
         raw.commit()
 
+    # Keep reporting the task as running: expiry and the vanished process
+    # must not let a competitor take over the VM.
+    resource._statuses = [{"status": "running"}]
+    resource._on_running = lambda: resource._statuses.append(
+        {"status": "running"}
+    )
     with Session(engine) as other:
-        # The old UPID is still running.  Expiry and process loss must not let
-        # a competitor take over the VM.
         assert leases.acquire(other, 150, "snapshot", "competitor", 60) is False
+
+    resource._statuses = [{"status": "stopped", "exitstatus": "OK"}]
+    resource._on_running = lambda: None
+    with Session(engine) as other:
+        assert leases.acquire(other, 150, "snapshot", "competitor", 60) is True
+        leases.release(other, 150, "snapshot", "competitor")
+        leases.ensure_free(other, 150)
 
 
 def test_pending_task_migration_backfills_legacy_rows_as_unknown() -> None:
@@ -1117,12 +1436,23 @@ def test_lease_loss_before_pve_submission_does_not_start_untracked_task(
         assert leases.acquire(other, 150, "snapshot", "competitor", 60) is True
 
 
+@pytest.mark.parametrize(
+    ("new_operation", "new_owner"),
+    [
+        ("resource_control", "competitor"),
+        ("snapshot", "old-owner"),
+        ("snapshot", "competitor"),
+    ],
+)
 def test_replacement_before_pve_submission_is_not_cleared_or_called(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
+    tmp_path, monkeypatch: pytest.MonkeyPatch, new_operation: str, new_owner: str
 ) -> None:
-    """A replaced row is never released or fenced by the old owner."""
-    from app.repositories import resource_operation_lease as lease_repo
+    """A replaced row is never released or fenced by the old owner.
 
+    The real repository runs here: both renewal and pending-task writes
+    refuse the old owner. Each layer in isolation is checked by
+    test_replaced_lease_write_paths_refuse_the_old_owner.
+    """
     engine = _lease_engine(tmp_path)
     resource = _FakeTaskResource("UPID:start", [], lambda: None)
     fake = _FakePve(resource)
@@ -1134,12 +1464,6 @@ def test_replacement_before_pve_submission_is_not_cleared_or_called(
         return "UPID:start"
 
     resource.status.start.post = post
-    monkeypatch.setattr(
-        lease_repo, "update_pending_tasks", lambda *args, **kwargs: False
-    )
-    monkeypatch.setattr(
-        lease_repo, "update_pending_tasks_for_owner", lambda *args, **kwargs: False
-    )
 
     with Session(engine) as session:
         with leases.lease(
@@ -1148,8 +1472,8 @@ def test_replacement_before_pve_submission_is_not_cleared_or_called(
             with Session(engine) as raw:
                 row = raw.get(ResourceOperationLease, 150)
                 assert row is not None
-                row.operation = "snapshot"
-                row.owner = "competitor"
+                row.operation = new_operation
+                row.owner = new_owner
                 row.pending_tasks = "[]"
                 row.expires_at = datetime.now(UTC) + timedelta(seconds=60)
                 raw.add(row)
@@ -1161,8 +1485,102 @@ def test_replacement_before_pve_submission_is_not_cleared_or_called(
     with Session(engine) as raw:
         row = raw.get(ResourceOperationLease, 150)
         assert row is not None
-        assert row.operation == "snapshot"
-        assert row.owner == "competitor"
+        assert row.operation == new_operation
+        assert row.owner == new_owner
+        assert row.pending_tasks == "[]"
+
+
+@pytest.mark.parametrize(
+    ("new_operation", "new_owner"),
+    [
+        ("resource_control", "competitor"),
+        ("snapshot", "old-owner"),
+        ("snapshot", "competitor"),
+    ],
+)
+def test_replaced_lease_write_paths_refuse_the_old_owner(
+    engine: Engine,
+    session: Session,
+    new_operation: str,
+    new_owner: str,
+) -> None:
+    """The ordinary and fail-closed pending-task writes are owner-scoped.
+
+    ``prepare_task`` renews first, so the end-to-end test above can pass on
+    the renewal alone.  Exercise both write paths directly against a
+    replaced row: each must refuse and leave the replacement row untouched.
+    """
+    from app.repositories import resource_operation_lease as lease_repo
+
+    assert leases.acquire(session, 150, "resource_control", "old-owner", 60) is True
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        row.operation = new_operation
+        row.owner = new_owner
+        row.pending_tasks = "[]"
+        row.expires_at = datetime.now(UTC) + timedelta(seconds=60)
+        raw.add(row)
+        raw.commit()
+
+    entry = {
+        "fence_id": "fence-old-owner",
+        "task_id": "",
+        "node": "pve",
+        "unknown": True,
+        "active_wait": False,
+        "owner": "old-owner",
+        "operation": "resource_control",
+        "context_active": True,
+    }
+    assert (
+        leases._update_pending_for_vmid(
+            session,
+            150,
+            add=entry,
+            owner="old-owner",
+            operation="resource_control",
+        )
+        is False
+    )
+    assert (
+        leases._fail_closed_pending_for_vmid(
+            session,
+            150,
+            owner="old-owner",
+            operation="resource_control",
+            entry=entry,
+        )
+        is False
+    )
+    assert (
+        lease_repo.update_pending_tasks(
+            session,
+            vmid=150,
+            expected="[]",
+            updated=json.dumps([entry]),
+            operation="resource_control",
+            owner="old-owner",
+        )
+        is False
+    )
+    assert (
+        lease_repo.update_pending_tasks_for_owner(
+            session,
+            vmid=150,
+            expected="[]",
+            updated=json.dumps([entry]),
+            operation="resource_control",
+            owner="old-owner",
+        )
+        is False
+    )
+    session.rollback()
+    with Session(engine) as raw:
+        row = raw.get(ResourceOperationLease, 150)
+        assert row is not None
+        assert row.operation == new_operation
+        assert row.owner == new_owner
         assert row.pending_tasks == "[]"
 
 
@@ -1267,6 +1685,75 @@ def test_legacy_backfill_migration_handles_existing_column_and_is_repeatable() -
             ).scalar_one()
             == "[]"
         )
+
+
+def test_legacy_backfill_migration_logs_fenced_vmids(caplog) -> None:
+    """Operators must be able to see which VMIDs the backfill fenced."""
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from app.alembic.versions import oplease01_vm_ops as base_migration
+    from app.alembic.versions import (
+        oplease03_legacy_pending_backfill as backfill_migration,
+    )
+
+    engine = create_engine("sqlite://")
+    known_pending = json.dumps(
+        [{"task_id": "UPID:done", "node": "pve", "unknown": False}]
+    )
+    with engine.begin() as connection:
+        context = MigrationContext.configure(connection)
+        with Operations.context(context):
+            base_migration.upgrade()
+            connection.execute(
+                sa.text(
+                    "ALTER TABLE resource_operation_leases "
+                    "ADD COLUMN pending_tasks TEXT NOT NULL DEFAULT '[]'"
+                )
+            )
+            connection.execute(
+                sa.text(
+                    "INSERT INTO resource_operation_leases "
+                    "(vmid, operation, owner, expires_at) "
+                    "VALUES (150, 'old', 'old-owner', '2020-01-01 00:00:00')"
+                )
+            )
+            connection.execute(
+                sa.text(
+                    "INSERT INTO resource_operation_leases "
+                    "(vmid, operation, owner, expires_at, pending_tasks) "
+                    "VALUES (151, 'old', 'known-owner', '2020-01-01 00:00:00', :pending)"
+                ),
+                {"pending": known_pending},
+            )
+        with caplog.at_level(
+            logging.WARNING, logger="alembic.runtime.migration"
+        ):
+            with Operations.context(context):
+                backfill_migration.upgrade()
+
+    assert any(
+        "vmid=150" in record.message and "operation=old" in record.message
+        for record in caplog.records
+        if record.name == "alembic.runtime.migration"
+    )
+    assert not any(
+        "vmid=151" in record.message
+        for record in caplog.records
+        if record.name == "alembic.runtime.migration"
+    )
+    # Legacy fences are settled by reconciliation, which checks PVE first;
+    # the warning must not send an administrator to clear them by hand.
+    assert any(
+        "vmid=150" in record.message and "Reconciliation settles" in record.message
+        for record in caplog.records
+        if record.name == "alembic.runtime.migration"
+    )
+    assert not any(
+        "clearing the fence" in record.message
+        for record in caplog.records
+        if record.name == "alembic.runtime.migration"
+    )
 
 
 def test_fallback_registration_preserves_other_unknown_fence_ids(
@@ -1419,3 +1906,412 @@ def test_legacy_backfill_downgrade_reupgrade_backfills_vulnerable_rows() -> None
 
     with Session(engine) as session:
         assert leases.acquire(session, 153, "snapshot", "new-owner", 60) is False
+
+
+# ---------------------------------------------------------------------------
+# 還原等待逾時的待收尾狀態
+# ---------------------------------------------------------------------------
+
+
+def _restore_fence_pending() -> list[dict]:
+    return [
+        {
+            "fence_id": "fence-1",
+            "task_id": "UPID:pve1:restore",
+            "node": "pve1",
+            "unknown": False,
+            "active_wait": False,
+            "owner": "restore:abc",
+            "operation": "restore",
+            "context_active": False,
+            "submitted_at": datetime.now(UTC).isoformat(),
+        }
+    ]
+
+
+def _seed_expired_restore_lease(
+    engine: Engine, *, pending: list[dict]
+) -> None:
+    with Session(engine) as raw:
+        raw.add(
+            ResourceOperationLease(
+                vmid=150,
+                operation="restore",
+                owner="restore:abc",
+                expires_at=datetime.now(UTC) - timedelta(seconds=700),
+                pending_tasks=json.dumps(pending),
+            )
+        )
+        raw.commit()
+
+
+def test_record_restore_followup_attaches_to_the_restore_fence(
+    engine: Engine, session: Session
+) -> None:
+    _seed_expired_restore_lease(engine, pending=_restore_fence_pending())
+    token = leases._current_owner.set("restore:abc")
+    try:
+        assert (
+            leases.record_restore_followup(
+                session=session,
+                vmid=150,
+                followup={"was_running": True, "saved_specs": {"cores": 2}},
+            )
+            is True
+        )
+    finally:
+        leases._current_owner.reset(token)
+    with Session(engine) as raw:
+        lease = raw.get(ResourceOperationLease, 150)
+        assert lease is not None
+        assert json.loads(lease.pending_tasks)[0]["restore_followup"] == {
+            "was_running": True,
+            "saved_specs": {"cores": 2},
+        }
+
+
+def test_record_restore_followup_without_a_matching_fence_returns_false(
+    engine: Engine, session: Session
+) -> None:
+    _seed_expired_restore_lease(engine, pending=_restore_fence_pending())
+    token = leases._current_owner.set("restore:someone-else")
+    try:
+        assert (
+            leases.record_restore_followup(
+                session=session, vmid=150, followup={"was_running": True}
+            )
+            is False
+        )
+    finally:
+        leases._current_owner.reset(token)
+
+
+def test_reconcile_runs_restore_followup_only_when_requested(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.resource import backup_service, lease_reconcile_service
+
+    pending = _restore_fence_pending()
+    pending[0]["restore_followup"] = {
+        "node": "pve1",
+        "rtype": "qemu",
+        "was_running": False,
+        "saved_specs": {},
+        "volid": "nas1:backup/vm/150/x",
+    }
+    _seed_expired_restore_lease(engine, pending=pending)
+    monkeypatch.setattr(
+        lease_reconcile_service,
+        "inspect_fence",
+        lambda *args, **kwargs: lease_reconcile_service.FenceVerdict(
+            lease_reconcile_service.FenceState.SETTLED
+        ),
+    )
+    followups: list[dict] = []
+    monkeypatch.setattr(
+        backup_service,
+        "complete_timed_out_restore",
+        lambda **kw: followups.append(kw),
+    )
+
+    # 一般查詢路徑（取租約／查占用）不做收尾，也不能把圍欄拿掉
+    assert (
+        leases._reconcile_pending_tasks(session, vmid=150, pending=pending)
+        == (False, False)
+    )
+    assert followups == []
+    with Session(engine) as raw:
+        assert raw.get(ResourceOperationLease, 150) is not None
+
+    # 排程的 settle 路徑才執行收尾，成功後圍欄與租約列一併結清
+    assert (
+        leases._reconcile_pending_tasks(
+            session, vmid=150, pending=pending, run_followups=True
+        )
+        == (True, True)
+    )
+    assert len(followups) == 1
+    assert followups[0]["vmid"] == 150
+    assert followups[0]["followup"]["volid"] == "nas1:backup/vm/150/x"
+    with Session(engine) as raw:
+        assert raw.get(ResourceOperationLease, 150) is None
+
+
+# ---------------------------------------------------------------------------
+# 逾時收尾接手原租約：真的 settle_abandoned_leases + SQLite 租約列
+# ---------------------------------------------------------------------------
+
+
+def _seed_restore_followup_lease(
+    engine: Engine,
+    *,
+    rtype: str = "qemu",
+    was_running: bool = True,
+    attempts: int | None = None,
+) -> dict:
+    pending = [
+        {
+            "fence_id": "fence-restore",
+            "task_id": "UPID:pve1:123:qmrestore:150:0:",
+            "node": "pve1",
+            "unknown": False,
+            "active_wait": False,
+            "owner": "restore:abc",
+            "operation": "restore",
+            "context_active": False,
+            "submitted_at": datetime.now(UTC).isoformat(),
+            "restore_followup": {
+                "node": "pve1",
+                "rtype": rtype,
+                "was_running": was_running,
+                "saved_specs": {},
+                "volid": "nas1:backup/vm/150/x",
+                "user_id": str(uuid.uuid4()),
+            },
+        }
+    ]
+    if attempts is not None:
+        pending[0]["restore_followup_attempts"] = attempts
+    with Session(engine) as raw:
+        raw.add(
+            ResourceOperationLease(
+                vmid=150,
+                operation="restore",
+                owner="restore:abc",
+                expires_at=datetime.now(UTC) - timedelta(seconds=700),
+                pending_tasks=json.dumps(pending),
+            )
+        )
+        raw.commit()
+    return pending
+
+
+def _patch_restore_followup_pve(
+    monkeypatch: pytest.MonkeyPatch,
+    engine: Engine,
+    events: list,
+    audits: list,
+    *,
+    exitstatus: str = "OK",
+    status: str = "stopped",
+) -> None:
+    from app.services.resource import backup_service, reset_service
+    from app.services.vm import gpu_change_runner
+
+    monkeypatch.setattr(
+        leases,
+        "_task_status",
+        lambda node, task_id: {"status": "stopped", "exitstatus": exitstatus},
+    )
+    pve = backup_service.proxmox_service
+    monkeypatch.setattr(
+        pve,
+        "sync_onboot",
+        lambda node, vmid, rtype, action: events.append(("sync_onboot", action)),
+    )
+    monkeypatch.setattr(
+        pve, "get_status", lambda node, vmid, rtype: {"status": status}
+    )
+    monkeypatch.setattr(
+        pve,
+        "control",
+        lambda node, vmid, rtype, action, **kw: events.append(("control", action)),
+    )
+    monkeypatch.setattr(pve, "get_config", lambda node, vmid, rtype: {})
+    monkeypatch.setattr(
+        pve, "update_config", lambda *args, **kw: events.append(("update_config", kw))
+    )
+    monkeypatch.setattr(
+        backup_service,
+        "_audit_task",
+        lambda vmid, user_id, **kw: audits.append(kw),
+    )
+    monkeypatch.setattr(
+        reset_service,
+        "forget_ssh_host_key_after_rollback",
+        lambda vmid: events.append(("host_key", vmid)),
+    )
+    monkeypatch.setattr(gpu_change_runner, "_open_session", lambda: Session(engine))
+
+
+@pytest.mark.real_gpu_restore
+def test_settle_restore_followup_restores_gpus_before_start(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QEMU 收尾要接手原租約：顯卡恢復真的執行，而且在開機之前。"""
+    from app.services.vm import gpu_change_runner
+
+    _user_and_resource(session)
+    _seed_restore_followup_lease(engine)
+    events: list = []
+    audits: list = []
+    _patch_restore_followup_pve(monkeypatch, engine, events, audits)
+    real_unlocked = gpu_change_runner._restore_intended_gpus_unlocked
+
+    def _tracking(node: str, vmid: int):
+        events.append(("gpu_unlocked", vmid))
+        return real_unlocked(node, vmid)
+
+    monkeypatch.setattr(
+        gpu_change_runner, "_restore_intended_gpus_unlocked", _tracking
+    )
+    leases.settle_abandoned_leases(session)
+    assert ("gpu_unlocked", 150) in events
+    assert ("control", "start") in events
+    assert events.index(("gpu_unlocked", 150)) < events.index(("control", "start"))
+    with Session(engine) as raw:
+        assert raw.get(ResourceOperationLease, 150) is None
+
+
+def test_settle_restore_followup_lxc_writes_login_password_after_start(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LXC 收尾開機後要真的寫入平台金鑰與已記錄的登入密碼。"""
+    user = User(
+        email="lxc-owner@example.com", hashed_password="x", role=UserRole.student
+    )
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+    session.add(
+        Resource(
+            vmid=150,
+            user_id=user.id,
+            environment_type="lab",
+            ssh_public_key="ssh-ed25519 AAAAplatform",
+            login_password_pending_encrypted=encrypt_value("Secret12345"),
+            created_at=datetime.now(UTC),
+        )
+    )
+    session.commit()
+    _seed_restore_followup_lease(engine, rtype="lxc")
+    events: list = []
+    audits: list = []
+    _patch_restore_followup_pve(monkeypatch, engine, events, audits)
+    monkeypatch.setattr(
+        clone_service,
+        "inject_lxc_platform_key",
+        lambda node, vmid, key: events.append(("inject_key", vmid)) or True,
+    )
+    monkeypatch.setattr(
+        clone_service,
+        "set_lxc_root_password",
+        lambda node, vmid, secret, hashed=False: events.append(
+            ("set_password", vmid, secret, hashed)
+        )
+        or True,
+    )
+    leases.settle_abandoned_leases(session)
+    assert ("control", "start") in events
+    assert ("inject_key", 150) in events
+    assert ("set_password", 150, "Secret12345", False) in events
+    assert events.index(("control", "start")) < events.index(("inject_key", 150))
+    with Session(engine) as raw:
+        assert raw.get(ResourceOperationLease, 150) is None
+
+
+def test_settle_restore_followup_failed_exitstatus_does_not_start(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """還原任務以失敗結束：不可開機，稽核也不是 ok。"""
+    _user_and_resource(session)
+    _seed_restore_followup_lease(engine)
+    events: list = []
+    audits: list = []
+    _patch_restore_followup_pve(
+        monkeypatch, engine, events, audits, exitstatus="unable to restore: disk full"
+    )
+    leases.settle_abandoned_leases(session)
+    assert ("control", "start") not in events
+    assert audits and audits[-1]["ok"] is False
+    with Session(engine) as raw:
+        assert raw.get(ResourceOperationLease, 150) is None
+
+
+def test_settle_restore_followup_held_machine_does_not_start(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """收尾前重新檢查挖礦扣留：被扣留的機器不可開機。"""
+    user, _resource = _user_and_resource(session)
+    session.add(
+        MiningIncident(
+            vmid=150,
+            user_id=user.id,
+            node="pve1",
+            resource_type="qemu",
+            avg_cpu=99.0,
+            window_hours=1,
+            status=MiningIncidentStatus.suspended,
+            detected_at=datetime.now(UTC),
+        )
+    )
+    session.commit()
+    monkeypatch.setattr(mining_guard, "hold_status", _REAL_HOLD_STATUS)
+    _seed_restore_followup_lease(engine)
+    events: list = []
+    audits: list = []
+    _patch_restore_followup_pve(monkeypatch, engine, events, audits)
+    leases.settle_abandoned_leases(session)
+    assert ("control", "start") not in events
+
+
+def test_settle_restore_followup_trashed_machine_does_not_start(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """在資源回收桶裡的機器收尾不可開機。"""
+    _user, resource = _user_and_resource(session)
+    resource.trashed_at = datetime.now(UTC)
+    session.add(resource)
+    session.commit()
+    _seed_restore_followup_lease(engine)
+    events: list = []
+    audits: list = []
+    _patch_restore_followup_pve(monkeypatch, engine, events, audits)
+    leases.settle_abandoned_leases(session)
+    assert ("control", "start") not in events
+
+
+def test_settle_restore_followup_failure_keeps_fence_and_counts_attempt(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """收尾失敗時圍欄留著，嘗試次數記在圍欄上。"""
+    from app.services.resource import backup_service
+
+    _user_and_resource(session)
+    _seed_restore_followup_lease(engine)
+    events: list = []
+    audits: list = []
+    _patch_restore_followup_pve(monkeypatch, engine, events, audits)
+    monkeypatch.setattr(
+        backup_service.proxmox_service,
+        "get_status",
+        lambda *args, **kw: (_ for _ in ()).throw(RuntimeError("PVE down")),
+    )
+    leases.settle_abandoned_leases(session)
+    with Session(engine) as raw:
+        lease = raw.get(ResourceOperationLease, 150)
+        assert lease is not None
+        assert json.loads(lease.pending_tasks)[0]["restore_followup_attempts"] == 1
+
+
+def test_settle_restore_followup_releases_fence_at_attempt_cap(
+    engine: Engine, session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """連續失敗到上限就放掉圍欄，不要無限重試一直鎖住機器。"""
+    from app.services.resource import backup_service
+
+    _user_and_resource(session)
+    _seed_restore_followup_lease(
+        engine, attempts=leases._RESTORE_FOLLOWUP_MAX_ATTEMPTS - 1
+    )
+    events: list = []
+    audits: list = []
+    _patch_restore_followup_pve(monkeypatch, engine, events, audits)
+    monkeypatch.setattr(
+        backup_service.proxmox_service,
+        "get_status",
+        lambda *args, **kw: (_ for _ in ()).throw(RuntimeError("PVE down")),
+    )
+    leases.settle_abandoned_leases(session)
+    with Session(engine) as raw:
+        assert raw.get(ResourceOperationLease, 150) is None

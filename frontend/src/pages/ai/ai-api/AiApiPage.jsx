@@ -33,6 +33,7 @@ import {
   useMyAiUsageRecordsQuery,
 } from "../../../queries/aiApi";
 import { LIST_REFRESH_INTERVAL } from "../../../queries/queryClient";
+import { copyText } from "../../../utils/copyText";
 import { focusInvalidField } from "../../../utils/focusField";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import RrdChart from "../../../components/RrdChart/RrdChart";
@@ -52,9 +53,23 @@ function hasPendingRequest(response) {
   return (response?.data ?? []).some((item) => item.status === "pending");
 }
 
-function isExpired(value) {
+function isExpired(value, now = new Date()) {
   if (!value) return false;
-  return new Date(value) < new Date();
+  return new Date(value) < now;
+}
+
+/* 距離最近一筆尚未到期的金鑰到期還有幾毫秒；沒有未到期金鑰時回傳 null。
+   頁面以此排定下一次重算狀態的時器，不用輪詢重抓清單 */
+export function nextCredentialExpiryDelay(credentials, now = new Date()) {
+  let earliest = null;
+  for (const item of credentials ?? []) {
+    if (!item?.expires_at) continue;
+    const time = new Date(item.expires_at).getTime();
+    if (Number.isNaN(time) || time < now.getTime()) continue;
+    const delay = time - now.getTime() + 1;
+    if (earliest === null || delay < earliest) earliest = delay;
+  }
+  return earliest;
 }
 
 /* 清單只顯示前綴；完整金鑰在開啟詳細視窗後取得。 */
@@ -62,16 +77,19 @@ function maskPrefix(prefix) {
   return `${prefix ?? ""}••••••`;
 }
 
-/* 複製到剪貼簿並以 toast 回報結果；label 是訊息裡顯示的項目名稱 */
+/* 複製到剪貼簿並以 toast 回報結果；label 是訊息裡顯示的項目名稱。
+   copyText 會在 Clipboard API 不可用或寫入失敗時改走舊式複製，兩種都失敗
+   才跳錯誤：Clipboard API 缺席時說明是連線方式（非安全環境）造成的，
+   不是內容的問題 */
 function useCopyToClipboard() {
   const { t } = useTranslation("ai");
   const toast = useToast();
   return useCallback(async (label, value) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    const copied = await copyText(value);
+    if (copied) {
       toast.success(t("AiApiPage.copiedSuccess", { label }));
-    } catch {
-      toast.error(t("AiApiPage.copiedError", { label }));
+    } else {
+      toast.error(t(globalThis.navigator?.clipboard?.writeText ? "AiApiPage.copiedError" : "AiApiPage.copiedErrorInsecure", { label }));
     }
   }, [t, toast]);
 }
@@ -119,6 +137,19 @@ response = client.responses.create(
 )
 
 print(response.output_text)`;
+  }
+
+  if (language === "cmd") {
+    /* CMD 用 ^ 續行，JSON 內層引號要以 \" 跳脫，否則整段會被當成多個引數 */
+    const body = JSON.stringify(chat
+      ? { model: "MODEL_NAME", messages: [{ role: "user", content: "INPUT" }] }
+      : { model: "MODEL_NAME", input: "INPUT" }).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    return [
+      `curl "${url}" ^`,
+      '  -H "Authorization: Bearer YOUR_API_KEY" ^',
+      '  -H "Content-Type: application/json" ^',
+      `  -d "${body}"`,
+    ].join("\n");
   }
 
   if (language === "bash") {
@@ -176,7 +207,7 @@ function statusStyle(status) {
 
 /* 使用者刪除的金鑰由後端排除，不會再進入這份清單；revoked_at 在這裡代表
    重新產生後被替換的舊金鑰或其他後端撤銷紀錄。 */
-export function getCredentialState(item, credentials = []) {
+export function getCredentialState(item, credentials = [], now = new Date()) {
   if (item?.revoked_at) {
     const revokedAt = new Date(item.revoked_at).getTime();
     const replaced = credentials.some((other) => other.id !== item.id
@@ -184,7 +215,7 @@ export function getCredentialState(item, credentials = []) {
       && new Date(other.created_at).getTime() >= revokedAt - 1000);
     return replaced ? "replaced" : "revoked";
   }
-  if (isExpired(item?.expires_at)) return "expired";
+  if (isExpired(item?.expires_at, now)) return "expired";
   return "active";
 }
 
@@ -196,7 +227,7 @@ const CREDENTIAL_STATE_LABEL_KEYS = {
 };
 
 /* 範例程式碼的語言：畫面上的名稱與編輯器語法（cmd 用 Monaco 的 bat） */
-const CODE_LANGUAGES = [
+export const CODE_LANGUAGES = [
   { key: "javascript", labelKey: "AiApiPage.docsLangJavascript", editor: "javascript" },
   { key: "python", labelKey: "AiApiPage.docsLangPython", editor: "python" },
   { key: "bash", labelKey: "AiApiPage.docsLangBash", editor: "bash" },
@@ -270,12 +301,16 @@ function KeyMenu({ state, busy, onRename, onRotate, onDelete, onClose, anchorRef
 
 /* 完整金鑰只留在開啟中的詳細視窗，清單維持前綴；已失效的金鑰不再取回明文，也不給複製。
    外框交給共用 Modal（Esc、焦點、Tab 鎖定、捲動鎖都由它處理） */
-function KeyDetailDialog({ credential, apiKey, state, closing = false, onClose }) {
+function KeyDetailDialog({ credential, apiKey, state, closing = false, onClose, cancelOnClose = true }) {
   const { t } = useTranslation("ai");
   const copy = useCopyToClipboard();
   const usable = state === "active";
   /* 輪替剛拿到的明文直接顯示；其餘可用的金鑰開視窗時才向擁有者端點取回完整金鑰
-     （查詢 gcTime 0，視窗一關就從快取丟掉）。已失效的不取回、也不給複製。 */
+     （查詢 gcTime 0，視窗一關就從快取丟掉）。已失效的不取回、也不給複製。
+     關閉時只停用這支 observer（enabled 帶 !closing）；只有這支 observer 在取時
+     （cancelOnClose，聊天分頁還沒看過）才取消請求，晚回來的金鑰不會再出現在畫面上。
+     同一把金鑰的查詢也被 API 聊天分頁共用，取消會把那邊正在取的請求一起退回 pending
+     且不會自動重抓，所以聊天看過之後不取消，改等卸載後由 gcTime 0 與 signal 收尾 */
   const needsFetch = usable && !apiKey;
   const keyQuery = useAiCredentialQuery(credential.id, { enabled: needsFetch && !closing });
   const { cancelCredential } = useAiApiCacheUpdater();
@@ -288,10 +323,9 @@ function KeyDetailDialog({ credential, apiKey, state, closing = false, onClose }
   const displayApiKey = usable ? apiKey || loadedKey : "";
   const baseUrl = buildAiProxyBaseUrl(credential.base_url);
 
-  /* 一按關閉（離場動畫期間）就取消請求，晚回來的金鑰不會再出現在畫面上 */
   useEffect(() => {
-    if (closing && needsFetch) cancelCredential(credential.id);
-  }, [closing, needsFetch, cancelCredential, credential.id]);
+    if (closing && needsFetch && cancelOnClose) cancelCredential(credential.id);
+  }, [closing, needsFetch, cancelOnClose, cancelCredential, credential.id]);
 
   return (
     <Modal
@@ -457,15 +491,20 @@ function CredentialNameCell({ row, rowState }) {
             title={nameInvalid ? t("AiApiPage.formErrorKeyName") : undefined}
             onChange={(e) => onNameInput(e.target.value)}
             onKeyDown={(e) => {
+              /* 組字期間的 Enter／Escape 是輸入法在確認或取消選字，不是送出或取消改名 */
+              if (e.nativeEvent.isComposing || e.keyCode === 229 || e.nativeEvent.keyCode === 229) return;
+              /* 儲存中不接受鍵盤送出或取消：PATCH 送出後才關閉輸入框，期間按鍵不能重複送出 */
+              if (busy) return;
               if (e.key === "Enter") onRename();
               if (e.key === "Escape") onCancelRename();
             }}
+            readOnly={busy}
             autoFocus
           />
           <button type="button" className={styles.iconBtn} onClick={onRename} disabled={busy} aria-label={t("AiApiPage.actionRename")}>
             <MIcon name="check" size={16} />
           </button>
-          <button type="button" className={styles.iconBtn} onClick={onCancelRename} aria-label={t("AiApiPage.cancel")}>
+          <button type="button" className={styles.iconBtn} onClick={onCancelRename} disabled={busy} aria-label={t("AiApiPage.cancel")}>
             <MIcon name="close" size={16} />
           </button>
         </div>
@@ -674,6 +713,8 @@ function CredentialRow({ row, item, state, onRefresh, onDeleted, onShowDetails, 
   };
 
   const doRename = async () => {
+    /* 儲存中擋住重複送出：每次 PATCH 都會在後端留一筆改名稽核紀錄 */
+    if (busy) return;
     if (!nameInput.trim()) {
       setNameInvalid(true);
       return;
@@ -749,6 +790,12 @@ function ApiDocsContent({ credentials, publicBaseUrl }) {
   const usable = credentials.filter((item) => getCredentialState(item, credentials) === "active");
   const [credentialId, setCredentialId] = useState(null);
   const credential = usable.find((item) => item.id === credentialId) ?? usable[0] ?? null;
+  /* 寫入剪貼簿前要確認選的還是按複製當下的那把：金鑰取回要等網路，
+     等待期間若選單被換掉，照舊寫入會讓使用者以為複製了畫面上那把 */
+  const selectedCredentialRef = useRef(credential?.id ?? null);
+  useEffect(() => {
+    selectedCredentialRef.current = credential?.id ?? null;
+  }, [credential?.id]);
   /* Base URL 不是機密：還沒有可用金鑰時用後端回傳的公開位址，範例才不會整段變成 BASE_URL */
   const baseUrl = buildAiProxyBaseUrl(credential?.base_url || publicBaseUrl || credentials[0]?.base_url);
   const languageInfo = CODE_LANGUAGES.find((item) => item.key === language) ?? CODE_LANGUAGES[0];
@@ -759,16 +806,49 @@ function ApiDocsContent({ credentials, publicBaseUrl }) {
     { value: "chat", label: "Chat Completions" },
   ];
 
-  /* 清單只有前綴；按複製時才取回完整金鑰，不用關掉視窗回清單找 */
+  /* 清單只有前綴；按複製時才取回完整金鑰，不用關掉視窗回清單找。
+     支援 ClipboardItem 時在使用者手勢當下就呼叫 clipboard.write，把取金鑰的
+     Promise 換成 Blob 交給它：Safari 不允許等過網路請求才寫剪貼簿，而且
+     Chrome／Edge 133 之前的 ClipboardItem 只接受 Blob。建構 ClipboardItem
+     或 write 失敗、但金鑰取回成功時，改用同一個 keyPromise 走舊的複製路徑，
+     不再重新取金鑰；只有取金鑰本身失敗才跳複製失敗，整個流程只跳一則通知。
+     沒有 ClipboardItem 時等金鑰回來再寫，但寫入前要確認選的還是按複製
+     當下的那把，換過就放棄、不跳成功。 */
   async function copyFullKey() {
     if (!credential || copyingKey) return;
+    const target = credential;
+    const label = t("AiApiPage.fieldApiKeyNamed", { name: target.api_key_name });
     setCopyingKey(true);
-    try {
-      const detail = await AiApiService.getCredential(credential.id);
+    const fetchKey = async () => {
+      const detail = await AiApiService.getCredential(target.id);
       if (!detail?.api_key) throw new Error("Missing API key");
-      await copy(t("AiApiPage.fieldApiKey"), detail.api_key);
+      return detail.api_key;
+    };
+    const keyPromise = fetchKey();
+    try {
+      const clipboard = globalThis.navigator?.clipboard;
+      if (clipboard?.write && typeof globalThis.ClipboardItem === "function") {
+        try {
+          const item = new globalThis.ClipboardItem({
+            "text/plain": keyPromise.then((key) => new Blob([key], { type: "text/plain" })),
+          });
+          await clipboard.write([item]);
+          toast.success(t("AiApiPage.copiedSuccess", { label }));
+          return;
+        } catch {
+          /* 寫入失敗時用已取回的同一個金鑰改走 writeText／舊式複製；
+             取金鑰失敗時 await 會往外拋，只跳一次複製失敗 */
+          const apiKey = await keyPromise;
+          if (selectedCredentialRef.current !== target.id) return;
+          await copy(label, apiKey);
+          return;
+        }
+      }
+      const apiKey = await keyPromise;
+      if (selectedCredentialRef.current !== target.id) return;
+      await copy(label, apiKey);
     } catch {
-      toast.error(t("AiApiPage.copiedError", { label: t("AiApiPage.fieldApiKey") }));
+      toast.error(t("AiApiPage.copiedError", { label }));
     } finally {
       setCopyingKey(false);
     }
@@ -799,6 +879,7 @@ function ApiDocsContent({ credentials, publicBaseUrl }) {
                     <select
                       className={styles.docsKeySelect}
                       value={credential.id}
+                      disabled={copyingKey}
                       onChange={(event) => setCredentialId(event.target.value)}
                       aria-label={t("AiApiPage.docsKeySelectLabel")}
                     >
@@ -1111,14 +1192,42 @@ function UsageBreakdown({ entries, formatter }) {
   );
 }
 
-/* call_type 來自 AI 代理記錄的 request_type（backend services/llm_gateway/relay_service.GENERATION_ENDPOINTS）；
-   沒列到的型別（completion、response…）直接顯示原字串。只放 locale 裡
-   確實存在的 key，否則畫面會露出 key 字串本身。 */
-const CALL_TYPE_LABELS = {
-  chat: "AiApiPage.callTypeChat",
-  recommend: "AiApiPage.callTypeRecommend",
+/* call_type 來自 AI 代理記錄的 request_type（backend services/llm_gateway/relay_service.GENERATION_ENDPOINTS）：
+   chat_completion、completion、response、embedding、decision。只放 locale 裡
+   確實存在的 key，否則畫面會露出 key 字串本身；沒列到的型別直接顯示原字串。 */
+export const CALL_TYPE_LABELS = {
   chat_completion: "AiApiPage.callTypeChatCompletion",
+  completion: "AiApiPage.callTypeCompletion",
+  response: "AiApiPage.callTypeResponse",
+  embedding: "AiApiPage.callTypeEmbedding",
+  decision: "AiApiPage.callTypeDecision",
 };
+
+/* 後端寫入的 error_message 多半是固定代碼（queue_*、*_timeout、upstream_http_* 等），
+   不能直接印給使用者：先歸類成說明，畫面再附上原代碼方便對照。
+   沒列到的值可能是自由文字，一律只顯示通用訊息、不原樣印出 */
+export function usageErrorDescription(message) {
+  const code = String(message ?? "").trim();
+  if (!code) return null;
+  if (code === "client_disconnected") return { key: "AiApiPage.usageErrorClientDisconnected" };
+  if (code === "backend_shutdown") return { key: "AiApiPage.usageErrorBackendShutdown" };
+  if (code === "queue_timeout") return { key: "AiApiPage.usageErrorQueueTimeout" };
+  if (code.startsWith("queue_")) return { key: "AiApiPage.usageErrorServerBusy" };
+  if (code.endsWith("_timeout")) return { key: "AiApiPage.usageErrorTimeout" };
+  const http = code.match(/^upstream_http_(\d{3})$/);
+  if (http) {
+    return http[1] === "429"
+      ? { key: "AiApiPage.usageErrorRateLimited" }
+      : { key: "AiApiPage.usageErrorUpstreamHttp", params: { status: http[1] } };
+  }
+  if (code === "upstream_unavailable") return { key: "AiApiPage.usageErrorUpstreamUnavailable" };
+  if (["upstream_stream_error", "incomplete_stream", "downstream_response_error", "empty_choices"].includes(code)) {
+    return { key: "AiApiPage.usageErrorUpstreamStream" };
+  }
+  if (code === "invalid_json") return { key: "AiApiPage.usageErrorInvalidRequest" };
+  if (code === "retry_exhausted") return { key: "AiApiPage.usageErrorRetryExhausted" };
+  return { key: "AiApiPage.usageErrorGeneric", generic: true };
+}
 
 /* ── Usage record row ── */
 function UsageRecordRow({ item }) {
@@ -1127,6 +1236,7 @@ function UsageRecordRow({ item }) {
 
   const succeeded = isOkStatus(item.status);
   const callTypeKey = CALL_TYPE_LABELS[item.call_type];
+  const errorDescription = usageErrorDescription(item.error_message);
   const model = formatModelDisplay(item.model_name);
   const createdAt = formatDateTime(item.created_at);
   const detailId = `usage-record-${String(item.id).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
@@ -1200,10 +1310,13 @@ function UsageRecordRow({ item }) {
               <dd>{item.request_duration_ms == null ? "—" : t("AiApiPage.recordDuration", { seconds: (item.request_duration_ms / 1000).toFixed(1) })}</dd>
             </div>
           </dl>
-          {item.error_message && (
+          {errorDescription && (
             <div className={styles.usageRecordError} role="alert">
               <MIcon name="error_outline" size={15} />
-              <span>{item.error_message}</span>
+              <span>
+                {t(errorDescription.key, errorDescription.params)}
+                {!errorDescription.generic && ` (${item.error_message})`}
+              </span>
             </div>
           )}
         </div>
@@ -1228,23 +1341,31 @@ function MyUsageTab() {
   const filtering = recordFilter !== "all";
   const recordsPanelRef = useRef(null);
 
-  const { startDate: start, endDate: end } = useMemo(() => presetToRange(preset), [preset]);
-
-  /* 統計與明細走 TanStack Query，以區間（明細再加頁碼）為 key：快速切換時較慢的舊回應只會進舊 key，
-     不會蓋掉新的。換區間或換頁時先沿用上一份資料（不閃回載入動畫），背景刷新失敗保留畫面上的資料。 */
-  const range = useMemo(() => ({ start_date: start, end_date: end }), [start, end]);
+  /* 統計與明細走 TanStack Query，key 只放 preset（明細再加頁碼、篩選）：
+     起訖時間在 queryFn 裡每次抓取時才換算，切回視窗的重抓交給 TanStack
+     的 refetchOnWindowFocus，不另外監聽 focus／visibilitychange，也不換 key。
+     換區間或換頁時先沿用上一份資料（不閃回載入動畫），背景刷新失敗保留畫面上的資料。 */
   const recordParams = useMemo(
     () => ({
-      ...range,
+      preset,
       skip: recordPage * USAGE_RECORD_PAGE_SIZE,
       limit: USAGE_RECORD_PAGE_SIZE,
       /* 選「全部」時不帶這個鍵：快取的 key 跟原本一樣 */
       ...(filtering ? { status: recordFilter } : null),
     }),
-    [range, recordPage, filtering, recordFilter],
+    [preset, recordPage, filtering, recordFilter],
   );
-  const usageQuery = useMyAiUsageQuery(range);
+  const usageQuery = useMyAiUsageQuery({ preset });
   const recordsQuery = useMyAiUsageRecordsQuery(recordParams);
+
+  /* 畫面上的日期範圍另外算：查詢更新時（dataUpdatedAt 變動）依 preset 重新換算，
+     不影響查詢 key */
+  const displayRange = useMemo(
+    () => presetToRange(preset),
+    [preset, usageQuery.dataUpdatedAt],
+  );
+  const start = displayRange.startDate;
+  const end = displayRange.endDate;
 
   const usageData = usageQuery.data;
   /* 錯誤畫面在背景重試期間不閃回載入動畫，按重試才回到載入中（見 useLoadError）。
@@ -1256,13 +1377,16 @@ function MyUsageTab() {
   const recordsData = recordsQuery.data;
   const recordsLoad = useLoadError(recordsQuery);
   const recordsError = Boolean(recordsLoad.error);
+  /* 換篩選／換頁時沿用的上一份資料是佔位資料：它屬於舊篩選，不能拿來對新篩選下空狀態結論 */
+  const recordsPlaceholder = recordsQuery.isPlaceholderData;
   const recordsLoading = recordsData === undefined && !recordsError && (recordsQuery.isPending || recordsQuery.isFetching);
   const records = recordsData?.data ?? NO_RECORDS;
   const recordsCount = recordsData?.count ?? 0;
   const recordTotalPages = Math.max(Math.ceil(recordsCount / USAGE_RECORD_PAGE_SIZE), 1);
   const loading = usageLoading || recordsLoading;
 
-  /* 重試：兩份一起重抓（與原本相同），沒資料的回到載入中 */
+  /* 重試：兩份一起重抓（與原本相同），沒資料的回到載入中。
+     起訖時間在 queryFn 裡每次抓取時換算，重試自然查到新的結束時間 */
   function retryLoad() {
     usageLoad.retry();
     recordsLoad.retry();
@@ -1341,8 +1465,9 @@ function MyUsageTab() {
           <div ref={recordsPanelRef} className={styles.usagePanel} data-guide="ai-usage-records">
             <div className={styles.usagePanelHeaderRow}>
               <h3 className={styles.usagePanelTitle}>{t("AiApiPage.usageRecordsTitle")}</h3>
-              {/* 有紀錄（或正在篩選）才放篩選；這段期間完全沒有呼叫時沒有東西可篩 */}
-              {!recordsError && (filtering || records.length > 0) && (
+              {/* 有紀錄（或正在篩選）才放篩選；這段期間完全沒有呼叫時沒有東西可篩。
+                  佔位資料期間也保留：新篩選還沒回來，不能因舊清單是空的就把切換卸掉 */}
+              {!recordsError && (filtering || records.length > 0 || recordsPlaceholder) && (
                 <SegmentedControl
                   options={RECORD_FILTERS}
                   value={recordFilter}
@@ -1353,6 +1478,9 @@ function MyUsageTab() {
             </div>
             {recordsError ? (
               <ErrorState onRetry={retryLoad} />
+            ) : recordsPlaceholder && records.length === 0 ? (
+              /* 上一個篩選的空清單只是佔位資料：新篩選還沒回來，先顯示載入中，不下結論 */
+              <LoadingState />
             ) : records.length === 0 && filtering ? (
               /* 篩到沒有符合的呼叫：只說結果；要看全部，上面的切換就在旁邊，不重複放一顆鈕 */
               recordFilter === "failed"
@@ -1680,9 +1808,41 @@ export default function AiApiPage() {
       .catch((e) => toast.error(e?.message ?? t("AiApiPage.loadError")));
   }
 
+  /* 到期是依當下時間判斷的，清單內容不變時重抓也拿不到新狀態：
+     排一個時器到最近的到期時間，到點更新 now 讓狀態重算，頁面不用重新整理 */
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const current = Date.now();
+    /* 清單重抓時 now 可能是舊的：已在舊 now 與當下之間到期的金鑰，
+       nextCredentialExpiryDelay 會把它略過，所以先把 now 追到當下讓狀態重算 */
+    const crossedExpiry = (credentials ?? []).some((item) => {
+      if (!item?.expires_at) return false;
+      const time = new Date(item.expires_at).getTime();
+      return !Number.isNaN(time) && time >= now && time < current;
+    });
+    if (crossedExpiry) {
+      setNow(current);
+      return undefined;
+    }
+    /* 用當下時間算剩餘時間，不要用 state 裡的舊 now：
+       credentials 一變動 effect 就重排，舊 now 會讓等待時間多出頁面已開著的期間 */
+    const delay = nextCredentialExpiryDelay(credentials, new Date());
+    if (delay === null) return undefined;
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(delay, 2147483647));
+    return () => clearTimeout(timer);
+  }, [credentials, now]);
+  /* 電腦睡眠期間 setTimeout 會暫停，回到前景時把 now 追到當下重算狀態 */
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") setNow(Date.now());
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
   const credentialStates = useMemo(
-    () => new Map(credentials.map((item) => [item.id, getCredentialState(item, credentials)])),
-    [credentials],
+    () => new Map(credentials.map((item) => [item.id, getCredentialState(item, credentials, new Date(now))])),
+    [credentials, now],
   );
   const activeCredentials = credentials.filter((item) => credentialStates.get(item.id) === "active");
   const inactiveCredentials = credentials.filter((item) => credentialStates.get(item.id) !== "active");
@@ -1925,11 +2085,19 @@ export default function AiApiPage() {
         {activeTab === "usage" && <MyUsageTab />}
         {/* ---- Tab: 可用模型 ---- */}
         {activeTab === "models" && <ModelsTab />}
-        {(activeTab === "chat" || chatVisited) && <div hidden={activeTab !== "chat"}>
-          <Suspense fallback={<LoadingState />}>
-            <AiApiChatTab credentials={activeCredentials} credentialsLoading={loading} active={activeTab === "chat"} />
-          </Suspense>
-        </div>}
+        {(activeTab === "chat" || chatVisited) && (credentialsData === undefined && credentialsLoad.error ? (
+          /* 憑證清單首載失敗時不掛聊天分頁：它只收到空清單，會誤以為沒有金鑰而顯示手動輸入欄位。
+             先顯示錯誤與重試，重試成功再掛上聊天分頁 */
+          <div hidden={activeTab !== "chat"}>
+            <ErrorState onRetry={retryLoad} />
+          </div>
+        ) : (
+          <div hidden={activeTab !== "chat"}>
+            <Suspense fallback={<LoadingState />}>
+              <AiApiChatTab credentials={activeCredentials} credentialsLoading={loading} active={activeTab === "chat"} />
+            </Suspense>
+          </div>
+        ))}
       </div>
 
       {detailCredential && (
@@ -1937,9 +2105,10 @@ export default function AiApiPage() {
           key={detailCredential.id}
           credential={detailCredential}
           apiKey={detailItem.apiKey}
-          state={detailItem.apiKey ? "active" : credentialStates.get(detailCredential.id) ?? getCredentialState(detailCredential, credentials)}
+          state={detailItem.apiKey ? "active" : credentialStates.get(detailCredential.id) ?? getCredentialState(detailCredential, credentials, new Date(now))}
           closing={keyDetailDialog.closing}
           onClose={closeKeyDetail}
+          cancelOnClose={!chatVisited}
         />
       )}
 

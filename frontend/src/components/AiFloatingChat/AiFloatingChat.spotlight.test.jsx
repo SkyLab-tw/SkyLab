@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import AiFloatingChat from "./AiFloatingChat";
 import { LayoutContext } from "../../layout/layoutContext";
 import { AiAssistantService } from "../../services/aiAssistant";
+import { withQueryClient } from "../../queries/testing";
 import {
   clearArrivalCommand,
   executeGuideCommand,
@@ -69,7 +70,7 @@ async function send(text) {
 
 async function render(isOverlay) {
   overlay = isOverlay;
-  await act(async () => root.render(<MemoryRouter initialEntries={["/my-resources"]}><Harness /></MemoryRouter>));
+  await act(async () => root.render(withQueryClient(<MemoryRouter initialEntries={["/my-resources"]}><Harness /></MemoryRouter>)));
 }
 
 beforeEach(() => {
@@ -141,14 +142,6 @@ test("等回覆的期間換了頁就不自動指；之後按按鈕會先回到�
   await settle();
   expect(requestGuideOnArrival).toHaveBeenCalledWith("/my-resources", { type: "spot", stepId: "3" });
   expect(path()).toBe("/my-resources");
-  expect(executeGuideCommand).not.toHaveBeenCalled();
-});
-
-test("沒有要指的地方就沒有那顆按鈕", async () => {
-  AiAssistantService.chat.mockResolvedValue({ reply: "LXC 是輕量容器。" });
-  await render(false);
-  await send("什麼是 LXC");
-  expect(buttonByText(translate("AiFloatingChat.pointAtButton"))).toBeUndefined();
   expect(executeGuideCommand).not.toHaveBeenCalled();
 });
 

@@ -85,7 +85,7 @@ All REST routes are mounted under `/api/v1` from `app/api/main.py`. Grouped by a
 
 | Area | Modules | Notes |
 | --- | --- | --- |
-| Auth and users | `login`, `users`, `setup`, `ldap_config`, `private`, `utils` | password / Google / LDAP login, TOTP challenge, refresh, first-install wizard, health checks |
+| Auth and users | `login`, `users`, `setup`, `ldap_config`, `utils` | password / Google / LDAP login, TOTP challenge, refresh, first-install wizard, health checks |
 | Resources | `resources`, `resource_details`, `resource_settings`, `vm`, `lxc`, `templates`, `gpu`, `quotas`, `jobs`, `policies` | list, specs, RRD, snapshots, backups, create (202, clone runs in the worker), GPU mappings, quota usage, task records, login username policy |
 | Requests | `vm_requests`, `spec_change_requests`, `batch_provision` | request workflow, availability and placement advice, spec change approval, whole-class provisioning |
 | Teaching | `teaching_classes`, `classroom`, `courses`, `course_environments`, `quick_practice`, `rubric`, `teacher_judge_*` | classes, timetables, rosters, classroom monitoring and broadcast, course paths, teaching environments, quick practice, AI grading |
@@ -97,7 +97,7 @@ WebSocket endpoints (VNC, LXC terminal, jobs, classroom, course progress) are re
 
 ## Runtime
 
-- **Lifespan** initialises Redis and starts three background loops: the VM request scheduler, the Web Push notifier and the WireGuard reconciler. Each holds a PostgreSQL transaction-scoped advisory lock, so with several replicas only one process runs a given loop.
+- **Lifespan** initialises Redis and starts three background loops: the VM request scheduler, the Web Push notifier and the WireGuard reconciler. Each holds a PostgreSQL transaction-scoped advisory lock, so with several replicas only one process runs a given loop. When Redis is enabled, the Web Push notifier additionally holds a time-limited Redis lease on top of the advisory lock, covering the sleep between ticks.
 - **Scheduler tasks** (60 s cycle) include request start/stop, auto-stop, deletion queue, resource alerts, TTL lifecycle, idle detection, mining detection and system health alerts. Behaviour is controlled by the `GovernanceConfig` singleton (`GET/PUT /governance/config`).
 - **arq worker:** template conversion and cloning, VM request provisioning, one-click reset, class batch provisioning, backup and restore, and resource deletion are queued as task records. Provisioning is deduplicated with the job id `vm_request:<id>` and limited by `provision_max_concurrency`.
 - **Health:** `GET /api/v1/utils/health-check/` (liveness), `GET /api/v1/utils/health-check/ready` (DB + Redis, 503 on failure), `GET /api/v1/monitoring/system-health` (admin), `GET /metrics` (internal network only). See [Monitoring](/guides/monitoring).
@@ -125,9 +125,9 @@ Every change under `app/models/` needs a migration, generated on the host as des
 uv run bash ./scripts/test.sh        # pytest with coverage → htmlcov/
 ```
 
-The suite runs on the host (the image does not contain `tests/`). The `db` fixture in `tests/conftest.py` refuses to run against a database whose name does not look like a test database; set `PYTEST_ALLOW_NON_TEST_DB=1` to override and `PYTEST_ENABLE_DB_CLEANUP=1` to enable cleanup. Tests disable Sentry. Pure-function layers (`domain/`, the `services/*/*policy.py` modules, `tests/performance/` tier 2) run without any external dependency.
+The suite runs on the host (the image does not contain `tests/`). The `db` fixture in `tests/conftest.py` refuses to run against a database whose name does not look like a test database; set `PYTEST_ALLOW_NON_TEST_DB=1` to override and `PYTEST_ENABLE_DB_CLEANUP=1` to enable cleanup. Tests disable Sentry. A test that needs tables but no PostgreSQL feature uses the `session` fixture (a fresh in-memory SQLite database) or `tests/utils/sqlite.py`; fakes and data builders used by more than one file live in `tests/utils/`. Tests for a module go into `test_<module>.py`, not into a second file that only raises coverage. Before adding a test, check whether an existing one already verifies the same behaviour, and add a `pytest.mark.parametrize` case when only the data differs. Pure-function layers (`domain/`, the `services/*/*policy.py` modules, `tests/performance/` tier 2) run without any external dependency.
 
-CI runs the suite on Python 3.11 (`.github/workflows/backend-tests.yml`); the production image is `python:3.15-slim`. The concurrency stress tests (`tests/performance/`, marker `performance`) run in a separate job that does not block merging: their latency limits depend on how fast the shared GitHub runner is, so a failure there shows as a red check on the pull request without blocking the merge.
+CI runs the suite on Python 3.15 (`.github/workflows/backend-tests.yml`), the same version as the production image (`python:3.15-slim`). The concurrency stress tests (`tests/performance/`, marker `performance`) run in a separate job that does not block merging: their latency limits depend on how fast the shared GitHub runner is, so a failure there shows as a red check on the pull request without blocking the merge.
 
 ## Code quality
 

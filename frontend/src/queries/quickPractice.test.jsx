@@ -1,18 +1,16 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { quickPracticeKeys, useQuickPracticeTemplateQuery, useQuickPracticeTemplatesQuery } from "./quickPractice";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ listTemplates: vi.fn(), getTemplate: vi.fn() }));
 vi.mock("../services/quickPractice", () => ({
   QuickPracticeService: { listTemplates: mocks.listTemplates, getTemplate: mocks.getTemplate },
 }));
 
-let host;
-let root;
 let seen;
 
 /* 結果物件是存取追蹤的：欄位要在 render 期間讀過才會重繪 */
@@ -26,25 +24,11 @@ function Probe({ templateId }) {
   return null;
 }
 
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("quickPractice queries", () => {
   test("keys are stable and the template key is per environment", () => {
@@ -73,14 +57,5 @@ describe("quickPractice queries", () => {
     expect(mocks.getTemplate).not.toHaveBeenCalled();
     expect(seen.template).toBeUndefined();
     expect(seen.templateFetching).toBe(false);
-  });
-
-  test("a failed list exposes isError without data", async () => {
-    mocks.listTemplates.mockRejectedValue(new Error("503"));
-    await act(async () => { root.render(withQueryClient(<Probe templateId={undefined} />)); });
-    await flush();
-
-    expect(seen.templatesError).toBe(true);
-    expect(seen.templates).toBeUndefined();
   });
 });

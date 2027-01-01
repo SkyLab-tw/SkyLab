@@ -182,6 +182,9 @@ def get_student_weekly_task_pdf(
         week is None
         or week.class_id != teaching_class.id
         or week.status not in VISIBLE_WEEK_STATUSES
+        # 與 published_week_filters 共用同一份條件：已發布但主題空白的週次
+        # 學生看不到，PDF 入口也不能繞過這道檢查直接下載。
+        or not week.title
         or task_file is None
         or task_file.week_id != week.id
         or not task_file.storage_key

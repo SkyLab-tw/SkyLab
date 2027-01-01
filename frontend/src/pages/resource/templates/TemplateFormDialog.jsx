@@ -8,6 +8,7 @@ import { TemplatesService } from "../../../services/templates";
 import { useAllResourcesQuery, useMyResourcesQuery } from "../../../queries/resources";
 import { useTemplateAttachmentsQuery, useTemplateCacheUpdater } from "../../../queries/templates";
 import { useToast } from "../../../hooks/useToast";
+import { useQueryView } from "../../../hooks/useQueryLoadState";
 import { useTrashedToast } from "../../../hooks/useTrashedToast";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { focusInvalidField } from "../../../utils/focusField";
@@ -45,33 +46,47 @@ const NO_ATTACHMENTS = Object.freeze([]);
 function MySourceResourcesDialog(props) {
   const query = useMyResourcesQuery();
   const data = query.data;
-  const failed = query.isError;
+  const { loading, error, retry } = useQueryView(query);
   /* 課堂機不能當母機：轉換後原機消失、班級少一台，後端也會拒絕。機器掛在自己名下不代表是個人機
      （老師替自己開的班留的那一套、在別的老師班上當學生分到的那一台都是課堂機），跟資源頁不給
-     課堂機「轉成範本」是同一條規則 */
+     課堂機「轉成範本」是同一條規則。快速練習的機器由練習整組回收，轉換會讓練習少一台，
+     後端同樣拒絕，所以也不列入。別人分享給我的機器同樣不能轉：後端只認擁有者與管理員，
+     列出來只會白填表單，資源頁的「轉成範本」也是看 can_manage */
   const personal = useMemo(
-    () => (data?.resources ?? NO_RESOURCES).filter((r) => r.allocation_scope !== "teaching_class"),
+    () => (data?.resources ?? NO_RESOURCES).filter(
+      (r) => r.allocation_scope !== "teaching_class"
+        && r.machine_kind !== "quick_practice"
+        && r.can_manage !== false,
+    ),
     [data],
   );
   return (
     <TemplateFormDialogBody
       {...props}
       sourceResources={personal}
-      sourceResourcesLoading={data === undefined && !failed}
+      sourceResourcesLoading={loading}
+      sourceResourcesError={Boolean(error)}
+      onRetrySourceResources={retry}
     />
   );
 }
 
-/** 管理員：可從全部機器挑來源 */
+/** 管理員：可從全部機器挑來源（課堂機管理員可轉，但快速練習機由整組回收，後端也會拒絕） */
 function AllSourceResourcesDialog(props) {
   const query = useAllResourcesQuery();
   const data = query.data;
-  const failed = query.isError;
+  const { loading, error, retry } = useQueryView(query);
+  const sources = useMemo(
+    () => (data?.resources ?? NO_RESOURCES).filter((r) => r.machine_kind !== "quick_practice"),
+    [data],
+  );
   return (
     <TemplateFormDialogBody
       {...props}
-      sourceResources={data?.resources ?? NO_RESOURCES}
-      sourceResourcesLoading={data === undefined && !failed}
+      sourceResources={sources}
+      sourceResourcesLoading={loading}
+      sourceResourcesError={Boolean(error)}
+      onRetrySourceResources={retry}
     />
   );
 }
@@ -97,6 +112,8 @@ function TemplateFormDialogBody({
   onSaved,
   sourceResources = NO_RESOURCES,
   sourceResourcesLoading = false,
+  sourceResourcesError = false,
+  onRetrySourceResources,
 }) {
   const { t } = useTranslation("resource");
   const toast = useToast();
@@ -115,11 +132,21 @@ function TemplateFormDialogBody({
   const [name, setName] = useState(template?.name ?? (sourceLocked ? sourceResource.name ?? "" : ""));
   const [description, setDescription] = useState(template?.description ?? "");
   const [visibility, setVisibility] = useState(template?.visibility ?? "private");
+  /* 未自訂的範本，default_cores／default_memory 可能是後端用母機規格回填的；
+     只看有沒有值會把回填值當自訂值、存檔就寫死。has_custom_spec 依資料庫原值
+     判斷；舊資料沒有這欄時才退回看有沒有值 */
   const [useCustomSpec, setUseCustomSpec] = useState(
-    Boolean(template?.default_cores || template?.default_memory),
+    template?.has_custom_spec ?? Boolean(template?.default_cores || template?.default_memory),
   );
   const [defaultCores, setDefaultCores] = useState(template?.default_cores || 2);
   const [defaultMemory, setDefaultMemory] = useState(template?.default_memory || 2048);
+  /* 滑桿上限要容納母機實際規格：清單回填的 default_cores／default_memory 可能超過
+     一般上限（後端 cores 允許到 64、記憶體無上限），寫死上限時標籤寫 16、滑桿卻停在 8，
+     碰一下就調不回來。比照克隆視窗，以既有值放大上限 */
+  const coresMax = Math.max(CORE_MAX, template?.default_cores || 0);
+  const memoryMax = Math.max(MEMORY_MAX, template?.default_memory || 0);
+  const coreTicks = [...new Set([1, 2, 4, 6, 8, coresMax])].sort((a, b) => a - b);
+  const memoryTicks = [...new Set([1024, 8192, 16384, 24576, 32768, memoryMax])].sort((a, b) => a - b);
   const [requiresGpu, setRequiresGpu] = useState(Boolean(template?.requires_gpu));
   const resources = sourceLocked ? [sourceResource] : sourceResources;
   const resourcesLoading = sourceResourcesLoading;
@@ -205,6 +232,13 @@ function TemplateFormDialogBody({
     } else if (accepted.length === 1) {
       // 只傳一個檔時沿用後端的錯誤原因，比列檔名有用
       toast.error(lastError?.message ?? t("Error.generic", { ns: "common" }));
+    } else if (lastError?.message) {
+      toast.error(
+        t("TemplateFormDialog.attachmentUploadPartialFailWithReason", {
+          files: joinList(failed),
+          reason: lastError.message,
+        }),
+      );
     } else {
       toast.error(t("TemplateFormDialog.attachmentUploadPartialFail", { files: joinList(failed) }));
     }
@@ -230,9 +264,12 @@ function TemplateFormDialogBody({
 
   /** create 成功後補上傳暫存檔（best-effort，失敗可稍後在編輯補） */
   const uploadPendingFiles = async (templateId) => {
-    const { failed } = await uploadSequentially(pendingAttachments, (file) =>
-      TemplatesService.uploadAttachment(templateId, file),
+    const { failed } = await uploadSequentially(
+      pendingAttachments,
+      (file) => TemplatesService.uploadAttachment(templateId, file),
+      setUploadProgress,
     );
+    setUploadProgress(null);
     if (failed.length > 0) {
       toast.error(
         t("TemplateFormDialog.pendingUploadPartialFail", { files: joinList(failed) }),
@@ -314,7 +351,7 @@ function TemplateFormDialogBody({
       description={isEdit ? t("TemplateFormDialog.editDescription") : t("TemplateFormDialog.createDescription")}
       actions={
         <>
-          <button type="button" className={styles.btnSecondary} onClick={onClose}>
+          <button type="button" className={styles.btnSecondary} disabled={busy} onClick={onClose}>
             {t("TemplateFormDialog.cancel")}
           </button>
           <button
@@ -348,7 +385,15 @@ function TemplateFormDialogBody({
                 </option>
               ))}
           </select>
-          {!resourcesLoading && resources.length === 0 && (
+          {sourceResourcesError && (
+            <>
+              <span className={styles.fieldWarn}>{t("TemplateFormDialog.sourceLoadFailed")}</span>
+              <button type="button" className={styles.btnSecondary} onClick={onRetrySourceResources}>
+                {t("Error.retry", { ns: "common" })}
+              </button>
+            </>
+          )}
+          {!sourceResourcesError && !resourcesLoading && resources.length === 0 && (
             <span className={styles.fieldWarn}>{t("TemplateFormDialog.sourceNoneWarning")}</span>
           )}
         </div>
@@ -404,6 +449,13 @@ function TemplateFormDialogBody({
         </div>
       </div>
 
+      {isEdit && template?.visibility === "global" && visibility !== "global" && (
+        <div className={styles.policyNote}>
+          <MIcon name="info" size={15} />
+          {t("TemplateFormDialog.visibilityPrivateNote")}
+        </div>
+      )}
+
       {/* 平台設不設得了密碼是轉範本時偵測出來的，不是選項；設不了才提示 */}
       {isEdit && template?.password_settable === false && (
         <div className={styles.policyNote}>
@@ -448,15 +500,15 @@ function TemplateFormDialogBody({
               id="tpl-cores"
               type="range"
               min={CORE_MIN}
-              max={CORE_MAX}
+              max={coresMax}
               step={1}
               className={styles.slider}
               value={defaultCores}
               onChange={(e) => setDefaultCores(Number(e.target.value))}
             />
             <div className={styles.sliderTicks}>
-              {[1, 2, 4, 6, 8].map((v) => (
-                <span key={v} style={{ left: `${((v - CORE_MIN) / (CORE_MAX - CORE_MIN)) * 100}%` }}>
+              {coreTicks.map((v) => (
+                <span key={v} style={{ left: `${((v - CORE_MIN) / (coresMax - CORE_MIN)) * 100}%` }}>
                   {v}
                 </span>
               ))}
@@ -472,16 +524,16 @@ function TemplateFormDialogBody({
               id="tpl-memory"
               type="range"
               min={MEMORY_MIN}
-              max={MEMORY_MAX}
+              max={memoryMax}
               step={512}
               className={styles.slider}
               value={defaultMemory}
               onChange={(e) => setDefaultMemory(Number(e.target.value))}
             />
             <div className={styles.sliderTicks}>
-              {[[1024, "1GB"], [8192, "8GB"], [16384, "16GB"], [24576, "24GB"], [32768, "32GB"]].map(([v, label]) => (
-                <span key={label} style={{ left: `${((v - MEMORY_MIN) / (MEMORY_MAX - MEMORY_MIN)) * 100}%` }}>
-                  {label}
+              {memoryTicks.map((v) => (
+                <span key={v} style={{ left: `${((v - MEMORY_MIN) / (memoryMax - MEMORY_MIN)) * 100}%` }}>
+                  {v >= 1024 ? `${Math.round(v / 1024)}GB` : `${v}MB`}
                 </span>
               ))}
             </div>
@@ -501,7 +553,7 @@ function TemplateFormDialogBody({
                 <button
                   type="button"
                   className={`${styles.attachBtn} ${styles.attachBtnDanger}`}
-                  disabled={attachBusy}
+                  disabled={attachBusy || busy}
                   onClick={() =>
                     isEdit
                       ? handleAttachmentRemove(a.id)
@@ -520,7 +572,7 @@ function TemplateFormDialogBody({
         <FileDropzone
           multiple
           accept={[...ATTACHMENT_EXTS].join(",")}
-          disabled={attachBusy || shownAttachments.length >= ATTACHMENT_MAX_COUNT}
+          disabled={attachBusy || busy || shownAttachments.length >= ATTACHMENT_MAX_COUNT}
           uploading={uploadProgress !== null}
           progress={uploadProgress}
           hint={`${t("TemplateFormDialog.attachmentHint")}${isEdit ? "" : t("TemplateFormDialog.attachmentHintCreateSuffix")}`}

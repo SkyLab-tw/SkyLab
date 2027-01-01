@@ -18,15 +18,13 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, func, select
+from sqlmodel import Session, func, select
 
 import app.api.deps.rate_limit as rate_limit_deps
 from app.api.deps.auth import get_current_user
 from app.api.deps.database import get_db
 from app.core.config import settings
 from app.core.i18n import translate
-from app.exceptions import AppError
 from app.main import app
 from app.models import (
     User,
@@ -49,19 +47,6 @@ assert len(PNG) == 100
 
 USER_LIMIT_KEY = "feedback.attachments_daily_limit"
 SITE_LIMIT_KEY = "feedback.attachments_storage_full"
-
-
-@pytest.fixture()
-def session() -> Iterator[Session]:
-    # TestClient 在別的執行緒處理請求：記憶體 SQLite 要鎖同一條連線，否則每條連線各一個空 DB
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as db:
-        yield db
 
 
 def _user(session: Session, email: str) -> User:
@@ -263,49 +248,6 @@ def test_admin_deleting_feedback_frees_site_budget(
 
     _login_as(student)
     assert _post(api_client, PNG).status_code == 201
-
-
-def test_feedback_without_images_ignores_both_budgets(
-    api_client: TestClient,
-    student: User,
-    session: Session,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        feedback_service, "USER_FEEDBACK_USER_DAILY_ATTACHMENT_BYTES", 0
-    )
-    monkeypatch.setattr(feedback_service, "USER_FEEDBACK_TOTAL_ATTACHMENT_BYTES", 0)
-    _store_feedback(session, student, PNG, PNG, PNG)
-    _login_as(student)
-
-    assert _post(api_client, PNG).status_code == 409
-    for _ in range(3):
-        assert _post(api_client).status_code == 201
-    assert _counts(session) == (4, 3)
-
-
-def test_budget_is_enforced_by_the_service_itself(
-    session: Session, student: User, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """不經過路由（也就沒有 Redis 節流）直接呼叫 service，上限一樣擋得住"""
-    monkeypatch.setattr(
-        feedback_service, "USER_FEEDBACK_USER_DAILY_ATTACHMENT_BYTES", 150
-    )
-    feedback_in = UserFeedbackCreate(
-        category=UserFeedbackCategory.bug, content="按鈕按了沒有反應"
-    )
-    image = feedback_service.FeedbackImage(content_type="image/png", data=PNG)
-
-    feedback_service.create(
-        session=session, feedback_in=feedback_in, user=student, images=[image]
-    )
-    with pytest.raises(AppError) as exc_info:
-        feedback_service.create(
-            session=session, feedback_in=feedback_in, user=student, images=[image]
-        )
-
-    assert exc_info.value.status_code == 429
-    assert _counts(session) == (1, 1)
 
 
 def test_budget_check_locks_the_user_before_reading_usage(

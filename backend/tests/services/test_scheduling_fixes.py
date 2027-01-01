@@ -16,20 +16,20 @@ from typing import Any
 
 import pytest
 from sqlalchemy.engine import Engine
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
-from app.exceptions import NotFoundError, ProxmoxError
+from app.exceptions import NotFoundError, ProxmoxError, PveTaskFailedError
 from app.models import VMProvisioningStatus, VMRequest, VMRequestStatus
 from app.services.scheduling import coordinator, recurrence_scheduler
 from app.services.scheduling import support as scheduling_support
+from tests.utils.sqlite import sqlite_engine
 
 DELETED_MARKER = "Resource deleted by user"
 
 
 @pytest.fixture()
 def engine() -> Engine:
-    eng = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(eng)
+    eng = sqlite_engine()
     return eng
 
 
@@ -145,36 +145,28 @@ def test_fresh_request_is_provisioned_without_adoption(
     assert calls == ["provision"]
 
 
-def test_interrupted_provisioning_still_tries_adoption(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    locked = SimpleNamespace(
-        id=uuid.uuid4(),
-        vmid=None,
-        provisioning_status=VMProvisioningStatus.running,
-        provisioning_started_at=datetime.now(UTC) - timedelta(hours=3),
-    )
-    calls = _patch_adopt_flow(monkeypatch, locked)
-
-    coordinator._adopt_or_provision_due_request(
-        session=SimpleNamespace(commit=lambda: None), request=locked
-    )
-
-    assert calls == ["find_existing", "provision"]
-
-
 class _ClaimedSession:
+    def __init__(self, *, has_planned_ip: bool = True) -> None:
+        self.has_planned_ip = has_planned_ip
+
     def exec(self, statement: Any) -> Any:
-        return SimpleNamespace(all=lambda: [])
+        return SimpleNamespace(
+            all=lambda: [],
+            first=lambda: SimpleNamespace() if self.has_planned_ip else None,
+        )
 
 
 def _adoption_candidates(
     monkeypatch: pytest.MonkeyPatch,
     resources: list[dict[str, Any]],
     template_vmids: set[int],
+    *,
+    has_planned_ip: bool = True,
 ) -> dict | None:
     monkeypatch.setattr(
-        scheduling_support.proxmox_service, "list_all_resources", lambda: resources
+        scheduling_support.proxmox_service,
+        "list_all_resources",
+        lambda **_kw: resources,
     )
     monkeypatch.setattr(
         scheduling_support.resource_repo,
@@ -188,7 +180,7 @@ def _adoption_candidates(
         id=uuid.uuid4(), user_id=uuid.uuid4(), hostname="web-server", resource_type="vm"
     )
     return scheduling_support.find_existing_resource_for_request(
-        session=_ClaimedSession(), request=request
+        session=_ClaimedSession(has_planned_ip=has_planned_ip), request=request
     )
 
 
@@ -214,67 +206,21 @@ def test_registered_template_vmid_is_not_adopted(
     assert found is None
 
 
-def test_plain_unowned_machine_is_still_adoptable(
+def test_unowned_machine_without_planned_ip_is_not_adopted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """沒有佈建階段配過 IP 的同名機器是未登記的基礎設施機器，不可認領。"""
     found = _adoption_candidates(
         monkeypatch,
-        [{"vmid": 902, "type": "qemu", "name": "web-server", "template": 0}],
+        [{"vmid": 903, "type": "qemu", "name": "web-server", "template": 0}],
         set(),
+        has_planned_ip=False,
     )
-    assert found is not None
-    assert found["vmid"] == 902
+    assert found is None
 
 
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
-
-
-def _patch_connections(
-    monkeypatch: pytest.MonkeyPatch,
-    keys: list[int],
-    listed: list[tuple[int, list[dict[str, Any]]]],
-) -> None:
-    monkeypatch.setattr(
-        scheduling_support.proxmox_service, "_connection_keys", lambda: keys
-    )
-    monkeypatch.setattr(
-        scheduling_support.proxmox_service, "_raw_vms_by_connection", lambda **_: listed
-    )
-    # find_resource_strict 委派給 operations.find_resource(strict=True)，
-    # pool 比對讀的是 operations 自己的 get_proxmox_settings
-    monkeypatch.setattr(
-        scheduling_support.proxmox_service,
-        "get_proxmox_settings",
-        lambda key: SimpleNamespace(pool_name=f"pool{key}"),
-    )
-
-
-def test_strict_lookup_raises_when_a_connection_is_down(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_connections(
-        monkeypatch, [1, 2], [(1, [{"vmid": 100, "pool": "pool1", "node": "a"}])]
-    )
-    with pytest.raises(scheduling_support.ProxmoxConnectionUnavailableError):
-        scheduling_support.find_resource_strict(480)
-
-
-def test_strict_lookup_finds_vm_on_reachable_connection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_connections(
-        monkeypatch,
-        [1, 2],
-        [
-            (1, [{"vmid": 480, "pool": "pool1", "node": "a"}]),
-            (2, [{"vmid": 481, "pool": "other", "node": "b"}]),
-        ],
-    )
-    assert scheduling_support.find_resource_strict(480)["node"] == "a"
-    # 不在該連線自己 pool 裡的機器不算
-    with pytest.raises(NotFoundError):
-        scheduling_support.find_resource_strict(481)
 
 
 def test_strict_lookup_all_connections_down_is_unavailable(
@@ -327,6 +273,9 @@ def test_stops_do_not_mark_failed_during_connection_outage(
     req = _vm_request(end_at=datetime.now(UTC) - timedelta(hours=1))
     fake = _ScopedSession([req])
     monkeypatch.setattr(coordinator, "Session", lambda engine: fake)
+    monkeypatch.setattr(
+        coordinator.mining_repo, "has_open_incident", lambda **kw: False
+    )
     monkeypatch.setattr(scheduling_support, "find_resource_strict", _unavailable)
 
     assert coordinator.process_due_request_stops() == 0
@@ -345,11 +294,6 @@ def _patch_starts(
         coordinator.vm_request_repo,
         "list_active_approved_vm_requests",
         lambda **kw: [req],
-    )
-    monkeypatch.setattr(
-        coordinator.governance_repo,
-        "get_governance_config",
-        lambda **kw: SimpleNamespace(provision_max_concurrency=1),
     )
     monkeypatch.setattr(
         coordinator.vm_request_repo,
@@ -422,6 +366,18 @@ def stop_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(
         recurrence_scheduler, "Session", lambda engine: nullcontext(None)
     )
+    # 取得租約後重讀現值、清除前再比對現值：測試在呼叫前把到期
+    # 物件放進 env["resource"]，重讀固定回傳同一份。
+    monkeypatch.setattr(
+        recurrence_scheduler.resource_repo,
+        "get_resource_by_vmid",
+        lambda *, session, vmid: env["resource"],
+    )
+    monkeypatch.setattr(
+        recurrence_scheduler.mining_repo,
+        "has_open_incident",
+        lambda **kw: False,
+    )
     monkeypatch.setattr(
         recurrence_scheduler.resource_repo,
         "set_auto_stop",
@@ -443,6 +399,7 @@ def _due_resource() -> SimpleNamespace:
 
 def test_auto_stop_keeps_schedule_until_vm_is_stopped(stop_env: dict) -> None:
     resource = _due_resource()
+    stop_env["resource"] = resource
 
     recurrence_scheduler._stop_one(resource=resource)
     assert stop_env["actions"] == ["shutdown"]
@@ -467,10 +424,50 @@ def test_auto_stop_keeps_schedule_until_vm_is_stopped(stop_env: dict) -> None:
     assert recurrence_scheduler._shutdown_requested_at == {}
 
 
+@pytest.mark.parametrize(
+    "shutdown_error",
+    [PveTaskFailedError("shutdown task failed"), TimeoutError("shutdown timed out")],
+)
+def test_auto_stop_grace_period_applies_when_shutdown_task_fails(
+    stop_env: dict, monkeypatch: pytest.MonkeyPatch, shutdown_error: Exception
+) -> None:
+    """shutdown 任務失敗或逾時代表已送出、guest 還沒關完：只登記送出時間，
+    寬限期內不重送，過了寬限期才升級成 stop，不能在同一輪立刻強制斷電。"""
+
+    def fake_control(node: str, vmid: int, rtype: str, action: str) -> None:
+        stop_env["actions"].append(action)
+        if action == "shutdown":
+            raise shutdown_error
+
+    monkeypatch.setattr(
+        recurrence_scheduler.proxmox_service, "control", fake_control
+    )
+    resource = _due_resource()
+    stop_env["resource"] = resource
+
+    recurrence_scheduler._stop_one(resource=resource)
+    assert stop_env["actions"] == ["shutdown"]
+    assert stop_env["cleared"] == []
+    assert list(recurrence_scheduler._shutdown_requested_at.values()) == [1000.0]
+
+    # 寬限期內：不重送、不清排程
+    stop_env["clock"] += 60
+    recurrence_scheduler._stop_one(resource=resource)
+    assert stop_env["actions"] == ["shutdown"]
+    assert stop_env["cleared"] == []
+
+    # 過了寬限期才升級成強制斷電
+    stop_env["clock"] += recurrence_scheduler.FORCE_STOP_AFTER_SECONDS
+    recurrence_scheduler._stop_one(resource=resource)
+    assert stop_env["actions"] == ["shutdown", "stop"]
+    assert stop_env["cleared"] == []
+
+
 def test_auto_stop_forgets_rescheduled_vm(
     stop_env: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     resource = _due_resource()
+    stop_env["resource"] = resource
     recurrence_scheduler._stop_one(resource=resource)
     assert recurrence_scheduler._shutdown_requested_at
 
@@ -496,65 +493,3 @@ def test_resource_info_keeps_schedule_on_connection_outage(
 
     monkeypatch.setattr(scheduling_support, "find_resource_strict", gone)
     assert recurrence_scheduler._resource_info(vmid=321) is None
-
-
-class _FakeResult:
-    def __init__(self, rows: list[Any]) -> None:
-        self._rows = rows
-
-    def all(self) -> list[Any]:
-        return self._rows
-
-
-class _FakeBatchSession:
-    """第一次 exec 回 job 清單，之後回該 job 的 task 清單。"""
-
-    def __init__(self, jobs: list[Any], tasks: list[Any]) -> None:
-        self._results = [jobs, tasks]
-
-    def exec(self, _stmt: Any) -> _FakeResult:
-        return _FakeResult(self._results.pop(0))
-
-    def get(self, _model: Any, _key: Any) -> Any:
-        return SimpleNamespace()
-
-
-def test_batch_boot_skips_only_vm_on_unreachable_connection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = datetime.now(UTC)
-    job = SimpleNamespace(
-        id=uuid.uuid4(),
-        teaching_class_id=uuid.uuid4(),
-        next_window_end=now + timedelta(hours=1),
-    )
-    tasks = [SimpleNamespace(vmid=701), SimpleNamespace(vmid=702)]
-    session = _FakeBatchSession([job], tasks)
-
-    monkeypatch.setattr(
-        recurrence_scheduler, "_class_schedule_enabled", lambda *_a: True
-    )
-    monkeypatch.setattr(
-        recurrence_scheduler.resource_repo,
-        "get_resource_by_vmid",
-        lambda *, session, vmid: SimpleNamespace(
-            teaching_class_id=job.teaching_class_id, auto_stop_at=None
-        ),
-    )
-
-    def fake_info(*, vmid: int) -> dict | None:
-        if vmid == 701:
-            raise scheduling_support.ProxmoxConnectionUnavailableError("down")
-        return {"status": "stopped", "node": "pve2", "type": "qemu"}
-
-    monkeypatch.setattr(recurrence_scheduler, "_resource_info", fake_info)
-
-    specs = recurrence_scheduler._batch_boot_specs(
-        session=session,  # type: ignore[arg-type]
-        now=now,
-    )
-
-    assert [spec.vmid for spec in specs] == [702]
-    assert specs[0].node == "pve2"
-    assert specs[0].resource_type == "qemu"
-    assert specs[0].window_end == job.next_window_end

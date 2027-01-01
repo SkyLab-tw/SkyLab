@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from typing import Any
 
 import sqlalchemy as sa
@@ -47,6 +48,7 @@ from app.services.teaching import (
     class_network_service,
     class_provision_service,
 )
+from app.services.teaching.class_lifecycle_service import roster_refusal
 from app.services.teaching.student_machine_mapping import (
     late_join_user_ids,
     upsert_student_machine_mapping,
@@ -119,6 +121,22 @@ def pending_enrollment_ids(
     }
 
 
+def _ensure_student_usable(
+    session: Session, *, item: TeachingClass, user_id: uuid.UUID
+) -> None:
+    """重試／補加前重新載入帳號，套用與名單加入相同的 ``roster_refusal`` 判斷。
+
+    帳號被刪除、停用（含挖礦停權）、註冊未核准或還沒完成註冊時回 400，不替
+    用不了的帳號建一整套機器。``populate_existing`` 讓持鎖後重查時拿到資料庫
+    裡的最新值，不沿用 session 裡先前讀到的舊物件。
+    """
+    user = session.exec(
+        select(User).where(User.id == user_id).execution_options(populate_existing=True)
+    ).first()
+    if user is None or roster_refusal(item, user, unregistered_ok=False) is not None:
+        raise BadRequestError(t("teachingClasses.lateJoinStudentUnavailable"))
+
+
 def add_students(
     session: Session, *, item: TeachingClass, users: list[User], actor: Any
 ) -> int:
@@ -157,6 +175,8 @@ def add_students(
             # 沒有寫入任何東西；結束交易，放掉鎖
             session.rollback()
             return 0
+        for user in new_users:
+            _ensure_student_usable(session, item=item, user_id=user.id)
         used = len(late_join_user_ids(session, item.id))
         if not can_bypass_teaching_ownership(actor) and used + len(new_users) > limit:
             raise BadRequestError(
@@ -253,7 +273,8 @@ def retry_student(
     2. 認不回的節點重新送出，全部在一個交易裡：這位學生的重試鎖 → 容量分配
        鎖 → 班級列鎖並確認班級仍然可以上課（封存不會和重試交錯）→ 重讀對應列
        （兩個同時進來的重試不會替同一台送兩次；另一個請求已經送出的節點視為
-       還在建）→ 補回這些節點被刪掉的 IP 預留 → 送出補加工作 → 一次 commit，
+       還在建）→ 再次確認學生帳號仍可用（取鎖前可能剛被停用或刪除）→
+       補回這些節點被刪掉的 IP 預留 → 送出補加工作 → 一次 commit，
        commit 後入列。
 
     之後：
@@ -275,6 +296,9 @@ def retry_student(
         session, item.id
     ):
         raise BadRequestError(t("teachingClasses.lateJoinNotLateStudent"))
+    # 認回與送出之前先擋下已刪除／停用／未核准的帳號：補加建機失敗時名單列
+    # 還在，帳號卻可能已經不能登入，重試不能替他再建一整套機器
+    _ensure_student_usable(session, item=item, user_id=enrollment.user_id)
     actor_id = actor.id
     # 認回會 commit，之後 item／enrollment 都會過期；先記下要用的值，送出那段
     # 的交易才會從重試鎖開始，而不是從重新載入這些物件開始
@@ -323,6 +347,8 @@ def retry_student(
             )
             building = building or now_building
         if to_submit:
+            # 持鎖、重讀對應列之後再檢查一次：取鎖前帳號可能剛被停用或刪除
+            _ensure_student_usable(session, item=item, user_id=user_id)
             ip_management_service.reserve_ips(
                 session,
                 teaching_class_id=class_id,
@@ -384,6 +410,9 @@ def _submit_jobs(
     """
     member_user_ids = [row.user_id for row in enrollments]
     job_ids: list[uuid.UUID] = []
+    # 同一次補加是同一個核准動作：所有節點的工作共用同一個審核時間，
+    # 不要每個節點建工作時各取一次現在時間
+    reviewed_at = datetime.now(UTC)
     for node in nodes:
         job_id = class_provision_service.submit_node_job(
             session,
@@ -392,6 +421,10 @@ def _submit_jobs(
             member_user_ids=member_user_ids,
             late_join_by=actor_id,
         )
+        job = session.get(BatchProvisionJob, job_id)
+        if job is not None and job.reviewed_at is not None:
+            job.reviewed_at = reviewed_at
+            session.add(job)
         task_by_user = {
             task.user_id: task
             for task in bp_repo.get_job_tasks(session=session, job_id=job_id)
@@ -457,6 +490,37 @@ def _xact_lock(session: Session, key: str) -> None:
     session.execute(
         sa.text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": key}
     )
+
+
+def _acquire_topology_lock(session: Session, class_id: uuid.UUID) -> Session | None:
+    """在專用 session 上取班級拓樸鎖，整段套用期間都不讓它結束交易。
+
+    ``apply_class_topology`` 的下游（NAT／反向代理規則建立）會對傳進去的主
+    session 直接 commit，鎖若取在主 session 上，第一次發布成功就放掉，後面
+    的 plan 與 ``sync_scope_rules`` 就沒有鎖保護，並行的補加工作會互相刪規則。
+    鎖改放在另一條連線的專用 session 上：主 session 怎麼 commit／rollback，
+    鎖都還在。非 PostgreSQL（單元測試的 SQLite）沒有 advisory lock，回傳 None。
+    """
+    if session.get_bind().dialect.name != "postgresql":
+        return None
+    lock_session = Session(session.get_bind())
+    try:
+        _xact_lock(lock_session, f"class-topology:{class_id}")
+    except Exception:
+        # 取鎖失敗時專用 session 不會再被使用，連線要立刻歸還，不要等垃圾回收
+        lock_session.close()
+        raise
+    return lock_session
+
+
+def _release_topology_lock(lock_session: Session | None) -> None:
+    """釋放 ``_acquire_topology_lock`` 的專用 session（rollback 即放掉 xact 鎖）。"""
+    if lock_session is None:
+        return
+    try:
+        lock_session.rollback()
+    finally:
+        lock_session.close()
 
 
 def _lock_active_class(session: Session, item: TeachingClass) -> None:
@@ -548,28 +612,46 @@ def _apply_topology(
     錯誤寫給每個人，網路其實設定好的同學也會顯示失敗、出現重試鈕。分開套用的
     結果和一次套用相同：規則只開在同一位學生自己的機器之間，同步也只碰該次
     範圍內的機器。回傳所有人的錯誤（空＝全部成功）。
+
+    錯誤先收在區域變數、全部套用完才一次寫入：下游發布服務會對同一個 session
+    做 commit／rollback，逐位寫入卻到最後才 commit 時，後一位的 rollback 會
+    把前一位已算出的錯誤還原成舊值。鎖也放在專用 session 上（見
+    ``_acquire_topology_lock``），下游的 commit 不會提早放掉班級的網路設定鎖。
     """
     if not enrollments:
         # 空集合在 apply_class_topology 代表「沒有人」；直接不呼叫
         return []
-    # 班級層級的網路設定鎖：同一個班級的補加工作同時結束時輪流套用
-    _xact_lock(session, f"class-topology:{class_id}")
-    all_errors: list[str] = []
-    for row in enrollments:
-        errors = class_network_service.apply_class_topology(
-            session, class_id=class_id, enrollment_ids={row.id}
-        )
-        row.late_join_error = "；".join(errors)[:_ERROR_MAX_LENGTH] or None
-        session.add(row)
-        if errors:
-            logger.error(
-                "Network setup failed for late-joined enrollment %s of class %s: %s",
-                row.id,
-                class_id,
-                "; ".join(errors),
+    enrollment_ids = [row.id for row in enrollments]
+    lock_session = _acquire_topology_lock(session, class_id)
+    try:
+        results: dict[uuid.UUID, str | None] = {}
+        all_errors: list[str] = []
+        for enrollment_id in enrollment_ids:
+            errors = class_network_service.apply_class_topology(
+                session, class_id=class_id, enrollment_ids={enrollment_id}
             )
-        all_errors.extend(errors)
-    session.commit()
+            results[enrollment_id] = "；".join(errors)[:_ERROR_MAX_LENGTH] or None
+            if errors:
+                logger.error(
+                    "Network setup failed for late-joined enrollment %s of class %s: %s",
+                    enrollment_id,
+                    class_id,
+                    "; ".join(errors),
+                )
+            all_errors.extend(errors)
+        # 下游可能已 commit／rollback 過主 session，傳進來的列物件可能過期或
+        # 還原：重讀最新列再寫入，一次 commit 落地
+        for row in session.exec(
+            select(TeachingClassStudent).where(
+                col(TeachingClassStudent.id).in_(enrollment_ids)
+            )
+        ).all():
+            if row.id in results:
+                row.late_join_error = results[row.id]
+                session.add(row)
+        session.commit()
+    finally:
+        _release_topology_lock(lock_session)
     return all_errors
 
 

@@ -3,7 +3,8 @@
 
 用系統自己的 User model 與密碼雜湊（pwdlib Argon2）寫入資料庫，建出來的
 帳號和從 API 建的完全相同，但不會寄出含密碼的開通信。已存在的帳號一律沿用、
-不改密碼；角色不符時直接失敗，不去動別人的帳號。
+不改密碼；已刪除、停用或註冊尚未核准的帳號，以及角色不符時直接失敗，
+不去動別人的帳號。
 
 在 runner 上以 stdin 傳進容器執行（不必重打 image）：
 
@@ -71,6 +72,28 @@ def _planned_accounts() -> list[tuple[str, str, UserRole, str]]:
     return accounts
 
 
+def _existing_account_problem(user, role: UserRole) -> str | None:
+    """既有帳號能不能直接沿用；不能沿用時回傳原因。
+
+    ``get_user_by_email`` 不過濾 ``deleted_at``，已刪除的帳號也會被查到；
+    停用、註冊尚未核准的帳號同樣登不進去、也加不進班級名單。若只看角色，
+    這些帳號會被計入「沿用既有」並回傳 0，問題要等 provision-class.py
+    送出建機前才被發現，導師帳號停用時甚至不會在這一步被發現。
+    """
+    if getattr(user, "deleted_at", None) is not None:
+        return "帳號已刪除"
+    status = getattr(user, "registration_status", "approved")
+    if status == "pending_email":
+        return "尚未完成註冊（pending_email）"
+    if status != "approved":
+        return f"註冊尚未核准（{status}）"
+    if not getattr(user, "is_active", True):
+        return "帳號已停用"
+    if user.role != role:
+        return f"現有角色 {user.role.value}，需要 {role.value}"
+    return None
+
+
 def main() -> int:
     dry_run = os.environ.get("DRY_RUN", "").strip().lower() == "true"
     accounts = _planned_accounts()
@@ -81,8 +104,9 @@ def main() -> int:
         for email, password, role, full_name in accounts:
             user = user_repo.get_user_by_email(session=session, email=email)
             if user is not None:
-                if user.role != role:
-                    conflicts.append(f"{email}（現有角色 {user.role.value}，需要 {role.value}）")
+                problem = _existing_account_problem(user, role)
+                if problem is not None:
+                    conflicts.append(f"{email}（{problem}）")
                 else:
                     existing += 1
                 continue
@@ -110,7 +134,7 @@ def main() -> int:
     verb = "會建立" if dry_run else "已建立"
     print(f"帳號：{verb} {created} 個，沿用既有 {existing} 個，共 {len(accounts)} 個")
     if conflicts:
-        print("以下帳號已存在但角色不符，未做任何修改：", file=sys.stderr)
+        print("以下帳號無法沿用，未做任何修改：", file=sys.stderr)
         for line in conflicts:
             print(f"  - {line}", file=sys.stderr)
         return 1

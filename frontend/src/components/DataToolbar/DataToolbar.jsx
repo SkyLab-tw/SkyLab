@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import styles from "./DataToolbar.module.scss";
 
 /**
- * 清單／表格上方的工具列（批量操作慣例，規格見 docs/frontend-style-guide「清單工具列與批量操作」）。
+ * 清單／表格上方的工具列（批量操作慣例，規格見 website/guides/frontend-style-guide.md「List toolbar and batch actions (DataToolbar)」）。
  * 一直都在、至少 56px 高：平常放狀態切換與搜尋（沒有底色，控制項對齊清單左右緣）；
  * 有勾選時原地換成批量列（淡主色底的浮起卡片，黏在頂端），清單不會被推動。
  * 窄螢幕上篩選排成兩行時，批量列沿用同一個高度，切換時清單一樣不會跳。

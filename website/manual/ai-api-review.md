@@ -23,14 +23,14 @@ Administrators only. The page is not in the sidebar for other roles, and the bac
 
 ### Read a request
 
-Each row shows the **Requester** (name and email), **Key Name**, **Purpose**, **Status**, **Requested At** and **Reviewed At**. A purpose longer than 60 characters is cut off; hover over it to read the whole text, or open the review dialog, which shows it in full.
+Each row shows the **Requester** (name and email), **Key Name** (with the key's **validity period** underneath), **Purpose**, **Status**, **Requested At** and **Reviewed At**. A purpose longer than 60 characters is cut off; hover over it to read the whole text, or open the review dialog, which shows it in full.
 
 ![Read a request](/manual-shots/en/ai-api-review/s02.webp)
 
 ### Approve a request
 
 1. Click **Approve** in the **Actions** column of a pending request.
-2. Check the requester, key name, request time and purpose in the dialog.
+2. Check the requester, key name, key validity period, request time and purpose in the dialog.
 3. Optional: type review notes. The applicant sees them as the review comment.
 4. Click **Confirm Approval**.
 
@@ -52,13 +52,13 @@ The applicant sees the request as rejected, with your notes, in their **Request 
 
 | Field | Meaning | Notes |
 | --- | --- | --- |
-| Status tabs | **Pending**, **Approved**, **Rejected**, **All** | Each tab lists at most the latest 100 requests |
+| Status tabs | **Pending**, **Approved**, **Rejected**, **All** | Each page lists 100 requests; use the pager below the table when there are more |
 | Review notes | Comment stored with the decision and shown to the applicant | Optional, up to 2000 characters |
 
 ## Limits and behaviour to know
 
 - A review cannot be changed. Once a request is approved or rejected, the **Actions** column shows its review notes (or "—") instead of buttons.
-- To decide several pending requests at once, tick them in the left column and click **Approve** or **Reject** in the selection bar. The dialog lists the ticked requests, and the review notes you type there are saved on every one of them. Requests that fail stay ticked, with the reason shown on their row.
+- To decide several pending requests at once, tick them in the left column and click **Approve** or **Reject** in the selection bar. The dialog lists the ticked requests, and the review notes you type there are saved on every one of them. Requests that fail stay ticked, with the reason shown on their row (except those already reviewed by another administrator).
 - You cannot change the validity period during review. The key gets the period the applicant chose.
 - Approval is refused when the requested period is no longer allowed for the applicant's current role, for example a request for a key that never expires from someone who is now a student. Reject it and ask them to request a period they are allowed.
 - Approval fails if the public AI API URL is not set. Configure it first, then approve again.

@@ -11,10 +11,10 @@ and the concurrency.
 | LiteLLM (default) | `--target litellm` | `LITELLM_BASE_URL`, default `http://127.0.0.1:4000/v1` | `LITELLM_API_KEY` or `AI_API_API_KEY` environment variable; otherwise `AI_API_API_KEY` from the repo root `.env` |
 | Single-model vLLM | `--target single` | `API_HOST` / `API_PORT` from `.env.interface` | `API_KEY` from `.env.interface` |
 
-`--target gateway` is an old name for `litellm`. When `--model` is not given, the LiteLLM target uses the
-first model ID (in alphabetical order) from `/v1/models`, falling back to the aliases in `models.json` if
-the list cannot be fetched; the single-model target sends `SERVED_MODEL_NAME` (or the model path when it
-is not set).
+`--target gateway` is an old name for `litellm`. When `--model` is not given, the LiteLLM target first
+excludes models that cannot do chat completions, then uses the first remaining model ID (in alphabetical
+order) from `/v1/models`, falling back to the chat-capable aliases in `models.json` if the list cannot be
+fetched; the single-model target sends `SERVED_MODEL_NAME` (or the model path when it is not set).
 
 ## Quick start
 
@@ -72,8 +72,9 @@ memory of the inference host.
 - **Token statistics**: total prompt, completion and overall tokens; average input and output length.
 
 The report is printed in Chinese by the script. Its sections are, in order: time, model and dataset;
-test configuration (samples, total tests, successful, failed, concurrency, total elapsed); token
-statistics; throughput; end-to-end latency; TTFT; TPOT. Example (the values are illustrative):
+test configuration (samples, total tests, successful, failed, total attempts, 429 rate-limited
+attempts, concurrency, total elapsed); token statistics; throughput; end-to-end latency; TTFT; TPOT.
+Example (the values are illustrative):
 
 ```
 ================================================================================
@@ -88,6 +89,8 @@ statistics; throughput; end-to-end latency; TTFT; TPOT. Example (the values are 
     總測試數:      1000
     成功測試:      998
     失敗測試:      2
+    實際嘗試總數:  1002
+    429 限流次數:  1
     併發數:        50
     總耗時:        45.32s
 ────────────────────────────────────────────────────────────────────────────────
@@ -130,6 +133,7 @@ statistics; throughput; end-to-end latency; TTFT; TPOT. Example (the values are 
 ```
 
 The JSON report is written to `benchmark_results/sharegpt_bench_<timestamp>.json` (ignored by Git).
+If every test fails, the report is still saved and the entry point exits with status 1.
 
 ## Troubleshooting
 

@@ -146,6 +146,7 @@ class AuditAction(str, enum.Enum):
     # AI 助理的 SSH 遠端執行（模型代打的指令一定要留下誰、在哪台、跑了什麼）
     ai_ssh_exec = "ai_ssh_exec"
     ai_ssh_exec_blocked = "ai_ssh_exec_blocked"
+    ai_guest_diagnostic = "ai_guest_diagnostic"
 
     # 快速練習（免審核自動開機）
     quick_practice_machine_create = "quick_practice_machine_create"

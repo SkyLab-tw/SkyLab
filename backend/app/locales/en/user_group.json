@@ -1,5 +1,6 @@
 {
   "userGroup.notFound": "Group not found",
   "userGroup.nameExists": "A group named \"{name}\" already exists",
-  "userGroup.nameRequired": "The group name cannot be empty"
+  "userGroup.nameRequired": "The group name cannot be empty",
+  "userGroup.tooManyMembers": "You can import at most {limit} members at a time. Please import in batches."
 }

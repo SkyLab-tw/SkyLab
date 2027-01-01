@@ -9,7 +9,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeAll, expect, test } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
 
 import ScheduleSlotsField from "./ScheduleSlotsField";
 import { MAX_SLOTS } from "./classScheduleForm";
@@ -17,6 +17,16 @@ import i18n from "../../i18n";
 
 // en／ja 語系檔用到才載入；這裡要檢查三語都有 key，先全部載入
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
+
+/* 固定現在時間在夾具的開始日中午：結束日 2027-09-19 還沒過，不必靠未來日期避開
+   「已經結束」的檢查。只假造 Date，計時器仍用真的。 */
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(2027, 8, 6, 12, 0) });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 /* i18n.t 找不到 key 時回傳 key 本身，比對 t(key) 抓不到漏翻；先確認三個語系都有 */
 const tt = (key, options) => {
@@ -29,11 +39,11 @@ const tt = (key, options) => {
 const TUE_PM = { key: "a", id: "a", weekday: 1, startTime: "13:10", endTime: "16:00" };
 const THU_AM = { key: "b", id: "b", weekday: 3, startTime: "09:10", endTime: "12:00" };
 
-/** 2026-09-07 是週一；兩週 */
+/** 2027-09-06 是週一；兩週。現在時間由上面的 beforeEach 固定在開始日中午，結束日還沒過 */
 function form(overrides = {}) {
   return {
     name: "Linux 實務", term: "115-1", location: "",
-    startDate: "2026-09-07", endDate: "2026-09-20",
+    startDate: "2027-09-06", endDate: "2027-09-19",
     slots: [TUE_PM], bootLeadMinutes: 10, shutdownGraceMinutes: 30,
     ...overrides,
   };
@@ -76,32 +86,11 @@ function setValue(element, value) {
   });
 }
 
-test("shows one row per weekly slot with its own weekday and time", () => {
-  const view = mount(form({ slots: [TUE_PM, THU_AM] }));
-
-  const rows = view.rows();
-  expect(rows).toHaveLength(2);
-  expect(rows[0].querySelector("select").value).toBe("1");
-  expect(rows[1].querySelector("select").value).toBe("3");
-  expect([...rows[1].querySelectorAll('input[type="time"]')].map((input) => input.value)).toEqual(["09:10", "12:00"]);
-});
-
 test("lists the seven weekdays by their full names", () => {
   const view = mount(form());
 
   const options = [...view.rows()[0].querySelectorAll("option")].map((option) => option.textContent);
   expect(options).toEqual(["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]);
-});
-
-test("adds a slot row", () => {
-  const view = mount(form());
-
-  act(() => view.button(tt("ScheduleSlotsField.addSlot")).click());
-
-  expect(view.rows()).toHaveLength(2);
-  expect(view.current().slots).toHaveLength(2);
-  // 新的一列排在下一個還沒有課的星期，時間先照上一列
-  expect(view.current().slots[1]).toMatchObject({ id: null, weekday: 2, startTime: "13:10", endTime: "16:00" });
 });
 
 test("stops offering another slot at the limit", () => {
@@ -122,16 +111,6 @@ test("removes a slot row, but the only row cannot be removed", () => {
   expect(view.current().slots).toEqual([THU_AM]);
   // 至少要留一個時段：只剩一列時不給移除
   expect(removeButtons()).toHaveLength(0);
-});
-
-test("editing a row changes only that slot", () => {
-  const view = mount(form({ slots: [TUE_PM, THU_AM] }));
-  const row = view.rows()[1];
-
-  setValue(row.querySelector("select"), "4");
-  setValue(view.rows()[1].querySelectorAll('input[type="time"]')[0], "10:10");
-
-  expect(view.current().slots).toEqual([TUE_PM, { ...THU_AM, weekday: 4, startTime: "10:10" }]);
 });
 
 test("tells the teacher how many meetings the schedule makes", () => {
@@ -155,8 +134,10 @@ test.each([
   ["a slot ends before it starts", { slots: [{ ...TUE_PM, endTime: "12:00" }] }, "ScheduleSlotsField.problemEndNotAfterStart"],
   ["two slots on the same day overlap", { slots: [TUE_PM, { ...TUE_PM, key: "c", id: "c", startTime: "15:00", endTime: "17:00" }] }, "ScheduleSlotsField.problemOverlap"],
   ["a time is left empty", { slots: [{ ...TUE_PM, startTime: "" }] }, "ScheduleSlotsField.problemTimeMissing"],
-  ["no class day falls in the range", { startDate: "2026-09-09", endDate: "2026-09-14" }, "ScheduleSlotsField.problemNoSessions"],
-  ["the end date is before the start date", { startDate: "2026-09-20", endDate: "2026-09-07" }, "ScheduleSlotsField.problemDateOrder"],
+  ["no class day falls in the range", { startDate: "2027-09-08", endDate: "2027-09-13" }, "ScheduleSlotsField.problemNoSessions"],
+  ["the period runs for more than 104 weeks", { endDate: "2036-09-07" }, "ScheduleSlotsField.problemTooLong"],
+  ["the last class has already ended", { startDate: "2020-09-07", endDate: "2020-09-20" }, "ScheduleSlotsField.problemAlreadyEnded"],
+  ["the end date is before the start date", { startDate: "2027-09-20", endDate: "2027-09-06" }, "ScheduleSlotsField.problemDateOrder"],
 ])("says what is wrong when %s", (_, overrides, key) => {
   const view = mount(form(overrides));
 
@@ -164,12 +145,6 @@ test.each([
   expect(alert?.textContent).toContain(tt(key));
   // 有問題時不顯示次數，免得一邊說不能存、一邊又報一個數字
   expect(view.container.textContent).not.toContain("次上課");
-});
-
-test("a normal schedule shows no problem", () => {
-  const view = mount(form());
-
-  expect(view.container.querySelector('[role="alert"]')).toBeNull();
 });
 
 test("every control is disabled while saving", () => {

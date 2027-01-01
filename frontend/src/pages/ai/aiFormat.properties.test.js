@@ -92,11 +92,7 @@ describe("formatModelDisplay properties", () => {
     );
   });
 
-  /* 註解：「模型名稱只顯示公開可辨識的部分：HF 快取目錄 models--org--name → org/name，
-     絕對路徑只留最後一段，不把伺服器路徑露給使用者」；函式本身也認得 Windows 絕對路徑。
-     但比對 models-- 的正規表示式只排除「/」，Windows 的「\」路徑會把後面的目錄一起帶出來 */
-  // 已知不符：C:\a\models--a--a\b 顯示成 "a/a\b"，漏出 snapshots 之類的目錄
-  it.fails("turns a Windows Hugging Face cache path into org/name without leaking directories", async () => {
+  it("turns a Windows Hugging Face cache path into org/name without leaking directories", async () => {
     await fc.assert(
       fc.property(fc.array(segment, { maxLength: 4 }), hfName, hfName, fc.array(segment, { maxLength: 3 }), (before, org, name, after) => {
         const path = `C:\\${[...before, `models--${org}--${name}`, ...after].join("\\")}`;

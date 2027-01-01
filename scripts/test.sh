@@ -1,11 +1,11 @@
-#! /usr/bin/env sh
+#!/usr/bin/env bash
+# Backend tests run on the host, not in a container: the backend image
+# does not contain tests/. This entry point only delegates to the host
+# runner in backend/. It must never run `docker compose down -v` (or any
+# other Docker command) against the default Compose project, which would
+# delete the live PostgreSQL/Redis volumes.
+set -euo pipefail
 
-# Exit in case of error
-set -e
-set -x
-
-docker compose build
-docker compose down -v --remove-orphans # Remove possibly previous broken stacks left hanging after an error
-docker compose up -d
-docker compose exec -T backend bash scripts/tests-start.sh "$@"
-docker compose down -v --remove-orphans
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd "$script_dir/../backend"
+exec bash ./scripts/test.sh "$@"

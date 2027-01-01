@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import http.client
 import json
 import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -38,7 +41,7 @@ REPO_ROOT = PROJECT_ROOT.parent
 # monitoring/prometheus, matched by a glob so a missing file means no targets.
 VLLM_TARGETS_FILE = REPO_ROOT / "monitoring/prometheus/targets/vllm.json"
 PRIVILEGED_KEYS = {"LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "DATABASE_URL", "VLLM_UPSTREAM_API_KEY"}
-PLACEHOLDER_PREFIXES = ("replace-with-", "ai-api-secret-")
+PLACEHOLDER_PREFIXES = ("replace-with-", "ai-api-secret-", "change-me")
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "::"}
 # LiteLLM and backend/worker share the root Compose `skylab` network.
 GATEWAY_INTERNAL_URL = "http://litellm:4000"
@@ -145,7 +148,7 @@ def check_upstreams(models: list[dict], gateway_env: dict) -> None:
             ids = {item.get("id") for item in payload.get("data", [])}
         except HTTPError as exc:
             raise ValueError(f"上游 {model['alias']} 回傳 HTTP {exc.code}，請核對服務與 key") from None
-        except (URLError, OSError, ValueError, TypeError, AttributeError):
+        except (URLError, OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
             raise ValueError(f"上游 {model['alias']} 無法取得 /v1/models，請核對連線與服務") from None
         if model["served_model_name"] not in ids:
             raise ValueError(f"上游 {model['alias']} 未提供指定的 served_model_name")
@@ -166,24 +169,176 @@ def write_vllm_targets(models: list[dict]) -> None:
 # --init-env: fill missing secrets in place, never replacing a real value.
 # ---------------------------------------------------------------------------
 
+def _dotenv_value(name: str, value: str) -> str:
+    """Render a value so Compose and python-dotenv read back the same string.
+
+    Compose performs ``$NAME``/``${NAME}`` substitution in unquoted and
+    double-quoted dotenv values, but leaves single-quoted values literal;
+    unquoted values are also cut at a `` #`` comment.  Only values made of
+    characters that need no quoting are written bare; everything else is
+    single-quoted.  A single quote or line break cannot be represented in
+    single quotes, and python-dotenv still interpolates ``${...}`` even inside
+    single quotes, so reject those instead of writing a value that would be
+    silently rewritten on read.  A backslash is likewise unrepresentable:
+    python-dotenv unescapes backslashes inside single quotes, so a trailing
+    backslash would escape the closing quote and swallow following variables,
+    and a doubled backslash would lose one backslash on read.
+    """
+    if re.fullmatch(r"[A-Za-z0-9_./:@+%=,-]+", value):
+        return value
+    if "'" in value or "\\" in value or "\n" in value or "\r" in value or "${" in value:
+        raise ValueError(f"{name} 的值含有單引號、反斜線、換行或 ${{...}} 變數引用，無法安全寫入 .env；請改用不含這些字元的值")
+    return f"'{value}'"
+
+
+def _backup_original(resolved: Path, original_bytes: bytes) -> Path:
+    """Copy the original bytes to a 0600 file in the system temp directory.
+
+    ``mkstemp`` creates the backup with mode 0600.  The backup is flushed and
+    fsynced, and its size is verified, before the caller touches the original,
+    so a failed in-place rewrite can always be recovered from it.
+    """
+    fd, backup_name = tempfile.mkstemp(prefix=f".{resolved.name}.backup-", suffix=".bak")
+    backup_path = Path(backup_name)
+    try:
+        with os.fdopen(fd, "wb") as backup:
+            backup.write(original_bytes)
+            backup.flush()
+            os.fsync(backup.fileno())
+    except OSError:
+        try:
+            backup_path.unlink()
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(backup_path, 0o600)
+    except OSError:
+        # mkstemp already used 0600; a chmod quirk (for example on Windows)
+        # must not discard a backup that was written and fsynced.
+        pass
+    if backup_path.stat().st_size != len(original_bytes):
+        raise OSError(f"備份 {backup_path} 寫入不完整，未改寫 {resolved}")
+    return backup_path
+
+
+def _write_in_place(resolved: Path, content: str) -> None:
+    with resolved.open("w", encoding="utf-8", newline="") as destination:
+        destination.write(content)
+        destination.flush()
+        os.fsync(destination.fileno())
+
+
+def _write_with_backup_in_place(resolved: Path, original_bytes: bytes, content: str) -> None:
+    """Rewrite in place only after a verified backup exists.
+
+    Used when the file itself is writable but its directory is not, so a
+    same-directory temporary file and ``os.replace`` are impossible without
+    changing directory permissions.  In-place rewriting preserves the inode,
+    mode and owner, unlike replacing the path.
+    """
+    backup_path = _backup_original(resolved, original_bytes)
+    print(f"目錄不可寫，已先備份 {resolved} 至 {backup_path}（權限 0600），再就地改寫")
+    try:
+        _write_in_place(resolved, content)
+    except OSError as exc:
+        raise ValueError(
+            f"無法就地改寫 {resolved}（目錄不可寫），原內容已備份至 {backup_path}：{exc}"
+        ) from exc
+    # The backup holds the previous secrets in the system temp directory;
+    # only tell the operator to delete it once the new file is written.
+    print(f"備份 {backup_path} 含有原設定內容，確認新檔案內容無誤後請刪除該備份。")
+
+
 def _write_env_values(path: Path, updates: dict[str, str]) -> None:
-    # newline="" disables universal-newline translation.  Without it Linux
-    # sees a CRLF file as LF-only before we can detect and preserve its style.
-    with path.open("r", encoding="utf-8", newline="") as source:
-        text = source.read()
+    # Render first so an unrepresentable value fails before the file is touched.
+    rendered = {name: _dotenv_value(name, value) for name, value in updates.items()}
+    # Resolve first: if ``path`` is a symlink, the temporary file must be
+    # created in the target's directory and replace the target, not the
+    # symlink itself.
+    resolved = path.resolve()
+    original_bytes = resolved.read_bytes()
+    text = original_bytes.decode("utf-8")
+    original_stat = resolved.stat()
     newline = "\r\n" if "\r\n" in text else "\n"
     lines = text.splitlines()
-    pending = dict(updates)
-    # Replace active assignments first, then a commented template line
+    pending = dict(rendered)
+    # Replace every active assignment, then a commented template line
     # such as "# LITELLM_RUNTIME_API_KEY=", and append whatever is left.
-    for pattern in (r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", r"\s*#\s*([A-Za-z_][A-Za-z0-9_]*)=\s*(?:#.*)?$"):
-        for index, line in enumerate(lines):
-            match = re.match(pattern, line)
-            if match and match.group(1) in pending:
-                lines[index] = f"{match.group(1)}={pending.pop(match.group(1))}"
+    # Both python-dotenv and Compose honour the last assignment, so updating
+    # only the first of duplicate names would report success while the
+    # effective value stayed stale.
+    active_pattern = r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*="
+    commented_pattern = r"\s*#\s*([A-Za-z_][A-Za-z0-9_]*)=\s*(?:#.*)?$"
+    replaced_active: set[str] = set()
+    for index, line in enumerate(lines):
+        match = re.match(active_pattern, line)
+        if match and match.group(1) in pending:
+            lines[index] = f"{match.group(1)}={pending[match.group(1)]}"
+            replaced_active.add(match.group(1))
+    for name in replaced_active:
+        pending.pop(name, None)
+    for index, line in enumerate(lines):
+        match = re.match(commented_pattern, line)
+        if match and match.group(1) in pending:
+            lines[index] = f"{match.group(1)}={pending.pop(match.group(1))}"
     lines.extend(f"{name}={value}" for name, value in pending.items())
-    with path.open("w", encoding="utf-8", newline="") as destination:
-        destination.write(newline.join(lines) + newline)
+    content = newline.join(lines) + newline
+    # A writable file in an unwritable directory cannot be replaced atomically
+    # without changing directory permissions; back it up first, then rewrite
+    # it in place, instead of turning a usable deployment into a failure.
+    if not os.access(resolved.parent, os.W_OK | os.X_OK):
+        _write_with_backup_in_place(resolved, original_bytes, content)
+        return
+    # Write a same-directory temporary file and rename it over the original,
+    # so a failed write (ENOSPC, interruption) never truncates the .env that
+    # holds the existing secrets.
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", dir=resolved.parent,
+            prefix=f".{resolved.name}.", suffix=".tmp", delete=False,
+        ) as destination:
+            temp_path = Path(destination.name)
+            destination.write(content)
+            destination.flush()
+            os.fsync(destination.fileno())
+        os.chmod(temp_path, stat.S_IMODE(original_stat.st_mode))
+        chown_failed = False
+        if hasattr(os, "chown"):
+            # Try owner and group separately: a single chown(uid, gid) fails
+            # entirely when the writer may not change the owner, even when the
+            # group could be restored (for example a group member).  The
+            # atomic replace still updates the content either way, so warn
+            # after replacing if either side could not be restored.
+            for uid, gid in (
+                (original_stat.st_uid, -1),
+                (-1, original_stat.st_gid),
+            ):
+                try:
+                    os.chown(temp_path, uid, gid)
+                except OSError:
+                    chown_failed = True
+        os.replace(temp_path, resolved)
+        temp_path = None
+        if chown_failed:
+            # Only the path and the current account; never print any value.
+            print(
+                f"警告：{resolved} 換檔後擁有者或群組可能已變更為目前執行身分 "
+                f"{getpass.getuser()}，不再是原本的擁有者或群組，請確認擁有者與群組是否正確。"
+            )
+    except PermissionError:
+        # The access check above can race a permission change (or an ACL
+        # that os.access does not report).  The original is still intact
+        # because os.replace has not succeeded, so fall back to the backup
+        # plus in-place path rather than failing the update.
+        _write_with_backup_in_place(resolved, original_bytes, content)
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def _compose_database_url(url: str) -> str:
@@ -266,10 +421,14 @@ def init_env(root_path: Path, gateway_path: Path, engine_path: Path) -> int:
     root, gateway, manual = plan_env_updates(root_env, dotenv_values(gateway_path), engine_env)
     if "AI_API_API_KEY" in root and not is_placeholder(root_env.get("AI_API_API_KEY")):
         print("原 AI_API_API_KEY 不是 sk- virtual key 或與 LiteLLM／vLLM 金鑰相同（舊部署殘留），將換成新的受限 service key")
-    # Check both files first so a permission problem never leaves only one updated.
+    # Check both files first, and render both update sets, so a permission
+    # problem or an unrepresentable value (for example a gateway key copied
+    # from .env.API) never leaves only one file updated.
     for path, updates in ((root_path, root), (gateway_path, gateway)):
         if updates:
             _require_writable(path)
+            for name, value in updates.items():
+                _dotenv_value(name, value)
     for path, updates in ((root_path, root), (gateway_path, gateway)):
         if updates:
             _write_env_values(path, updates)
@@ -340,7 +499,7 @@ def _gateway_call(base: str, path: str, master: str | None = None, payload: dict
             return response.status, json.load(response)
     except HTTPError as exc:
         return exc.code, None
-    except (URLError, OSError, ValueError):
+    except (URLError, OSError, ValueError, http.client.HTTPException):
         return 0, None
 
 
@@ -379,6 +538,23 @@ def ensure_service_key(base: str, master: str, service_key: str, models: list[st
     print(f"已核發 Campus service key（別名 {SERVICE_KEY_ALIAS}，模型 {len(models)} 個）")
 
 
+def _unescape_compose_dollars(value: object) -> object:
+    """Undo Compose's ``$`` -> ``$$`` escaping in ``docker compose config`` output.
+
+    Compose escapes every ``$`` as ``$$`` in the rendered config (JSON form
+    included) so the printed output can be fed back to Compose.  Containers
+    receive the single-``$`` value, so using the rendered form directly
+    would change passwords and keys that contain ``$``.
+    """
+    if isinstance(value, str):
+        return value.replace("$$", "$")
+    if isinstance(value, dict):
+        return {key: _unescape_compose_dollars(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_unescape_compose_dollars(child) for child in value]
+    return value
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-only", action="store_true", help="驗證既有 config.yaml，不改寫檔案")
@@ -410,7 +586,7 @@ def main() -> int:
         if result.returncode:
             # Compose expands secrets; never relay its complete output or stderr.
             raise ValueError("主 Compose 無法解析；請核對兩份 .env、必要變數與 Compose >= 2.20（可用 docker compose config --quiet）")
-        compose = json.loads(result.stdout)
+        compose = _unescape_compose_dollars(json.loads(result.stdout))
         services = compose["services"]
         engine_env = {**dotenv_values(PROJECT_ROOT / ".env.API"), **os.environ}
         validate_environment(dotenv_values(REPO_ROOT / ".env"), services, models, engine_env)

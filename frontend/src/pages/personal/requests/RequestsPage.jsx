@@ -34,6 +34,7 @@ import LoadingState from "../../../components/LoadingState/LoadingState";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { formatDate, formatDateTime } from "../../../utils/formatDate";
+import { copyText } from "../../../utils/copyText";
 import { canTeachUser, isAdminUser } from "../../../utils/roles";
 import { isRowBackgroundClick } from "../resources/resourceRows";
 
@@ -52,25 +53,30 @@ const RESOURCE_TYPE_MAP = {
 };
 
 /* 開通成功後 VMRequest.status 仍停留在 approved（後端只把 vmid 寫回），
-   所以「重試／撤銷」必須同時看 vmid：vmid 已存在代表機器已開出來，
-   重試會把使用者關機的 VM 重新開機、撤銷會讓 request 與活著的資源脫鉤。 */
+   所以「撤銷」必須同時看 vmid：vmid 已存在代表機器已開出來，
+   撤銷會讓 request 與活著的資源脫鉤。重試則不看 vmid：後端對機器已建立的
+   failed 申請只重設狀態重新開機、不會再 clone（已消耗的申請已被清單濾掉）。 */
 function canRetry(req) {
   return (
     req.status === "approved" &&
-    req.vmid == null &&
     req.provisioning_status === "failed"
   );
 }
 
 function canCancel(req) {
+  /* 快速練習與課程實驗的機器是整組建立、整組回收：單獨撤銷其中一張會讓
+     整組永遠等不到全部完成，所以這類申請不顯示撤銷（後端也會擋）。 */
+  if (req.request_kind === "quick_template" || req.request_kind === "course") {
+    return false;
+  }
   return (
     req.status === "pending" ||
     (req.status === "approved" && req.vmid == null)
   );
 }
 
-/* 機器已建立（vmid 已寫回）但排程器後續維運失敗：
-   後端 retry 會拒絕這種狀態，只能到「我的資源」操作或刪除該機器 */
+/* 機器已建立（vmid 已寫回）但後續維運失敗：重試會讓排程重新開機，
+   「前往我的資源」是次要動作（收在 ⋮ 裡） */
 function isProvisionedButFailed(req) {
   return (
     req.status === "approved" &&
@@ -89,8 +95,13 @@ function isWaitingForResources(req) {
 }
 
 /* approved 在 UI 上再依開通進度細分（vmid 為空時 provisioning_status 反映開通流程） */
-function getDisplayStatus(req, t) {
+function getDisplayStatus(req, t, retryQueued = false) {
   if (req.status === "approved") {
+    /* 剛重試成功但後端仍回 failed（要等 worker 開始建置才改狀態）：先顯示已重新排入開通，
+       不要讓使用者以為重試沒生效而再按一次 */
+    if (retryQueued && req.provisioning_status === "failed") {
+      return { label: t("RequestsPage.statusRetrying"), color: "info" };
+    }
     if (req.vmid != null) {
       if (req.provisioning_status === "failed") return { label: t("RequestsPage.statusMachineError"), color: "danger" };
       if (isWaitingForResources(req)) return { label: t("RequestsPage.statusWaitingResources"), color: "warning" };
@@ -107,13 +118,21 @@ function getDisplayStatus(req, t) {
 const VIEW_LIST   = "list";
 const VIEW_CREATE = "create";
 
-/* 系統寫入 review_comment 的撤銷標記，不是審核人留言
+/* 重試入列後最多等這麼久：worker 遲遲沒開始、錯誤也沒變時，逾時也要解除標記，
+   否則那一列會一直停在重新開通中 */
+const RETRY_QUEUED_MAX_MS = 2 * 60 * 1000;
+
+/* 系統寫入 review_comment／cancel_comment 的撤銷標記，不是審核人留言
    （轉移擁有者時作廢的那句和後端 sharing_service.TRANSFER_CANCEL_MARKER 一致） */
-const SPEC_CANCEL_MARKERS = [
+const CANCEL_MARKERS = [
   "Cancelled by requester",
   "Cancelled by admin",
+  "Cancelled by quick-practice reclaim",
   "Cancelled: resource ownership transferred",
 ];
+
+/* 管理員直接改到期日時寫入的固定標記：改寫成翻譯文字顯示 */
+const SUPERSEDED_CANCEL_MARKER = "Superseded: an admin changed the expiry directly";
 
 /* ── Helpers ── */
 function getOsDisplay(req) {
@@ -131,9 +150,9 @@ function getMemDisplay(memMB) {
 }
 
 /* ── Primitive sub-components ── */
-function StatusBadge({ req }) {
+function StatusBadge({ req, retryQueued = false }) {
   const { t } = useTranslation("personal");
-  const s = getDisplayStatus(req, t);
+  const s = getDisplayStatus(req, t, retryQueued);
   return (
     <span className={`${styles.badge} ${styles[`badge_${s.color}`]}`}>
       {s.label}
@@ -141,8 +160,15 @@ function StatusBadge({ req }) {
   );
 }
 
+/* 磁碟大小：VM 看 disk_size、LXC 看 rootfs_size（req.storage 是儲存名稱，不是容量） */
+function getDiskDisplay(req) {
+  const size = req.resource_type === "vm" ? req.disk_size : req.rootfs_size;
+  const value = size ?? (req.resource_type === "vm" ? req.rootfs_size : req.disk_size);
+  return value ? `${value} GB` : "—";
+}
+
 function getSpecDisplay(req, t) {
-  return t("RequestsPage.specDisplay", { cores: req.cores, mem: getMemDisplay(req.memory), storage: req.storage });
+  return t("RequestsPage.specDisplay", { cores: req.cores, mem: getMemDisplay(req.memory), disk: getDiskDisplay(req) });
 }
 
 /* ── 窄版收欄（useTableFit） ──
@@ -264,10 +290,9 @@ function ErrorLogModal({ req, closing, onClose }) {
   const toast = useToast();
 
   async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(req.provisioning_error);
+    if (await copyText(req.provisioning_error)) {
       toast.success(t("ErrorLogModal.copied"));
-    } catch {
+    } else {
       toast.error(t("ErrorLogModal.copyFailed"));
     }
   }
@@ -334,11 +359,12 @@ function periodText(req) {
   return end ? `${start} ~ ${end}` : start;
 }
 
-function RequestDetailDialog({ req, showVmid, closing, onClose }) {
+function RequestDetailDialog({ req, showVmid, retryQueued = false, closing, onClose }) {
   const { t } = useTranslation("personal");
   const type = RESOURCE_TYPE_MAP[req.resource_type] ?? { label: req.resource_type, icon: "computer" };
-  /* 機器刪除／轉範本時系統寫入的標記不是審核人留言 */
+  /* 機器刪除／轉範本、撤銷時系統寫入的標記不是審核人留言 */
   const reviewNote = req.review_comment && !CONSUMED_REQUEST_MARKERS.includes(req.review_comment)
+    && !CANCEL_MARKERS.includes(req.review_comment)
     ? req.review_comment
     : null;
   return (
@@ -352,12 +378,12 @@ function RequestDetailDialog({ req, showVmid, closing, onClose }) {
     >
       <div className={styles.detailBody}>
         <div className={styles.detailStatus}>
-          <StatusBadge req={req} />
+          <StatusBadge req={req} retryQueued={retryQueued} />
         </div>
         {isWaitingForResources(req) && (
           <DetailNotice icon="hourglass_empty" tone="pending">{req.resource_warning}</DetailNotice>
         )}
-        {isProvisionedButFailed(req) && (
+        {isProvisionedButFailed(req) && !retryQueued && (
           <DetailNotice icon="error_outline">{t("RequestRow.machineFailNote")}</DetailNotice>
         )}
         <dl className={styles.detailGrid}>
@@ -372,7 +398,8 @@ function RequestDetailDialog({ req, showVmid, closing, onClose }) {
             <DetailField label={t("RequestsPage.colGpu")}>{req.gpu_mapping_id}</DetailField>
           )}
           <DetailField label={t("RequestsPage.colRequestedAt")}>{formatDateTime(req.created_at)}</DetailField>
-          {req.reviewed_at && (
+          {/* 撤銷時後端把 reviewed_at 設成撤銷當下，不是審核時間，不顯示 */}
+          {req.reviewed_at && req.status !== "cancelled" && (
             <DetailField label={t("RequestDetail.reviewedAt")}>{formatDateTime(req.reviewed_at)}</DetailField>
           )}
           {hasPeriod(req) && (
@@ -397,14 +424,19 @@ function SpecRequestDetailDialog({ req, showVmid, closing, onClose }) {
     !deletedByMachine
     && req.review_comment
     && req.review_comment !== req.cancel_comment
-    && !SPEC_CANCEL_MARKERS.includes(req.review_comment)
+    && !CANCEL_MARKERS.includes(req.review_comment)
+    && req.review_comment !== SUPERSEDED_CANCEL_MARKER
       ? req.review_comment
       : null;
-  const cancellationComment = req.cancel_comment
-    && req.cancel_comment !== "Cancelled: resource ownership transferred"
-    && !CONSUMED_REQUEST_MARKERS.includes(req.cancel_comment)
-    ? req.cancel_comment
-    : null;
+  /* 取消者與取消時間已有欄位，requester／admin／轉移擁有者的固定標記不重複顯示；
+     被管理員直改到期日取代的改寫成翻譯文字，其餘原樣顯示 */
+  const cancellationComment = !req.cancel_comment
+    || CANCEL_MARKERS.includes(req.cancel_comment)
+    || CONSUMED_REQUEST_MARKERS.includes(req.cancel_comment)
+    ? null
+    : req.cancel_comment === SUPERSEDED_CANCEL_MARKER
+      ? t("SpecRequest.cancelCommentSuperseded")
+      : req.cancel_comment;
   return (
     <Modal
       size="md"
@@ -614,15 +646,15 @@ function FoldedPeriodLines({ req }) {
 function RequestStatusCell({ rowState }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
-  const { req, showFailureLog, onOpenLog } = rowState;
+  const { req, retryQueued, showFailureLog, onOpenLog } = rowState;
   const showRejection = req.status === "rejected" && req.review_comment;
   const showWaiting = isWaitingForResources(req);
   /* 卡片只畫徽章：退件備註、等待資源說明在申請詳情；錯誤記錄（管理員）收進操作的 ⋮ */
-  if (fit.cards) return <StatusBadge req={req} />;
+  if (fit.cards) return <StatusBadge req={req} retryQueued={retryQueued} />;
   return (
     <>
       <div className={styles.statusCell}>
-        <StatusBadge req={req} />
+        <StatusBadge req={req} retryQueued={retryQueued} />
         {/* 展開明細已移除：退件備註／等待資源說明改掛在小圖示的 tooltip */}
         {showRejection && (
           <span className={styles.statusNote} title={req.review_comment}>
@@ -653,20 +685,28 @@ function RequestStatusCell({ rowState }) {
 }
 
 /* 操作：表格與卡片同一套，只留一顆主要動作（重試 → 前往我的資源 → 撤銷，依序取第一個能做的），
-   其餘（重試時的撤銷；卡片上還有管理員的錯誤記錄，表格把它掛在狀態徽章旁）進 ⋮。
+   其餘（重試時的撤銷與前往我的資源；卡片上還有管理員的錯誤記錄，表格把它掛在狀態徽章旁）進 ⋮。
    什麼都不能做時表格畫「—」，卡片不畫，不留空的按鈕列。
    重試與撤銷互斥：一邊送出中，另一邊也停用；重試中只轉圖示、字不換，按鈕寬度不變，⋮ 不會跳 */
 function RequestActionsCell({ rowState }) {
   const { t } = useTranslation("personal");
   const fit = useTableFitContext();
-  const { req, cancelling, retrying, showFailureLog, onRetry, onCancel, onGoToResources, onOpenLog } = rowState;
+  const { req, retryQueued, cancelling, retrying, showFailureLog, onRetry, onCancel, onGoToResources, onOpenLog } = rowState;
   const busy = cancelling || retrying;
-  const primary = canRetry(req) ? "retry" : isProvisionedButFailed(req) ? "goToResources" : canCancel(req) ? "cancel" : null;
+  /* 剛重試成功、後端仍回 failed 的這段期間，停用重試並顯示重新開通中，避免使用者連按或撤銷已排隊的申請 */
+  const primary = retryQueued ? "retryQueued"
+    : canRetry(req) ? "retry" : isProvisionedButFailed(req) ? "goToResources" : canCancel(req) ? "cancel" : null;
   const menuItems = [];
   if (fit.cards && showFailureLog) {
     menuItems.push({ key: "log", icon: "receipt_long", label: t("RequestRow.viewErrorLog"), onSelect: onOpenLog });
   }
-  if (canCancel(req) && primary !== "cancel") {
+  if (!retryQueued && isProvisionedButFailed(req) && primary !== "goToResources") {
+    menuItems.push({
+      key: "goToResources", icon: "inventory_2", label: t("RequestRow.goToResources"),
+      separatorBefore: menuItems.length > 0, onSelect: onGoToResources,
+    });
+  }
+  if (!retryQueued && canCancel(req) && primary !== "cancel") {
     menuItems.push({
       key: "cancel", icon: "close", label: t("RequestRow.cancelRequest"), danger: true,
       separatorBefore: menuItems.length > 0, disabled: busy, onSelect: onCancel,
@@ -677,6 +717,12 @@ function RequestActionsCell({ rowState }) {
   }
   return (
     <div className={styles.rowActions}>
+      {primary === "retryQueued" && (
+        <button type="button" className={styles.rowBtn} disabled aria-busy="true">
+          <MIcon name="refresh" size={13} spin />
+          {t("RequestsPage.statusRetrying")}
+        </button>
+      )}
       {primary === "retry" && (
         <button type="button" className={styles.rowBtn} disabled={busy} aria-busy={retrying} onClick={onRetry}>
           <MIcon name="refresh" size={13} spin={retrying} />
@@ -789,7 +835,8 @@ function SpecStatusCell({ rowState }) {
     !deletedByMachine
     && req.review_comment
     && req.review_comment !== req.cancel_comment
-    && !SPEC_CANCEL_MARKERS.includes(req.review_comment)
+    && !CANCEL_MARKERS.includes(req.review_comment)
+    && req.review_comment !== SUPERSEDED_CANCEL_MARKER
       ? req.review_comment
       : null;
   const applyNote = req.apply_error || null;
@@ -893,7 +940,7 @@ const getRequestId = (req) => String(req.id);
 
 /* ── RequestRow ──
    列元件擁有取消、重試、錯誤紀錄對話框的狀態並自己畫 <tr>，儲存格經 rowState 拿狀態與處理函式 */
-function RequestRow({ row, req, onUpdated }) {
+function RequestRow({ row, req, retryQueued = false, onRetryQueued, onUpdated }) {
   const { t } = useTranslation("personal");
   const toast = useToast();
   const navigate = useNavigate();
@@ -911,7 +958,7 @@ function RequestRow({ row, req, onUpdated }) {
   const detailPresence = useDialogPresence(detailOpen);
 
   const showFailureLog =
-    isAdmin && (canRetry(req) || isProvisionedButFailed(req)) && req.provisioning_error;
+    !retryQueued && isAdmin && (canRetry(req) || isProvisionedButFailed(req)) && req.provisioning_error;
 
   async function handleCancel() {
     const ok = await confirm({
@@ -937,7 +984,12 @@ function RequestRow({ row, req, onUpdated }) {
     setRetrying(true);
     try {
       const updated = await VmRequestsService.retry(req.id);
-      onUpdated(updated);
+      /* 先把回應寫進快取再標記：標記記的是回應裡的錯誤，解除判斷要拿新快取比，
+         快取還停在舊錯誤時會把舊錯誤誤判成新失敗、立刻解除 */
+      await onUpdated(updated);
+      /* 回應仍是 failed 代表已重新入列、尚未開始建置：標記起來，頁面改成重新開通中並加快刷新，
+         直到狀態離開 failed、錯誤換成新的或標記逾時才解除 */
+      if (updated?.provisioning_status === "failed") onRetryQueued?.(updated);
       toast.success(t("RequestRow.retrySuccess"));
     } catch (err) {
       toast.error(err?.message ?? t("RequestRow.retryFailed"));
@@ -957,6 +1009,7 @@ function RequestRow({ row, req, onUpdated }) {
           rowState={{
             req,
             showVmid,
+            retryQueued,
             showFailureLog,
             cancelling,
             retrying,
@@ -973,6 +1026,7 @@ function RequestRow({ row, req, onUpdated }) {
         <RequestDetailDialog
           req={req}
           showVmid={showVmid}
+          retryQueued={retryQueued}
           closing={detailPresence.closing}
           onClose={() => setDetailOpen(false)}
         />
@@ -1094,10 +1148,15 @@ export default function RequestsPage() {
   const { t } = useTranslation("personal");
   /* 其他頁（如快速練習的「完整設定」）可用 navigate("/my-requests", { state: { create: true } }) 直接開表單 */
   const location = useLocation();
+  const navigate = useNavigate();
   const [view, setView]         = useState(location.state?.create ? VIEW_CREATE : VIEW_LIST);
   const [returning, setReturning] = useState(false);
   /* AI 助手談完需求後會把推薦配置一起帶過來 */
   const [pendingPrefill, setPendingPrefill] = useState(location.state?.prefill ?? null);
+  /* 重試成功、回應仍是 failed 的申請：等 worker 開始建置前先在畫面上標記成重新開通中。
+     Map 記下重試當下的 provisioning_error 與時間：錯誤一變表示又跑過一次並失敗，
+     超過上限時間也要解除，否則那一列會永遠停在重新開通中 */
+  const [retryQueuedIds, setRetryQueuedIds] = useState(() => new Map());
 
   /* 兩份清單走 TanStack Query：只在列表畫面抓、背景 30 秒刷新、分頁隱藏時暫停；
      規格調整套用中時改 5 秒追進度。規格調整申請載入失敗只影響自己那一段，不拖垮主列表。
@@ -1106,7 +1165,7 @@ export default function RequestsPage() {
   const specQuery = useMySpecChangeRequestsQuery({ enabled: listOpen });
   const specRequests = specQuery.data ?? EMPTY;
   const specApplying = isApplying(specRequests);
-  const requestsQuery = useMyActiveVmRequestsQuery({ enabled: listOpen, fastPoll: specApplying });
+  const requestsQuery = useMyActiveVmRequestsQuery({ enabled: listOpen, fastPoll: specApplying || retryQueuedIds.size > 0 });
   const requests = requestsQuery.data ?? EMPTY;
   const requestCache = useVmRequestCacheUpdater();
   const specCache = useSpecChangeRequestCacheUpdater();
@@ -1115,6 +1174,7 @@ export default function RequestsPage() {
   const requestsView = useQueryView(requestsQuery);
   const specView = useQueryView(specQuery);
   const { error, retry: retryRequests } = requestsView;
+  const { error: specError, retry: retrySpec } = specView;
   /* 主列表是空的時，規格調整清單第一次有結果（或失敗）之前也算載入中：不然沒有 VM 申請、只有延期／規格調整
      申請的人會先看到「還沒有任何申請」（規格調整清單要問 PVE，常晚好幾秒才回來） */
   const loading = requestsView.loading || (!error && requests.length === 0 && specView.loading);
@@ -1139,8 +1199,59 @@ export default function RequestsPage() {
      （流程裡的「等待審核」指的就是列表，按了不能沒反應）。 */
   useEffect(() => {
     setView(location.state?.create ? VIEW_CREATE : VIEW_LIST);
-    if (location.state?.prefill) setPendingPrefill(location.state.prefill);
+    /* 沒有 prefill 時也要清掉：側欄回同一個路由不會重新掛載，舊配置不清會在下次開表單時又被套用 */
+    setPendingPrefill(location.state?.prefill ?? null);
   }, [location.key, location.state?.create, location.state?.prefill]);
+
+  /* 狀態離開 failed、錯誤換成新的（表示又跑過一次並失敗）、或標記逾時後，
+     就解除重新開通中的標記，回到一般顯示；輪詢改由 fastPoll 負責 */
+  useEffect(() => {
+    if (retryQueuedIds.size === 0) return;
+    setRetryQueuedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const now = Date.now();
+      let changed = false;
+      const next = new Map(prev);
+      for (const [id, marker] of prev) {
+        const current = requests.find((req) => String(req.id) === String(id));
+        if (!current) continue;
+        const expired = now - marker.at >= RETRY_QUEUED_MAX_MS;
+        const failedAgain = current.provisioning_error !== marker.error;
+        const leftFailed = !(current.status === "approved" && current.provisioning_status === "failed");
+        if (expired || failedAgain || leftFailed) {
+          next.delete(id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [requests, retryQueuedIds]);
+
+  /* 資料沒變時逾時也得解除：排一個計時器到最早的標記期限，只清已逾時的 */
+  useEffect(() => {
+    if (retryQueuedIds.size === 0) return undefined;
+    let earliest = Infinity;
+    for (const marker of retryQueuedIds.values()) {
+      const deadline = marker.at + RETRY_QUEUED_MAX_MS;
+      if (deadline < earliest) earliest = deadline;
+    }
+    if (!Number.isFinite(earliest)) return undefined;
+    const timer = setTimeout(() => {
+      const now = Date.now();
+      setRetryQueuedIds((prev) => {
+        let changed = false;
+        const next = new Map(prev);
+        for (const [id, marker] of prev) {
+          if (now - marker.at >= RETRY_QUEUED_MAX_MS) {
+            next.delete(id);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, Math.max(0, earliest - Date.now()));
+    return () => clearTimeout(timer);
+  }, [retryQueuedIds]);
 
   function handleUpdated(updated) {
     return requestCache.update(updated);
@@ -1150,9 +1261,24 @@ export default function RequestsPage() {
     return specCache.update(updated);
   }
 
+  function markRetryQueued(updated) {
+    if (!updated) return;
+    setRetryQueuedIds((prev) => {
+      const next = new Map(prev);
+      next.set(String(updated.id), { error: updated.provisioning_error, at: Date.now() });
+      return next;
+    });
+  }
+
+  /* 從頁首或空狀態開表單是使用者自己要填新的一張，不帶任何先前殘留的推薦配置 */
+  function openCreate() {
+    setPendingPrefill(null);
+    setView(VIEW_CREATE);
+  }
+
   function retryLoad() {
     retryRequests();
-    specQuery.refetch();
+    retrySpec();
   }
 
   if (view === VIEW_CREATE) {
@@ -1165,6 +1291,9 @@ export default function RequestsPage() {
           setReturning(true);
           setView(VIEW_LIST);
           setPendingPrefill(null);
+          /* 從其他頁帶 create 狀態進來時，瀏覽紀錄裡仍留著那筆 state：不清掉，重新整理或按上一頁
+             回來又會重新打開表單。改用 replace 清掉，效果會跟著切回列表 */
+          if (location.state?.create) navigate("/my-requests", { replace: true, state: null });
           /* 剛送出的申請要出現在列表：回來時先顯示快取，同時標記過期重抓。
              表單開著時這兩支查詢是停用的，invalidate 對停用中的查詢只會標記過期；
              2026-11-06 ntub 實測第一次送出後回列表仍是「尚無申請紀錄」，所以再明確 refetch 一次，
@@ -1178,7 +1307,7 @@ export default function RequestsPage() {
     );
   }
 
-  const isEmpty = !error && !loading && requests.length === 0 && specRequests.length === 0;
+  const isEmpty = !error && !specError && !loading && requests.length === 0 && specRequests.length === 0;
   /* 頁首的申請鈕等有紀錄才出現：沒資料時只留中間空狀態那一顆，不要上下兩顆一樣的鈕；
      載入中也先不放，免得空清單的人看到它閃一下又消失 */
   const showHeaderCreate = !loading && !isEmpty;
@@ -1190,7 +1319,7 @@ export default function RequestsPage() {
     >
       <PageHeader title={t("RequestsPage.title")}>
         {showHeaderCreate && (
-          <button type="button" className={styles.btnPrimary} onClick={() => setView(VIEW_CREATE)} data-guide="request-create">
+          <button type="button" className={styles.btnPrimary} onClick={openCreate} data-guide="request-create">
             <MIcon name="add" size={16} />
             {t("RequestsPage.requestResource")}
           </button>
@@ -1203,7 +1332,10 @@ export default function RequestsPage() {
         ) : loading ? (
           <LoadingState fullPage />
         ) : isEmpty ? (
-          <EmptyState onCreateClick={() => setView(VIEW_CREATE)} />
+          <EmptyState onCreateClick={openCreate} />
+        ) : requests.length === 0 && specError ? (
+          /* 只有規格調整申請、主清單是空的時，規格調整查詢失敗不能顯示成沒有申請 */
+          <ErrorState onRetry={retryLoad} />
         ) : (
           <>
             {requests.length > 0 && (
@@ -1212,9 +1344,25 @@ export default function RequestsPage() {
                   table={requestTable}
                   className={styles.table}
                   fit={requestFit}
-                  renderRow={(row) => <RequestRow key={row.id} row={row} req={row.original} onUpdated={handleUpdated} />}
+                  renderRow={(row) => (
+                    <RequestRow
+                      key={row.id}
+                      row={row}
+                      req={row.original}
+                      retryQueued={retryQueuedIds.has(String(row.original.id))}
+                      onRetryQueued={markRetryQueued}
+                      onUpdated={handleUpdated}
+                    />
+                  )}
                 />
               </div>
+            )}
+
+            {specError && (
+              <section className={styles.subSection}>
+                <h2 className={styles.sectionTitle}>{t("RequestsPage.specSectionTitle")}</h2>
+                <ErrorState onRetry={retryLoad} />
+              </section>
             )}
 
             {specRequests.length > 0 && (

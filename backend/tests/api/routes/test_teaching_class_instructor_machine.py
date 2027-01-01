@@ -10,7 +10,7 @@ from datetime import date, time, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.api.routes import teaching_classes as routes
 from app.exceptions import BadRequestError
@@ -24,6 +24,7 @@ from app.models import (
 )
 from app.schemas.teaching_class import ScheduleSlotIn
 from tests.utils.class_schedule import add_slot
+from tests.utils.sqlite import sqlite_engine
 
 TEACHER = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="teacher")
 ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=True, role="admin")
@@ -31,15 +32,13 @@ ADMIN = SimpleNamespace(id=uuid.uuid4(), is_superuser=True, role="admin")
 
 @pytest.fixture
 def db():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             TeachingClass.__table__,  # type: ignore[arg-type]
             TeachingClassStudent.__table__,  # type: ignore[arg-type]
             TeachingClassScheduleSlot.__table__,  # type: ignore[arg-type]
             TeachingClassWeek.__table__,  # type: ignore[arg-type]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session

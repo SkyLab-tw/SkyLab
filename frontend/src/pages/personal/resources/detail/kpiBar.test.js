@@ -1,7 +1,11 @@
 import { expect, it } from "vitest";
-import { MAX_SEGMENTS, coreSegments, gbSegments, nextPeak, visiblePeak } from "./kpiBar";
+import { DANGER_PCT, MAX_SEGMENTS, coreSegments, gbSegments, nextPeak, visiblePeak } from "./kpiBar";
 
 const GB = 1024 ** 3;
+
+it("uses 90% as the danger threshold", () => {
+  expect(DANGER_PCT).toBe(90);
+});
 
 it("gives the CPU bar one segment per core", () => {
   expect(coreSegments(2)).toBe(2);

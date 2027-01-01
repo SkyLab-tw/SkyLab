@@ -208,3 +208,160 @@ def test_templates_used_without_parameters_have_no_escaped_braces(lang: str) -> 
         }
     )
     assert shown == []
+
+
+@cache
+def _string_constants() -> frozenset[str]:
+    """``app/`` 裡所有字串常數：鍵出現在任何常數裡就算被引用（比照審查的 AST 比對）。"""
+    found: set[str] = set()
+    for path in sorted(APP_DIR.rglob("*.py")):
+        if "alembic" in path.parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                found.add(node.value)
+    return frozenset(found)
+
+
+def _locale_file(lang: str, name: str) -> dict[str, str]:
+    path = i18n._LOCALES_DIR / lang / name
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# 動態組鍵的前綴：鍵的尾巴在呼叫處組出來，字串常數掃描看不到，仍在使用中。
+_DYNAMIC_PREFIXES = (
+    "ai_api_key.",  # api/deps/ai_api_key.py：t(f"ai_api_key.{reason}")
+    "username_policy.",  # domain/username_policy.py：t(f"username_policy.{code}", **params)
+    "teacherJudgeSessions.weekday",  # api/routes/teacher_judge_sessions.py：t(f"teacherJudgeSessions.weekday{slot.weekday}")
+    "lease.operation.",  # services/resource/operation_lease_service.py：_operation_label 用 f"lease.operation.{operation}" 組鍵
+    "aiAssistant.plan.",  # ai/assistant/machine_plan.py：translate(f"aiAssistant.plan.{key}.options"／".question")
+    "aiAssistant.page.",  # ai/assistant/knowledge.py：page_text_key 用 f"aiAssistant.page.{surface_id}.{field}" 組鍵
+    "aiAssistant.flow.",  # ai/assistant/flows.py：flow_text_key 用 f"aiAssistant.flow.{flow_id}..." 組鍵
+    "aiAssistant.route.",  # ai/assistant/knowledge.py：route_text_key 用 f"aiAssistant.route.{path}.title" 組鍵
+    "resource.action.",  # services/resource/resource_service.py：_translated_action 用 f"resource.action.{action}" 組鍵
+)
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_all_locale_files_have_no_unused_keys(lang: str) -> None:
+    """全部語系檔不留死鍵：每個鍵都要在程式碼裡以字串常數出現，或屬於動態組鍵前綴。"""
+    catalog = _catalog(lang)
+    assert len(catalog) > 1000  # 掃描器真的讀到全部檔案（否則空集合也會通過）
+    unused = sorted(
+        key
+        for key in catalog
+        if key not in _string_constants() and not key.startswith(_DYNAMIC_PREFIXES)
+    )
+    assert unused == []
+
+
+_CIDR_RECYCLE_BIN_MARKERS = {
+    "zh-TW": ("資源回收桶", "永久刪除"),
+    "en": ("Recycle Bin", "permanently deleted"),
+    "ja": ("ごみ箱", "完全に削除"),
+}
+
+
+@pytest.mark.parametrize("lang", LANGS)
+def test_ip_blocked_messages_mention_recycle_bin(lang: str) -> None:
+    """改 CIDR／刪除子網被擋時要說回收桶裡的機器仍佔 IP、永久刪除才釋放。"""
+    network = _locale_file(lang, "network.json")
+    markers = _CIDR_RECYCLE_BIN_MARKERS[lang]
+    for key in (
+        "ipManagement.cidrChangeBlockedByAllocations",
+        "ipManagement.subnetConfigDeleteBlocked",
+    ):
+        for marker in markers:
+            assert marker in network[key], (lang, key, marker)
+
+
+@pytest.mark.parametrize(
+    "lang,page_name",
+    [("zh-TW", "網域管理"), ("en", "Domain Management"), ("ja", "ドメイン管理")],
+)
+def test_default_dns_target_message_uses_domain_management_page(
+    lang: str, page_name: str
+) -> None:
+    """未設定預設 DNS 指向時要指向現有的網域管理頁，不再寫不存在的 admin/domains。"""
+    message = _locale_file(lang, "network.json")[
+        "cloudflare.defaultDnsTargetNotConfigured"
+    ]
+    assert page_name in message
+    assert "admin/domains" not in message
+
+
+@pytest.mark.parametrize(
+    "lang,page_name,admin_word,old_name",
+    [
+        ("zh-TW", "閘道 VM", "管理員", "Gateway VM 管理"),
+        ("en", "Gateway VM", "administrator", "Gateway VM Management"),
+        ("ja", "ゲートウェイ VM", "管理者", "Gateway VM 管理"),
+    ],
+)
+def test_gateway_not_configured_message_uses_gateway_vm_page(
+    lang: str, page_name: str, admin_word: str, old_name: str
+) -> None:
+    """建立外部存取被擋時要用實際頁名「閘道 VM」並說明要由管理員設定。"""
+    message = _locale_file(lang, "network.json")[
+        "firewall.gatewayNotConfiguredForExternalAccess"
+    ]
+    assert page_name in message
+    assert admin_word in message
+    assert old_name not in message
+
+
+@pytest.mark.parametrize(
+    "lang,markers",
+    [
+        ("zh-TW", ("進階設定", "生命週期", "延長到期日", "重新申請")),
+        ("en", ("Advanced settings", "Lifecycle", "expiry extension", "new request")),
+        ("ja", ("ライフサイクル", "有効期限の延長", "再申請")),
+    ],
+)
+def test_start_window_ended_mentions_expiry_extension(
+    lang: str, markers: tuple[str, ...]
+) -> None:
+    """時段結束後開機被擋時，要先提到申請延長到期日，再提到重新申請。"""
+    message = _locale_file(lang, "proxmox_resource.json")["resource.start_window_ended"]
+    for marker in markers:
+        assert marker in message, (lang, marker)
+
+
+@pytest.mark.parametrize(
+    "lang,markers",
+    [
+        ("zh-TW", ("CPU", "記憶體", "磁碟")),
+        ("en", ("CPU", "memory", "disk")),
+        ("ja", ("CPU", "メモリ", "ディスク")),
+    ],
+)
+def test_snapshot_spec_restore_failed_mentions_disk(
+    lang: str, markers: tuple[str, ...]
+) -> None:
+    """快照回滾也會把磁碟大小寫回回滾前，寫不回去的警告要提到磁碟，不只 CPU 與記憶體。"""
+    message = _locale_file(lang, "network.json")["snapshot.specRestoreFailed"]
+    for marker in markers:
+        assert marker in message, (lang, marker)
+
+
+def test_japanese_request_review_assistant_text_uses_reject_wording() -> None:
+    """申請審核的按鈕寫「却下」，助手流程與頁面說明也不能再寫「拒否」。"""
+    flow_detail = _locale_file("ja", "ai_assistant_flows.json")[
+        "aiAssistant.flow.review_requests.0.detail"
+    ]
+    assert "却下" in flow_detail
+    assert "拒否" not in flow_detail
+    page_reason = _locale_file("ja", "ai_assistant_pages.json")[
+        "aiAssistant.page.request-review.reason"
+    ]
+    assert "却下" in page_reason
+    assert "拒否" not in page_reason
+
+
+def test_japanese_catalog_has_no_quick_exercise_name() -> None:
+    """快速練習的日文名稱統一為「クイック練習」，整個日文目錄不留「クイック演習」。"""
+    offenders = sorted(
+        key for key, message in _catalog("ja").items() if "クイック演習" in message
+    )
+    assert offenders == []

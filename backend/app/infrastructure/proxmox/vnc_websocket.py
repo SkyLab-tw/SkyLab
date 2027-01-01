@@ -10,9 +10,26 @@ import websockets
 from websockets.asyncio.client import ClientConnection
 from websockets.typing import Subprotocol
 
+from app.exceptions import ProxmoxError
+
 from .client import get_connection_id_for_node, get_host_for_node
 from .settings import get_proxmox_settings
 from .tls import build_ws_ssl_context
+
+# PVE 的 next_vnc_port 只在這個範圍配置（VM 主控台與 LXC 終端機共用），
+# vncwebsocket 的 port 參數也限制在這裡
+_VNC_PORT_RANGE = range(5900, 6000)
+
+
+def _vnc_port(port: int | str) -> int:
+    """轉成整數並確認在 PVE 的 VNC 範圍內，不讓任意字串拼進 PVE 網址。"""
+    try:
+        number = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ProxmoxError(f"Invalid VNC port: {port!r}") from exc
+    if number not in _VNC_PORT_RANGE:
+        raise ProxmoxError(f"VNC port out of range: {number}")
+    return number
 
 
 async def open_vncwebsocket(
@@ -31,6 +48,7 @@ async def open_vncwebsocket(
     ``open_timeout`` 為 None 時沿用 websockets 預設（10 秒），不可把 None 傳下去，
     那會變成無限等待。
     """
+    port_number = _vnc_port(port)
 
     def prepare():
         cfg = get_proxmox_settings(get_connection_id_for_node(node))
@@ -40,7 +58,7 @@ async def open_vncwebsocket(
     url = (
         f"wss://{host}:{cfg.port}"
         f"/api2/json/nodes/{node}/{kind}/{vmid}/vncwebsocket"
-        f"?port={port}&vncticket={quote(ticket, safe='')}"
+        f"?port={port_number}&vncticket={quote(ticket, safe='')}"
     )
     kwargs: dict[str, Any] = (
         {} if open_timeout is None else {"open_timeout": open_timeout}

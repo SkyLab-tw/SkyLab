@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useLocation } from "react-router-dom";
+import { useLocation, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { useAuth } from "../../contexts/AuthContext";
 import { isAdminUser } from "../../utils/roles";
@@ -9,6 +9,7 @@ import { AccountService } from "../../services/account";
 import { ROUTE_DETAILED_GUIDES } from "./pageGuides";
 import { getRouteGuide, USER_GUIDE_START_EVENT } from "./routeGuides";
 import { clearArrivalCommand, peekArrivalCommand, registerGuideApi } from "./guideCommands";
+import useDialogKeyboard from "../../hooks/useDialogKeyboard";
 import styles from "./UserGuide.module.scss";
 
 /* AI 助手一次最多拿到幾個「指得到的步驟」；再多模型也挑不準，只是佔 prompt */
@@ -198,6 +199,7 @@ const PAGE_GUIDES = {
       },
       {
         selector: '[data-guide="connection-dialog-actions"]',
+        activateSelector: '[data-guide="firewall-create"]',
         deferred: true,
         titleKey: "UserGuide.firewall.dialogActions.title",
         textKey: "UserGuide.firewall.dialogActions.text",
@@ -466,72 +468,153 @@ function getFirewallDragGeometry() {
 }
 const PANEL_WIDTH = 420;
 const VIEWPORT_GAP = 16;
-const EMPTY_SIMULATION_STEP = {
-  selector: "[data-user-guide-empty-preview]",
-  deferred: true,
-  titleKey: "UserGuide.emptySimulation.title",
-  textKey: "UserGuide.emptySimulation.text",
-};
+/* 面板實際高度依內容而定，避開目標時用保守估計：寧可多留一點距離，也不要把目標蓋住 */
+const PANEL_HEIGHT_ESTIMATE = 340;
 
-const SIMULATION_META = {
-  resource: { icon: "dns", item: "demo-resource-01", status: "Running", detail: "CPU 2 · RAM 4 GB · Disk 40 GB" },
-  review: { icon: "fact_check", item: "REQ-2026-001", status: "Pending review", detail: "Applicant · Requested resource · Reason" },
-  configure: { icon: "tune", item: "Example setting", status: "Configured", detail: "Connection · Permissions · Default values" },
-  monitor: { icon: "monitor_heart", item: "System metric", status: "Healthy", detail: "Current value · Trend · Alert threshold" },
-  teaching: { icon: "school", item: "Example course", status: "Draft", detail: "Students · Weeks · Learning environment" },
-  learning: { icon: "menu_book", item: "Example lesson", status: "In progress", detail: "Instructions · Machine · Assignment" },
-  workflow: { icon: "account_tree", item: "Example workflow", status: "Ready", detail: "Source · Target · Rules" },
-  request: { icon: "assignment", item: "Example request", status: "Draft", detail: "Requirements · Schedule · Review" },
-  explore: { icon: "dashboard", item: "Example item", status: "Available", detail: "Overview · Details · Next action" },
-};
-
-function EmptyGuideSimulation({ profile, title, t }) {
-  const meta = SIMULATION_META[profile] ?? SIMULATION_META.explore;
-  return createPortal(
-    <div className={styles.emptySimulation} data-user-guide-empty-preview="">
-      <div className={styles.emptySimulationNotice}>
-        <MIcon name="visibility" size={16} />
-        <span>{t("UserGuide.emptySimulation.badge")}</span>
-      </div>
-      <div className={styles.emptySimulationWindow}>
-        <div className={styles.emptySimulationBar}><i /><i /><i /><strong>{title}</strong></div>
-        <div className={styles.emptySimulationBody}>
-          <div className={styles.emptySimulationList}>
-            <button type="button" className={styles.emptySimulationRow}>
-              <MIcon name={meta.icon} size={21} />
-              <span><strong>{meta.item}</strong><small>{meta.status}</small></span>
-              <MIcon name="chevron_right" size={20} />
-            </button>
-            <span /><span />
-          </div>
-          <div className={styles.emptySimulationDetail}>
-            <div className={styles.emptySimulationTabs}><b>{t("UserGuide.emptySimulation.overview")}</b><span>{t("UserGuide.emptySimulation.settings")}</span><span>{t("UserGuide.emptySimulation.history")}</span></div>
-            <h3>{meta.item}</h3>
-            <p>{meta.detail}</p>
-            <div className={styles.emptySimulationFields}><i /><i /><i /></div>
-            <button type="button">{t("UserGuide.emptySimulation.primaryAction")}</button>
-          </div>
-        </div>
-      </div>
-    </div>,
-    document.body,
-  );
-}
-
-function getPanelPosition() {
-  const width = Math.min(PANEL_WIDTH, window.innerWidth - VIEWPORT_GAP * 2);
-
-  return {
+export function getPanelPosition(targetRect) {
+  const width = Math.min(PANEL_WIDTH, Math.max(0, window.innerWidth - VIEWPORT_GAP * 2));
+  const pinned = {
     left: Math.max(VIEWPORT_GAP, window.innerWidth - width - VIEWPORT_GAP),
     top: VIEWPORT_GAP,
     width,
     side: "pinned",
   };
+  if (!targetRect) return pinned;
+  const overlaps = (candidate) => candidate.left < targetRect.right
+    && candidate.left + width > targetRect.left
+    && candidate.top < targetRect.bottom
+    && candidate.top + PANEL_HEIGHT_ESTIMATE > targetRect.top;
+  if (!overlaps(pinned)) {
+    /* 目標在 pinned 佔據的上方一帶內時，優先把面板放目標旁邊（下方或左右），
+       讓面板靠近目標；帶外 pinned 不可能蓋住目標，直接用 pinned */
+    const inPinnedBand = targetRect.top < VIEWPORT_GAP + PANEL_HEIGHT_ESTIMATE
+      && targetRect.bottom > VIEWPORT_GAP;
+    if (!inPinnedBand) return pinned;
+  }
+  const clampLeft = (left) => Math.min(Math.max(VIEWPORT_GAP, left), Math.max(VIEWPORT_GAP, window.innerWidth - width - VIEWPORT_GAP));
+  const clampTop = (top) => Math.min(Math.max(VIEWPORT_GAP, top), Math.max(VIEWPORT_GAP, window.innerHeight - PANEL_HEIGHT_ESTIMATE - VIEWPORT_GAP));
+  const candidates = [];
+  if (targetRect.bottom + VIEWPORT_GAP + PANEL_HEIGHT_ESTIMATE <= window.innerHeight - VIEWPORT_GAP) {
+    candidates.push({ left: clampLeft(targetRect.left), top: targetRect.bottom + VIEWPORT_GAP, width, side: "bottom" });
+  }
+  if (targetRect.left - width - VIEWPORT_GAP >= VIEWPORT_GAP) {
+    candidates.push({ left: targetRect.left - width - VIEWPORT_GAP, top: clampTop(targetRect.top), width, side: "left" });
+  }
+  if (targetRect.right + VIEWPORT_GAP + width <= window.innerWidth) {
+    candidates.push({ left: targetRect.right + VIEWPORT_GAP, top: clampTop(targetRect.top), width, side: "right" });
+  }
+  if (targetRect.top - PANEL_HEIGHT_ESTIMATE - VIEWPORT_GAP >= VIEWPORT_GAP) {
+    candidates.push({ left: clampLeft(targetRect.left), top: targetRect.top - PANEL_HEIGHT_ESTIMATE - VIEWPORT_GAP, width, side: "top" });
+  }
+  return candidates.find((candidate) => !overlaps(candidate)) ?? pinned;
+}
+
+/* 資源詳情頁目前分頁寫在網址 ?tab=（總覽不寫），分頁鈕被共用 Tabs 收進「更多」時
+   按鈕不在 DOM，導覽改用網址切換；只有這個頁面有這個約定，其他頁不要猜 */
+const RESOURCE_DETAIL_PATH = /^\/(?:my-resources|resource-mgmt)\/[^/]+$/;
+
+function resourceDetailTabFromActivate(activateSelector, pathname) {
+  if (!RESOURCE_DETAIL_PATH.test(pathname ?? "")) return null;
+  const match = /^\[data-guide-tab="resource-([A-Za-z]+)"\]$/.exec(activateSelector?.trim() ?? "");
+  return match ? match[1] : null;
+}
+
+/* 分頁鈕用 data-guide-tab 標記（共用 Tabs 的 buttonProps）；收進「更多」時按鈕不在 DOM，
+   只能靠分頁列的鍵盤切換把它換到外面 */
+const GUIDE_TAB_SELECTOR = /^\[data-guide-tab="[^"]+"\]/;
+
+function isGuideTabSelector(selector) {
+  return typeof selector === "string" && GUIDE_TAB_SELECTOR.test(selector.trim());
+}
+
+/* 分頁被收進「更多」時，按鈕不在 DOM。判斷一組分頁列是否收合時，
+   只認分頁列父元素的直接子元素裡有「更多」按鈕（aria-haspopup="listbox"）；
+   頁面上其他收合的選單（例如側欄語言選單）不算 */
+function isCollapsedTablist(tablist) {
+  const parent = tablist?.parentElement;
+  if (!parent) return false;
+  return [...parent.children].some(
+    (child) => child.tagName === "BUTTON" && child.getAttribute("aria-haspopup") === "listbox",
+  );
+}
+
+function guideTabValueFromSelector(selector) {
+  return /^\[data-guide-tab="([^"]+)"/.exec(selector?.trim() ?? "")?.[1] ?? null;
+}
+
+/* 同一組分頁列的 data-guide-tab 前綴：只有同一組的分頁列可以拿來逐個切換，
+   不能對頁面上別組的分頁列發送按鍵 */
+const AI_API_TAB_VALUES = new Set(["keys", "records", "usage", "models", "chat"]);
+
+function guideTabGroup(tabValue) {
+  if (!tabValue) return null;
+  if (tabValue.startsWith("ai-judge-tab-")) return "ai-judge-tab";
+  if (tabValue.startsWith("ai-monitoring-")) return "ai-monitoring";
+  if (tabValue.startsWith("monitoring-")) return "monitoring";
+  if (tabValue.startsWith("gateway-")) return "gateway";
+  if (tabValue.startsWith("resource-")) return "resource";
+  if (AI_API_TAB_VALUES.has(tabValue)) return "ai-api";
+  return null;
+}
+
+function hasCollapsedTablistForGroup(group) {
+  if (!group || typeof document === "undefined") return false;
+  return [...document.querySelectorAll('[role="tablist"]')].some(
+    (tablist) => isCollapsedTablist(tablist)
+      && [...tablist.querySelectorAll('[role="tab"][data-guide-tab]')]
+        .some((tab) => guideTabGroup(tab.dataset.guideTab) === group),
+  );
+}
+
+function findCollapsedTablistForTab(tabValue) {
+  const group = guideTabGroup(tabValue);
+  if (!group || typeof document === "undefined") return null;
+  return [...document.querySelectorAll('[role="tablist"]')].find(
+    (tablist) => isCollapsedTablist(tablist)
+      && [...tablist.querySelectorAll('[role="tab"][data-guide-tab]')]
+        .some((tab) => guideTabGroup(tab.dataset.guideTab) === group),
+  ) ?? null;
+}
+
+/* 沒有 activateSelector 的分頁步驟不替使用者切分頁：目標分頁鈕被收進「更多」時，
+   指著同一組分頁列的「更多」按鈕（沒有的話指整列分頁列），讓使用者自己決定要不要切 */
+function guideTabFallbackTarget(tabValue) {
+  const group = guideTabGroup(tabValue);
+  if (!group || typeof document === "undefined") return null;
+  const tablists = [...document.querySelectorAll('[role="tablist"]')].filter(
+    (tablist) => [...tablist.querySelectorAll('[role="tab"][data-guide-tab]')]
+      .some((tab) => guideTabGroup(tab.dataset.guideTab) === group),
+  );
+  const tablist = tablists.find(isCollapsedTablist) ?? tablists[0];
+  if (!tablist) return null;
+  const parent = tablist.parentElement;
+  const more = parent
+    ? [...parent.children].find((child) => child.tagName === "BUTTON" && child.getAttribute("aria-haspopup") === "listbox")
+    : null;
+  return more ?? tablist;
+}
+
+/* conditionSelector 帶額外條件時（例如分頁按鈕加 data-guide-has-content），
+   只要分頁按鈕本身已在 DOM，答案就已知（沒有內容），不要因為其他地方收合就放行；
+   只有連分頁按鈕都不在 DOM、且同組分頁列真的收起來時才放行 */
+function conditionSelectorAllows(conditionSelector) {
+  if (document.querySelector(conditionSelector)) return true;
+  const tabValue = guideTabValueFromSelector(conditionSelector);
+  if (!tabValue) return false;
+  if (document.querySelector(`[data-guide-tab="${tabValue}"]`)) return false;
+  return hasCollapsedTablistForGroup(guideTabGroup(tabValue));
+}
+
+function tabCollapsedForStep(item) {
+  const tabValue = guideTabValueFromSelector(item.selector)
+    ?? guideTabValueFromSelector(item.activateSelector);
+  return Boolean(tabValue) && hasCollapsedTablistForGroup(guideTabGroup(tabValue));
 }
 
 export default function UserGuide() {
   const { t } = useTranslation("common");
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { user, updateUser } = useAuth();
   const isStudent = user?.role === "student" && !user?.is_superuser;
   const home = isAdminUser(user) ? "admin" : user?.role === "teacher" ? "teacher" : "student";
@@ -553,7 +636,6 @@ export default function UserGuide() {
   const [targetRect, setTargetRect] = useState(null);
   const [gestureLine, setGestureLine] = useState(null);
   const [slot, setSlot] = useState(null);
-  const [hasEmptyState, setHasEmptyState] = useState(false);
   /* 單步打光（AI 助手的「指給我看」）：{ step }。跟完整導覽分開的狀態——
      不算看過導覽（不寫 localStorage、不回報帳號），也不通知頁面進入示範模式 */
   const [spot, setSpot] = useState(null);
@@ -561,6 +643,27 @@ export default function UserGuide() {
   // 這次導覽有沒有替使用者點 enterSelector（例如打開申請表單）；有才在跳過時用 exitSelector 退回去
   const enteredByGuide = useRef(false);
   const prevStepRef = useRef(null);
+  /* 跨頁接續的目標 id：標記存在 sessionStorage，但 effect 因 seenOnAccount 等依賴重跑時
+     要沿用已讀到的接續，不要因為標記已被取走就放棄開啟 */
+  const chainRef = useRef(null);
+  /* 往前（1）或往後（-1）移動：目標找不到時往哪個方向找下一步 */
+  const navDirectionRef = useRef(1);
+  const spotPanelRef = useRef(null);
+  const tourPanelRef = useRef(null);
+
+  /* 導覽換了要先在 render 階段重設 open：effect 階段才關，記錄已看過的那個
+     effect 會先用新頁的 id 把新頁誤記成已看過。換頁時導覽自己開過的表單
+     也已隨舊頁卸載，enteredByGuide 與上一步的記憶一併清掉 */
+  const [prevGuideId, setPrevGuideId] = useState(guide?.id);
+  if (prevGuideId !== guide?.id) {
+    setPrevGuideId(guide?.id);
+    setOpen(false);
+    setStep(0);
+    setTargetRect(null);
+    setGestureLine(null);
+    enteredByGuide.current = false;
+    prevStepRef.current = null;
+  }
 
   useEffect(() => {
     if (!guide) {
@@ -579,23 +682,22 @@ export default function UserGuide() {
 
   const availableSteps = useMemo(() => {
     if (!guide || typeof document === "undefined") return [];
-    const steps = guide.generic && hasEmptyState
-      ? [...guide.steps, EMPTY_SIMULATION_STEP]
-      : guide.steps;
-    return steps.filter((item) => {
+    return guide.steps.filter((item) => {
       /* conditionSelector 先於 deferred：條件不成立的步驟（例如這台機器沒有快照分頁）
-         直接不列入，不要等目標逾時才跳過 */
-      if (item.conditionSelector && !document.querySelector(item.conditionSelector)) return false;
+         直接不列入，不要等目標逾時才跳過。分頁被收進「更多」時按鈕不在 DOM，
+         但分頁還在：交給定位那段用鍵盤切過去，不要先把步驟濾掉 */
+      if (item.conditionSelector && !conditionSelectorAllows(item.conditionSelector)) return false;
       if (item.deferred) return true;
       const targetExists = document.querySelector(item.selector);
-      if (item.optional) return targetExists;
-      return targetExists
-        || (item.activateSelector && document.querySelector(item.activateSelector));
+      const tabCollapsed = tabCollapsedForStep(item);
+      if (item.optional) return Boolean(targetExists || tabCollapsed);
+      return Boolean(targetExists
+        || (item.activateSelector && document.querySelector(item.activateSelector))
+        || tabCollapsed);
     });
-  }, [guide, hasEmptyState, open]);
+  }, [guide, open]);
 
   const current = availableSteps[step] ?? availableSteps[0];
-  const showEmptySimulation = open && guide?.generic && current?.selector === EMPTY_SIMULATION_STEP.selector;
   const storageKey = guide
     ? `skylab:user-guide:seen:${user?.id ?? user?.email ?? "user"}:${guide.id}`
     : null;
@@ -620,13 +722,6 @@ export default function UserGuide() {
 
   const displayTitle = guide?.titleKey ? t(guide.titleKey) : pageTitle || t("UserGuide.defaultPageTitle");
 
-  useEffect(() => {
-    setOpen(false);
-    setStep(0);
-    setTargetRect(null);
-    setGestureLine(null);
-  }, [guide?.id]);
-
   /* 換了頁，原本指著的東西就不在了。要寫在「換頁後打光」那個 effect 之前：
      同一次換頁先清掉舊的、再設新的 */
   useEffect(() => {
@@ -646,18 +741,6 @@ export default function UserGuide() {
   }, [location.pathname, guide]);
 
   useEffect(() => {
-    if (!open || !guide?.generic) {
-      setHasEmptyState(false);
-      return undefined;
-    }
-    const sync = () => setHasEmptyState(Boolean(document.querySelector("[data-empty-state]")));
-    sync();
-    const observer = new MutationObserver(sync);
-    observer.observe(document.body, { childList: true, subtree: true });
-    return () => observer.disconnect();
-  }, [guide?.generic, open]);
-
-  useEffect(() => {
     window.dispatchEvent(new CustomEvent("skylab:user-guide-state", {
       detail: { id: guide?.id ?? null, open: Boolean(open) },
     }));
@@ -669,14 +752,35 @@ export default function UserGuide() {
   }, [guide?.id, open]);
 
   useEffect(() => {
-    if (!guide || !storageKey) return undefined;
+    /* 丟棄接續時連 sessionStorage 的標記一併移除：只移除值等於被丟棄那個 id 的，
+       別人的標記（例如還沒到目標頁就先寫下的）不要誤刪 */
+    const discardChain = (discarded) => {
+      chainRef.current = null;
+      try {
+        if (sessionStorage.getItem("skylab:user-guide-chain") === discarded) {
+          sessionStorage.removeItem("skylab:user-guide-chain");
+        }
+      } catch {
+        // 儲存空間不可用時，不影響本次導覽。
+      }
+    };
+    if (!guide) {
+      if (chainRef.current) discardChain(chainRef.current);
+      return undefined;
+    }
+    if (!storageKey) return undefined;
 
-    let chained = false;
-    try {
-      chained = sessionStorage.getItem("skylab:user-guide-chain") === guide.id;
-      if (chained) sessionStorage.removeItem("skylab:user-guide-chain");
-    } catch {
-      // The guide remains available manually if session storage is unavailable.
+    /* 上一次換頁留下的接續不屬於這一頁，丟掉；這一頁的接續存進 ref，
+       effect 重跑（例如已看過狀態回寫）時沿用，不要因為標記已取走就放棄 */
+    if (chainRef.current && chainRef.current !== guide.id) discardChain(chainRef.current);
+    let chained = chainRef.current === guide.id;
+    if (!chained) {
+      try {
+        chained = sessionStorage.getItem("skylab:user-guide-chain") === guide.id;
+        if (chained) chainRef.current = guide.id;
+      } catch {
+        // The guide remains available manually if session storage is unavailable.
+      }
     }
     if ((!guide.autoStart || !isStudent) && !chained) return undefined;
 
@@ -688,6 +792,9 @@ export default function UserGuide() {
       // 儲存空間不可用時，仍保留學生首次進入頁面的主動導覽。
     }
 
+    // 這次自動開啟尚未替使用者點 enterSelector，先清掉上次導覽留下的旗標
+    enteredByGuide.current = false;
+    prevStepRef.current = null;
     // 頁面資料可能還在載入，等到至少一個導覽目標進 DOM 再開啟，
     // 否則 availableSteps 會以空陣列被 memo 住，之後手動點擊也打不開
     let timer = null;
@@ -708,12 +815,20 @@ export default function UserGuide() {
       if (entered && guide.steps.some((item) => document.querySelector(item.selector))) {
         setPageTitle(document.querySelector("h1")?.textContent?.trim() ?? "");
         setStep(0);
+        navDirectionRef.current = 1;
         setOpen(true);
+        /* 導覽真的打開才清接續標記：cleanup 清計時器後重跑 effect 時，
+           還沒開的接續仍靠 chainRef 沿用 */
+        chainRef.current = null;
+        try { sessionStorage.removeItem("skylab:user-guide-chain"); } catch { /* 儲存空間不可用時不影響本次開啟 */ }
         return;
       }
       if (attempts < 40) {
         attempts += 1;
         timer = window.setTimeout(tryOpen, 100);
+      } else {
+        chainRef.current = null;
+        try { sessionStorage.removeItem("skylab:user-guide-chain"); } catch { /* 儲存空間不可用時不影響本次開啟 */ }
       }
     };
     timer = window.setTimeout(tryOpen, 500);
@@ -768,21 +883,124 @@ export default function UserGuide() {
     const activate = current.activateSelector
       ? document.querySelector(current.activateSelector)
       : null;
-    /* 分頁是共用 Tabs（aria-selected），也可能是共用 SegmentedControl（aria-pressed），已選中就不再點 */
-    const alreadyActive = activate?.getAttribute("aria-selected") === "true" || activate?.getAttribute("aria-pressed") === "true";
-    if (activate && !alreadyActive) {
+    /* 目標本身已在畫面（對話框或選單已開）時不要再點觸發鈕：切換式按鈕再點一次會關掉它。
+       目標就是分頁鈕本身時例外——鈕在畫面不代表已選中，仍要點 */
+    const targetPresent = Boolean(current.selector && document.querySelector(current.selector));
+    /* 分頁是共用 Tabs（aria-selected），也可能是共用 SegmentedControl（aria-pressed），
+       切換式選單已展開（aria-expanded）都算已啟動，不再點 */
+    const alreadyActive = activate?.getAttribute("aria-selected") === "true"
+      || activate?.getAttribute("aria-pressed") === "true"
+      || activate?.getAttribute("aria-expanded") === "true";
+    /* 觸發鈕是關閉類（名稱含 close，例如關掉對話框再指著拓撲圖）時要照點，
+       目標在畫面不代表對話框該關 */
+    const isCloseActivate = /close/i.test(current.activateSelector ?? "");
+    /* 分頁鈕不是切換式按鈕：目標內容已在畫面不代表已選中那個分頁，
+       只要還沒選中就一定要點；targetPresent 的略過只用在打開對話框或選單的觸發鈕 */
+    const isTabActivate = isGuideTabSelector(current.activateSelector)
+      || activate?.getAttribute("role") === "tab"
+      || activate?.hasAttribute("aria-pressed");
+    let pendingResourceTab = null;
+    let hiddenWalkTimer = null;
+    let hiddenWalkActive = false;
+    let hiddenWalkMissing = false;
+    if (activate && !alreadyActive
+      && (!targetPresent || isCloseActivate || isTabActivate || current.selector === current.activateSelector)) {
       /* 觸發鈕可能被橫向捲動的表格切在外面（AI 助手並排時版面變窄更常見）：先捲到看得見，
          它彈出的選單才不會定位到畫面外、被旁邊的面板蓋住 */
       activate.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       activate.click();
+    } else if (!activate && current.activateSelector) {
+      /* 只有明寫 activateSelector 的步驟才能替使用者切分頁（網址 ?tab= 或鍵盤切換）；
+         沒有 activateSelector 的步驟即使 selector 是分頁鈕也不切，見 attachTarget 的
+         guideTabFallbackTarget：分頁鈕被收進「更多」時改指「更多」按鈕 */
+      const tabSelector = current.activateSelector;
+      const wantedTab = tabSelector ? resourceDetailTabFromActivate(tabSelector, location.pathname) : null;
+      if (wantedTab) {
+        pendingResourceTab = wantedTab;
+        if ((searchParams.get("tab") ?? "overview") !== wantedTab) {
+          setSearchParams((currentParams) => {
+            const next = new URLSearchParams(currentParams);
+            if (wantedTab === "overview") next.delete("tab");
+            else next.set("tab", wantedTab);
+            return next;
+          }, { replace: true });
+        }
+      } else if (isGuideTabSelector(tabSelector)) {
+        /* 非同步逐個切換：每個 tick 最多發送一次 ArrowRight，下一個 tick 再讀 DOM；
+           目標選中就停，繞回起點還沒出現表示這個分頁不存在。只走同組且真的收合的分頁列 */
+        const tablist = findCollapsedTablistForTab(guideTabValueFromSelector(tabSelector));
+        if (!tablist) {
+          hiddenWalkMissing = true;
+        } else {
+          const selectedValue = () => tablist.querySelector('[aria-selected="true"]')?.dataset.tabsValue
+            ?? tablist.querySelector('[aria-selected="true"]')?.dataset.guideTab ?? null;
+          const startValue = selectedValue();
+          /* 發送一次後等選中的值真的變了才發下一次：React 可能還沒提交這次切換，
+             沒等到就連發會全部算成同一個起點；繞回起點還沒選中目標，表示分頁不存在 */
+          let pendingFrom = null;
+          let unchangedPolls = 0;
+          let walkTicks = 0;
+          hiddenWalkActive = true;
+          const walkTick = () => {
+            hiddenWalkTimer = null;
+            walkTicks += 1;
+            const wanted = document.querySelector(tabSelector);
+            if (wanted?.getAttribute("aria-selected") === "true") {
+              hiddenWalkActive = false;
+              return;
+            }
+            const currentValue = selectedValue();
+            if (pendingFrom !== null) {
+              if (currentValue !== pendingFrom) {
+                if (currentValue === startValue) {
+                  hiddenWalkActive = false;
+                  hiddenWalkMissing = true;
+                  return;
+                }
+                pendingFrom = null;
+                unchangedPolls = 0;
+              } else {
+                unchangedPolls += 1;
+                if (unchangedPolls >= 10 || walkTicks >= 60) {
+                  hiddenWalkActive = false;
+                  hiddenWalkMissing = true;
+                  return;
+                }
+                hiddenWalkTimer = window.setTimeout(walkTick, 60);
+                return;
+              }
+            }
+            pendingFrom = currentValue;
+            unchangedPolls = 0;
+            tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+            hiddenWalkTimer = window.setTimeout(walkTick, 60);
+          };
+          hiddenWalkTimer = window.setTimeout(walkTick, 40);
+        }
+      }
     }
 
     const attachTarget = () => {
       target = document.querySelector(current.selector);
-      if (!target && targetAttempts < 40) {
-        targetAttempts += 1;
-        targetTimer = window.setTimeout(attachTarget, 100);
-        return;
+      if (!target && !current.activateSelector && isGuideTabSelector(current.selector)) {
+        /* 分頁鈕被收進「更多」時不在 DOM：直接指著「更多」按鈕，不要空等或跳過這一步 */
+        target = guideTabFallbackTarget(guideTabValueFromSelector(current.selector));
+      }
+      if (!target) {
+        /* 資源詳情頁用網址切換後，下一個 tick 選中的分頁若不是要的那個，
+           就是這台機器沒有這個分頁（例如沒有快照），立刻跳下一步，不要空等 */
+        const selectedTab = pendingResourceTab
+          ? document.querySelector('[role="tab"][aria-selected="true"][data-guide-tab]')
+          : null;
+        const resourceTabMissing = Boolean(pendingResourceTab && selectedTab
+          && selectedTab.dataset.guideTab !== `resource-${pendingResourceTab}`);
+        /* 後退且目標不需要先啟動時，目標所在的畫面早就載入：等不到不必重試 40 次；隱藏分頁走訪進行中時繼續等 */
+        const maxAttempts = !spotStep && navDirectionRef.current < 0 && !current.activateSelector ? 5 : 40;
+        if (!resourceTabMissing && !hiddenWalkMissing && (hiddenWalkActive || targetAttempts < maxAttempts)) {
+          targetAttempts += 1;
+          targetTimer = window.setTimeout(attachTarget, 100);
+          return;
+        }
       }
       target ??= activate;
       if (!target) {
@@ -792,8 +1010,9 @@ export default function UserGuide() {
           return;
         }
         /* 目標始終沒出現（例如容器沒有「開機選項」卡片）：沒有 targetRect 面板就不會顯示，
-           導覽會卡在看不見的一步，直接跳到下一步 */
-        if (step + 1 < availableSteps.length) setStep(step + 1);
+           導覽會卡在看不見的一步，依移動方向跳到前一步或後一步 */
+        if (navDirectionRef.current < 0 && step > 0) setStep(step - 1);
+        else if (step + 1 < availableSteps.length) setStep(step + 1);
         else complete();
         return;
       }
@@ -812,6 +1031,7 @@ export default function UserGuide() {
       if (frame) window.cancelAnimationFrame(frame);
       window.clearTimeout(targetTimer);
       window.clearTimeout(settleTimer);
+      window.clearTimeout(hiddenWalkTimer);
       window.removeEventListener("resize", update);
       window.removeEventListener("scroll", update, true);
       observer?.disconnect();
@@ -821,7 +1041,12 @@ export default function UserGuide() {
 
   const start = () => {
     if (!guide) return;
+    navDirectionRef.current = 1;
     setSpot(null);
+    /* 先清掉上次導覽留下的旗標：表單已經開著時（使用者自己開的）不要再點一次
+       enterSelector，也不要把這次當成導覽自己開的，跳過時才不會把使用者的表單關掉 */
+    enteredByGuide.current = false;
+    prevStepRef.current = null;
     if (guide.id === "ai-api") {
       /* 分頁是共用 Tabs（role="tab"＋aria-selected） */
       originalAiTab.current = document.querySelector('[role="tab"][data-guide-tab][aria-selected="true"]')?.dataset.guideTab ?? null;
@@ -830,7 +1055,8 @@ export default function UserGuide() {
     // 也讓 auto-start 搶跑失敗後（open 已為 true）的點擊仍能生效
     setOpen(false);
     setStep(0);
-    const trigger = guide.enterSelector ? document.querySelector(guide.enterSelector) : null;
+    const alreadyEntered = Boolean(guide.enterTargetSelector && document.querySelector(guide.enterTargetSelector));
+    const trigger = !alreadyEntered && guide.enterSelector ? document.querySelector(guide.enterSelector) : null;
     if (trigger) {
       trigger.click();
       enteredByGuide.current = true;
@@ -850,20 +1076,26 @@ export default function UserGuide() {
       listSteps: () => (guide.generic ? [] : guide.steps
         .map((item, index) => ({ item, index }))
         .filter(({ item }) => !item.performSelector && !item.demo
-          && (!item.conditionSelector || document.querySelector(item.conditionSelector))
+          && (!item.conditionSelector || conditionSelectorAllows(item.conditionSelector))
           && (document.querySelector(item.selector)
-            || (item.activateSelector && document.querySelector(item.activateSelector))))
+            || (item.activateSelector && document.querySelector(item.activateSelector))
+            || tabCollapsedForStep(item)))
         .slice(0, MAX_LISTED_STEPS)
         .map(({ item, index }) => ({ id: String(index), title: t(item.titleKey) }))),
       spotStep: (stepId) => {
         const item = guide.generic ? null : guide.steps[Number(stepId)];
         if (!item) return false;
+        /* 單步打光中斷完整導覽時，導覽自己開過的狀態一併清掉，不要留給之後的跳過處理 */
+        enteredByGuide.current = false;
+        prevStepRef.current = null;
         setOpen(false);
         setSpot({ step: item });
         return true;
       },
       spotSelector: ({ selector, title, text }) => {
         if (!selector) return false;
+        enteredByGuide.current = false;
+        prevStepRef.current = null;
         setOpen(false);
         setSpot({ step: { selector, title, text } });
         return true;
@@ -885,8 +1117,6 @@ export default function UserGuide() {
     return () => window.removeEventListener(USER_GUIDE_START_EVENT, handleStart);
   }, []);
 
-  if (!guide) return null;
-
   /* dismissed：使用者按「跳過」或右上角關閉，不是走完最後一步 */
   const complete = ({ dismissed = false } = {}) => {
     try {
@@ -903,6 +1133,7 @@ export default function UserGuide() {
     }
     enteredByGuide.current = false;
     prevStepRef.current = null;
+    navDirectionRef.current = 1;
     if (activeStep?.deactivateSelector) {
       document.querySelector(activeStep.deactivateSelector)?.click();
     }
@@ -923,19 +1154,40 @@ export default function UserGuide() {
       }
       const trigger = document.querySelector(current.performSelector);
       if (trigger) {
+        /* 換頁前先關導覽：換頁那次 commit 導覽還開著，新頁會被誤記成已看過，
+           接續的自動開啟也可能因此被取消 */
+        setOpen(false);
         trigger.click();
         return;
       }
     }
+    navDirectionRef.current = 1;
     if (isLast) complete();
     else setStep((value) => value + 1);
   };
 
-  const panelPosition = targetRect ? getPanelPosition() : null;
+  const back = () => {
+    navDirectionRef.current = -1;
+    setStep((value) => value - 1);
+  };
+
+  const panelPosition = targetRect ? getPanelPosition(targetRect) : null;
+
+  /* 兩個面板都宣告 aria-modal：開啟時把焦點移進面板、Tab 鎖在面板內、Esc 關閉（或跳過），
+     關閉後還原焦點，不要讓鍵盤焦點留在被遮住的頁面 */
+  const spotTrapKeys = useDialogKeyboard(spotPanelRef, {
+    active: Boolean(spotStep && targetRect && panelPosition),
+    onEscape: closeSpot,
+  });
+  const tourTrapKeys = useDialogKeyboard(tourPanelRef, {
+    active: Boolean(!spotStep && open && current && targetRect && panelPosition),
+    onEscape: () => complete({ dismissed: true }),
+  });
+
+  if (!guide) return null;
 
   return (
     <>
-      {showEmptySimulation && <EmptyGuideSimulation profile={guide.profile} title={displayTitle} t={t} />}
       {/* 只掛在頁首標題旁的 slot；找不到（頁面還在載入、沒有頁首）就不顯示，
           不再退回浮在右下角，免得載入中閃現、疊在 AI 助手鈕上 */}
       {slot && createPortal(
@@ -979,6 +1231,9 @@ export default function UserGuide() {
             aria-label={t("UserGuide.spotDismissButton")}
           />
           <section
+            ref={spotPanelRef}
+            tabIndex={-1}
+            onKeyDown={spotTrapKeys}
             className={styles.panel}
             data-side={panelPosition.side}
             style={{ left: panelPosition.left, top: panelPosition.top, width: panelPosition.width }}
@@ -1081,6 +1336,9 @@ export default function UserGuide() {
           )}
 
           <section
+            ref={tourPanelRef}
+            tabIndex={-1}
+            onKeyDown={tourTrapKeys}
             className={styles.panel}
             data-side={panelPosition.side}
             style={{ left: panelPosition.left, top: panelPosition.top, width: panelPosition.width }}
@@ -1115,7 +1373,7 @@ export default function UserGuide() {
               <button type="button" className={styles.skip} onClick={() => complete({ dismissed: true })}>{t("UserGuide.skipButton")}</button>
               <div>
                 {step > 0 && (
-                  <button type="button" className={styles.back} onClick={() => setStep((value) => value - 1)}>
+                  <button type="button" className={styles.back} onClick={back}>
                     {t("UserGuide.backButton")}
                   </button>
                 )}

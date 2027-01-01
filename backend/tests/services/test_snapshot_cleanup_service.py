@@ -25,12 +25,33 @@ def _resource(vmid: int) -> SimpleNamespace:
     )
 
 
+class _FakeSession:
+    def __enter__(self) -> _FakeSession:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def get(self, model: object, ident: int, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            vmid=ident,
+            user=SimpleNamespace(email="s@campus.edu", full_name="學生"),
+        )
+
+    def commit(self) -> None:
+        return None
+
+    def rollback(self) -> None:
+        return None
+
+
 @pytest.fixture()
 def harness(monkeypatch: pytest.MonkeyPatch) -> dict:
     calls: dict = {"deleted": [], "emails": []}
     config = SimpleNamespace(
         snapshot_cleanup_enabled=True, snapshot_retention_days=7
     )
+    monkeypatch.setattr(svc, "Session", lambda _engine: _FakeSession())
     monkeypatch.setattr(svc, "_utc_now", lambda: NOW)
     monkeypatch.setattr(svc, "_get_config", lambda session: config)
     monkeypatch.setattr(

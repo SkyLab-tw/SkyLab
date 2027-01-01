@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -21,7 +22,13 @@ from app.domain.placement.storage import (
 )
 from app.domain.placement.window import occupancy_window, open_ended_window_end
 from app.exceptions import BadRequestError, NotFoundError
-from app.models import UserRole, VMRequest, VMRequestStatus
+from app.models import (
+    ClassCapacityReservation,
+    TeachingClass,
+    UserRole,
+    VMRequest,
+    VMRequestStatus,
+)
 from app.repositories import vm_request as vm_request_repo
 from app.schemas.vm_request import (
     VMRequestAvailabilityDay,
@@ -76,6 +83,10 @@ def assess_request(
     role = cast(UserRole, current_user.role)
     if request_in.policy_role is not None and is_admin(current_user):
         role = request_in.policy_role
+    # detail 會回傳各節點全部機器的名稱與剩餘容量，只給管理員看；
+    # 非管理員一律降為 lite 模式，不論前端送什麼值
+    if not is_admin(current_user):
+        request_in = request_in.model_copy(update={"detail": False})
     return _build_availability_response(
         session=session,
         source_request=request_in,
@@ -114,17 +125,24 @@ def assess_existing_request(
         instance_count=1,
         gpu_required=1 if db_request.gpu_mapping_id else 0,
         gpu_mapping_id=db_request.gpu_mapping_id,
+        gpu_mdev_profile=getattr(db_request, "gpu_mdev_profile", None),
         ostemplate=getattr(db_request, "ostemplate", None),
         template_id=getattr(db_request, "template_id", None),
         days=days,
         timezone=timezone,
         policy_role=role,
+        # detail 只給管理員：既有申請的可用時段預設也是 lite 模式，
+        # 否則任何有權看這張申請的人都能拿到全平台的節點快照
+        detail=is_admin(current_user),
     )
     return _build_availability_response(
         session=session,
         source_request=request_in,
         role=role,
         stack_label=db_request.hostname or f"request-{db_request.id}",
+        exclude_request_id=db_request.id,
+        # 既有申請單的規格也顯式帶進選點（與上面請求物件的同名欄位同值）
+        gpu_mdev_profile=getattr(db_request, "gpu_mdev_profile", None),
     )
 
 
@@ -141,8 +159,15 @@ def ensure_window_bounds(*, start_at: datetime, end_at: datetime | None) -> None
         raise BadRequestError(
             t("availability.window_too_long", days=MAX_REQUEST_WINDOW_DAYS)
         )
-    if start_at < datetime.now(UTC) - _MAX_START_IN_PAST:
+    now = datetime.now(UTC)
+    if start_at < now - _MAX_START_IN_PAST:
         raise BadRequestError(t("availability.start_too_far_in_past"))
+    if start_at > now + timedelta(days=MAX_REQUEST_WINDOW_DAYS):
+        # 開始時間太晚時，無期限申請的迄點（start_at + 3650 天）會溢位成
+        # OverflowError；上限和長度上限同一數字，比這更晚的開始沒有實際用途
+        raise BadRequestError(
+            t("availability.start_too_far_in_future", days=MAX_REQUEST_WINDOW_DAYS)
+        )
 
 
 def validate_request_window(
@@ -184,6 +209,11 @@ def validate_request_window(
         instance_count=1,
         gpu_required=1 if bool(getattr(request_in, "gpu_mapping_id", None)) else 0,
         gpu_mapping_id=getattr(request_in, "gpu_mapping_id", None),
+        # 帶上 vGPU 規格與時段：選點要依規格篩節點、逐 mapping 算剩餘名額，
+        # 只帶 mapping 會把已滿的卡與不支援規格的節點算成可行
+        gpu_mdev_profile=getattr(request_in, "gpu_mdev_profile", None),
+        window_start=start_at,
+        window_end=end_at,
         ostemplate=ostemplate,
         template_vmid=template_vmid,
     )
@@ -248,6 +278,10 @@ def assess_request_window(
             1 if request_in.gpu_mapping_id else 0,
         ),
         gpu_mapping_id=request_in.gpu_mapping_id,
+        # 帶上 vGPU 規格與時段：選點要依規格篩節點、逐 mapping 算剩餘名額
+        gpu_mdev_profile=getattr(request_in, "gpu_mdev_profile", None),
+        window_start=start_at,
+        window_end=window_end,
         ostemplate=ostemplate,
         template_vmid=template_vmid,
     )
@@ -300,16 +334,28 @@ def _build_availability_response(
     source_request: VMRequestAvailabilityRequest,
     role: UserRole,
     stack_label: str,
+    exclude_request_id=None,
+    gpu_mdev_profile: str | None = None,
 ) -> VMRequestAvailabilityResponse:
     tz = _resolve_timezone(source_request.timezone)
     days = max(1, min(int(source_request.days), 90))
 
-    placement_request = _to_placement_request(source_request)
-    baseline_nodes, baseline_resources = placement_support.load_cluster_state()
+    placement_request = _to_placement_request(
+        source_request, gpu_mdev_profile=gpu_mdev_profile
+    )
+    if source_request.detail:
+        # detail 會回節點快照的機器名稱，只列平台 pool 內的機器；
+        # pool 外的機器只佔容量，名稱不洩出去（見 _build_resource_stack_by_node）。
+        baseline_nodes, baseline_resources, platform_keys = (
+            placement_support.load_cluster_state_with_pool_keys()
+        )
+    else:
+        baseline_nodes, baseline_resources = placement_support.load_cluster_state()
+        platform_keys = None
     cpu_overcommit_ratio, disk_overcommit_ratio = (
         vm_request_placement_service.get_overcommit_ratios(session)
     )
-    baseline_capacities = placement_support.build_live_node_capacities(
+    live_capacities = placement_support.build_live_node_capacities(
         nodes=baseline_nodes,
         resources=baseline_resources,
         cpu_overcommit_ratio=cpu_overcommit_ratio,
@@ -318,18 +364,11 @@ def _build_availability_response(
             vm_request_placement_service.get_memory_overcommit_ratio(session)
         ),
     )
-    # 與核准選點一致：班級已預留未建、已核准未套用的規格調整也要扣，否則
-    # 格子顯示有空、送出卻被擋
-    pending_capacity.subtract_from_capacities(
-        baseline_capacities,
-        pending_capacity.request_external_load(session, active_at=datetime.now(UTC)),
+    now_utc = datetime.now(UTC)
+    resource_stack_by_node = _build_resource_stack_by_node(
+        baseline_resources, platform_keys=platform_keys
     )
-    resource_stack_by_node = _build_resource_stack_by_node(baseline_resources)
     hourly_demand = _load_hourly_demand_profile(session=session, timezone=tz)
-    pending_pressure = _pending_pressure_ratio(
-        session=session,
-        baseline_capacities=baseline_capacities,
-    )
     effective_resource_type, resource_type_reason = placement_advisor.decide_resource_type(
         placement_request
     )
@@ -351,33 +390,92 @@ def _build_availability_response(
         window_start=start_anchor,
         window_end=start_anchor + timedelta(days=days),
     )
+    if exclude_request_id is not None:
+        # 查詢既有申請時，申請自己也在重疊名單裡：先濾掉，否則會先扣掉它
+        # 自己的容量再判斷放不放得下，等於要求兩份（有 vmid 的申請 timeline
+        # 本來就不扣，因為佔用已含在即時用量裡）
+        reserved_requests = [
+            item for item in reserved_requests if item.id != exclude_request_id
+        ]
     slot_starts = _availability_slot_starts(
         day_anchor=day_anchor,
         days=days,
         start_anchor=start_anchor,
     )
-    reserved_capacities_by_slot = _build_reserved_capacity_timeline(
-        baseline_capacities=baseline_capacities,
-        reserved_requests=reserved_requests,
+    # 與核准選點一致：班級已預留未建、已核准未套用的規格調整也要扣，否則
+    # 格子顯示有空、送出卻被擋。班級預留只佔到班級結束為止，所以以各班
+    # 結束時間把月曆切成幾段，每段用段起點的 active_at 重新算帳本，再從
+    # 未扣帳本的即時容量扣一次；不能扣完再加回，加回會越過被夾在 0 的
+    # 扣減上限，也不會還回 guest 數量與儲存池的扣量。
+    non_class_ledger = [
+        *pending_capacity.approved_spec_change_machines(session),
+        *pending_capacity.approved_gpu_change_machines(session),
+    ]
+    segments = _build_availability_segments(
+        session=session,
+        live_capacities=live_capacities,
         slot_starts=slot_starts,
+        now_utc=now_utc,
+        non_class_ledger=non_class_ledger,
     )
-    lite_storage_pools_by_node = None
-    lite_has_managed_storage = False
+    # 已結束時段的快照用第一段的基準（該段 active_at 是第一個未來格子）
+    baseline_capacities = segments[0].baseline_capacities
+    pending_pressure = _pending_pressure_ratio(
+        session=session,
+        baseline_capacities=baseline_capacities,
+    )
+    reserved_capacities_by_slot: dict[datetime, list[NodeCapacity]] = {}
+    for segment_index, segment in enumerate(segments):
+        segment_end = (
+            segments[segment_index + 1].start_index
+            if segment_index + 1 < len(segments)
+            else len(slot_starts)
+        )
+        segment_slot_starts = slot_starts[segment.start_index : segment_end]
+        if segment_slot_starts:
+            reserved_capacities_by_slot.update(
+                _build_reserved_capacity_timeline(
+                    baseline_capacities=segment.baseline_capacities,
+                    reserved_requests=reserved_requests,
+                    slot_starts=segment_slot_starts,
+                )
+            )
+    segment_index_by_slot_start: dict[datetime, int] = {}
+    for segment_index, segment in enumerate(segments):
+        segment_end = (
+            segments[segment_index + 1].start_index
+            if segment_index + 1 < len(segments)
+            else len(slot_starts)
+        )
+        for segment_slot_start in slot_starts[segment.start_index : segment_end]:
+            segment_index_by_slot_start[segment_slot_start] = segment_index
     lite_tuning = None
     if not source_request.detail:
-        lite_storage_pools_by_node, lite_has_managed_storage = (
-            vm_request_placement_service._build_storage_pool_state(
+        # 與 detail 模式的 build_plan 一樣先把帳本待建機器的磁碟放進儲存池，
+        # 否則月曆顯示有空、送出時儲存池已被班級預留／規格調整佔走。
+        # 每段各載入一次：班級結束後該段的帳本已不含班級磁碟。
+        for segment in segments:
+            (
+                segment.storage_pools_by_node,
+                segment.has_managed_storage,
+            ) = vm_request_placement_service._storage_pool_state_with_machines(
                 session=session,
-                node_names=[item.node for item in baseline_capacities],
+                node_names=[item.node for item in live_capacities],
+                machines=segment.ledger_machines,
             )
-        )
         lite_tuning = vm_request_placement_service.get_placement_tuning(
             session=session
         )
 
-    # lite 模式的配置結果快取：key = (預約狀態, 該小時需求係數)。
+    # lite 模式的配置結果快取：key = (段編號, 預約狀態, 該小時需求係數,
+    # 儲存池狀態, 逐 mapping 剩餘名額)。儲存池要含該時段預留的磁碟扣量，
+    # 否則 CPU 相同的時段會共用錯誤的結果；不同段的儲存池即使剩餘量相同，
+    # 也不可共用。逐 mapping 名額不同時配置結果也不同（例如同一張卡在
+    # 預約時段內滿了），不可共用。
     # reserved_capacities_by_slot 全程持有那些 list，id() 在本函式內不會被重用
-    lite_fit_cache: dict[tuple[object, float], list[str]] = {}
+    lite_fit_cache: dict[
+        tuple[int, object, float, tuple[object, ...], object], list[str]
+    ] = {}
     reserved_key_by_id: dict[int, tuple[object, ...]] = {}
 
     def reserved_state_key(nodes: list[NodeCapacity]) -> tuple[object, ...]:
@@ -386,6 +484,99 @@ def _build_availability_response(
             key = _capacity_state_key(nodes)
             reserved_key_by_id[id(nodes)] = key
         return key
+
+    # 逐 mapping 名額：有 mapping 的請求要和送單／核准選點一樣逐 mapping
+    # 算剩餘名額，只看節點所有顯卡的總槽數時，同一張卡被已核准未建的
+    # 申請佔滿仍會顯示可行。每格以「各檢查點生效的同 mapping 預留 id
+    # 集合」當快取鍵：名額只取決於檢查點生效的預留集合，90 天 × 24 格
+    # 不必各查一次 PVE。沒有 mapping 或不需要顯卡時回 None（只看總量）。
+    gpu_free_cache: dict[tuple[tuple[str, ...], frozenset], dict[str, int] | None] = {}
+
+    def gpu_free_by_node_for_slot(
+        *, slot_start: datetime, slot_end: datetime, node_names: list[str]
+    ) -> dict[str, int] | None:
+        mapping_id = str(placement_request.gpu_mapping_id or "").strip()
+        if not mapping_id or placement_request.gpu_required <= 0:
+            return None
+        checkpoints = placement_support.window_checkpoints(
+            start_at=slot_start,
+            end_at=slot_end,
+            reserved_requests=reserved_requests,
+            normalize_datetime_fn=normalize_datetime,
+        )
+        key = (
+            tuple(node_names),
+            frozenset(
+                frozenset(
+                    str(getattr(item, "id", ""))
+                    for item in placement_support._gpu_reservations_at(
+                        checkpoint,
+                        mapping_id=mapping_id,
+                        reserved_requests=reserved_requests,
+                    )
+                )
+                for checkpoint in checkpoints
+            ),
+        )
+        if key not in gpu_free_cache:
+            gpu_free_cache[key] = placement_support.gpu_free_by_node_over_window(
+                session=session,
+                request=placement_request,
+                node_names=node_names,
+                reserved_requests=reserved_requests,
+                start_at=slot_start,
+                end_at=slot_end,
+            )
+        return gpu_free_cache[key]
+
+    # 已核准未建預留的待建機器每筆只轉一次：月曆逐格要判斷重疊，若每格都
+    # 把全部預約重轉一遍，格數乘預約數的轉換與儲存池深拷貝會讓 90 天月曆
+    # 隨預約數線性變慢。先以整個月曆範圍轉出各筆的機器並記下起訖時間，
+    # 之後每格只用起訖時間過濾，不再重轉。
+    reserved_storage_entries: list[
+        tuple[datetime | None, datetime | None, pending_capacity.PendingMachine]
+    ] = []
+    if slot_starts and reserved_requests:
+        calendar_start = slot_starts[0]
+        calendar_end = slot_starts[-1] + timedelta(hours=1)
+        for reserved in reserved_requests:
+            machines = (
+                vm_request_placement_service._reserved_request_storage_machines(
+                    [reserved],
+                    at_time=calendar_start,
+                    until=calendar_end,
+                )
+            )
+            if not machines:
+                continue
+            start_at, end_at = placement_support.request_window(reserved)
+            reserved_storage_entries.extend(
+                (start_at, end_at, machine) for machine in machines
+            )
+
+    def overlapping_reserved_storage(
+        slot_start: datetime, slot_end: datetime
+    ) -> tuple[tuple[int, ...], tuple[pending_capacity.PendingMachine, ...]]:
+        """與 [slot_start, slot_end) 重疊的預留機器，與逐格重轉時的條件相同。"""
+        indices: list[int] = []
+        machines: list[pending_capacity.PendingMachine] = []
+        for index, (start_at, end_at, machine) in enumerate(
+            reserved_storage_entries
+        ):
+            if start_at is None or start_at >= slot_end:
+                continue
+            if end_at is not None and end_at <= slot_start:
+                continue
+            indices.append(index)
+            machines.append(machine)
+        return tuple(indices), tuple(machines)
+
+    # 預放後的儲存池與其快取鍵依（段編號, 重疊預約索引組）重用：同一組合
+    # 的格子扣量相同，不必每格深拷貝基礎池再 preplace 一次。快取裡的池子
+    # 之後只會被 _lightweight_fit_nodes 深拷貝使用，不會被就地修改。
+    preplaced_storage_cache: dict[
+        tuple[int, tuple[int, ...]], tuple[dict, tuple[object, ...]]
+    ] = {}
 
     slots: list[VMRequestAvailabilitySlot] = []
     per_day: dict[date, list[VMRequestAvailabilitySlot]] = {}
@@ -426,16 +617,74 @@ def _build_availability_response(
                     ),
                 )
             else:
+                segment_index = segment_index_by_slot_start.get(slot_start, 0)
+                segment = segments[segment_index]
                 reserved_adjusted_nodes = reserved_capacities_by_slot.get(slot_start)
-                # lite 模式：容量狀態（預約狀態 × 該小時需求係數）相同的時段直接沿用配置結果，
-                # 90 天 × 24 小時通常只剩幾十種組合需要真的跑 fit
-                lite_key: tuple[object, float] | None = None
+                gpu_free_by_node = gpu_free_by_node_for_slot(
+                    slot_start=slot_start,
+                    slot_end=slot_end,
+                    node_names=[item.node for item in segment.baseline_capacities],
+                )
+                # lite 模式的儲存池：該段基礎池（帳本待建量）之外，該時段生效
+                # 的已核准未建預留也要先扣磁碟，否則月曆顯示有空、送出時
+                # 儲存池已被預留佔走。_lightweight_fit_nodes 會再複製一份，
+                # 這裡先複製是為了不污染基礎池。
+                segment_storage_pools = segment.storage_pools_by_node or {}
+                slot_storage_pools_by_node = segment_storage_pools
+                slot_storage_key: tuple[object, ...] | None = None
+                if (
+                    not source_request.detail
+                    and segment.has_managed_storage
+                    and lite_tuning is not None
+                ):
+                    overlap_indices, overlap_machines = (
+                        overlapping_reserved_storage(slot_start, slot_end)
+                    )
+                    cache_key = (segment_index, overlap_indices)
+                    cached = preplaced_storage_cache.get(cache_key)
+                    if cached is None:
+                        if overlap_machines:
+                            slot_storage_pools_by_node = deepcopy(
+                                segment_storage_pools
+                            )
+                            pending_capacity.preplace_storage(
+                                slot_storage_pools_by_node,
+                                overlap_machines,
+                                disk_overcommit_ratio=disk_overcommit_ratio,
+                                tuning=lite_tuning,
+                            )
+                        slot_storage_key = _storage_state_key(
+                            slot_storage_pools_by_node
+                        )
+                        preplaced_storage_cache[cache_key] = (
+                            slot_storage_pools_by_node,
+                            slot_storage_key,
+                        )
+                    else:
+                        slot_storage_pools_by_node, slot_storage_key = cached
+                # lite 模式：容量狀態（段編號 × 預約狀態 × 該小時需求係數 ×
+                # 儲存池狀態）相同的時段直接沿用配置結果，90 天 × 24 小時
+                # 通常只剩幾十種組合需要真的跑 fit
+                lite_key: (
+                    tuple[int, object, float, tuple[object, ...], object] | None
+                ) = None
                 if reserved_adjusted_nodes is None:
                     reserved_adjusted_nodes = [
-                        item.model_copy(deep=True) for item in baseline_capacities
+                        item.model_copy(deep=True)
+                        for item in segment.baseline_capacities
                     ]
                 elif not source_request.detail:
-                    lite_key = (reserved_state_key(reserved_adjusted_nodes), demand_ratio)
+                    lite_key = (
+                        segment_index,
+                        reserved_state_key(reserved_adjusted_nodes),
+                        demand_ratio,
+                        slot_storage_key
+                        if slot_storage_key is not None
+                        else _storage_state_key(slot_storage_pools_by_node),
+                        tuple(sorted(gpu_free_by_node.items()))
+                        if gpu_free_by_node is not None
+                        else None,
+                    )
                 lite_hit = lite_key is not None and lite_key in lite_fit_cache
                 adjusted_nodes = (
                     []
@@ -447,6 +696,14 @@ def _build_availability_response(
                     )
                 )
                 if source_request.detail:
+                    # 與 lite 模式一致：該時段生效的已核准未建預留磁碟也要
+                    # 併進 ledger_machines，build_plan 才會先扣儲存區。
+                    slot_ledger_machines = list(segment.ledger_machines)
+                    if reserved_storage_entries:
+                        _, overlap_machines = overlapping_reserved_storage(
+                            slot_start, slot_end
+                        )
+                        slot_ledger_machines.extend(overlap_machines)
                     plan = vm_request_placement_service.build_plan(
                         session=session,
                         request=placement_request,
@@ -455,6 +712,8 @@ def _build_availability_response(
                         resource_type_reason=resource_type_reason,
                         placement_strategy=placement_strategy,
                         node_priorities=node_priorities,
+                        ledger_machines=slot_ledger_machines,
+                        gpu_free_by_node=gpu_free_by_node,
                     )
                     slot = _slot_from_plan(
                         plan=plan,
@@ -474,12 +733,13 @@ def _build_availability_response(
                         request=placement_request,
                         effective_resource_type=effective_resource_type,
                         adjusted_nodes=adjusted_nodes,
-                        storage_pools_by_node=lite_storage_pools_by_node or {},
-                        has_managed_storage=lite_has_managed_storage,
+                        storage_pools_by_node=slot_storage_pools_by_node,
+                        has_managed_storage=segment.has_managed_storage,
                         disk_overcommit_ratio=disk_overcommit_ratio,
                         tuning=lite_tuning,
                         allowed_gpu_nodes=allowed_gpu_nodes,
                         allowed_affinity_nodes=allowed_affinity_nodes,
+                        gpu_free_by_node=gpu_free_by_node,
                         slot_start=slot_start,
                         slot_end=slot_end,
                         demand_ratio=demand_ratio,
@@ -494,7 +754,12 @@ def _build_availability_response(
 
     days_summary = [_summarize_day(day, day_slots) for day, day_slots in per_day.items()]
     recommended_slots = _pick_recommended_slots(slots)
-    feasible_slot_count = sum(1 for slot in slots if slot.status in {"available", "limited"})
+    # 只放得下部分機器的時段 status 是 limited 但 feasible=False，不算可行
+    feasible_slot_count = sum(
+        1
+        for slot in slots
+        if slot.feasible and slot.status in {"available", "limited"}
+    )
     summary = VMRequestAvailabilitySummary(
         timezone=str(tz.key),
         role=str(role.value),
@@ -534,27 +799,99 @@ def _availability_slot_starts(
     return slot_starts
 
 
-def _add_reservation_event(
-    events: dict[int, list[tuple[str, float, int, int, int, int]]],
+def _classes_with_reservations(session: Session) -> list[TeachingClass]:
+    """有容量預留的班級。查不到班級列的預留仍算進去（與
+    ``class_reservation_machines`` 同規則），只是沒有班級列就沒有結束時間可還。"""
+    class_ids = session.exec(
+        select(ClassCapacityReservation.class_id).distinct()
+    ).all()
+    classes = []
+    for class_id in class_ids:
+        teaching_class = session.get(TeachingClass, class_id)
+        if teaching_class is not None:
+            classes.append(teaching_class)
+    return classes
+
+
+@dataclass
+class _AvailabilitySegment:
+    """月曆的一段：從 ``start_index`` 那一格起，直到下一段開始前。
+
+    班級結束時間是段界，段內用段起點的 ``active_at`` 算出的帳本扣過的
+    ``baseline_capacities`` 與 ``ledger_machines`` 一致；儲存池也依同一份
+    帳本載入。
+    """
+
+    start_index: int
+    active_at: datetime
+    ledger_machines: list
+    baseline_capacities: list[NodeCapacity]
+    storage_pools_by_node: dict | None = None
+    has_managed_storage: bool = False
+
+
+def _class_end_slot_indices(
+    *, session: Session, slot_starts: list[datetime]
+) -> list[int]:
+    """月曆內結束的班級對應的段界格子 index（第一個開始時間不早於
+    班級結束時間的格子）。結束在第一格以前或月曆以後的班級不產生段界，
+    前者第一段的 ``active_at`` 已排除、後者整個月曆都還佔著容量。"""
+    if not slot_starts:
+        return []
+    window_end = slot_starts[-1] + timedelta(hours=1)
+    indices: set[int] = set()
+    for teaching_class in _classes_with_reservations(session):
+        end_at = pending_capacity.class_end_at(session, teaching_class)
+        if slot_starts[0] < end_at < window_end:
+            index = bisect_left(slot_starts, end_at)
+            if 0 < index < len(slot_starts):
+                indices.add(index)
+    return sorted(indices)
+
+
+def _build_availability_segments(
     *,
-    index: int,
-    node: str,
-    cpu_cores: float,
-    memory_bytes: int,
-    disk_bytes: int,
-    gpu_slots: int,
-    sign: int,
-) -> None:
-    events.setdefault(index, []).append(
-        (
-            node,
-            cpu_cores * sign,
-            memory_bytes * sign,
-            disk_bytes * sign,
-            gpu_slots * sign,
-            sign,
+    session: Session,
+    live_capacities: list[NodeCapacity],
+    slot_starts: list[datetime],
+    now_utc: datetime,
+    non_class_ledger: list,
+) -> list[_AvailabilitySegment]:
+    """以班級結束時間切段，每段從未扣帳本的即時容量複本扣一次帳本。
+
+    規格調整與顯卡調整不隨時間結束，呼叫端只查一次傳進來；班級預留依
+    段起點重新查。扣減夾在 0 的地方只能靠重新扣一次算對，不可扣完再
+    加回。
+    """
+    start_indices = [0]
+    if slot_starts:
+        start_indices.extend(
+            _class_end_slot_indices(session=session, slot_starts=slot_starts)
         )
-    )
+    segments: list[_AvailabilitySegment] = []
+    for start_index in start_indices:
+        active_at = slot_starts[start_index] if slot_starts else now_utc
+        ledger_machines = [
+            *pending_capacity.class_reservation_machines(
+                session, active_at=active_at
+            ),
+            *non_class_ledger,
+        ]
+        baseline_capacities = [
+            item.model_copy(deep=True) for item in live_capacities
+        ]
+        pending_capacity.subtract_from_capacities(
+            baseline_capacities, ledger_machines
+        )
+        segments.append(
+            _AvailabilitySegment(
+                start_index=start_index,
+                active_at=active_at,
+                ledger_machines=ledger_machines,
+                baseline_capacities=baseline_capacities,
+            )
+        )
+    return segments
 
 
 def _build_reserved_capacity_timeline(
@@ -566,95 +903,97 @@ def _build_reserved_capacity_timeline(
     if not slot_starts:
         return {}
 
-    events: dict[int, list[tuple[str, float, int, int, int, int]]] = {}
+    # 每格的容量取該格內所有檢查點（格子起點與格內每筆預約的開始時間）
+    # 逐點扣掉當下生效預約後的逐項最小值，與
+    # placement_support.apply_reserved_requests_to_capacities 同規則：
+    # 已建出機器的申請，佔用已含在 PVE 即時用量（baseline）裡，不再重複扣；
+    # 沒有結束時間（無期限）的預約從開始時間起一直佔著（occupancy_window
+    # 給的迄點遠在月曆之後）。
+    # 以格子為單位把所有重疊該格的預約加總會把不重疊的預約算成同時生效
+    # （一筆 00:00–00:01、一筆 00:01 起的無期限預約，00:00 那格永遠只有
+    # 一筆生效），所以改用時間掃描：在每個檢查點記錄當下生效的扣減，
+    # 每格只取各欄位在檢查點裡的最大扣減。
+    window_start = slot_starts[0]
+    window_end = slot_starts[-1] + timedelta(hours=1)
+    start_events: list[tuple[datetime, str, float, int, int, int]] = []
+    end_events: list[tuple[datetime, str, float, int, int, int]] = []
+    critical_times: set[datetime] = set(slot_starts)
     for reserved in reserved_requests:
-        # 與 placement_support.apply_reserved_requests_to_capacities 同規則：
-        # 已建出機器的申請，佔用已含在 PVE 即時用量（baseline）裡，不再重複扣
         if reserved.vmid is not None:
             continue
-        # 沒有結束時間（無期限）的預約從開始時間起一直佔著，迄點遠在月曆之後，
-        # 所以只會在開始那格扣、不會在月曆內還回來（同上，送出時的容量檢查也這樣算）
         reserved_start, reserved_end = occupancy_window(
             reserved.start_at, reserved.end_at
         )
         assigned_node = str(reserved.assigned_node or "")
         if not reserved_start or not reserved_end or not assigned_node:
             continue
-
-        start_index = bisect_left(slot_starts, reserved_start)
-        end_index = bisect_left(slot_starts, reserved_end)
-        if start_index >= len(slot_starts) or start_index >= end_index:
+        if reserved_end <= reserved_start:
+            # 空的時段（結束不晚於開始）沒有任何時刻生效，不扣
             continue
-
-        cpu_cores, memory_bytes, disk_bytes = placement_support.request_capacity_tuple(
-            reserved
+        if reserved_start >= window_end or reserved_end <= window_start:
+            # 不和任何一格重疊（或開始在月曆之後）：整筆略過
+            continue
+        cpu_cores, memory_bytes, disk_bytes = (
+            placement_support.request_capacity_tuple(reserved)
         )
         gpu_slots = placement_support.request_gpu_slots(reserved)
-        _add_reservation_event(
-            events,
-            index=start_index,
-            node=assigned_node,
-            cpu_cores=cpu_cores,
-            memory_bytes=memory_bytes,
-            disk_bytes=disk_bytes,
-            gpu_slots=gpu_slots,
-            sign=1,
+        start_events.append(
+            (reserved_start, assigned_node, cpu_cores, memory_bytes, disk_bytes, gpu_slots)
         )
-        if end_index < len(slot_starts):
-            _add_reservation_event(
-                events,
-                index=end_index,
-                node=assigned_node,
-                cpu_cores=cpu_cores,
-                memory_bytes=memory_bytes,
-                disk_bytes=disk_bytes,
-                gpu_slots=gpu_slots,
-                sign=-1,
-            )
+        end_events.append(
+            (reserved_end, assigned_node, cpu_cores, memory_bytes, disk_bytes, gpu_slots)
+        )
+        if window_start < reserved_start < window_end:
+            containing = bisect_right(slot_starts, reserved_start) - 1
+            if 0 <= containing < len(slot_starts) and slot_starts[containing] < reserved_start:
+                # 格內開始時間也是檢查點：10:30 開始的預約要扣在 10:00 那一格
+                critical_times.add(reserved_start)
+    start_events.sort(key=lambda event: event[0])
+    end_events.sort(key=lambda event: event[0])
+    slot_index_by_start = {slot_start: index for index, slot_start in enumerate(slot_starts)}
 
     active_by_node: dict[str, list[float | int]] = {}
     capacities_by_slot: dict[datetime, list[NodeCapacity]] = {}
     # 預約狀態沒變的連續時段共用同一份容量清單（下游只讀，要改都會先 copy），
     # 否則 90 天 × 24 小時每一格都 deep copy 全部節點，是月曆卡住的主因之一
     current: list[NodeCapacity] | None = None
-    for index, slot_start in enumerate(slot_starts):
-        slot_events = events.get(index, [])
-        for (
-            event_node,
-            cpu_delta,
-            memory_delta,
-            disk_delta,
-            gpu_delta,
-            count_delta,
-        ) in slot_events:
-            active = active_by_node.setdefault(event_node, [0.0, 0, 0, 0, 0])
-            active[0] = float(active[0]) + cpu_delta
-            active[1] = int(active[1]) + memory_delta
-            active[2] = int(active[2]) + disk_delta
-            active[3] = int(active[3]) + gpu_delta
-            active[4] = int(active[4]) + count_delta
-            if (
-                abs(float(active[0])) < 1e-9
-                and int(active[1]) == 0
-                and int(active[2]) == 0
-                and int(active[3]) == 0
-                and int(active[4]) == 0
-            ):
-                active_by_node.pop(event_node, None)
+    current_signature: tuple[tuple[str, tuple[float | int, ...]], ...] | None = None
 
-        if current is not None and not slot_events:
+    def _apply_delta(
+        node_name: str, cpu_cores: float, memory_bytes: int, disk_bytes: int, gpu_slots: int, count: int, sign: int
+    ) -> None:
+        active = active_by_node.setdefault(node_name, [0.0, 0, 0, 0, 0])
+        active[0] = float(active[0]) + sign * float(cpu_cores)
+        active[1] = int(active[1]) + sign * int(memory_bytes)
+        active[2] = int(active[2]) + sign * int(disk_bytes)
+        active[3] = int(active[3]) + sign * int(gpu_slots)
+        active[4] = int(active[4]) + sign * int(count)
+        if (
+            abs(float(active[0])) < 1e-9
+            and int(active[1]) == 0
+            and int(active[2]) == 0
+            and int(active[3]) == 0
+            and int(active[4]) == 0
+        ):
+            active_by_node.pop(node_name, None)
+
+    def _finalize_slot(slot_start: datetime, worst_by_node: dict[str, list[float | int]]) -> None:
+        nonlocal current, current_signature
+        signature = tuple(
+            sorted((node, tuple(values)) for node, values in worst_by_node.items())
+        )
+        if current is not None and signature == current_signature:
             capacities_by_slot[slot_start] = current
-            continue
-
+            return
         adjusted = [item.model_copy(deep=True) for item in baseline_capacities]
         by_node = {item.node: item for item in adjusted}
         for node_name, (
             cpu_cores,
             memory_bytes,
-            disk_bytes,
+            _disk_bytes,
             active_gpu_slots,
-            _count,
-        ) in active_by_node.items():
+            count,
+        ) in worst_by_node.items():
             node = by_node.get(node_name)
             if not node:
                 continue
@@ -666,22 +1005,53 @@ def _build_reserved_capacity_timeline(
                 node.allocatable_memory_bytes - int(memory_bytes),
                 0,
             )
-            node.allocatable_disk_bytes = max(
-                node.allocatable_disk_bytes - int(disk_bytes),
-                0,
-            )
+            # 節點層不扣磁碟：節點的 allocatable_disk_bytes 是 PVE 主機的
+            # root fs，客體磁碟只記在受管儲存區（與
+            # placement_support.apply_reserved_requests_to_capacities 同規則）
             node.allocatable_gpu_slots = max(
                 int(node.allocatable_gpu_slots) - int(active_gpu_slots),
                 0,
             )
-            node.candidate = (
-                node.status == "online"
-                and node.allocatable_cpu_cores > 0
-                and node.allocatable_memory_bytes > 0
-                and node.allocatable_disk_bytes > 0
+            # 生效預約的筆數就是將來會佔住的機器數，要算進 guest 數量上限
+            node.running_resources = max(
+                0, int(node.running_resources) + int(count)
             )
+            placement_support.refresh_node_candidate(node)
         current = adjusted
+        current_signature = signature
         capacities_by_slot[slot_start] = adjusted
+
+    start_cursor = 0
+    end_cursor = 0
+    current_slot_start: datetime | None = None
+    worst_by_node: dict[str, list[float | int]] = {}
+    for critical in sorted(critical_times):
+        # 結束在檢查點當下的預約已不再生效，開始在當下的預約已生效：
+        # 先處理結束、再處理開始，與 apply_reserved_requests_to_capacities
+        # 的 at_time < reserved_start / at_time >= reserved_end 判斷一致
+        while end_cursor < len(end_events) and end_events[end_cursor][0] <= critical:
+            _when, node_name, cpu, memory, disk, gpu = end_events[end_cursor]
+            _apply_delta(node_name, cpu, memory, disk, gpu, 1, -1)
+            end_cursor += 1
+        while start_cursor < len(start_events) and start_events[start_cursor][0] <= critical:
+            _when, node_name, cpu, memory, disk, gpu = start_events[start_cursor]
+            _apply_delta(node_name, cpu, memory, disk, gpu, 1, 1)
+            start_cursor += 1
+        if critical in slot_index_by_start:
+            if current_slot_start is not None and current_slot_start != critical:
+                _finalize_slot(current_slot_start, worst_by_node)
+                worst_by_node = {}
+            current_slot_start = critical
+        for node_name, active in active_by_node.items():
+            worst = worst_by_node.get(node_name)
+            if worst is None:
+                worst_by_node[node_name] = list(active)
+            else:
+                for index, value in enumerate(active):
+                    if value > worst[index]:
+                        worst[index] = value
+    if current_slot_start is not None:
+        _finalize_slot(current_slot_start, worst_by_node)
 
     return capacities_by_slot
 
@@ -689,6 +1059,38 @@ def _build_reserved_capacity_timeline(
 def _capacity_state_key(nodes: list[NodeCapacity]) -> tuple[tuple[object, ...], ...]:
     """把節點容量清單壓成可雜湊 key，讓容量狀態相同的時段共用配置結果。"""
     return tuple(tuple(node.model_dump().values()) for node in nodes)
+
+
+def _storage_state_key(pools_by_node) -> tuple[object, ...]:
+    """把儲存池的完整狀態壓成可雜湊 key：已扣預留磁碟的時段不可共用別時的配置結果。
+
+    只看 ``avail_gb`` 不夠：實體空間用完後 ``avail_gb`` 停在 0，兩格的
+    ``avail_gb`` 都為 0 時，超賣用量不同仍代表剩餘可放量不同；選池還會看
+    啟用狀態、VM／LXC 支援、共享與速度等級、已放數量與優先順序，
+    這些欄位都要一起比。
+    """
+    return tuple(
+        sorted(
+            (
+                node,
+                pool.storage,
+                round(float(pool.total_gb), 6),
+                round(float(pool.avail_gb), 6),
+                bool(pool.active),
+                bool(pool.enabled),
+                bool(pool.can_vm),
+                bool(pool.can_lxc),
+                bool(pool.is_shared),
+                str(pool.speed_tier),
+                int(pool.user_priority or 5),
+                int(pool.placed_count),
+                int(pool.overcommit_placed_count),
+                round(float(pool.overcommit_used_gb), 6),
+            )
+            for node, pools in pools_by_node.items()
+            for pool in pools
+        )
+    )
 
 
 def _lite_candidate_key(
@@ -722,6 +1124,17 @@ def _lite_candidate_key(
     )
 
 
+def _storage_pools_for_node(pools, *, node: str, clone_source_node: str | None):
+    """節點可用的儲存池：跨節點克隆只能放共享儲存（與 build_plan 同規則）。
+
+    範本所在節點以外的節點只留 ``is_shared`` 的池；不是範本克隆
+    （``clone_source_node`` 為 None）或就是範本節點時原樣回傳。
+    """
+    if clone_source_node and node != clone_source_node:
+        return [pool for pool in pools if pool.is_shared]
+    return pools
+
+
 def _lightweight_fit_nodes(
     *,
     request: PlacementRequest,
@@ -733,6 +1146,7 @@ def _lightweight_fit_nodes(
     tuning,
     allowed_gpu_nodes: set[str] | None = None,
     allowed_affinity_nodes: set[str] | None = None,
+    gpu_free_by_node: dict[str, int] | None = None,
 ) -> list[str]:
     required_cpu = placement_advisor.effective_cpu_cores(request, effective_resource_type)
     required_memory = placement_advisor.effective_memory_bytes(
@@ -747,13 +1161,25 @@ def _lightweight_fit_nodes(
     allowed_template_nodes = placement_support.allowed_template_nodes_for_request(
         request
     )
+    clone_source_node = placement_support.template_source_node(request)
     working_nodes = [item.model_copy(deep=True) for item in adjusted_nodes]
     working_storage = deepcopy(storage_pools_by_node)
     placed_nodes: list[str] = []
+    # 逐 mapping 剩餘名額：呼叫端依該格時段算好（None = 只看節點總槽數）。
+    # 放一台扣一次，和 build_plan 的 gpu_free_remaining 同規則，否則多台
+    # 機器會共用同一個 mapping 的同一個名額。
+    gpu_free_remaining = (
+        dict(gpu_free_by_node) if gpu_free_by_node is not None else None
+    )
 
     for _ in range(int(request.instance_count or 1)):
         candidates = []
         for node in working_nodes:
+            if (
+                gpu_free_remaining is not None
+                and gpu_free_remaining.get(node.node, 0) < request.gpu_required
+            ):
+                continue
             if not placement_support.node_can_host_request(
                 node,
                 cores=required_cpu,
@@ -772,7 +1198,11 @@ def _lightweight_fit_nodes(
                 if tuning is None:
                     continue
                 storage_selection = select_best_storage_for_request(
-                    storage_pools=working_storage.get(node.node, []),
+                    storage_pools=_storage_pools_for_node(
+                        working_storage.get(node.node, []),
+                        node=node.node,
+                        clone_source_node=clone_source_node,
+                    ),
                     resource_type=cast(ResourceType, request.resource_type),
                     disk_gb=int(request.disk_gb),
                     disk_overcommit_ratio=disk_overcommit_ratio,
@@ -807,6 +1237,10 @@ def _lightweight_fit_nodes(
         chosen.allocatable_gpu_slots = max(
             int(chosen.allocatable_gpu_slots) - request.gpu_required, 0
         )
+        if gpu_free_remaining is not None:
+            gpu_free_remaining[chosen.node] = max(
+                gpu_free_remaining.get(chosen.node, 0) - request.gpu_required, 0
+            )
         chosen.candidate = placement_support.node_can_host_request(
             chosen,
             cores=required_cpu,
@@ -840,13 +1274,16 @@ def _lite_slot_from_capacities(
     tuning,
     allowed_gpu_nodes: set[str] | None = None,
     allowed_affinity_nodes: set[str] | None = None,
+    gpu_free_by_node: dict[str, int] | None = None,
     slot_start: datetime,
     slot_end: datetime,
     demand_ratio: float,
     pending_pressure: float,
     placement_strategy: str,
-    fit_cache: dict[tuple[object, float], list[str]] | None = None,
-    fit_key: tuple[object, float] | None = None,
+    fit_cache: (
+        dict[tuple[int, object, float, tuple[object, ...], object], list[str]] | None
+    ) = None,
+    fit_key: tuple[int, object, float, tuple[object, ...], object] | None = None,
 ) -> VMRequestAvailabilitySlot:
     placed_nodes: list[str] | None = None
     if fit_cache is not None and fit_key is not None:
@@ -862,6 +1299,7 @@ def _lite_slot_from_capacities(
             tuning=tuning,
             allowed_gpu_nodes=allowed_gpu_nodes,
             allowed_affinity_nodes=allowed_affinity_nodes,
+            gpu_free_by_node=gpu_free_by_node,
         )
         if fit_cache is not None and fit_key is not None:
             fit_cache[fit_key] = placed_nodes
@@ -937,7 +1375,11 @@ def _template_constraints(
     return None, None
 
 
-def _to_placement_request(request_in: VMRequestAvailabilityRequest) -> PlacementRequest:
+def _to_placement_request(
+    request_in: VMRequestAvailabilityRequest,
+    *,
+    gpu_mdev_profile: str | None = None,
+) -> PlacementRequest:
     ostemplate, template_vmid = _template_constraints(
         resource_type=cast(str, request_in.resource_type),
         ostemplate=request_in.ostemplate,
@@ -958,6 +1400,13 @@ def _to_placement_request(request_in: VMRequestAvailabilityRequest) -> Placement
             1 if request_in.gpu_mapping_id else 0,
         ),
         gpu_mapping_id=request_in.gpu_mapping_id,
+        # 顯式傳入優先（既有申請單查月曆時以申請單的規格為準）；
+        # 否則取請求本身帶的規格
+        gpu_mdev_profile=(
+            gpu_mdev_profile
+            if gpu_mdev_profile is not None
+            else request_in.gpu_mdev_profile
+        ),
         ostemplate=ostemplate,
         template_vmid=template_vmid,
     )
@@ -1024,24 +1473,10 @@ def _adjust_node_capacities_for_slot(
     demand_ratio: float,
     pending_pressure: float,
 ):
-    reserve_ratio = min(0.55, (demand_ratio * 0.28) + (pending_pressure * 0.22))
-    adjusted = []
-    for item in baseline_capacities:
-        clone = item.model_copy(deep=True)
-        cpu_scale = max(1.0 - reserve_ratio, 0.45)
-        mem_scale = max(1.0 - reserve_ratio, 0.45)
-        disk_scale = max(1.0 - (reserve_ratio * 0.7), 0.55)
-        clone.allocatable_cpu_cores = round(clone.allocatable_cpu_cores * cpu_scale, 2)
-        clone.allocatable_memory_bytes = int(clone.allocatable_memory_bytes * mem_scale)
-        clone.allocatable_disk_bytes = int(clone.allocatable_disk_bytes * disk_scale)
-        clone.candidate = (
-            clone.candidate
-            and clone.allocatable_cpu_cores > 0
-            and clone.allocatable_memory_bytes > 0
-            and clone.allocatable_disk_bytes > 0
-        )
-        adjusted.append(clone)
-    return adjusted
+    # 需求係數與待審壓力只用來標示「熱門」（limited），不縮減判斷可行與否的
+    # 容量：送出與核准選點都不套這兩個折扣，月曆縮了就會把放得下的規格
+    # 標成額滿。只回傳複本，下游不會改到基準容量。
+    return [item.model_copy(deep=True) for item in baseline_capacities]
 
 
 def _slot_from_plan(
@@ -1105,12 +1540,32 @@ def _slot_from_plan(
     )
 
 
-def _build_resource_stack_by_node(resources) -> dict[str, Counter[str]]:
+# pool 外的機器合併成這個不具名的桶：只給數量，不給名稱
+_OTHER_GUEST_STACK_LABEL = "other"
+
+
+def _build_resource_stack_by_node(
+    resources, *, platform_keys: set[tuple[int, str]] | None = None
+) -> dict[str, Counter[str]]:
+    """各節點的機器名稱堆疊。
+
+    給了 ``platform_keys``（平台 pool 內的 ``(vmid, 節點)``）時，只有
+    這些機器才列名稱；其他機器合併成不具名的 ``other`` 桶。沒給時
+    （呼叫端不需要分 pool）維持全部列名的舊行為。
+    """
     stacks: dict[str, Counter[str]] = {}
     for resource in resources:
         node = getattr(resource, "node", None) or "unknown"
-        name = getattr(resource, "name", None) or f"{resource.resource_type}-{resource.vmid}"
         counter = stacks.setdefault(node, Counter())
+        if platform_keys is not None:
+            try:
+                key = (int(resource.vmid), str(node))
+            except (AttributeError, TypeError, ValueError):
+                key = None
+            if key not in platform_keys:
+                counter[_OTHER_GUEST_STACK_LABEL] += 1
+                continue
+        name = getattr(resource, "name", None) or f"{resource.resource_type}-{resource.vmid}"
         counter[str(name)] += 1
     return stacks
 
@@ -1291,7 +1746,12 @@ def _summarize_day(day: date, slots: list[VMRequestAvailabilitySlot]) -> VMReque
 
 
 def _pick_recommended_slots(slots: list[VMRequestAvailabilitySlot]) -> list[VMRequestAvailabilitySlot]:
-    candidates = [item for item in slots if item.status in {"available", "limited"}]
+    # 只放得下部分機器的時段 status 是 limited 但 feasible=False，不可推薦
+    candidates = [
+        item
+        for item in slots
+        if item.feasible and item.status in {"available", "limited"}
+    ]
     return sorted(
         candidates,
         key=lambda item: (

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { deferred, flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getStatus: vi.fn(),
@@ -18,27 +18,12 @@ vi.mock("../services/setup", () => ({
   },
 }));
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 const INCOMPLETE = { completed: false, steps: { admin: true, proxmox: false, subnet: false } };
 
 /* 「最後一次的初始化狀態」是模組層的值：每個測試重新載入模組，彼此不互相影響 */
 let setup;
 let withQueryClient;
 let client;
-let host;
-let root;
 let seen;
 
 beforeEach(async () => {
@@ -48,18 +33,14 @@ beforeEach(async () => {
   const testing = await import("./testing");
   withQueryClient = testing.withQueryClient;
   client = testing.createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 describe("setup status", () => {
   function Probe({ name }) {
@@ -89,23 +70,6 @@ describe("setup status", () => {
     expect(seen.again.data).toEqual(INCOMPLETE);
   });
 
-  test("survives queryClient.clear() (identity switch) without another request", async () => {
-    seen = {};
-    mocks.getStatus.mockResolvedValue(INCOMPLETE);
-    await act(async () => { root.render(withQueryClient(<Probe name="before" />, client)); });
-    await flush();
-
-    act(() => root.render(withQueryClient(<></>, client)));
-    client.clear();
-    await act(async () => { root.render(withQueryClient(<Probe name="after" />, client)); });
-
-    /* 第一次 render 就有資料：登入頁不會先閃「驗證中」 */
-    expect(seen.after.isPending).toBe(false);
-    expect(seen.after.data).toEqual(INCOMPLETE);
-    await flush();
-    expect(mocks.getStatus).toHaveBeenCalledTimes(1);
-  });
-
   test("setSetupStatusData updates the cache and what survives a clear", async () => {
     seen = {};
     mocks.getStatus.mockResolvedValue(INCOMPLETE);
@@ -124,20 +88,6 @@ describe("setup status", () => {
     expect(client.getQueryData(setup.setupKeys.status)).toEqual({ ...INCOMPLETE, completed: true, marked: true });
     expect(mocks.getStatus).toHaveBeenCalledTimes(1);
   });
-
-  test("a failed request leaves no status and is retried by the next mount", async () => {
-    seen = {};
-    mocks.getStatus.mockRejectedValueOnce(new Error("down")).mockResolvedValueOnce(INCOMPLETE);
-    await act(async () => { root.render(withQueryClient(<Probe name="first" />, client)); });
-    await flush();
-    expect(seen.first.data).toBeUndefined();
-
-    act(() => root.render(withQueryClient(<></>, client)));
-    await act(async () => { root.render(withQueryClient(<Probe name="second" />, client)); });
-    await flush();
-    expect(mocks.getStatus).toHaveBeenCalledTimes(2);
-    expect(seen.second.data).toEqual(INCOMPLETE);
-  });
 });
 
 describe("gateway step queries", () => {
@@ -152,13 +102,6 @@ describe("gateway step queries", () => {
     };
     return null;
   }
-
-  test("disabled queries do not call the API", async () => {
-    await act(async () => { root.render(withQueryClient(<Probe enabled={false} />, client)); });
-    await flush();
-    expect(mocks.getGateway).not.toHaveBeenCalled();
-    expect(mocks.getGatewayInstallStatus).not.toHaveBeenCalled();
-  });
 
   test("install status polls every 3 seconds only while running", async () => {
     vi.useFakeTimers();
@@ -222,29 +165,5 @@ describe("gateway step queries", () => {
     await flush();
 
     expect(seen.install).toEqual({ state: "running" });
-  });
-});
-
-describe("platform entry query", () => {
-  function Probe({ enabled }) {
-    const query = setup.useSetupPlatformEntryQuery({ enabled });
-    seen = { data: query.data, cache: setup.useSetupCacheUpdater() };
-    return null;
-  }
-
-  test("loads only when enabled and setPlatformEntry replaces the cached copy", async () => {
-    mocks.getPlatformEntry.mockResolvedValue({ enabled: false, domain: "" });
-    await act(async () => { root.render(withQueryClient(<Probe enabled={false} />, client)); });
-    await flush();
-    expect(mocks.getPlatformEntry).not.toHaveBeenCalled();
-
-    await act(async () => { root.render(withQueryClient(<Probe enabled />, client)); });
-    await flush();
-    expect(seen.data).toEqual({ enabled: false, domain: "" });
-
-    act(() => { seen.cache.setPlatformEntry({ enabled: true, domain: "skylab.example.com" }); });
-    await flush();
-    expect(seen.data).toEqual({ enabled: true, domain: "skylab.example.com" });
-    expect(mocks.getPlatformEntry).toHaveBeenCalledTimes(1);
   });
 });

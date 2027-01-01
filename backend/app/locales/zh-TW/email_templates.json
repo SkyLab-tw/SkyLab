@@ -1,0 +1,17 @@
+{
+  "user.resetPasswordMailSubject": "{project_name}－{email} 的密碼重設",
+  "user.newAccountMailSubject": "{project_name}－{username} 的新帳號",
+  "user.resetPasswordMailTitle": "{project_name}－密碼重設",
+  "user.resetPasswordMailGreeting": "您好，{username}：",
+  "user.resetPasswordMailIntro": "我們收到您重設密碼的請求。您可以點按下方按鈕來完成重設：",
+  "user.resetPasswordMailButton": "重設密碼",
+  "user.resetPasswordMailCopyHint": "或將下列連結複製並貼到瀏覽器中：",
+  "user.resetPasswordMailExpiry": "此連結將在 {valid_hours} 小時後失效。",
+  "user.resetPasswordMailIgnore": "如果您沒有申請重設密碼，可以忽略這封信。",
+  "user.newAccountMailTitle": "{project_name}－新帳號",
+  "user.newAccountMailWelcome": "歡迎使用您的新帳號！",
+  "user.newAccountMailDetailsIntro": "以下是您的帳號資訊：",
+  "user.newAccountMailUsernameLabel": "使用者名稱",
+  "user.newAccountMailPasswordLabel": "密碼",
+  "user.newAccountMailButton": "前往主控台"
+}

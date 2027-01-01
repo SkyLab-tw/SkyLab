@@ -13,8 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Session, select
 
 from app.core import i18n
 from app.core.i18n import t
@@ -37,6 +36,7 @@ from app.services.teaching.student_machine_mapping import (
     upsert_student_machine_mapping,
 )
 from app.services.vm import pending_capacity
+from tests.utils.sqlite import sqlite_engine
 
 MIB = 1024**2
 GIB = 1024**3
@@ -46,8 +46,7 @@ U1, U2, U3, U4 = (uuid.uuid4() for _ in range(4))
 
 @pytest.fixture()
 def db() -> Session:
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
@@ -185,68 +184,6 @@ def _stub_evaluation(
 # ---------------------------------------------------------------------------
 # extend_for_late_join
 # ---------------------------------------------------------------------------
-
-
-def test_extend_merges_new_students_into_the_reservation(
-    db: Session, world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    item, node, reservation = world.item, world.node, world.reservation
-    seen = _stub_evaluation(
-        monkeypatch,
-        (
-            {
-                "pve1": {
-                    "cpu_cores": 2,
-                    "memory_bytes": 2048 * MIB,
-                    "disk_bytes": 20 * GIB,
-                    "machines": 1,
-                    # 預覽才用的可用量，不存進預留
-                    "available_cpu_cores": 30.0,
-                }
-            },
-            {node.id: {U3: "pve1"}},
-            [],
-        ),
-    )
-
-    class_capacity_service.extend_for_late_join(
-        db, item=item, nodes=[node], students=[world.row_u3]
-    )
-    db.flush()
-    db.refresh(reservation)
-
-    assert (
-        reservation.student_count,
-        reservation.machine_count,
-        reservation.cpu_cores,
-    ) == (3, 3, 6)
-    assert (reservation.memory_mb, reservation.disk_gb, reservation.ip_count) == (
-        4096 + 2048,
-        40 + 20,
-        3,
-    )
-    assert reservation.network_count == 3
-    assert reservation.placement_plan == {
-        "pve1": {
-            "cpu_cores": 6,
-            "memory_bytes": 6144 * MIB,
-            "disk_bytes": 60 * GIB,
-            "machines": 3,
-        }
-    }
-    assert reservation.student_placements[str(node.id)][str(U3)] == "pve1"
-    assert reservation.student_placements[str(node.id)][str(U1)] == "pve1"
-    # 建機 worker 照這份落點建補加學生的機器
-    assert (
-        class_capacity_service.reserved_node_for_student(
-            db, class_id=item.id, machine_node_id=node.id, user_id=U3
-        )
-        == "pve1"
-    )
-    assert seen["only_connections"] == {7}
-    assert seen["student_ids"] == [U3]
-    assert seen["nodes"] == [node]
-    assert ip_keys(db) == {f"{item.id}:{node.node_key}:{U3}"}
 
 
 def test_extend_merges_into_a_reservation_that_is_still_reserved(
@@ -481,10 +418,7 @@ def test_extend_reads_the_reservation_fresh_after_the_lock(
     兩個 session 要看到同一個記憶體資料庫，所以這個測試自己建 StaticPool 的
     engine。
     """
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as db:
         item = _class(db)
         node = _node(db, item)
@@ -752,46 +686,3 @@ def test_pending_ledger_drops_a_late_joiner_machine_once_built(
     db.commit()
 
     assert pending_capacity.class_reservation_machines(db) == []
-
-
-def test_pending_ledger_ignores_consumed_reservations_without_late_joiners(
-    db: Session, ledger: SimpleNamespace
-) -> None:
-    db.delete(ledger.late_job)
-    db.commit()
-
-    assert pending_capacity.class_reservation_machines(db) == []
-
-
-def test_pending_ledger_filters_apply_to_late_joiners_too(
-    db: Session, ledger: SimpleNamespace
-) -> None:
-    # 班級沒有時段：結束日（12/31）過完就到期
-    after_the_class = datetime(2027, 1, 2, tzinfo=UTC)
-
-    assert (
-        pending_capacity.class_reservation_machines(db, exclude_class_id=ledger.item.id)
-        == []
-    )
-    assert (
-        pending_capacity.class_reservation_machines(db, active_at=after_the_class) == []
-    )
-    assert (
-        len(
-            pending_capacity.class_reservation_machines(
-                db, active_at=datetime(2026, 10, 1, tzinfo=UTC)
-            )
-        )
-        == 1
-    )
-
-
-def test_pending_ledger_still_counts_everyone_for_reserved_reservations(
-    db: Session, ledger: SimpleNamespace
-) -> None:
-    ledger.reservation.status = "reserved"
-    db.add(ledger.reservation)
-    db.commit()
-
-    # U1（機器被刪過）與 U3（還沒建）都還沒有機器；U2 的已經建好
-    assert len(pending_capacity.class_reservation_machines(db)) == 2

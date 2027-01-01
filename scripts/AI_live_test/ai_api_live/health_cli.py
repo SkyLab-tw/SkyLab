@@ -16,10 +16,13 @@ import httpx
 
 from . import keepalive_checks, points_checks, pre_checks, queue_checks
 from .checks import (
+    FAIL,
     MANUAL_ITEMS,
     PROFILES,
+    SKIP,
     SUITES,
     Check,
+    CheckResult,
     HealthContext,
     build_report,
     emit,
@@ -40,6 +43,7 @@ from .env import load_credentials, load_local_values, public_proxy_url
 from .http import _positive_float, _positive_int
 from .settings import (
     CAPACITY_ENV,
+    DEFAULT_LONG_TOKENS_CAP,
     KEEPALIVE_AFTER_SECONDS,
     KEEPALIVE_INTERVAL_SECONDS,
     SEATS_ENV,
@@ -140,6 +144,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--queue-model", default=None, help="排隊檢查用的模型；預設同 --model"
     )
     parser.add_argument(
+        "--unlimited-model",
+        default=None,
+        help="平台不限速的模型（models.json 的 litellm.rpm 為 false）；"
+        "queue.unlimited-model 只測明確指定的模型，沒給就略過。"
+        "status 的每人上限為不限不代表平台不限速，不可自動挑選",
+    )
+    parser.add_argument(
         "--capacity",
         action="append",
         default=[],
@@ -162,8 +173,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--long-tokens-cap",
         type=_positive_int,
-        default=4096,
-        help="保活檢查 max_tokens 的上限，預設 4096",
+        default=DEFAULT_LONG_TOKENS_CAP,
+        help=f"保活檢查 max_tokens 的上限，預設 {DEFAULT_LONG_TOKENS_CAP}",
     )
     parser.add_argument(
         "--prompt-tokens",
@@ -228,8 +239,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--report-file",
         type=Path,
-        default=DEFAULT_REPORT_FILE,
-        help="JSON 報告路徑，預設 test-results/ai-api-health/latest.json",
+        default=None,
+        help="JSON 報告路徑，預設 test-results/ai-api-health/latest.json"
+        "（--dry-run 時只有明確指定才寫報告）",
     )
     parser.add_argument(
         "--max-calls",
@@ -240,7 +252,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="只印出會跑的檢查與用量估計，不送生成請求（仍會讀 /models 與 status）",
+        help="只印出會跑的檢查與用量估計，不送生成請求（仍會讀 /models 與 status）；"
+        "不寫報告，除非明確指定 --report-file",
     )
     parser.add_argument("--fail-fast", action="store_true", help="第一個 FAIL 就停")
     parser.add_argument(
@@ -265,6 +278,7 @@ def build_options(args: argparse.Namespace, values: dict[str, str]) -> HealthOpt
         model=args.model,
         long_model=args.long_model or args.model,
         queue_model=args.queue_model or args.model,
+        unlimited_model=args.unlimited_model,
         capacity=merge_model_numbers(
             values.get(CAPACITY_ENV),
             args.capacity,
@@ -291,7 +305,7 @@ def build_options(args: argparse.Namespace, values: dict[str, str]) -> HealthOpt
 
 def _warn_unknown_models(options: HealthOptions, models: Sequence[str]) -> list[str]:
     known = {m.lower() for m in models}
-    return [
+    warnings = [
         f"{name} 的 {label} 設定了 {model}，但 /models 沒有這個模型（暫時下線？）"
         for label, mapping, name in (
             ("容量", options.capacity, CAPACITY_ENV),
@@ -300,6 +314,12 @@ def _warn_unknown_models(options: HealthOptions, models: Sequence[str]) -> list[
         for model in mapping
         if model not in known
     ]
+    if options.unlimited_model and options.unlimited_model.lower() not in known:
+        warnings.append(
+            f"--unlimited-model 設定了 {options.unlimited_model}，"
+            "但 /models 沒有這個模型（暫時下線？）"
+        )
+    return warnings
 
 
 async def async_main(args: argparse.Namespace) -> int:
@@ -327,6 +347,10 @@ async def async_main(args: argparse.Namespace) -> int:
     connections = len(credentials) * 50
     started_at = utc_now()
     interrupted = False
+    # 在這裡累積結果：run_checks 把結果收在函式內的區域變數，被取消時會整批丟掉，
+    # 所以逐個呼叫它、每完成一個就存起來，中斷時已完成的檢查才不會遺失。
+    results: list[CheckResult] = []
+    stop_reason: str | None = None
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(args.timeout),
         limits=httpx.Limits(
@@ -345,32 +369,54 @@ async def async_main(args: argparse.Namespace) -> int:
             f"{len(selected)} 個檢查" + ("（dry-run）" if args.dry_run else "")
         )
         try:
-            results = await run_checks(
-                selected, ctx, fail_fast=args.fail_fast, dry_run=args.dry_run
-            )
+            for check in selected:
+                if stop_reason is not None:
+                    result = CheckResult(
+                        check.id, SKIP, stop_reason, skip_reason=stop_reason
+                    )
+                    emit(f"[{result.status}] {result.id} — {result.evidence}")
+                    results.append(result)
+                    continue
+                batch = await run_checks([check], ctx, dry_run=args.dry_run)
+                results.extend(batch)
+                if batch and batch[0].status == FAIL and stop_reason is None:
+                    if check.suite == "pre":
+                        stop_reason = f"前置檢查失敗（{check.id}），其餘檢查不執行"
+                    elif args.fail_fast:
+                        stop_reason = "--fail-fast：前面已有檢查失敗"
         except asyncio.CancelledError:
             interrupted = True
-            results = []
         for warning in _warn_unknown_models(options, ctx.models):
             emit(f"[WARN] {warning}")
-    report = build_report(
-        results,
-        proxy_url=proxy_url,
-        options=options,
-        selected=[check.id for check in selected],
-        started_at=started_at,
-        completed_at=utc_now(),
-        secrets=secrets,
-        interrupted=interrupted,
+    report_file = (
+        args.report_file if args.report_file is not None else DEFAULT_REPORT_FILE
     )
-    write_report(args.report_file, report)
+    # --dry-run 只印出檢查與用量估計，不覆蓋上一輪正式健檢的報告；
+    # 只有使用者明確給 --report-file 時才寫。
+    write_report_file = not args.dry_run or args.report_file is not None
+    if write_report_file:
+        report = build_report(
+            results,
+            proxy_url=proxy_url,
+            options=options,
+            selected=[check.id for check in selected],
+            started_at=started_at,
+            completed_at=utc_now(),
+            secrets=secrets,
+            interrupted=interrupted,
+        )
+        write_report(report_file, report)
     emit(summary_line(results))
-    emit(f"Report: {args.report_file}")
+    if write_report_file:
+        emit(f"Report: {report_file}")
     emit("未由腳本驗證的手動項目：")
     for item in MANUAL_ITEMS:
         emit(f"  [ ] {item}")
     if interrupted:
-        sys.stderr.write("[ERROR] interrupted; partial results saved\n")
+        if write_report_file:
+            sys.stderr.write("[ERROR] interrupted; partial results saved\n")
+        else:
+            sys.stderr.write("[ERROR] interrupted\n")
         return 130
     return exit_code(results, strict=args.strict)
 

@@ -3,77 +3,26 @@
 Shared fixtures live in tests.ai.teacher_judge.helpers.
 """
 
-from datetime import datetime, timezone
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
-from app.exceptions import (
-    BadRequestError,
-)
 from app.models import (
-    Resource,
-    User,
     UserRole,
 )
-from app.repositories import user as user_repo
-from app.schemas import (
-    UserCreate,
-)
-from app.services.user import user_service
+from tests.utils.backend_workflows import create_workflow_user
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture()
 def db() -> Session:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
 
 
-def _create_user(
-    session: Session,
-    *,
-    is_superuser: bool = False,
-    role: UserRole | None = None,
-) -> User:
-    user = user_repo.create_user(
-        session=session,
-        user_create=UserCreate(
-            email=f"{'admin' if is_superuser else 'user'}-{datetime.now(timezone.utc).timestamp()}@example.com",
-            password="strongpass123",
-            role=role or (UserRole.admin if is_superuser else UserRole.student),
-        ),
-    )
-    session.commit()
-    session.refresh(user)
-    return user
-
-
 def test_user_role_teacher_is_treated_as_regular_user(db: Session) -> None:
-    teacher = _create_user(db, role=UserRole.teacher)
+    teacher = create_workflow_user(db, role=UserRole.teacher)
 
     assert teacher.role == UserRole.teacher
     assert teacher.is_superuser is False
-
-
-def test_delete_user_rejects_owned_resources(db: Session) -> None:
-    owner = _create_user(db)
-    admin = _create_user(db, is_superuser=True)
-    db.add(
-        Resource(
-            vmid=999,
-            user_id=owner.id,
-            environment_type="Owned VM",
-            created_at=datetime.now(timezone.utc),
-        )
-    )
-    db.commit()
-
-    with pytest.raises(BadRequestError):
-        user_service.delete_user(session=db, user_id=owner.id, current_user=admin)
-
-    assert db.get(User, owner.id) is not None

@@ -10,6 +10,9 @@ from app.core.i18n import t
 
 _MIN_SUBNET_PREFIXLEN = 8
 _DNS_SEPARATORS = re.compile(r"[,;\s]+")
+# bridge_name 會寫進 PVE 的 bridge 參數：只收英數字、底線、點與連字號，
+# 長度上限和資料表（String(50)）一致，空白或過長的值要在存檔前擋下
+_BRIDGE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,50}$")
 
 
 def split_dns_servers(raw: str | None) -> list[str]:
@@ -43,6 +46,14 @@ class SubnetConfigCreate(BaseModel):
     forward_port_start: int = 30000
     forward_port_end: int = 39999
     forward_public_host: str | None = None
+
+    @field_validator("bridge_name")
+    @classmethod
+    def validate_bridge_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not _BRIDGE_NAME_PATTERN.fullmatch(cleaned):
+            raise ValueError(t("ip.invalid_bridge_name"))
+        return cleaned
 
     @field_validator("forward_public_host", mode="before")
     @classmethod
@@ -206,6 +217,9 @@ class SubnetConfigPublic(BaseModel):
     available_ips: int
     # 只有 PUT /subnet 會帶：這次存檔順帶同步封鎖網段規則的結果
     block_sync: BlockSyncSummary | None = None
+    # 只有 PUT /subnet 會帶：這次存檔同步 Gateway UFW 對外 port 放行範圍的結果。
+    # synced＝已更新、not_configured＝Gateway 尚未設定（不算失敗）、failed＝同步失敗但設定已存檔
+    forward_ufw_sync: str | None = None
 
 
 class SubnetStatusResponse(BaseModel):

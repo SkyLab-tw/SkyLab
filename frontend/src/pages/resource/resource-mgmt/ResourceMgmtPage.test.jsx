@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import ResourceMgmtPage from "./ResourceMgmtPage";
 import { resourceKeys } from "../../../queries/resources";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { deferred, flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -16,16 +17,20 @@ const mocks = vi.hoisted(() => ({
   navigate: vi.fn(),
   confirm: vi.fn(),
   t: (key, opts) => (opts?.count !== undefined ? `${key}:${opts.count}` : key),
-  toast: { success: vi.fn(), error: vi.fn() },
+  toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
 }));
 
-vi.mock("../../../services/resources", () => ({
-  ResourcesService: {
-    listAll: mocks.listAll,
-    batchActionInChunks: mocks.batchActionInChunks,
-    delete: mocks.deleteResource,
-  },
-}));
+vi.mock("../../../services/resources", async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    ResourcesService: {
+      listAll: mocks.listAll,
+      batchActionInChunks: mocks.batchActionInChunks,
+      delete: mocks.deleteResource,
+    },
+  };
+});
 vi.mock("../../../services/quickPractice", () => ({
   QuickPracticeService: { listAllSessions: mocks.listAllSessions },
 }));
@@ -47,13 +52,14 @@ vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: ({ childr
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ default: () => null }));
 vi.mock("../../../components/PowerMenu/PowerMenu", () => ({
-  default: ({ items = [], onControl, onDeleteClick }) => (
+  default: ({ items = [], onControl, onDeleteClick, onConvertTemplate }) => (
     <div>
       {items.map((item) => (
         <button key={item.action} type="button" data-action={item.action} onClick={() => onControl(item.action)}>
           {item.label}
         </button>
       ))}
+      {onConvertTemplate && <button type="button" data-action="convert-template" onClick={onConvertTemplate}>convert-template</button>}
       {onDeleteClick && <button type="button" data-action="delete-row" onClick={onDeleteClick}>delete-row</button>}
     </div>
   ),
@@ -69,23 +75,8 @@ function refreshList() {
   return client.refetchQueries({ queryKey: LIST_KEY });
 }
 
-async function flush() {
-  await act(async () => {
-    /* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 function buttonByText(text) {
   return [...host.querySelectorAll("button")].find((b) => b.textContent.includes(text));
-}
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
 }
 
 const vm = (vmid, extra = {}) => ({
@@ -124,16 +115,6 @@ afterEach(() => {
 });
 
 describe("ResourceMgmtPage expiry column", () => {
-  test("a machine limited only by its approved window shows the window end instead of no expiry", async () => {
-    mocks.listAll.mockResolvedValueOnce([
-      vm(101, { window_start_at: "2026-10-01T00:00:00Z", window_end_at: "2026-12-31T12:00:00Z" }),
-    ]);
-    await renderPage();
-
-    expect(rowOf("vm-101").textContent).toContain("2026/12/31");
-    expect(rowOf("vm-101").textContent).not.toContain("ResourceMgmtPage.noExpiry");
-  });
-
   test("an approved window that ends before the expiry date is the expiry shown", async () => {
     mocks.listAll.mockResolvedValueOnce([
       vm(102, { expiry_date: "2027-03-01", window_start_at: "2026-10-01T00:00:00Z", window_end_at: "2026-12-31T12:00:00Z" }),
@@ -142,6 +123,76 @@ describe("ResourceMgmtPage expiry column", () => {
 
     expect(rowOf("vm-102").textContent).toContain("2026/12/31");
     expect(rowOf("vm-102").textContent).not.toContain("2027/03/01");
+  });
+});
+
+describe("ResourceMgmtPage sessions failure", () => {
+  test("session load failure is announced once; repeated failures stay silent until a success", async () => {
+    mocks.listAll.mockResolvedValue([vm(101)]);
+    mocks.listAllSessions
+      .mockRejectedValueOnce(new Error("503"))
+      .mockRejectedValueOnce(new Error("503"))
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error("503"));
+    await renderPage();
+
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+    expect(mocks.toast.error).toHaveBeenCalledWith("ResourceMgmtPage.sessionsLoadFailed");
+
+    /* 持續失敗的背景重試不重複跳 */
+    await act(async () => { await refreshList(); });
+    await flush();
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+
+    /* 成功過一次後再失敗，才再提示一次 */
+    await act(async () => { await refreshList(); });
+    await flush();
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await refreshList(); });
+    await flush();
+    expect(mocks.toast.error).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("ResourceMgmtPage deleting status", () => {
+  test("刪除中的機器顯示翻譯好的「刪除中」，不顯示原始狀態字串", async () => {
+    mocks.listAll.mockResolvedValueOnce([
+      vm(101, { status: "deleting", can_control: false }),
+    ]);
+    await renderPage();
+
+    expect(rowOf("vm-101").textContent).toContain("ResourceMgmtPage.statusDeleting");
+    expect(rowOf("vm-101").textContent).not.toContain("deleting");
+  });
+});
+
+describe("ResourceMgmtPage 轉成範本", () => {
+  async function openRowMenu(name) {
+    const menuBtn = rowOf(name).querySelector('button[aria-label="ResourceMgmtPage.powerControlTitle"]');
+    await act(async () => { menuBtn.click(); });
+    await flush();
+  }
+
+  test("個人機器有「轉成範本」動作", async () => {
+    mocks.listAll.mockResolvedValueOnce([
+      vm(101, { status: "running", machine_kind: "personal" }),
+    ]);
+    await renderPage();
+    await openRowMenu("vm-101");
+
+    expect(host.querySelector('button[data-action="convert-template"]')).not.toBeNull();
+  });
+
+  /* 快速練習的機器由練習整組回收，單台轉成範本會讓練習少一台（同「我的資源」） */
+  test("快速練習機沒有「轉成範本」動作", async () => {
+    mocks.listAll.mockResolvedValueOnce([
+      vm(301, { status: "running", machine_kind: "quick_practice" }),
+    ]);
+    await renderPage();
+    await openRowMenu("vm-301");
+
+    expect(host.querySelector('button[data-action="convert-template"]')).toBeNull();
   });
 });
 
@@ -196,6 +247,181 @@ describe("ResourceMgmtPage", () => {
     expect(mocks.batchActionInChunks).toHaveBeenCalledWith([101, 102], "start");
     expect(mocks.toast.success).not.toHaveBeenCalled();
     expect(mocks.toast.error).toHaveBeenCalledWith("ResourceMgmtPage.batchPartialFailToast");
+  });
+
+  test("group 'start all' with only unknown results warns instead of erroring", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "course:1",
+      kind: "course",
+      title: "課程 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", vmid: 101, requestId: 1, status: "stopped", resource: { vmid: 101, status: "stopped" } },
+        { id: "m2", vmid: 102, requestId: 2, status: "stopped", resource: { vmid: 102, status: "stopped" } },
+      ],
+    }]);
+    mocks.batchActionInChunks.mockResolvedValue({
+      total: 2, succeeded: 1, failed: 1, unknown: 1,
+      results: [
+        { vmid: 101, success: true },
+        { vmid: 102, success: false, unknown: true, message: "請求逾時" },
+      ],
+    });
+
+    await act(async () => { root.render(withQueryClient(<ResourceMgmtPage />, client)); });
+    await flush();
+
+    const menuBtn = host.querySelector('button[aria-label="ResourceMgmtPage.groupPowerTitle"]');
+    await act(async () => { menuBtn.click(); });
+    const startAll = host.querySelector('button[data-action="start"]');
+    await act(async () => { startAll.click(); });
+    await flush();
+
+    expect(mocks.toast.warning).toHaveBeenCalledTimes(1);
+    const message = mocks.toast.warning.mock.calls[0][0];
+    expect(message).toContain("ResourceMgmtPage.groupCommandSent");
+    expect(message).toContain("BatchResult.unknownStillProcessing:1");
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+  });
+
+  test("group 'start all' with both failures and unknown results counts only real failures", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "course:1",
+      kind: "course",
+      title: "課程 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", vmid: 101, requestId: 1, status: "stopped", resource: { vmid: 101, status: "stopped" } },
+        { id: "m2", vmid: 102, requestId: 2, status: "stopped", resource: { vmid: 102, status: "stopped" } },
+        { id: "m3", vmid: 103, requestId: 3, status: "stopped", resource: { vmid: 103, status: "stopped" } },
+      ],
+    }]);
+    mocks.batchActionInChunks.mockResolvedValue({
+      total: 3, succeeded: 1, failed: 2, unknown: 1,
+      results: [
+        { vmid: 101, success: true },
+        { vmid: 102, success: false, message: "時段已結束" },
+        { vmid: 103, success: false, unknown: true, message: "請求逾時" },
+      ],
+    });
+
+    await act(async () => { root.render(withQueryClient(<ResourceMgmtPage />, client)); });
+    await flush();
+
+    const menuBtn = host.querySelector('button[aria-label="ResourceMgmtPage.groupPowerTitle"]');
+    await act(async () => { menuBtn.click(); });
+    const startAll = host.querySelector('button[data-action="start"]');
+    await act(async () => { startAll.click(); });
+    await flush();
+
+    expect(mocks.toast.warning).toHaveBeenCalledTimes(1);
+    const message = mocks.toast.warning.mock.calls[0][0];
+    expect(message).toContain("ResourceMgmtPage.batchPartialFailToast");
+    expect(message).toContain("BatchResult.unknownStillProcessing:1");
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+  });
+
+  test("回收中的練習機器顯示翻譯好的狀態，不顯示原始狀態代碼", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "quick:1",
+      kind: "quick_practice",
+      title: "練習 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", name: "lab-01", type: "qemu", status: "stopping", ip: "N/A", node: "—", os: "—", role: "—" },
+        { id: "m2", name: "lab-02", type: "qemu", status: "reclaiming", ip: "N/A", node: "—", os: "—", role: "—" },
+        { id: "m3", name: "lab-03", type: "qemu", status: "reclaimed", ip: "N/A", node: "—", os: "—", role: "—" },
+      ],
+    }]);
+
+    await renderPage();
+
+    expect(rowOf("lab-01").textContent).toContain("ResourceMgmtPage.statusStopping");
+    expect(rowOf("lab-02").textContent).toContain("ResourceMgmtPage.statusReclaiming");
+    expect(rowOf("lab-03").textContent).toContain("ResourceMgmtPage.statusReclaimed");
+    expect(rowOf("lab-02").textContent).not.toContain("reclaiming");
+  });
+
+  async function openGroupMenuAndClick(action) {
+    const menuBtn = host.querySelector('button[aria-label="ResourceMgmtPage.groupPowerTitle"]');
+    await act(async () => { menuBtn.click(); });
+    await act(async () => { host.querySelector(`button[data-action="${action}"]`).click(); });
+    await flush();
+  }
+
+  test("整組關機只送執行中的機器，已關機的不送，結果提示略過台數", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "course:1",
+      kind: "course",
+      title: "課程 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", vmid: 101, requestId: 1, name: "web", status: "running", type: "qemu", resource: { vmid: 101, status: "running" } },
+        { id: "m2", vmid: 102, requestId: 2, name: "db", status: "stopped", type: "qemu", resource: { vmid: 102, status: "stopped" } },
+        { id: "m3", vmid: 103, requestId: 3, name: "cache", status: "stopped", type: "qemu", resource: { vmid: 103, status: "stopped" } },
+      ],
+    }]);
+    mocks.batchActionInChunks.mockResolvedValue({ total: 1, succeeded: 1, failed: 0, results: [] });
+
+    await renderPage();
+    await openGroupMenuAndClick("shutdown");
+
+    expect(mocks.batchActionInChunks).toHaveBeenCalledWith([101], "shutdown");
+    expect(mocks.toast.success).toHaveBeenCalledWith("ResourceMgmtPage.groupCommandSkippedToast");
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+  });
+
+  test("整組開機只送已關機的機器，執行中的不送", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "course:1",
+      kind: "course",
+      title: "課程 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", vmid: 101, requestId: 1, name: "web", status: "running", type: "qemu", resource: { vmid: 101, status: "running" } },
+        { id: "m2", vmid: 102, requestId: 2, name: "db", status: "stopped", type: "qemu", resource: { vmid: 102, status: "stopped" } },
+        { id: "m3", vmid: 103, requestId: 3, name: "cache", status: "paused", type: "qemu", resource: { vmid: 103, status: "paused" } },
+      ],
+    }]);
+    mocks.batchActionInChunks.mockResolvedValue({ total: 2, succeeded: 2, failed: 0, results: [] });
+
+    await renderPage();
+    await openGroupMenuAndClick("start");
+
+    expect(mocks.batchActionInChunks).toHaveBeenCalledWith([102, 103], "start");
+    expect(mocks.toast.success).toHaveBeenCalledWith("ResourceMgmtPage.groupCommandSkippedToast");
+  });
+
+  test("一台都不適用的整組關機不送出任何請求", async () => {
+    mocks.listAll.mockResolvedValue([]);
+    mocks.buildEnvironmentGroups.mockReturnValue([{
+      id: "course:1",
+      kind: "course",
+      title: "課程 A",
+      timingLabel: "—",
+      nodeLabel: "pve1",
+      machines: [
+        { id: "m1", vmid: 101, requestId: 1, name: "web", status: "stopped", type: "qemu", resource: { vmid: 101, status: "stopped" } },
+        { id: "m2", vmid: 102, requestId: 2, name: "db", status: "stopped", type: "qemu", resource: { vmid: 102, status: "stopped" } },
+      ],
+    }]);
+
+    await renderPage();
+    await openGroupMenuAndClick("shutdown");
+
+    expect(mocks.batchActionInChunks).not.toHaveBeenCalled();
   });
 
   test("a group keeps its expanded/collapsed state after leaving and returning to the page", async () => {
@@ -441,11 +667,47 @@ describe("ResourceMgmtPage 批量操作", () => {
     expect(rowBox("cache").checked).toBe(false);
   });
 
-  test("Shift＋點選一次勾起一段", async () => {
+  test("全部成功：進行中另外勾選的保留，送出的取消勾選", async () => {
     await renderWith(machines);
+    await click(rowBox("db"));
+    const pending = deferred();
+    mocks.batchActionInChunks.mockReturnValue(pending.promise);
+    await click(buttonByText("ResourceMgmtPage.actionStart"));
+    expect(mocks.batchActionInChunks).toHaveBeenCalledWith([102], "start", expect.any(Object));
+
+    /* 進行中再勾 web，之後才完成 */
     await click(rowBox("web"));
-    await click(rowBox("cache"), { shiftKey: true });
-    expect(machines.map((m) => rowBox(m.name).checked)).toEqual([true, true, true]);
+    await act(async () => {
+      pending.resolve({ total: 1, succeeded: 1, failed: 0, results: [{ vmid: 102, success: true }] });
+    });
+    await flush();
+
+    expect(rowBox("web").checked).toBe(true);
+    expect(rowBox("db").checked).toBe(false);
+  });
+
+  test("部分失敗：進行中另外勾選的與失敗的都保留，成功的取消勾選", async () => {
+    await renderWith(machines);
+    await click(rowBox("db"));
+    await click(rowBox("cache"));
+    const pending = deferred();
+    mocks.batchActionInChunks.mockReturnValue(pending.promise);
+    await click(buttonByText("ResourceMgmtPage.actionStart"));
+    expect(mocks.batchActionInChunks).toHaveBeenCalledWith([102, 103], "start", expect.any(Object));
+
+    /* 進行中再勾 web，之後才完成 */
+    await click(rowBox("web"));
+    await act(async () => {
+      pending.resolve({
+        total: 2, succeeded: 1, failed: 1,
+        results: [{ vmid: 102, success: false }, { vmid: 103, success: true }],
+      });
+    });
+    await flush();
+
+    expect(rowBox("web").checked).toBe(true);
+    expect(rowBox("db").checked).toBe(true);
+    expect(rowBox("cache").checked).toBe(false);
   });
 });
 

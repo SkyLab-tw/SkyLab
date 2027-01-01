@@ -61,7 +61,8 @@ export function TablesSection() {
   const runningSelected = selected.filter((r) => r.status === "running");
 
   function simulateBatch() {
-    const total = selected.length;
+    /* 只對運行中的機器送出：未運行的已由按鈕提示略過，不算進進度與完成數 */
+    const total = runningSelected.length;
     let done = 0;
     setProgress({ text: "正在關機…", done, total });
     timerRef.current = window.setInterval(() => {

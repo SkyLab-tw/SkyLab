@@ -17,9 +17,13 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/rubric", tags=["rubric"])
 
+# 單次匯出最多接受的評分項目數。超過就直接拒絕，避免 openpyxl
+# 在大量項目上逐格建置樣式時佔用過久的執行時間。
+MAX_RUBRIC_EXPORT_ITEMS = 500
+
 
 @router.post("/download-excel")
-async def download_excel(
+def download_excel(
     current_user: InstructorUser,
     payload: TeacherJudgeRubricExportRequest,
 ) -> Response:
@@ -27,7 +31,20 @@ async def download_excel(
     接收評分項目列表，產出並回傳 .xlsx 檔案。
 
     限制：Teacher / Admin 角色可使用。
+
+    刻意用一般 def 而非 async def：正規化與 openpyxl 產檔都是純
+    CPU 工作，沒有任何 await，FastAPI 會把同步端點放到 threadpool
+    執行，不會凍住 event loop。
     """
+    if len(payload.items) > MAX_RUBRIC_EXPORT_ITEMS:
+        raise HTTPException(
+            status_code=422,
+            detail=t(
+                "rubric.tooManyItemsToExport",
+                max_items=MAX_RUBRIC_EXPORT_ITEMS,
+            ),
+        )
+
     items = normalize_items_for_export(payload.items)
     summary = payload.summary
 

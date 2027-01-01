@@ -92,7 +92,7 @@ If you leave the page with unsaved changes, you are asked to confirm first.
 
 - If you change **Server URI** or **Bind DN**, you must type the **Bind Password** again; both saving and testing are refused otherwise.
 - `ldaps://` and StartTLS always verify the server certificate and its hostname: the host in the Server URI must appear in the certificate's subjectAltName. A private CA must be configured on the server; see the [Deployment guide](/guides/deployment).
-- LDAP accounts get their role from their groups again at every LDAP sign-in, so a role changed by hand on [User Management](/manual/admin-users) is overwritten. If no administrator group is set, accounts that are already administrators are not demoted.
+- LDAP accounts get their role from their groups again at every LDAP sign-in, so a role changed by hand on [User Management](/manual/admin-users) is overwritten. If no administrator group is set, accounts that are already administrators are not demoted. If no teacher group is set, accounts that are already teachers are not demoted to student, but they can still be promoted to administrator if they are in the administrator group. The last active administrator on the platform is not demoted because of group membership.
 - When someone signs in through LDAP with the same email as an existing local account, that account becomes an LDAP account and its password is managed by the directory from then on.
 - LDAP accounts have no local password: on [User Management](/manual/admin-users) they carry an **LDAP** tag and their password field is locked.
 - If the email attribute returns something that is not a valid email address, the sign-in is refused; check **Email Attribute**.

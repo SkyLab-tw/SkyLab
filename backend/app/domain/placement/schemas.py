@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
@@ -41,6 +42,14 @@ class PlacementRequest(BaseModel):
     )
     gpu_required: int = Field(default=0, ge=0, le=16)
     gpu_mapping_id: str | None = Field(default=None, max_length=128)
+    # vGPU 規格（mdev type）：選點要依規格篩掉不支援的節點，並逐 mapping
+    # 算剩餘名額時要帶上規格。沒指定時不篩規格。
+    gpu_mdev_profile: str | None = Field(default=None, max_length=64)
+    # 來源申請單 id 與佔用時段：逐 mapping 的剩餘名額要扣掉時段內未建機的
+    # 同 mapping 申請（排除自己），沒有時段資訊時只看總量。
+    vm_request_id: uuid.UUID | None = Field(default=None)
+    window_start: datetime | None = Field(default=None)
+    window_end: datetime | None = Field(default=None)
     # 模板節點約束：LXC 帶 vztmpl volid、VM 克隆帶範本 VMID。
     # placement 據此把候選節點限制在「拿得到模板」的節點上。
     ostemplate: str | None = Field(default=None, max_length=512)

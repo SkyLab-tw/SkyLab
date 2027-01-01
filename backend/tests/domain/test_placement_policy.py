@@ -25,6 +25,10 @@ def test_zero_weights_are_kept_not_replaced_by_defaults(
         placement_resource_weight_memory=0.0,
         placement_resource_weight_disk=0.0,
     )
+    # 模型與 schema 都以 ge=1.0 擋下小於 1.0 的 margin，所以要在建構後直接
+    # 指派，模擬資料庫裡已有的 0.5 送進 policy 時仍要被夾到下限。
+    config.placement_peak_cpu_margin = 0.5
+    config.placement_peak_memory_margin = 0.5
     monkeypatch.setattr(
         policy.proxmox_config_repo, "get_proxmox_config", lambda _session: config
     )
@@ -41,8 +45,9 @@ def test_zero_weights_are_kept_not_replaced_by_defaults(
     assert tuning.resource_weight_cpu == 0.0
     assert tuning.resource_weight_memory == 0.0
     assert tuning.resource_weight_disk == 0.0
-    # 下限保護照舊：margin 不得低於 1.0
-    assert tuning.peak_cpu_margin == pytest.approx(1.1)
+    # 下限保護：margin 設定為 0.5 時都要被夾到 1.0，不能低估尖峰用量
+    assert tuning.peak_cpu_margin == pytest.approx(1.0)
+    assert tuning.peak_memory_margin == pytest.approx(1.0)
 
 
 def test_missing_values_fall_back_to_defaults(

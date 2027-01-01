@@ -11,6 +11,7 @@ vi.mock("../services/auth", () => ({
 vi.mock("../utils/wsUrl", () => ({ wsBaseUrl: () => "ws://test" }));
 
 import { useClassroomSocket } from "./useClassroomSocket";
+import i18n from "../i18n";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -62,6 +63,25 @@ afterEach(() => {
 function tokenOf(socket) {
   return new URL(socket.url).searchParams.get("token");
 }
+
+function langOf(socket) {
+  return new URL(socket.url).searchParams.get("lang");
+}
+
+test("網址帶使用者選的介面語言，切換語言時重連並帶新語言", () => {
+  const previous = i18n.language;
+  try {
+    i18n.language = "zh-TW";
+    act(() => root.render(<Harness onEvent={() => {}} />));
+    expect(langOf(FakeWebSocket.instances[0])).toBe("zh-TW");
+
+    act(() => i18n.emit("languageChanged", "en"));
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(langOf(FakeWebSocket.instances[1])).toBe("en");
+  } finally {
+    i18n.language = previous;
+  }
+});
 
 test("收到 1008 仍依退避重連，並改用最新的 token", () => {
   act(() => root.render(<Harness onEvent={() => {}} />));

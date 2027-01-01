@@ -237,6 +237,17 @@ def _snapshot(config: PlatformEntryConfig | None) -> dict[str, Any]:
     }
 
 
+def _gateway_has_platform_block(session: object) -> bool:
+    """Gateway 上目前是否還留著平台入口的區塊（停用後應已拿掉卻還在）。"""
+    gateway_ready, _host = _gateway_host(session)
+    if not gateway_ready:
+        return False
+    from app.services.network import gateway_service
+
+    with gateway_service.gateway_client_or_502(session) as client:
+        return nginx.parse_platform_entry(nginx.read_http_config(client)) is not None
+
+
 def save_config(session: object, data: PlatformEntryUpdate) -> PlatformEntryPublic:
     """驗證 → 在 Gateway 上檢查憑證、測試上游 → 寫 DB → 同步 nginx；同步失敗就還原 DB。"""
     from app.repositories import platform_entry as repo
@@ -279,6 +290,15 @@ def save_config(session: object, data: PlatformEntryUpdate) -> PlatformEntryPubl
                 )
             )
 
+    # 從頭到尾都沒啟用、也沒有舊的受管 DNS 紀錄時，是否要同步取決於
+    # Gateway 上是否還留著平台區塊。先探測再寫入：連不上 Gateway 時要回
+    # 502，不能先把新設定存進 DB 再說。資料庫還原到啟用之前的備份時
+    # 沒有設定列，Gateway 上卻可能還留著區塊，所以不論有沒有設定列
+    # 都要探一次；Gateway 尚未設定時探測本身不會連線。
+    gateway_block_present = False
+    if not (data.enabled or previous["enabled"]) and previous_dns is None:
+        gateway_block_present = _gateway_has_platform_block(session)
+
     repo.upsert_platform_entry_config(
         session,  # type: ignore[arg-type]
         enabled=data.enabled,
@@ -289,9 +309,12 @@ def save_config(session: object, data: PlatformEntryUpdate) -> PlatformEntryPubl
         dns_proxied=data.dns_proxied,
     )
 
-    # 啟用中或剛停用都要重寫 http.conf；從頭到尾都沒啟用就只是存欄位
+    # 啟用中或剛停用都要重寫 http.conf；從頭到尾都沒啟用就只是存欄位，
+    # 但 Gateway 上還留著平台區塊（例如第一次啟用時 DNS 失敗、DB 已還原成停用），
+    # 或舊的受管 DNS 紀錄還沒刪掉，就要同步一次把殘留清掉、並重試刪除
     if not (data.enabled or previous["enabled"]):
-        return get_config(session)
+        if previous_dns is None and not gateway_block_present:
+            return get_config(session)
 
     synced = False
     try:
@@ -317,14 +340,20 @@ def save_config(session: object, data: PlatformEntryUpdate) -> PlatformEntryPubl
         _restore_previous(session, previous, resync=synced)
         raise
 
-    _settle_dns_tracking(
+    dns_cleanup_warning = _settle_dns_tracking(
         session,
         previous_dns=previous_dns,
+        previous_domain=previous["domain"],
         domain_changed=domain != previous["domain"],
         enabled=data.enabled,
         new_dns=(dns_zone_id, record_id) if record_id else None,
     )
-    return get_config(session)
+    result = get_config(session)
+    if dns_cleanup_warning:
+        # 儲存本身成功，但舊紀錄還在 Cloudflare 上：把失敗訊息帶回管理員畫面，
+        # 不要只留在後端日誌。GET 的結果不帶這個欄位。
+        result = result.model_copy(update={"dns_cleanup_warning": dns_cleanup_warning})
+    return result
 
 
 def _restore_previous(session: object, previous: dict[str, Any], *, resync: bool) -> None:
@@ -400,15 +429,19 @@ def _settle_dns_tracking(
     session: object,
     *,
     previous_dns: tuple[str, str] | None,
+    previous_domain: str,
     domain_changed: bool,
     enabled: bool,
     new_dns: tuple[str, str] | None,
-) -> None:
+) -> str | None:
     """記下新的受管紀錄，並收掉不再用的舊紀錄。
 
     停用或換網域後，舊網域的紀錄仍指著 Gateway 卻沒人接，所以刪掉。同一個
     網域但這次 DNS 不歸 SkyLab 管（例如 Cloudflare 設定被拿掉）就保留原紀錄，
     不然正在用的入口會直接斷掉。
+
+    舊紀錄刪不掉時回傳要顯示給管理員的訊息：換網域後追蹤只能記新的紀錄，
+    舊紀錄的識別資訊在這裡就遺失了，不提示的話管理員會以為已經刪乾淨。
     """
     from app.repositories import platform_entry as repo
     from app.services.network import cloudflare_service
@@ -417,8 +450,9 @@ def _settle_dns_tracking(
         previous_dns is not None and enabled and not domain_changed and new_dns is None
     )
     if keep_previous:
-        return
+        return None
 
+    cleanup_warning: str | None = None
     if previous_dns is not None and previous_dns != new_dns:
         old_zone_id, old_record_id = previous_dns
         try:
@@ -431,6 +465,16 @@ def _settle_dns_tracking(
             logger.exception(
                 "平台入口舊的 DNS 紀錄 %s 刪除失敗，請到 Cloudflare 手動移除", old_record_id
             )
+            cleanup_warning = t(
+                "gateway.platformEntryDnsCleanupFailed",
+                domain=previous_domain,
+                record_id=old_record_id,
+            )
+
+    if cleanup_warning is not None and new_dns is None:
+        # 還沒有新的受管紀錄可接手時，保留舊的 zone／record id：下次儲存才能
+        # 再重試刪除。清掉追蹤就等於系統從此不記得那筆紀錄，再存也不會重試。
+        return cleanup_warning
 
     zone_id, record_id = new_dns if new_dns is not None else ("", "")
     if previous_dns != new_dns:
@@ -439,6 +483,7 @@ def _settle_dns_tracking(
             zone_id=zone_id,
             record_id=record_id,
         )
+    return cleanup_warning
 
 
 # ─── 狀態 ────────────────────────────────────────────────────────────────────

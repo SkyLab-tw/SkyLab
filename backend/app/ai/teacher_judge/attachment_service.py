@@ -13,6 +13,7 @@ from sqlmodel import Session, col, select
 
 from app.ai.teacher_judge.config import settings
 from app.ai.teacher_judge.schemas import TeacherJudgeSessionAttachmentPublic
+from app.core.i18n import t
 from app.models.teacher_judge_attachment import (
     TeacherJudgeAttachmentStatus,
     TeacherJudgeMessageAttachment,
@@ -23,7 +24,7 @@ from app.services.rubric_parser import parse_document
 logger = logging.getLogger(__name__)
 
 ATTACHMENT_ROOT = Path(__file__).resolve().parents[4] / "data" / "teacher-judge" / "attachments"
-ALLOWED_SUFFIXES = {".md", ".txt", ".doc", ".docx", ".pdf"}
+ALLOWED_SUFFIXES = {".md", ".txt", ".docx", ".pdf"}
 MAX_ATTACHMENT_COUNT = 5
 # Keep a single attachment small enough to coexist with rubric and chat history
 # in the model context window. The original file remains available on disk.
@@ -97,7 +98,7 @@ def get_pending_attachments(
     attachment_ids: list[uuid.UUID],
 ) -> list[TeacherJudgeSessionAttachment]:
     if len(set(attachment_ids)) != len(attachment_ids):
-        raise HTTPException(status_code=400, detail="附件不可重複。")
+        raise HTTPException(status_code=400, detail=t("attachment.duplicate"))
     if not attachment_ids:
         return []
     rows = list(
@@ -110,11 +111,11 @@ def get_pending_attachments(
     )
     by_id = {row.id: row for row in rows}
     if len(rows) != len(attachment_ids):
-        raise HTTPException(status_code=400, detail="附件不存在或不屬於目前檢查。")
+        raise HTTPException(status_code=400, detail=t("attachment.not_found"))
     if _sent_attachment_ids(db, attachment_ids):
-        raise HTTPException(status_code=409, detail="附件已經附加到其他訊息。")
+        raise HTTPException(status_code=409, detail=t("attachment.already_attached"))
     if any(row.status != TeacherJudgeAttachmentStatus.ready for row in rows):
-        raise HTTPException(status_code=409, detail="附件尚未完成解析。")
+        raise HTTPException(status_code=409, detail=t("attachment.not_ready"))
     return [by_id[attachment_id] for attachment_id in attachment_ids]
 
 
@@ -131,33 +132,43 @@ def create_attachment(
     suffix = _suffix(original_filename)
     if suffix not in ALLOWED_SUFFIXES:
         allowed = ", ".join(sorted(ALLOWED_SUFFIXES))
-        raise ValueError(f"附件格式不支援，請使用：{allowed}。")
+        raise ValueError(t("attachment.unsupported_format", allowed=allowed))
     max_size = settings.VLLM_MAX_UPLOAD_SIZE_MB * 1024 * 1024
     if len(file_bytes) > max_size:
-        raise ValueError(f"附件不可超過 {settings.VLLM_MAX_UPLOAD_SIZE_MB} MB。")
+        raise ValueError(
+            t("attachment.too_large", max_mb=settings.VLLM_MAX_UPLOAD_SIZE_MB)
+        )
     if not file_bytes:
-        raise ValueError("附件不可為空白文件。")
+        raise ValueError(t("attachment.empty"))
 
     try:
-        extracted_text = parse_document(original_filename, file_bytes).strip()
+        # PostgreSQL text cannot store NUL; parsers (and UTF-8 text files)
+        # can surface \x00 without failing, so drop it before persisting.
+        extracted_text = parse_document(original_filename, file_bytes).replace(
+            "\x00", ""
+        ).strip()
     except (ValueError, HTTPException):
         raise
     except Exception as exc:
         logger.exception("Teacher Judge attachment parsing failed")
-        raise ValueError("附件解析失敗，請確認文件內容可讀取。") from exc
+        raise ValueError(t("attachment.parse_failed")) from exc
     if not extracted_text:
-        raise ValueError("附件沒有可讀取的文字內容。")
+        raise ValueError(t("attachment.no_readable_text"))
     if len(extracted_text) > MAX_EXTRACTED_CHARS:
         raise ValueError(
-            f"附件解析後超過 {MAX_EXTRACTED_CHARS:,} 字，無法完整分析；"
-            "請拆分文件後重新上傳。本次未儲存附件。"
+            t("attachment.extracted_text_too_large", limit=MAX_EXTRACTED_CHARS)
         )
 
+    resolved_media_type = (media_type or "").strip() or mimetypes.guess_type(
+        original_filename
+    )[0]
     attachment = TeacherJudgeSessionAttachment(
         session_id=session_id,
         uploaded_by=uploaded_by,
         original_filename=original_filename,
-        media_type=media_type or mimetypes.guess_type(original_filename)[0],
+        # Client-supplied Content-Type is untrusted; keep it inside the
+        # column limit instead of failing the commit.
+        media_type=resolved_media_type[:150] if resolved_media_type else None,
         size_bytes=len(file_bytes),
         file_hash=hashlib.sha256(file_bytes).hexdigest(),
         storage_key=f"{uuid.uuid4()}{suffix}",
@@ -169,7 +180,6 @@ def create_attachment(
         target.write_bytes(file_bytes)
         db.add(attachment)
         db.commit()
-        db.refresh(attachment)
     except Exception:
         db.rollback()
         try:
@@ -177,12 +187,15 @@ def create_attachment(
         except OSError:
             logger.warning("Could not remove failed attachment path: %s", target)
         raise
+    # refresh 在 try 之外：commit 成功後 refresh 失敗時資料列與實體檔都已
+    # 落地，不能回滾也不能刪檔，否則附件會指向不存在的檔案。
+    db.refresh(attachment)
     return attachment
 
 
 def delete_attachment(db: Session, attachment: TeacherJudgeSessionAttachment) -> None:
     if _sent_attachment_ids(db, [attachment.id]):
-        raise HTTPException(status_code=409, detail="已送出的訊息附件不可移除。")
+        raise HTTPException(status_code=409, detail=t("attachment.sent_cannot_remove"))
     target = storage_path(attachment)
     db.delete(attachment)
     db.commit()

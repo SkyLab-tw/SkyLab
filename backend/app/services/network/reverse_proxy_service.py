@@ -9,12 +9,21 @@
 """
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session
 
 from app.core.i18n import t
-from app.exceptions import BadRequestError, NotFoundError, ProxmoxError
+from app.exceptions import (
+    BadRequestError,
+    GatewayTimeoutError,
+    NotFoundError,
+    ProxmoxError,
+    UpstreamServiceError,
+)
 from app.schemas.cloudflare import CloudflareZonePublic
 from app.schemas.reverse_proxy import (
     DomainAvailability,
@@ -72,15 +81,29 @@ def build_full_domain(*, zone_name: str, hostname_prefix: str) -> str:
 
 
 def _active_zones(session: object) -> list[CloudflareZonePublic]:
-    """Cloudflare 上狀態為 active 的 zone（最多一頁 100 筆）；錯誤交給呼叫端處理。"""
+    """Cloudflare 上狀態為 active 的 zone（逐頁讀完）；錯誤交給呼叫端處理。
+
+    Cloudflare 的 ``per_page`` 上限是 50，只讀第一頁會漏掉排在後面的 zone。
+    """
     from app.services.network import cloudflare_service
 
-    return cloudflare_service.list_zones(  # type: ignore[arg-type]
-        session=session,
-        page=1,
-        per_page=100,
-        status="active",
-    ).items
+    zones: list[CloudflareZonePublic] = []
+    page = 1
+    total_pages = 1
+    while page <= total_pages:
+        result = cloudflare_service.list_zones(  # type: ignore[arg-type]
+            session=session,
+            page=page,
+            per_page=50,
+            status="active",
+        )
+        zones.extend(result.items)
+        page_info = getattr(result, "page_info", None)
+        total_pages = getattr(page_info, "total_pages", 1) or 1
+        if not result.items:
+            break
+        page += 1
+    return zones
 
 
 def _get_gateway_ready_state(session: object) -> tuple[bool, str | None]:
@@ -156,12 +179,70 @@ def ensure_reverse_proxy_ready(session: object) -> None:
 
 # ─── nginx 同步（核心）────────────────────────────────────────────────────────
 
+# 同一呼叫堆疊裡是否已持有 nginx 設定鎖：_remove_rules 拿鎖之後呼叫
+# _sync_nginx 時，內層不得再拿第二把鎖（獨立連線之間 pg_advisory_xact_lock
+# 不可重入，會互相等待）
+_nginx_config_lock_held: ContextVar[bool] = ContextVar(
+    "reverse_proxy_nginx_config_lock_held", default=False
+)
 
-def _sync_nginx(session: object) -> None:
+
+@contextmanager
+def _nginx_config_write_lock(session: object):
+    """序列化「讀規則清單 → 寫到 Gateway」，寫完就釋放鎖。
+
+    鎖用獨立連線（自己的 Session）持有：``pg_advisory_xact_lock`` 到那個
+    連線的 commit 才釋放，呼叫端的交易（例如班級建機後面還要逐台同步
+    防火牆）不會因為同步完就被提前 commit，鎖也不會跟著呼叫端的長交易
+    一直握著。非 PostgreSQL 或測試替身的 session 沒有獨立連線可開，
+    沿用 ``lock_config_writes`` 在呼叫端 session 上取鎖（非 PostgreSQL
+    時本來就是 no-op）。與 ``nat_service`` 的同名鎖共用同一把 advisory
+    lock，stream.conf／http.conf 的寫入互相序列化。
+    """
+    if _nginx_config_lock_held.get():
+        yield
+        return
+    token = _nginx_config_lock_held.set(True)
+    lock_session: Session | None = None
+    try:
+        from app.services.network import nginx_gateway_service as nginx
+
+        if isinstance(session, Session):
+            bind = session.get_bind()
+            if bind is not None and getattr(bind.dialect, "name", None) == "postgresql":
+                lock_session = Session(bind=getattr(bind, "engine", bind))
+                nginx.lock_config_writes(lock_session)
+            else:
+                nginx.lock_config_writes(session)
+        else:
+            nginx.lock_config_writes(session)
+        yield
+    finally:
+        _nginx_config_lock_held.reset(token)
+        if lock_session is not None:
+            try:
+                lock_session.commit()
+            except Exception:
+                logger.exception("[ReverseProxy] 釋放 nginx 設定鎖的獨立交易 commit 失敗")
+                try:
+                    lock_session.rollback()
+                except Exception:
+                    logger.exception("[ReverseProxy] 釋放 nginx 設定鎖的獨立交易 rollback 失敗")
+            finally:
+                lock_session.close()
+
+
+def _sync_nginx(
+    session: object, *, exclude_rule_ids: frozenset | set | None = None
+) -> None:
     """從 DB 重建 nginx 的 http.conf、驗證並 reload。
 
     系統不簽發憑證：所有 HTTPS 站台共用管理員設定在 Gateway 上的那張
     （``gateway_certificate_service``），還沒設定就掛自簽憑證。
+
+    ``exclude_rule_ids`` 用在撤下規則時：先把「排除待刪規則後的清單」同步
+    到 Gateway，成功才刪 DB。反過來先刪 DB 再同步的話，同步失敗時重試會
+    找不到規則、跳過同步，Gateway 會一直留著已撤下的網域區塊。
     """
     from app.infrastructure.ssh import create_key_client
     from app.repositories import gateway_config as gw_repo
@@ -179,29 +260,42 @@ def _sync_nginx(session: object) -> None:
     private_key_pem = get_decrypted_private_key(config)  # type: ignore[arg-type]
     logger.info(f"[ReverseProxy] 準備同步 domain 規則到 {config.host}:{config.ssh_port}")
 
-    client = create_key_client(
-        config.host,
-        config.ssh_port,
-        config.ssh_user,
-        private_key_pem,
-    )
     try:
-        # 先拿鎖再讀規則清單：避免拿舊清單蓋掉別人剛同步上去的網域
-        nginx.lock_config_writes(session)
-        rules = rp_repo.list_rules(session)  # type: ignore[arg-type]
-        platform = platform_entry_service.load_entry(session)
-        certificate = gateway_certificate_service.load_paths(session)
-        nginx.write_validated_config(
-            client,
-            nginx.NGINX_HTTP_CONF_PATH,
-            nginx.build_http_config(rules, certificate, platform=platform),
+        client = create_key_client(
+            config.host,
+            config.ssh_port,
+            config.ssh_user,
+            private_key_pem,
         )
-        if certificate is None and (
-            any(rule.enable_https for rule in rules)
-            or (platform is not None and platform.enable_https)
-        ):
-            logger.warning("[ReverseProxy] 尚未設定 HTTPS 憑證，HTTPS 網域暫用自簽憑證")
-        logger.info(f"[ReverseProxy] nginx 已同步 {len(rules)} 條 domain 規則並 reload")
+    except Exception as exc:
+        # 連不上 Gateway（逾時、認證失敗、host key 不符）也要回 502，
+        # 不能讓 paramiko／socket 的原始例外落到全域 handler 變 500
+        raise ProxmoxError(t("reverseProxy.nginxSyncFailed", error=exc)) from exc
+    try:
+        # 先拿鎖再讀規則清單：避免拿舊清單蓋掉別人剛同步上去的網域；
+        # 鎖在寫完就釋放（獨立連線），不跟著呼叫端的交易留到 commit
+        with _nginx_config_write_lock(session):
+            # config 是拿鎖前載入的，期間別人可能已換掉憑證路徑：refresh 後
+            # 後面 load_paths 經 session.get 拿到的才是最新的一列
+            refresh = getattr(session, "refresh", None)
+            if callable(refresh):
+                refresh(config)
+            rules = rp_repo.list_rules(session)  # type: ignore[arg-type]
+            if exclude_rule_ids:
+                rules = [r for r in rules if r.id not in exclude_rule_ids]
+            platform = platform_entry_service.load_entry(session)
+            certificate = gateway_certificate_service.load_paths(session)
+            nginx.write_validated_config(
+                client,
+                nginx.NGINX_HTTP_CONF_PATH,
+                nginx.build_http_config(rules, certificate, platform=platform),
+            )
+            if certificate is None and (
+                any(rule.enable_https for rule in rules)
+                or (platform is not None and platform.enable_https)
+            ):
+                logger.warning("[ReverseProxy] 尚未設定 HTTPS 憑證，HTTPS 網域暫用自簽憑證")
+            logger.info(f"[ReverseProxy] nginx 已同步 {len(rules)} 條 domain 規則並 reload")
     except (ProxmoxError, BadRequestError):
         raise
     except Exception as e:
@@ -211,6 +305,50 @@ def _sync_nginx(session: object) -> None:
 
 
 # ─── 公開操作 ──────────────────────────────────────────────────────────────────
+
+
+def _find_managed_dns_record(
+    session: object, *, zone_id: str, domain: str, vmid: int
+) -> tuple[object | None, bool]:
+    """依網域與 vmid 反查本系統建立的受管 DNS 紀錄。
+
+    建立回應逾時／斷線時結果不明，規則也可能在未存下 record id 的情況下
+    被保留下來；兩種情況都需要用網域加註解
+    ``SkyLab reverse proxy vmid=<vmid>`` 反查可能已建立成功的紀錄。
+
+    回傳 ``(record, lookup_ok)``：查到同網域、同型別、註解為
+    ``SkyLab reverse proxy vmid=<vmid>`` 的紀錄就回它；查不到回
+    ``(None, True)``；反查本身失敗回 ``(None, False)`` 並記 ERROR。
+    """
+    from app.services.network import cloudflare_service
+
+    expected_comment = f"SkyLab reverse proxy vmid={vmid}"
+    try:
+        records = cloudflare_service.list_dns_records(  # type: ignore[arg-type]
+            session=session,
+            zone_id=zone_id,
+            page=1,
+            per_page=100,
+            exact_name=domain,
+        ).items
+    except Exception as exc:
+        logger.error(
+            "反查 %s（zone=%s, vmid=%s）的受管 DNS 紀錄失敗，"
+            "可能留下孤兒紀錄，請人工檢查：%s",
+            domain,
+            zone_id,
+            vmid,
+            exc,
+        )
+        return None, False
+    for record in records:
+        if (
+            getattr(record, "name", "").lower() == domain.lower()
+            and getattr(record, "type", "").upper() in _CONFLICTING_RECORD_TYPES
+            and getattr(record, "comment", None) == expected_comment
+        ):
+            return record, True
+    return None, True
 
 
 def apply_reverse_proxy_rule(
@@ -274,6 +412,38 @@ def apply_reverse_proxy_rule(
             domain=domain,
             vmid=vmid,
         )
+    except (GatewayTimeoutError, UpstreamServiceError) as exc:
+        # 回應逾時／斷線時 Cloudflare 端可能已經建好紀錄：不能當成
+        # 「沒有建立」直接刪掉本地規則，否則留下的孤兒紀錄會讓這個
+        # 網域之後每次都以「已被外部使用」被擋下。先反查同名受管
+        # 紀錄，查到就沿用它的 id 繼續；確認沒有才收回本地規則。
+        found, lookup_ok = _find_managed_dns_record(
+            session, zone_id=zone_id, domain=domain, vmid=vmid
+        )
+        if found is not None:
+            record = found
+        elif lookup_ok:
+            try:
+                rp_repo.delete_rule(session, created)  # type: ignore[arg-type]
+            except Exception:
+                logger.exception(
+                    "反向代理規則 %s 建立 DNS 逾時後的回滾刪除也失敗，DB 可能殘留無效規則",
+                    created.id,
+                )
+            raise
+        else:
+            # 反查也失敗：保留剛建好的規則（帶著 domain／zone／vmid），
+            # 讓後續清理還找得到這筆可能留下的孤兒紀錄，不假裝已回滾
+            logger.error(
+                "反向代理規則 %s（%s, zone=%s, vmid=%s）建立 DNS 逾時且反查失敗，"
+                "保留本地規則供後續清理；原始錯誤：%s",
+                created.id,
+                domain,
+                zone_id,
+                vmid,
+                exc,
+            )
+            raise
     except Exception:
         # DNS 建不起來就把剛剛佔位的規則收回，否則這個網域會被一條
         # 永遠不會生效的紀錄卡住
@@ -288,21 +458,34 @@ def apply_reverse_proxy_rule(
 
     created.cloudflare_record_id = record.id
     rp_repo.update_rule(session, created)  # type: ignore[arg-type]
-    try:
-        _sync_nginx(session)
-    except Exception:
-        # 同步失敗（Gateway 連不上、nginx -t 不過…）時收回規則與 DNS 紀錄：
-        # 否則下一次任何人同步成功，這個網域就會在使用者以為失敗的情況下
-        # 上線，重試也會被自己的殘留紀錄擋成「已發布」。
-        _cleanup_managed_dns_record(session, created)
+    # 同步與失敗補償要整段在同一把鎖內：鎖一釋放，正在等鎖的請求就會
+    # 讀到這條規則並寫進 Gateway，接著 DB 的規則被刪掉與 DNS 被清掉，
+    # 就變成「DB 查不到、Gateway 仍在轉發」的孤兒網域。建立 DNS 的步驟
+    # 在鎖外（上面），內層同步沿用外層的鎖（ContextVar 已處理）。
+    with _nginx_config_write_lock(session):
         try:
-            rp_repo.delete_rule(session, created)  # type: ignore[arg-type]
+            _sync_nginx(session)
         except Exception:
-            logger.exception(
-                "反向代理規則 %s 同步失敗後的回滾刪除也失敗，DB 可能殘留無效規則",
-                created.id,
-            )
-        raise
+            # 同步失敗（Gateway 連不上、nginx -t 不過…）時收回規則與 DNS 紀錄：
+            # 否則下一次任何人同步成功，這個網域就會在使用者以為失敗的情況下
+            # 上線，重試也會被自己的殘留紀錄擋成「已發布」。
+            # DNS 清理失敗不可掩蓋原本的同步錯誤，也不可擋住 DB 回滾：DB 規則
+            # 刪掉之後殘留的 DNS 紀錄至少還能從 Cloudflare 頁面手動清。
+            try:
+                _cleanup_managed_dns_record(session, created)
+            except Exception:
+                logger.exception(
+                    "反向代理規則 %s 同步失敗後的 DNS 清理也失敗，DNS 紀錄可能殘留",
+                    created.id,
+                )
+            try:
+                rp_repo.delete_rule(session, created)  # type: ignore[arg-type]
+            except Exception:
+                logger.exception(
+                    "反向代理規則 %s 同步失敗後的回滾刪除也失敗，DB 可能殘留無效規則",
+                    created.id,
+                )
+            raise
     return created
 
 
@@ -345,6 +528,11 @@ def find_zone_for_domain(session: object, domain: str) -> tuple[str, str] | None
 
 
 _CONFLICTING_RECORD_TYPES = frozenset({"A", "AAAA", "CNAME"})
+
+# SkyLab 只會以預設 DNS 目標建立 A 或 CNAME 紀錄（cloudflare_service 的
+# _DEFAULT_REVERSE_PROXY_TARGET_TYPES）；名稱比對退回路徑只認這兩種型別，
+# 否則同名的 TXT／MX／AAAA 等外部紀錄也會被誤標成「本系統建立」。
+_MANAGED_DNS_RECORD_TYPES = frozenset({"A", "CNAME"})
 
 
 def check_domain_availability(
@@ -399,15 +587,11 @@ def check_domain_availability(
         )
 
     if zone_id is None:
+        # 用 find_zone_for_domain 分流：只有回 None 才算「不在任何 zone
+        # 內」。Cloudflare 回 4xx（token 失效、限流…）也會丟
+        # BadRequestError，經 resolve_zone_for_domain 會被誤報成 no_zone。
         try:
-            zone_id, prefix = resolve_zone_for_domain(session, clean)
-        except BadRequestError as exc:
-            return DomainAvailability(
-                domain=clean,
-                available=False,
-                reason="no_zone",
-                message=exc.message,
-            )
+            found = find_zone_for_domain(session, clean)
         except Exception as exc:
             logger.warning("網域 %s 的 zone 反查失敗，無法驗證外部衝突: %s", clean, exc)
             return DomainAvailability(
@@ -416,6 +600,14 @@ def check_domain_availability(
                 reason="unverified",
                 message=t("reverseProxy.domainConflictUnverified", domain=clean),
             )
+        if found is None:
+            return DomainAvailability(
+                domain=clean,
+                available=False,
+                reason="no_zone",
+                message=t("reverseProxy.domainZoneNotFound", domain=clean),
+            )
+        zone_id, prefix = found
         # 帶 zone_id 的呼叫端是用 build_full_domain 組的網域，那裡已經擋過多段
         if is_multi_level_prefix(prefix):
             return DomainAvailability(
@@ -436,7 +628,7 @@ def check_domain_availability(
             zone_id=zone_id,
             page=1,
             per_page=100,
-            search=clean,
+            exact_name=clean,
         ).items
     except Exception as exc:
         logger.warning("網域 %s 的 Cloudflare 紀錄查詢失敗，無法驗證外部衝突: %s", clean, exc)
@@ -505,13 +697,20 @@ def annotate_dns_records_with_system_rules(session: object, records: list) -> No
 
     rules = rp_repo.list_rules(session)  # type: ignore[arg-type]
     by_record_id = {r.cloudflare_record_id: r for r in rules if r.cloudflare_record_id}
-    by_domain = {r.domain.lower(): r for r in rules}
+    # 名稱比對只給還沒存下 record id 的規則當退路：已有 id 的規則要靠 id
+    # 對上，否則同名但屬於外部的紀錄（例如管理員手動加的 TXT 驗證紀錄）
+    # 會被誤標成本系統建立。
+    by_domain = {
+        r.domain.lower(): r for r in rules if not r.cloudflare_record_id
+    }
     platform_record_id = platform_entry_service.managed_dns_record_id(session)
     for record in records:
         if platform_record_id and record.id == platform_record_id:
             record.managed_by_system = True
             continue
-        rule = by_record_id.get(record.id) or by_domain.get(record.name.lower())
+        rule = by_record_id.get(record.id)
+        if rule is None and getattr(record, "type", "").upper() in _MANAGED_DNS_RECORD_TYPES:
+            rule = by_domain.get(record.name.lower())
         if rule is None:
             continue
         record.managed_by_system = True
@@ -548,80 +747,130 @@ def apply_reverse_proxy_rule_for_domain(
 def set_rule_indexing(
     session: object, vmid: int, internal_port: int, allow_indexing: bool
 ) -> "ReverseProxyRule":
-    """切換一條對外網址是否讓搜尋引擎收錄：只改旗標再重建 nginx，網址、DNS 與防火牆不動。
+    """切換對外網址是否讓搜尋引擎收錄：只改旗標再重建 nginx，網址、DNS 與防火牆不動。
 
-    Gateway 同步失敗就把旗標改回原值再 raise：不能讓 DB 顯示已改、Gateway 卻還是舊設定。
+    同一個 vmid 與內部 port 可能掛了多個網域（資料表只對 domain 唯一），
+    所以要把這個 port 的所有規則一起改：只取第一筆的話，取到的那筆若已是
+    目標值就會直接回報成功，剩下網域的收錄狀態卻沒變。
+
+    Gateway 同步失敗就把所有改過的旗標改回原值再 raise：不能讓 DB 顯示已改、Gateway 卻還是舊設定。
     """
     from app.repositories import reverse_proxy as rp_repo
 
-    rule = next(
-        (
-            r
-            for r in rp_repo.list_rules_by_vmid(session, vmid)  # type: ignore[arg-type]
-            if r.internal_port == internal_port
-        ),
-        None,
-    )
-    if rule is None:
+    rules = [
+        r
+        for r in rp_repo.list_rules_by_vmid(session, vmid)  # type: ignore[arg-type]
+        if r.internal_port == internal_port
+    ]
+    if not rules:
         raise NotFoundError(
             t("firewall.serviceNotFound", port=internal_port, protocol="tcp")
         )
-    if rule.allow_indexing == allow_indexing:
-        return rule
+    if all(r.allow_indexing == allow_indexing for r in rules):
+        return rules[0]
 
-    previous = rule.allow_indexing
-    rule.allow_indexing = allow_indexing
-    rp_repo.update_rule(session, rule)  # type: ignore[arg-type]
-    try:
-        _sync_nginx(session)
-    except Exception:
-        rule.allow_indexing = previous
-        rp_repo.update_rule(session, rule)  # type: ignore[arg-type]
-        raise
-    return rule
+    changed: list[tuple[object, bool]] = []
+    # 改旗標、同步與失敗還原要整段在同一把鎖內：鎖一釋放，正在等鎖的
+    # 請求就會讀到已改的旗標並寫進 Gateway，接著旗標被還原，就變成
+    # 「DB 是舊值、Gateway 已是新值」。內層同步沿用外層的鎖。
+    with _nginx_config_write_lock(session):
+        try:
+            for rule in rules:
+                if rule.allow_indexing == allow_indexing:
+                    continue
+                changed.append((rule, rule.allow_indexing))
+                rule.allow_indexing = allow_indexing
+                rp_repo.update_rule(session, rule)  # type: ignore[arg-type]
+            _sync_nginx(session)
+        except Exception:
+            for rule, previous in changed:
+                if rule.allow_indexing != previous:
+                    rule.allow_indexing = previous
+                    rp_repo.update_rule(session, rule)  # type: ignore[arg-type]
+            raise
+    return rules[0]
 
 
 def _cleanup_managed_dns_record(session: object, rule) -> None:
+    """刪掉一條規則對應的 Cloudflare DNS 紀錄。
+
+    刪除失敗要往外拋：zone／record id 只存在規則列裡，規則一刪就再也
+    找不到這筆紀錄可以重試，殘留的紀錄又會讓同網域之後被判成外部占用。
+    呼叫端要在刪 DB 之前呼叫，失敗時規則還在，之後可以重試。
+
+    規則未存下 record id 時（建立回應逾時、反查失敗而保留規則的情況），
+    先依網域與 vmid 反查本系統建立的受管紀錄：查到就刪那筆，確認沒有
+    才直接回傳；反查失敗要往外拋，讓規則保留下來之後可以重試。註解不符
+    的同名外部紀錄不可刪。
+    """
     from app.services.network import cloudflare_service
 
-    if not rule.zone_id or not rule.cloudflare_record_id:
+    if not rule.zone_id:
         return
+
+    record_id = rule.cloudflare_record_id
+    if not record_id:
+        found, lookup_ok = _find_managed_dns_record(
+            session, zone_id=rule.zone_id, domain=rule.domain, vmid=rule.vmid
+        )
+        if not lookup_ok:
+            raise UpstreamServiceError()
+        if found is None:
+            return
+        record_id = found.id
 
     try:
         cloudflare_service.delete_reverse_proxy_dns_record(  # type: ignore[arg-type]
             session=session,
             zone_id=rule.zone_id,
-            record_id=rule.cloudflare_record_id,
+            record_id=record_id,
         )
     except Exception as exc:
-        logger.warning("清理 Cloudflare DNS record 失敗 (%s): %s", rule.id, exc)
+        logger.error(
+            "清理 Cloudflare DNS record 失敗 (rule=%s, zone=%s, record=%s): %s",
+            rule.id,
+            rule.zone_id,
+            record_id,
+            exc,
+        )
+        raise
 
 
-def remove_reverse_proxy_rules(session: object, rules: list) -> None:
-    """撤掉指定的幾條反向代理規則（DNS 紀錄、DB，最後同步 nginx）。
+def _remove_rules(session: object, rules: list) -> None:
+    """撤掉指定的幾條反向代理規則：先同步排除後的 nginx、成功才清 DNS、最後刪 DB。
 
-    給「同一次建立多個 port、後面失敗」的整批回滾用：只撤這次建的。
-    DNS 要在刪 DB 之前清：刪掉並 commit 之後就讀不到規則上的 zone／record id。
+    任何一步失敗都往外拋並保留 DB 規則：先同步 nginx 的話，同步失敗時
+    DNS 與 DB 都還在，重試還是找得到規則；清 DNS 失敗時 nginx 已無該網域，
+    但 DB 還在、之後可重試，還原路徑也會再同步一次把網域補回 Gateway。
     """
     from app.repositories import reverse_proxy as rp_repo
 
     if not rules:
         return
-    for rule in rules:
-        _cleanup_managed_dns_record(session, rule)
-        rp_repo.delete_rule(session, rule)  # type: ignore[arg-type]
-    _sync_nginx(session)
+    # 鎖要涵蓋到 DB 刪除為止（delete_rule commit 之前，別人同步還看得到
+    # 待刪規則），所以把整個同步＋清理＋刪除包在鎖內，內層 _sync_nginx
+    # 沿用同一把鎖
+    with _nginx_config_write_lock(session):
+        _sync_nginx(session, exclude_rule_ids={r.id for r in rules})
+        for rule in rules:
+            _cleanup_managed_dns_record(session, rule)
+        for rule in rules:
+            rp_repo.delete_rule(session, rule)  # type: ignore[arg-type]
+
+
+def remove_reverse_proxy_rules(session: object, rules: list) -> None:
+    """撤掉指定的幾條反向代理規則。
+
+    給「同一次建立多個 port、後面失敗」的整批回滾用：只撤這次建的。
+    """
+    _remove_rules(session, rules)
 
 
 def remove_reverse_proxy_rules_for_vmid(session: object, vmid: int) -> None:
     """刪除指定 VM 的所有反向代理規則。"""
     from app.repositories import reverse_proxy as rp_repo
 
-    deleted = rp_repo.delete_rules_by_vmid(session, vmid)  # type: ignore[arg-type]
-    if deleted:
-        for rule in deleted:
-            _cleanup_managed_dns_record(session, rule)
-        _sync_nginx(session)
+    _remove_rules(session, rp_repo.list_rules_by_vmid(session, vmid))  # type: ignore[arg-type]
 
 
 def remove_reverse_proxy_rules_by_internal_port(
@@ -630,13 +879,12 @@ def remove_reverse_proxy_rules_by_internal_port(
     """刪除指定 VM 特定內部 port 的反向代理規則。"""
     from app.repositories import reverse_proxy as rp_repo
 
-    deleted = rp_repo.delete_rules_by_vmid_and_port(  # type: ignore[arg-type]
-        session, vmid, internal_port
-    )
-    if deleted:
-        for rule in deleted:
-            _cleanup_managed_dns_record(session, rule)
-        _sync_nginx(session)
+    rules = [
+        r
+        for r in rp_repo.list_rules_by_vmid(session, vmid)  # type: ignore[arg-type]
+        if r.internal_port == internal_port
+    ]
+    _remove_rules(session, rules)
 
 
 def sync_to_gateway(session: object) -> None:

@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from time import perf_counter
@@ -156,8 +156,12 @@ def save_workflow_message(
     created_by: uuid.UUID | None = None,
 ) -> TeacherJudgeSessionMessage | None:
     """Best-effort persistence for a safe, teacher-facing workflow outcome."""
+    # Capture ids before any commit/rollback: rollback expires persistent
+    # objects, so reading item.id / assistant.id afterwards would re-query
+    # and could raise from this best-effort helper.
+    session_id = item.id
     assistant = TeacherJudgeSessionMessage(
-        session_id=item.id,
+        session_id=session_id,
         role=TeacherJudgeMessageRole.assistant,
         content=redact_message_content(content),
         message_type=TeacherJudgeMessageType.chat,
@@ -168,21 +172,22 @@ def save_workflow_message(
         session.add(assistant)
         session.commit()
         session.refresh(assistant)
+        assistant_id = assistant.id
     except Exception:
         session.rollback()
         logger.exception(
             "Unable to persist Teacher Judge workflow message for session %s",
-            item.id,
+            session_id,
         )
         return None
     try:
-        schedule_summary(session, item, boundary_message_id=assistant.id)
+        schedule_summary(session, item, boundary_message_id=assistant_id)
     except Exception:
         # The message is already durable; a summary scheduling failure must not
         # turn a successful workflow response into an API error.
         logger.exception(
             "Unable to schedule Teacher Judge summary for workflow message %s",
-            assistant.id,
+            assistant_id,
         )
     return assistant
 
@@ -200,6 +205,7 @@ def record_chat_failure(
     status_code: int | None,
     error_message: str,
     request_message_id: uuid.UUID | None = None,
+    metrics: Mapping[str, Any] | None = None,
 ) -> WorkflowMessage:
     """對話處理失敗時：留一則給老師看的失敗訊息，並記一筆失敗的 AI 呼叫。
 
@@ -213,6 +219,8 @@ def record_chat_failure(
         reason_code=(
             "teacher_judge_workflow_timeout"
             if error_message == "workflow_timeout"
+            else "teacher_judge_output_truncated"
+            if error_message == "model_output_truncated"
             else None
         ),
     )
@@ -237,17 +245,29 @@ def record_chat_failure(
             metadata=failure["metadata"],
             created_by=user_id,
         )
+    if metrics is not None:
+        # The model already ran: keep its real usage instead of recording 0.
+        call_metrics: dict[str, Any] = {
+            **metrics,
+            "request_id": ai_request_id,
+            "usage_reported": bool(metrics.get("usage_reported", False)),
+            "response_model": metrics.get("response_model"),
+            "started_at": ai_started_at,
+            "completed_at": datetime.now(timezone.utc),
+        }
+    else:
+        call_metrics = usage_metrics(
+            {},
+            perf_counter() - ai_started,
+            request_id=ai_request_id,
+            started_at=ai_started_at,
+        )
     record_ai_template_call(
         session=session,
         user_id=user_id,
         call_type="teacher_judge_chat",
         model_name=teacher_judge_settings.VLLM_MODEL_NAME,
-        metrics=usage_metrics(
-            {},
-            perf_counter() - ai_started,
-            request_id=ai_request_id,
-            started_at=ai_started_at,
-        ),
+        metrics=call_metrics,
         status="error",
         error_message=error_message,
     )
@@ -261,6 +281,7 @@ def recover_chat_failure(
     user_id: uuid.UUID,
     status_code: int | None,
     error_message: str,
+    metrics: Mapping[str, Any] | None = None,
 ) -> WorkflowMessage | None:
     """Leave a failure message for an admitted request that is still processing."""
     # Roll back partial persistence before checking the durable admission.
@@ -285,6 +306,7 @@ def recover_chat_failure(
         status_code=status_code,
         error_message=error_message,
         request_message_id=admission.request_message_id,
+        metrics=metrics,
     )
 
 
@@ -302,6 +324,13 @@ def admit_chat_message(
     ``on_staged`` receives the admission just before the commit so failure
     recovery can still find the request if the commit or refresh itself fails.
     """
+    if "\x00" in payload.content:
+        # PostgreSQL text columns reject NUL; reject before any DB write
+        # instead of failing at flush() with a 500.
+        raise HTTPException(
+            status_code=422,
+            detail=t("teacherJudgeSessions.messageContainsNullCharacter"),
+        )
     item = get_session(session, teaching_class_id, session_id)
     # Serialize admission across backend workers, then release before model I/O.
     session.exec(
@@ -333,7 +362,7 @@ def admit_chat_message(
             status_code=409,
             detail={
                 "code": "teacher_judge_request_in_progress",
-                "message": "這個檢查仍有 AI 分析進行中，請等待並重新整理回覆後再送出。",
+                "message": t("teacherJudgeSessions.requestInProgress"),
             },
         )
     file = selected_file_for_chat(session, item)
@@ -497,6 +526,25 @@ def persist_chat_reply(
             }
             session.add(user_message)
             session.commit()
+        # The model already ran and spent tokens; record that call before
+        # raising, otherwise recover_chat_failure (which sees processing
+        # cleared / the request gone) would never record it.
+        record_ai_template_call(
+            session=session,
+            user_id=user_id,
+            call_type="teacher_judge_chat",
+            model_name=teacher_judge_settings.VLLM_MODEL_NAME,
+            metrics={
+                **metrics,
+                "request_id": admission.ai_request_id,
+                "usage_reported": bool(metrics.get("usage_reported", False)),
+                "response_model": metrics.get("response_model"),
+                "started_at": admission.ai_started_at,
+                "completed_at": datetime.now(timezone.utc),
+            },
+            status="error",
+            error_message="context_changed",
+        )
         raise HTTPException(
             status_code=409,
             detail={
@@ -520,6 +568,7 @@ def persist_chat_reply(
             status_code=504,
             error_message="workflow_timeout",
             request_message_id=admission.request_message_id,
+            metrics=metrics,
         )
         raise HTTPException(status_code=504, detail=failure["content"])
     item.last_activity_at = get_datetime_utc()

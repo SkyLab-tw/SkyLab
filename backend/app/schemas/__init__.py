@@ -142,7 +142,6 @@ from .resource import (
     SnapshotResponse,
     SSHKeyResponse,
     TemplateSchema,
-    TerminalInfoSchema,
     VMCreateRequest,
     VMCreateResponse,
     VMTemplateSchema,
@@ -237,7 +236,6 @@ __all__ = [
     "BatchActionResultItem",
     # Resource / Proxmox
     "VNCInfoSchema",
-    "TerminalInfoSchema",
     "TemplateSchema",
     "VMTemplateSchema",
     "LXCCreateRequest",

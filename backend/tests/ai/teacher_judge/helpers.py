@@ -8,15 +8,15 @@ from datetime import date
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.ai.teacher_judge import chat_transport
-from app.ai.teacher_judge import service as teacher_judge_service
 from app.models.teacher_judge_file import TeacherJudgeFile
 from app.models.teacher_judge_session import TeacherJudgeSession
+from app.models.teacher_judge_template_command import TeacherJudgeTemplateCommand
 from app.models.teaching_class import TeachingClassWeek
 from tests.utils.class_schedule import any_slot_id
+from tests.utils.sqlite import sqlite_session
 
 
 def patch_teacher_judge_vllm_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -100,11 +100,7 @@ def scripted_vllm(responses: list[object]):
 
 
 def make_session() -> Session:
-    engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
-    )
-    SQLModel.metadata.create_all(engine)
-    return Session(engine)
+    return sqlite_session()
 
 
 def make_teacher_judge_file(db: Session, class_id: uuid.UUID) -> TeacherJudgeFile:
@@ -181,3 +177,29 @@ def activate_script(db: Session, artifact) -> TeacherJudgeSession:
     db.add_all([workspace, artifact])
     db.commit()
     return workspace
+
+
+def python_entrypoint_command() -> TeacherJudgeTemplateCommand:
+    return TeacherJudgeTemplateCommand(
+        template_key="python",
+        command_key="python.run_entrypoint",
+        command_label="執行 Python 程式入口",
+        category="execution",
+        command_template="python3 main.py",
+        description="受控執行 Python 程式並收集結果。",
+        risk_level="executes_code",
+        requires_confirmation=True,
+    )
+
+
+def python_version_command() -> TeacherJudgeTemplateCommand:
+    return TeacherJudgeTemplateCommand(
+        template_key="python",
+        command_key="python.version",
+        command_label="Python 版本",
+        category="runtime",
+        command_template="python3 --version",
+        description="查看 Python 直譯器版本。",
+        risk_level="read_only",
+        requires_confirmation=True,
+    )

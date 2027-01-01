@@ -7,11 +7,11 @@
  * 算 loading；沒有資料時重抓會把 status 改回 pending，兩者每輪都會再觸發一次。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { ipManagementKeys } from "../../../queries/ipManagement";
+import { flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAllocations: vi.fn(),
@@ -40,36 +40,20 @@ vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () =>
 
 const { default: IpManagementPage } = await import("./IpManagementPage");
 
-let root;
-let host;
 let client;
-
-/* TanStack Query 以 macrotask 批次通知：多等幾個 timer tick，確保重試中的 pending 狀態已經 render */
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
 
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.getSubnet.mockResolvedValue(null);
   mocks.getStatus.mockResolvedValue({ configured: false });
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 test("a slow background retry of a never-loaded allocation list stays quiet and does not flash the full-page loader", async () => {
   let rejectRetry;

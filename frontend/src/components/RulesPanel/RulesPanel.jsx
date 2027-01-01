@@ -25,6 +25,7 @@ import ConnectionDialog from "../ConnectionDialog/ConnectionDialog";
 import { readOnlyNodeReason } from "../ConnectionDialog/topologyNodes";
 import useDialogPresence from "../../hooks/useDialogPresence";
 import { useToast } from "../../hooks/useToast";
+import { useQueryView } from "../../hooks/useQueryLoadState";
 import { useConfirm } from "../ConfirmDialog/ConfirmProvider";
 import { useAuth } from "../../contexts/AuthContext";
 import { isAdminUser } from "../../utils/roles";
@@ -60,14 +61,19 @@ export default function RulesPanel({ node, onClose, onChanged, closing = false, 
   const firewallCache = useFirewallCacheUpdater();
   const rules = rulesQuery.data ?? EMPTY;
   const options = optionsQuery.data ?? null;
-  /* 兩份都到齊才顯示；首載失敗顯示錯誤，寫入後的背景重抓失敗保留畫面上的資料（與原本相同） */
-  const noData = rulesQuery.data === undefined || optionsQuery.data === undefined;
-  const fetching = rulesQuery.isFetching || optionsQuery.isFetching;
-  const loading = noData && (rulesQuery.isPending || optionsQuery.isPending || fetching);
-  const failed = noData && (rulesQuery.isError || optionsQuery.isError) && !fetching;
-  const error = failed
-    ? ((rulesQuery.error ?? optionsQuery.error)?.message ?? t("Error.generic", { ns: "common" }))
-    : "";
+  /* 兩份都到齊才顯示；首載失敗顯示錯誤，寫入後的背景重抓失敗保留畫面上的資料。
+     沒有資料時 TanStack Query v5 每次重抓都把 status 改回 pending、清掉 error：
+     直接看 isError／isPending 的話，錯誤會在重抓時閃回載入中，所以兩份都走 useQueryView */
+  const rulesView = useQueryView(rulesQuery);
+  const optionsView = useQueryView(optionsQuery);
+  const loading = rulesView.loading || optionsView.loading;
+  const loadError = rulesView.error ?? optionsView.error;
+  const error = loadError ? (loadError?.message ?? t("Error.generic", { ns: "common" })) : "";
+  /* 重試兩份一起重抓：只重抓失敗的那份，另一份還是舊的錯誤狀態 */
+  const retryLoad = () => {
+    rulesView.retry();
+    optionsView.retry();
+  };
 
   /* 寫入後重抓這台的規則、選項（與資源詳情的迷你拓撲）；重抓失敗不打斷操作 */
   const reload = () => firewallCache.invalidateVm(node.vmid);
@@ -173,7 +179,15 @@ export default function RulesPanel({ node, onClose, onChanged, closing = false, 
       )}
 
       {loading && <LoadingState text={t("RulesPanel.loading")} />}
-      {error   && <p className={styles.errorMsg}>{error}</p>}
+      {error && (
+        <div className={styles.section}>
+          <p className={styles.errorMsg}>{error}</p>
+          <button type="button" className={styles.addBtn} onClick={retryLoad}>
+            <MIcon name="refresh" size={14} />
+            {t("Error.retry", { ns: "common" })}
+          </button>
+        </div>
+      )}
 
       {!loading && !error && (
         <>
@@ -217,10 +231,14 @@ export default function RulesPanel({ node, onClose, onChanged, closing = false, 
                       ? <Badge label={t("RulesPanel.ruleDisabled")} variant="danger" />
                       : <Badge label={rule.action ?? "—"} variant={rule.action === "ACCEPT" ? "success" : "danger"} />}
                     <div className={styles.ruleDetail}>
+                      {/* 用 macro 的規則沒有 proto／dport：只畫方向與動作會看起來像全部放行 */}
+                      {rule.macro  && <Badge label={rule.macro} variant="neutral" />}
                       {rule.source && <span>{rule.source}</span>}
                       {rule.source && rule.dest && <MIcon name="arrow_forward" size={12} />}
                       {rule.dest   && <span>{rule.dest}</span>}
+                      {rule.sport  && <span className={styles.ruleProto}>sport:{rule.sport}</span>}
                       {rule.proto  && <span className={styles.ruleProto}>{rule.proto}{rule.dport ? `:${rule.dport}` : ""}</span>}
+                      {rule.iface  && <span className={styles.ruleProto}>{rule.iface}</span>}
                       {rule.comment && (
                         <span className={styles.ruleComment}>{rule.comment}</span>
                       )}

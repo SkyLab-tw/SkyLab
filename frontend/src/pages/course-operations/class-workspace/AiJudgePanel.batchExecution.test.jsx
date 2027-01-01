@@ -2,7 +2,6 @@
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { TeacherReviewTab } from "./AiJudgePanel";
@@ -10,9 +9,8 @@ import { AiJudgeService } from "../../../services/aiJudge";
 import { ConfirmProvider } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { toast } from "sonner";
+import { host as container, root, setupRoot } from "../../../testUtils";
 
-let root;
-let container;
 let queryClient;
 const pending = (id) => ({
   run_batch_id: id, status: "pending", summary: { targets: 100, completed: 0, failed: 0 },
@@ -33,19 +31,16 @@ beforeEach(() => {
   vi.spyOn(AiJudgeService, "listSessionRunBatches").mockResolvedValue([]);
   vi.spyOn(AiJudgeService, "getSessionRunBatch").mockRejectedValue({ status: 404 });
   vi.spyOn(AiJudgeService, "createSessionScriptSetRun").mockRejectedValue({ status: 408, timeout: true });
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  container.remove();
   vi.useRealTimers();
   notifyManager.setScheduler((callback) => setTimeout(callback, 0));
   queryClient.clear();
   vi.restoreAllMocks();
 });
+
+setupRoot();
 
 async function flush(ms = 50) {
   await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
@@ -100,28 +95,55 @@ test("查詢也暫時失敗時保持阻擋重複執行，稍後自動接回", as
   expect(AiJudgeService.createSessionScriptSetRun).toHaveBeenCalledTimes(1);
 });
 
-test("沒有收到受理回應時，重新確認沿用原批次 ID 與範圍", async () => {
+test("只檢查一位學生逾時後，重新確認仍只送同一位學生與原批次 ID", async () => {
+  AiJudgeService.getSessionProgress.mockResolvedValue({
+    items: [],
+    students: [{ user_id: "user-1", full_name: "學生一號", email: "user-1@example.com" }],
+  });
   await mount();
-  await confirmRun();
+  const studentToggle = [...container.querySelectorAll("button")].find((button) => button.textContent.includes("學生一號"));
+  expect(studentToggle).toBeTruthy();
+  await act(async () => studentToggle.click());
+  await flush();
+  const runStudent = [...container.querySelectorAll("button")].find((button) => button.textContent.includes("檢查這位學生"));
+  expect(runStudent).toBeTruthy();
+  await act(async () => runStudent.click());
+  await flush();
   const first = AiJudgeService.createSessionScriptSetRun.mock.calls[0];
+  expect(first[3].userIds).toEqual(["user-1"]);
   AiJudgeService.createSessionScriptSetRun.mockImplementation(async (_classId, _sessionId, _setId, options) => pending(options.runBatchId));
   const retry = [...container.querySelectorAll("button")].find((button) => button.textContent === "重新確認執行");
+  expect(retry).toBeTruthy();
   await act(async () => retry.click());
   await flush();
   expect(AiJudgeService.createSessionScriptSetRun).toHaveBeenCalledTimes(2);
   expect(AiJudgeService.createSessionScriptSetRun.mock.calls[1]).toEqual(first);
+  expect(AiJudgeService.createSessionScriptSetRun.mock.calls[1][3].userIds).toEqual(["user-1"]);
+  expect(AiJudgeService.createSessionScriptSetRun.mock.calls[1][3].runBatchId).toBe(first[3].runBatchId);
   expect(container.textContent).toContain("準備機器中");
 });
 
-test("重載時從批次清單找到準備中的批次，即使沒有 child run 摘要也接回", async () => {
-  AiJudgeService.listSessionRunBatches.mockResolvedValue([pending("accepted-1")]);
-  AiJudgeService.getSessionRunBatch.mockResolvedValue(pending("accepted-1"));
+test("建立批次後的提示計數以後端摘要為準，不用送出前的學生清單長度", async () => {
+  const success = vi.spyOn(toast, "success");
+  AiJudgeService.getSessionProgress.mockResolvedValue({
+    items: [],
+    students: [
+      { user_id: "user-1", full_name: "學生一號", email: "user-1@example.com", completed_item_ids: ["item-1"], ready_at: "2026-09-08T01:00:00Z" },
+      { user_id: "user-2", full_name: "學生二號", email: "user-2@example.com", completed_item_ids: ["item-1"], ready_at: "2026-09-08T01:00:00Z" },
+    ],
+  });
+  AiJudgeService.createSessionScriptSetRun.mockImplementation(async (_classId, _sessionId, _setId, options) => ({
+    ...pending(options.runBatchId),
+    summary: { targets: 3, students: 1, completed: 0, failed: 0 },
+  }));
   await mount();
-  expect(AiJudgeService.getSessionRunBatch).toHaveBeenCalledWith("class-1", "session-1", "accepted-1");
-  expect(container.textContent).toContain("準備機器中");
-  const run = [...container.querySelectorAll("button")].find((button) => button.textContent.endsWith("一次執行"));
-  expect(run.disabled).toBe(true);
-  expect(AiJudgeService.createSessionScriptSetRun).not.toHaveBeenCalled();
+  const runReady = [...container.querySelectorAll("button")]
+    .find((button) => button.textContent.includes("檢查已回報的學生（2）"));
+  expect(runReady).toBeTruthy();
+  await act(async () => runReady.click());
+  await flush(250);
+  expect(AiJudgeService.createSessionScriptSetRun.mock.calls[0][3].userIds).toEqual(["user-1", "user-2"]);
+  expect(success).toHaveBeenCalledWith("已開始檢查 1 位學生");
 });
 
 test("回應遺失時批次已完成，直接載入結果，不重新建立任務", async () => {

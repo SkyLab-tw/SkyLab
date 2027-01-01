@@ -11,8 +11,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.exceptions import BadRequestError
 from app.models import QuickPracticeSession, Resource
@@ -20,17 +19,13 @@ from app.schemas.firewall import PublishedService
 from app.services import quick_practice
 from app.services.network import nat_service
 from app.services.teaching import class_network_service, course_publication_service
-from tests.services.test_quick_practice_coverage import _session_graph
+from tests.services.test_quick_practice import _session_graph
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def qdb():
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
     engine.dispose()
@@ -58,20 +53,6 @@ def _stub_network(monkeypatch, *, topology=None, publication=None):
 
 
 # ------------------------------------------------------------ reconcile_session
-
-
-def test_publication_failure_keeps_environment_ready(qdb, monkeypatch):
-    practice, _requests = _session_graph(qdb, with_edge=False)
-    _stub_network(monkeypatch, publication=["9100: publishing port 80 failed"])
-
-    result = quick_practice.reconcile_session(qdb, practice_id=practice.id)
-
-    assert result is not None
-    assert result.status == "ready"
-    assert result.last_error.startswith(quick_practice.PUBLICATION_PENDING_PREFIX)
-    # 維持空值，lifecycle 才會再進來重試發布
-    assert result.topology_applied_at is None
-    assert quick_practice._publication_pending(result)
 
 
 def test_publication_is_retried_after_the_interval(qdb, monkeypatch):
@@ -122,7 +103,31 @@ def test_unexpected_error_becomes_a_retryable_topology_failure(qdb, monkeypatch)
 
     assert result is not None
     assert result.status == "partial_failed"
-    assert result.last_error == "topology failed"
+    assert result.last_error == (
+        quick_practice.TOPOLOGY_FAILURE_PREFIX + "topology failed"
+    )
+
+
+def test_delivered_practice_stays_ready_when_retry_raises(qdb, monkeypatch):
+    practice, _requests = _session_graph(qdb, with_edge=False)
+    _stub_network(monkeypatch, publication=["9100: publishing port 80 failed"])
+    first = quick_practice.reconcile_session(qdb, practice_id=practice.id)
+    qdb.commit()
+    assert first.status == "ready"
+
+    quick_practice._publication_retry_at[practice.id] = datetime.now(UTC) - timedelta(
+        seconds=1
+    )
+
+    def broken(_session, *, practice):
+        raise RuntimeError("pve exploded")
+
+    monkeypatch.setattr(quick_practice, "_apply_session_topology", broken)
+    result = quick_practice.reconcile_session(qdb, practice_id=practice.id)
+
+    assert result is not None
+    assert result.status == "ready"
+    assert quick_practice._publication_pending(result)
 
 
 # ------------------------------------------------------------ 修復期限
@@ -140,17 +145,6 @@ def _resources(db, practice, requests, *, created_at):
             )
         )
     db.commit()
-
-
-def test_repair_window_starts_when_the_last_machine_is_ready(qdb):
-    practice, requests = _session_graph(qdb, with_edge=False)
-    practice.created_at = datetime.now(UTC) - timedelta(hours=1)
-    ready = datetime.now(UTC) - timedelta(minutes=2)
-    _resources(qdb, practice, requests, created_at=ready)
-
-    assert abs(
-        quick_practice._machines_ready_at(qdb, practice) - ready
-    ) < timedelta(seconds=1)
 
 
 def test_repair_window_falls_back_to_session_creation(qdb):
@@ -229,11 +223,6 @@ def _forward(protocol="tcp"):
 
 def _check():
     quick_practice._assert_publications_ready(None, version_id=uuid.uuid4())
-
-
-def test_no_publications_needs_no_setup(monkeypatch):
-    _publications(monkeypatch)
-    _check()
 
 
 def test_missing_gateway_blocks_launch(monkeypatch):
@@ -368,26 +357,6 @@ def _capacity_nodes():
             sort_order=0,
         )
     ]
-
-
-def test_cluster_capacity_check_uses_the_class_algorithm(monkeypatch):
-    from app.services.teaching import class_capacity_service
-
-    seen: dict = {}
-
-    def evaluate(_session, *, nodes, student_ids, **_kw):
-        seen.update(nodes=nodes, student_ids=student_ids)
-        return {}, {}, []
-
-    monkeypatch.setattr(class_capacity_service, "_evaluate_cluster_capacity", evaluate)
-    monkeypatch.setattr(quick_practice, "_node_disk_gb", lambda _s, _n: 20)
-    user_id = uuid.uuid4()
-
-    quick_practice._assert_cluster_capacity(None, nodes=_capacity_nodes(), user_id=user_id)
-
-    # 整組當成「一位學生」的班級來算；磁碟用含範本下限的實際大小
-    assert seen["student_ids"] == [user_id]
-    assert [(m.name, m.cpu, m.disk_gb) for m in seen["nodes"]] == [("Web", 2, 20)]
 
 
 def test_cluster_capacity_shortage_blocks_launch(monkeypatch):

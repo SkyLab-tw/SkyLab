@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import uuid
-from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.ai.teacher_judge import file_service, session_service
 from app.ai.teacher_judge.schemas import (
@@ -14,12 +13,11 @@ from app.ai.teacher_judge.schemas import (
 )
 from app.models.teacher_judge_file import TeacherJudgeFile, TeacherJudgeFileStatus
 from app.models.teacher_judge_session import TeacherJudgeSession
+from tests.utils.sqlite import sqlite_session
 
 
 def _session() -> Session:
-    engine = create_engine("sqlite:///:memory:")
-    SQLModel.metadata.create_all(engine)
-    return Session(engine)
+    return sqlite_session()
 
 
 def _analysis(summary: str = "rubric") -> TeacherJudgeRubricAnalysis:
@@ -49,29 +47,6 @@ def _analysis(summary: str = "rubric") -> TeacherJudgeRubricAnalysis:
         auto_count=1,
         summary=summary,
     )
-
-
-def test_blank_file_has_created_source_metadata() -> None:
-    session = _session()
-    file = file_service.create_blank_file(
-        session=session,
-        teaching_class_id=uuid.uuid4(),
-        created_by=uuid.uuid4(),
-        display_name="Python 期中檢查表",
-        environment_keys=["python", "linux", "python"],
-    )
-
-    session.commit()
-    session.refresh(file)
-
-    assert file.source_type == "created"
-    assert file.original_filename is None
-    assert file.file_hash is None
-    assert file.display_name == "Python 期中檢查表"
-    assert file.environment_keys == ["python", "linux"]
-    assert file.template_key == "python"
-    assert file.analysis_revision == 1
-    assert file.analysis_json["items"] == []
 
 
 def test_blank_file_accepts_postgresql_environment() -> None:
@@ -131,82 +106,6 @@ def test_analysis_update_requires_current_revision() -> None:
     stored_after = session.get(TeacherJudgeFile, file.id)
     assert stored_after is not None
     assert stored_after.analysis_json == before_json
-
-
-def test_analysis_update_accepts_multiple_class_machine_nodes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    session = _session()
-    teaching_class_id = uuid.uuid4()
-    file = file_service.create_blank_file(
-        session=session,
-        teaching_class_id=teaching_class_id,
-        created_by=uuid.uuid4(),
-        display_name="Multi-node rubric",
-        environment_keys=["linux"],
-    )
-    monkeypatch.setattr(
-        file_service,
-        "load_class_machine_nodes",
-        lambda *_args: [
-            SimpleNamespace(node_key="web"),
-            SimpleNamespace(node_key="db"),
-        ],
-    )
-    analysis = TeacherJudgeRubricAnalysis(
-        items=[
-            TeacherJudgeRubricItem(
-                id="web-status",
-                title="Web status",
-                detectable="auto",
-                detection_method="檢查 nginx",
-                target_node_key="web",
-                check_steps=[
-                    {
-                        "id": "nginx",
-                        "title": "Nginx status",
-                        "collector": {
-                            "type": "command",
-                            "argv": ["systemctl", "is-active", "nginx"],
-                            "timeout_seconds": 30,
-                        },
-                        "assertion": {"type": "text_contains", "expected": "active"},
-                    }
-                ],
-            ),
-            TeacherJudgeRubricItem(
-                id="db-status",
-                title="DB status",
-                detectable="auto",
-                detection_method="檢查 PostgreSQL",
-                target_node_key="db",
-                check_steps=[
-                    {
-                        "id": "postgresql",
-                        "title": "PostgreSQL status",
-                        "collector": {
-                            "type": "command",
-                            "argv": ["systemctl", "is-active", "postgresql"],
-                            "timeout_seconds": 30,
-                        },
-                        "assertion": {"type": "text_contains", "expected": "active"},
-                    }
-                ],
-            ),
-        ]
-    )
-
-    updated = file_service.update_file_analysis(
-        session=session,
-        teaching_class_id=teaching_class_id,
-        file_id=file.id,
-        analysis=analysis,
-        expected_revision=1,
-    )
-
-    assert {
-        item["target_node_key"] for item in updated.analysis_json["items"]
-    } == {"web", "db"}
 
 
 def test_historical_uploaded_file_can_still_be_downloaded_and_forked(

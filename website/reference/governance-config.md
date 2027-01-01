@@ -24,7 +24,7 @@ For every machine with an expiry date, the lifecycle task warns the owner before
 | --- | --- | --- | --- |
 | `ttl_enabled` | `true` | | Master switch. When off, expired machines are left running. |
 | `expiry_warn_days` | `3` | 1–30 | Days before expiry at which the owner is notified. |
-| `expiry_grace_delete_days` | `7` | 0–90 | Days after expiry before the stopped machine is queued for deletion. `0` deletes at expiry. |
+| `expiry_grace_delete_days` | `7` | 0–90 | Days after expiry before the stopped machine is queued for deletion. `0` deletes at expiry. Exception: a machine restored from the recycle bin is kept for at least `expiry_warn_days` days after the restore, and if it had already expired, for the longer of the two settings. |
 
 ## Idle detection
 
@@ -47,7 +47,7 @@ A running machine that has been up for the whole observation window and whose av
 
 ## Mining detection
 
-Sustained CPU saturation over the window is treated as a suspected mining incident: an evidence snapshot is taken, the machine is paused, an alert is opened and the administrators and the teachers of the owner's classes are e-mailed. Class machines and GPU machines get the evidence snapshot but are never paused automatically. Suspending the account is always a manual decision on the Monitoring page.
+Sustained CPU saturation over the window is treated as a suspected mining incident: an evidence snapshot is taken, the machine is paused, an alert is opened and the administrators and the teachers of the owner's classes are e-mailed. Class machines and GPU machines get the evidence snapshot but are never paused automatically. After an automatic pause, only an administrator can start the machine again, until an administrator has reviewed the incident and released the machine (see [Resource Monitoring](/manual/monitoring)). Suspending the account is always a manual decision on the Monitoring page.
 
 | Field | Default | Range | Effect |
 | --- | --- | --- | --- |

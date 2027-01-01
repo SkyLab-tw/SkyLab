@@ -45,6 +45,17 @@ export const NAMESPACES = [
   "network",
 ];
 
+/**
+ * 非預設語言 chunk 載不到時的重試上限。不要用 i18next 預設值（5 次、每次
+ * 等待加倍，全部失敗要等約 10.9 秒）：main.jsx 等 i18nReady 才渲染，第一次
+ * 開頁會白畫面這麼久；切換語言也同樣卡住。2 次重試（等 300＋600 毫秒）
+ * 擋得住短暫的載入失敗，全部失敗後狀態記 0，下次再選同一語言仍會重新載入。
+ */
+export const LAZY_LOCALE_RETRY_OPTIONS = {
+  maxRetries: 2,
+  retryTimeout: 300,
+};
+
 /** 瀏覽器的偏好語言，依使用者排的順序；讀不到時是空陣列 */
 function browserLanguages() {
   if (typeof navigator === "undefined") return [];
@@ -81,6 +92,20 @@ function initialLanguage() {
 // 非預設語言的語系檔：vite 會把每個 JSON 拆成獨立 chunk，用到才下載
 const lazyLocales = import.meta.glob(["../locales/en/*.json", "../locales/ja/*.json"]);
 
+/**
+ * 載入一個非預設語言的命名空間，結果以 backend 的 callback 回報。
+ * 失敗時必須連同真值（空物件）一起回報錯誤：i18next 的 Connector 只有在
+ * 錯誤與資料同時存在時才會重試，全部重試失敗後把狀態記成 0，下次切換
+ * 語言還會再載入；若只回報錯誤（資料為 null），狀態會被記成 -1，之後
+ * changeLanguage 直接略過，同一分頁裡再選同一語言也不會重試。
+ */
+export function loadLazyLocale(load, callback) {
+  load().then(
+    (mod) => callback(null, mod.default ?? mod),
+    (error) => callback(error, {}),
+  );
+}
+
 const lazyLocaleBackend = {
   type: "backend",
   init() {},
@@ -91,10 +116,7 @@ const lazyLocaleBackend = {
       callback(null, {});
       return;
     }
-    load().then(
-      (mod) => callback(null, mod.default ?? mod),
-      (error) => callback(error, null),
-    );
+    loadLazyLocale(load, callback);
   },
 };
 
@@ -129,6 +151,7 @@ export const i18nReady = i18n.use(lazyLocaleBackend).use(initReactI18next).init(
   defaultNS: "common",
   interpolation: { escapeValue: false },
   returnEmptyString: false,
+  ...LAZY_LOCALE_RETRY_OPTIONS,
 });
 
 /**

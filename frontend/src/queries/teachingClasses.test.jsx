@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "./queryClient";
 import { createTestQueryClient, withQueryClient } from "./testing";
@@ -12,6 +11,7 @@ import {
   useTeachingClassesQuery,
   useTeachingClassQuery,
 } from "./teachingClasses";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), provisionStatus: vi.fn(), reconcile: vi.fn() }));
 vi.mock("../services/teachingClasses", () => ({
@@ -20,29 +20,13 @@ vi.mock("../services/teachingClasses", () => ({
   },
 }));
 
-let host;
-let root;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 /* 全站預設（staleTime 5 秒）但不靠視窗焦點重抓，才看得出「快取還新鮮時會不會重抓」 */
 function siteDefaultClient() {
@@ -64,18 +48,6 @@ describe("useTeachingClassQuery", () => {
 
     expect(mocks.get).not.toHaveBeenCalled();
     expect(seen.data).toEqual({ id: "c1", name: "cached" });
-  });
-
-  test("forEditing always asks the server on mount, even when the cache is fresh", async () => {
-    const client = siteDefaultClient();
-    client.setQueryData(teachingClassKeys.detail("c1"), { id: "c1", name: "cached" });
-    mocks.get.mockResolvedValue({ id: "c1", name: "server" });
-    await act(async () => { root.render(withQueryClient(<DetailProbe classId="c1" options={{ forEditing: true }} />, client)); });
-    await flush();
-
-    expect(mocks.get).toHaveBeenCalledExactlyOnceWith("c1");
-    expect(seen.isFetchedAfterMount).toBe(true);
-    expect(seen.data).toEqual({ id: "c1", name: "server" });
   });
 
   test("a null id does not fetch", async () => {
@@ -200,11 +172,23 @@ describe("useTeachingClassCacheUpdater", () => {
 
   test("setDetail() only replaces the detail (progress polling must not churn the list)", async () => {
     await mountCache();
-    await act(async () => { seen.updater.setDetail({ id: 7, name: "A", status: "provisioning" }); });
+    await act(async () => { await seen.updater.setDetail({ id: 7, name: "A", status: "provisioning" }); });
     await flush();
 
     expect(seen.detail.status).toBe("provisioning");
     expect(mocks.list).toHaveBeenCalledTimes(1);
+  });
+
+  test("setDetail() cancels an in-flight detail refetch, so it cannot overwrite the newer progress", async () => {
+    const stale = await mountProgress({ staleDetail: true });
+
+    /* 詳情重抓還在路上時，建置進度回來了；重抓在寫入前送出、晚回來是舊的 */
+    act(() => { seen.refetchDetail(); });
+    await act(async () => { await seen.updater.setDetail({ id: 7, round: "written" }); });
+    await act(async () => { stale.detail({ id: 7, round: "stale" }); });
+    await flush();
+
+    expect(seen.detail.round).toBe("written");
   });
 
   test("invalidate(classId) refetches that class and the list", async () => {

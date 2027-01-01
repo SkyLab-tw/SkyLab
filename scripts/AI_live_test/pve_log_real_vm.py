@@ -613,7 +613,13 @@ def build_live_deps(session: Any, vmid: int, requester_holder: dict[str, Any]) -
                 AuditLog.user_id == (requester_user.id if requester_user else None),
             )
         ).all()
-        return [{"action": row.action, **parse_audit_details(row.details)} for row in rows]
+        # started 是同一次執行的前置標記，不是另一次執行；稽核比對按完成列計數。
+        parsed_rows = []
+        for row in rows:
+            parsed = {"action": row.action, **parse_audit_details(row.details)}
+            if not str(parsed.get("outcome", "")).endswith(" started"):
+                parsed_rows.append(parsed)
+        return parsed_rows
 
     return LiveDeps(
         chat=chat,

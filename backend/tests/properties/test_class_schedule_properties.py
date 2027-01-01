@@ -4,7 +4,6 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo
 
-import pytest
 from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
@@ -453,7 +452,7 @@ def _falls_in_dst_gap(scenario: dict) -> bool:
 def test_boot_windows_cover_meetings_in_daylight_saving_zones(scenario: dict) -> None:
     """有日光節約的時區，開機時段同樣涵蓋每一次還沒結束的上課。
 
-    上課時間落在跳過的那一小時的情形另由下一個測試處理（已知會漏）。
+    上課時間落在跳過的那一小時的情形另由下一個測試處理。
     """
     assume(not _falls_in_dst_gap(scenario))
     _check_windows_cover_meetings(scenario)
@@ -474,22 +473,16 @@ _NEW_YORK_GAP = {
 }
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="日光節約跳過的那一小時排了課，換成 UTC 後順序顛倒，合併時漏掉後一段的開頭",
-)
 @example(scenario=_NEW_YORK_GAP)
 @settings(max_examples=50)
 @given(scenario=boot_scenarios(dst_zones))
 def test_boot_windows_cover_meetings_scheduled_in_a_dst_gap(scenario: dict) -> None:
     """上課時間落在日光節約跳過的那一小時，開機時段仍要涵蓋同一天之後的每一次課。
 
-    反例：紐約 2026-03-08（週日）有 02:30–02:50 與 03:10–04:00 兩段課。02:30
+    紐約 2026-03-08（週日）有 02:30–02:50 與 03:10–04:00 兩段課。02:30
     當天不存在，``datetime.combine`` 以 fold=0 解讀成 EST，換成 UTC 是 07:30；
-    03:10 EDT 卻是 07:10 UTC。``_boot_windows`` 依當地時間排序後逐段合併，假設
-    UTC 起點也是遞增的，所以合併出 07:30–08:00，03:10 那堂課的前 20 分鐘機器
-    還沒開。函式說明：「每次上課的時段是『上課前 lead_minutes 分鐘』到『下課後
-    grace_minutes 分鐘』」，兩次上課重疊時合併成一段，不該漏掉任何一段。
+    03:10 EDT 卻是 07:10 UTC。開機時段依 UTC 排序後合併，要涵蓋 07:10
+    開頭的那一段，不該只從 07:30 開始。
     """
     _check_windows_cover_meetings(scenario)
 

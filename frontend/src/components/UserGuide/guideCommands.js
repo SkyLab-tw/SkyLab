@@ -62,13 +62,3 @@ export function peekArrivalCommand(pathname) {
 export function clearArrivalCommand(command) {
   if (!command || arrival?.command === command) arrival = null;
 }
-
-/**
- * 「到某一頁做某個命令」：已經在那一頁就立刻做，否則記下來等換頁。
- * 回傳是否已經立刻執行，呼叫端據此決定還要不要換頁。
- */
-export function runGuideCommandAt(targetPath, currentPath, command) {
-  if (guidePathOf(targetPath) === guidePathOf(currentPath)) return executeGuideCommand(command);
-  requestGuideOnArrival(targetPath, command);
-  return false;
-}

@@ -23,11 +23,17 @@
 5. 按「儲存」，Zone 清單隨即載入。
 6. 按頁首的「測試連線」檢查 Token。這只會驗證設定是否有效，不會修改任何 DNS 紀錄。
 
-頁首下方的狀態列會顯示「已連線」、帳號（縮短顯示，滑鼠移上去可看完整內容）與上次驗證的時間。
+頁首下方的狀態列會顯示「已連線」、帳號（較長時會縮短顯示，滑鼠移上去可看完整內容）與上次驗證的時間。
 
 之後要修改設定時，按頁首的「連線設定」。「API Token」留空表示沿用目前的 Token。
 
 ![連上 Cloudflare（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s01.webp)
+
+### 變更預設 DNS 目標後重新套用
+
+變更「預設 DNS Target 類型」或「預設 DNS Target 值」不會自動更新 SkyLab 已經建立的紀錄。儲存之後，若仍有受管紀錄指向舊目標，Zone 清單上方會出現提示「預設 DNS 目標已變更：仍有 `<n>` 筆受管紀錄指向舊目標，請重新套用。」（無法確認時，提示會改說無法確認既有受管紀錄是否仍指向舊目標。）按「重新套用預設 DNS 目標」即可把這些紀錄指向新目標。若有紀錄套用失敗，提示會保留失敗的筆數，畫面也會告知成功與失敗各幾筆。提示只在儲存後出現，離開或重新整理這一頁就會消失，請當下就按重新套用。
+
+![變更預設 DNS 目標後重新套用](/manual-shots/zh-TW/domain/s02.webp)
 
 ### 瀏覽 Zone 的 DNS 紀錄
 
@@ -40,7 +46,7 @@
    - 「Proxied」或「DNS only」：流量是否經過 Cloudflare。
 5. 要找某筆紀錄時，在搜尋框輸入名稱的一部分並按 Enter。
 
-![瀏覽 Zone 的 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s02.webp)
+![瀏覽 Zone 的 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s03.webp)
 
 ### 新增 DNS 紀錄
 
@@ -48,17 +54,17 @@
 2. 選擇「類型」（A、AAAA、CNAME、TXT、MX 或 NS），設定「TTL」（1 代表 Auto）。
 3. 填入「名稱」（例如 `www` 或 `www.example.com`）與「內容」（例如 IP 位址）。
 4. MX 紀錄還要填「優先順序」。
-5. 視需要填寫「備註」，並勾選「經由 Cloudflare Proxy（橘色雲）」。
+5. 視需要填寫「備註」。A、AAAA 與 CNAME 紀錄還可以勾選「經由 Cloudflare Proxy（橘色雲）」。
 6. 按「儲存」。
 
-![新增 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s03.webp)
+![新增 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s04.webp)
 
 ### 編輯或刪除 DNS 紀錄
 
 1. 按紀錄上的編輯按鈕，修改欄位後按「儲存」。清空「備註」會移除備註。
 2. 按紀錄上的刪除按鈕，再按「刪除」確認。此操作無法復原。
 
-![編輯或刪除 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s04.webp)
+![編輯或刪除 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s05.webp)
 
 ### 讓機器擁有自己的網址
 
@@ -70,7 +76,7 @@
 
 新的紀錄之後會出現在這裡，並帶有「本系統 · VM」徽章。在防火牆頁刪除那條連線時，它的 DNS 紀錄也會一併刪除。
 
-![讓機器擁有自己的網址（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s05.webp)
+![讓機器擁有自己的網址（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s06.webp)
 
 ## 欄位與選項
 
@@ -86,7 +92,7 @@
 | TTL | 存活時間（秒） | 1 代表 Auto |
 | 優先順序 | MX 優先順序 | 只有 MX 需要，0–65535，預設 10 |
 | 備註 | 隨紀錄存在 Cloudflare 的文字 | 選填 |
-| 經由 Cloudflare Proxy（橘色雲） | 讓紀錄經 Cloudflare 提供服務；名稱在 Zone 底下有兩層以上時，Cloudflare 免費憑證涵蓋不到，表單會提醒 | 預設不勾選 |
+| 經由 Cloudflare Proxy（橘色雲） | 讓紀錄經 Cloudflare 提供服務；勾選代理、且名稱在 Zone 底下有兩層以上時，Cloudflare 免費憑證涵蓋不到，表單會提醒 | 預設不勾選；只有 A、AAAA、CNAME 紀錄，以及既有的 HTTPS、SVCB 紀錄可以勾選 |
 
 ## 限制與注意事項
 

@@ -23,7 +23,7 @@ GPU 管理列出各 PVE 連線上設定好的 PCI 資源映射（GPU 映射）�
 
 ### 看懂映射列
 
-1. **Mapping**：使用者在申請表單中選的映射名稱。下方小字標出 **SR-IOV** 或 **Passthrough**；使用 vGPU 時還會顯示 mdev 型號與每顆分配的 VRAM，例如「(4 GB/顆)」。
+1. **Mapping**：使用者在申請表單中選的映射名稱。下方小字標出 **SR-IOV**、**Passthrough**、**vGPU** 或 **類型不明**；vGPU 是不走 SR-IOV 的 mdev 卡，一張卡切給多台 VM；PVE 的 mdev 查詢失敗、無法判定類型時顯示「類型不明」。使用 vGPU 時還會顯示 mdev 型號與每顆分配的 VRAM，例如「(4 GB/顆)」。
 2. **描述**：在 PVE 設定的描述。
 3. **節點 / PCI**：這組映射包含的每個節點與 PCI 位址。
 4. **可用 / 總數**：還能分配的實例數與總容量。
@@ -60,7 +60,7 @@ GPU 管理列出各 PVE 連線上設定好的 PCI 資源映射（GPU 映射）�
 | 欄位 | 意義 | 備註 |
 | --- | --- | --- |
 | Mapping | PVE PCI 資源映射的名稱 | 申請表單的 GPU 選項會顯示給使用者 |
-| SR-IOV / Passthrough | GPU 的分享方式 | SR-IOV 把一張卡切成多個 VF；Passthrough 把整個裝置給一台 VM |
+| SR-IOV / Passthrough / vGPU / 類型不明 | GPU 的分享方式 | SR-IOV 把一張卡切成多個 VF；Passthrough 把整個裝置給一台 VM；vGPU 是不走 SR-IOV 的 mdev 卡，一張卡切給多台 VM；類型不明表示 PVE 的 mdev 查詢失敗，無法判定類型 |
 | mdev 型號 | 映射的 vGPU 型號 | 已知時附上每顆的 VRAM |
 | 可用 / 總數 | 可用實例數 / 總容量 | SR-IOV 的總數可能少於 VF 數 |
 | 使用中 VM | 設定中使用這組映射的 VM | 綠點＝執行中 |

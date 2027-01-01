@@ -152,6 +152,14 @@ class SpecChangeRequest(SQLModel, table=True):
     apply_error: str | None = Field(
         default=None, description="最近一次套用失敗的原因（成功後清空）"
     )
+    # 平台已把機器關機、套用結束後還要開回來：送出關機前寫入，成功開回來
+    # 或確認不該開之後清掉。行程中斷或失敗重試時，區域變數已不見，靠這個
+    # 標記加目前電源狀態決定結束後要不要開機。
+    apply_restart_pending: bool = Field(
+        default=False,
+        sa_column=Column(sa.Boolean, nullable=False, server_default=sa.false()),
+        description="平台已關機，套用結束後待開機",
+    )
 
     # 顯卡調整（change_type=gpu）：機器要先搬到哪個節點才放得下；None＝不搬
     target_node: str | None = Field(

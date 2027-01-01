@@ -12,10 +12,12 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,8 @@ from app.exceptions import (
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
+    ProxmoxError,
+    PveTaskFailedError,
 )
 from app.infrastructure.proxmox import (
     get_connection_id_for_node,
@@ -51,9 +55,12 @@ from app.models import (
     CourseEnvironment,
     CourseEnvironmentNode,
     CourseEnvironmentVersion,
+    QuickPracticeSession,
+    QuickPracticeSessionMachine,
     Resource,
     TaskRecord,
     TaskRecordStatus,
+    TeachingClassMachineNode,
     TemplateAttachment,
     User,
     VMRequest,
@@ -63,6 +70,7 @@ from app.models import (
 )
 from app.models.trash import get_with_trashed, with_trashed
 from app.repositories import batch_provision as batch_provision_repo
+from app.repositories import mining as mining_repo
 from app.repositories import task_record as task_record_repo
 from app.repositories import vm_template as template_repo
 from app.schemas.template import (
@@ -72,7 +80,8 @@ from app.schemas.template import (
     VMTemplateUpdate,
 )
 from app.services.recycle_bin.core import clear_trashed, mark_trashed
-from app.services.resource import reset_service
+from app.services.resource import operation_lease_service, reset_service
+from app.services.security import mining_guard
 from app.services.template import template_files
 from app.services.user import audit_service
 from app.services.vm import gpu_change_guard
@@ -85,6 +94,8 @@ TASK_UPDATE_CLONE = "template.update_clone"
 TASK_UPDATE_CONVERT = "template.update_convert"
 TASK_UPDATE_CANCEL = "template.update_cancel"
 
+_UPDATE_TASK_TYPES = (TASK_UPDATE_CLONE, TASK_UPDATE_CONVERT, TASK_UPDATE_CANCEL)
+
 
 # ---------------------------------------------------------------------------
 # 查詢
@@ -94,10 +105,22 @@ TASK_UPDATE_CANCEL = "template.update_cancel"
 def _to_public(
     template: VMTemplate,
     *,
+    viewer: User | None = None,
     pve_raw: dict[int, dict[str, Any]] | None = None,
     attachment_count: int | None = None,
 ) -> VMTemplatePublic:
     public = VMTemplatePublic.model_validate(template)
+    # 必須在下方 PVE 回填之前依資料庫原值判斷：未自訂的欄位回填後看起來
+    # 也有值，前端分不出回填與自訂，會把回填值存回資料庫。
+    public.has_custom_spec = (
+        template.default_cores is not None or template.default_memory is not None
+    )
+    # error_message 是背景任務的例外原文（可能含節點、儲存與任務訊息），
+    # 只給擁有者與管理員看；其他人一律遮蔽，免得內部細節外流。
+    if viewer is not None and not (
+        is_admin(viewer) or template.owner_id == viewer.id
+    ):
+        public.error_message = None
     if pve_raw is not None:
         public.pve_exists = template.pve_vmid in pve_raw
         # 建範本時「自訂規格」是選填，未填的欄位以 PVE 母機實際規格回填，
@@ -142,7 +165,10 @@ def _pve_template_raw() -> dict[int, dict[str, Any]] | None:
     """
     try:
         return {int(t["vmid"]): t for t in proxmox_ops.get_vm_templates()}
-    except Exception:
+    except ProxmoxError as exc:
+        # 連不上 PVE 時列表照常顯示，只是規格回填不到；記 ERROR 才找得到線索。
+        # 其他例外（資料庫錯誤、KeyError、程式錯誤）往外拋，不可吞掉繼續。
+        logger.error("Failed to list PVE templates: %s", exc, exc_info=True)
         return None
 
 
@@ -209,6 +235,7 @@ def list_templates(*, session: Session, user: User) -> list[VMTemplatePublic]:
     return [
         _to_public(
             t,
+            viewer=user,
             pve_raw=pve_raw,
             attachment_count=counts.get(t.id, 0),
         )
@@ -271,6 +298,7 @@ def get_template_for_user(
     counts = _attachment_counts(session, [template.id])
     public = _to_public(
         template,
+        viewer=user,
         pve_raw=_pve_template_raw(),
         attachment_count=counts.get(template.id, 0),
     )
@@ -321,6 +349,20 @@ def _reconcile_failed_template_tasks(
         session.commit()
 
 
+def describe_template_status(status: Any) -> str:
+    """範本狀態的在地化名稱，避免訊息直接露出英文 enum 值。"""
+    value = getattr(status, "value", status)
+    keys = {
+        VMTemplateStatus.creating.value: "template.status_creating",
+        VMTemplateStatus.ready.value: "template.status_ready",
+        VMTemplateStatus.updating.value: "template.status_updating",
+        VMTemplateStatus.failed.value: "template.status_failed",
+        VMTemplateStatus.deleted.value: "template.status_deleted",
+    }
+    key = keys.get(str(value))
+    return t(key) if key else str(value)
+
+
 def get_or_404(session: Session, template_id: uuid.UUID) -> VMTemplate:
     template = template_repo.get_template(session=session, template_id=template_id)
     if template is None or template.status == VMTemplateStatus.deleted:
@@ -346,11 +388,21 @@ def require_view(session: Session, user: User, template: VMTemplate) -> None:
         template=template, user_id=user.id
     ):
         raise NotFoundError(t("template.notFound"))
+    # 與列表一致：沒有 TEMPLATE_MANAGE 的人只看得到 ready 的範本，單筆查詢
+    # 也要擋，否則知道 id 就能讀到更新中／失敗中的範本與它的錯誤訊息。
+    if not _can_manage(user) and template.status != VMTemplateStatus.ready:
+        raise NotFoundError(t("template.notFound"))
 
 
 def _require_owner(user: User, template: VMTemplate) -> None:
-    from app.core.authorizers import require_template_owner
+    from app.core.authorizers import (
+        require_template_manage,
+        require_template_owner,
+    )
 
+    # 寫入端點一律先要求 TEMPLATE_MANAGE 再看擁有者：角色被降級的舊老師
+    # 仍是 owner_id，但沒有管理權限，不可再改自己的範本或公開它。
+    require_template_manage(user)
     require_template_owner(user, template.owner_id)
 
 
@@ -368,6 +420,35 @@ def _require_not_class_machine(user: User, source: Resource | None, vmid: int) -
         raise PermissionDeniedError(t("template.sourceVmIsClassMachine", vmid=vmid))
 
 
+def _require_not_live_quick_practice_machine(
+    session: Session, source: Resource | None, vmid: int
+) -> None:
+    """還沒回收完的快速練習機器不能當範本的母機。
+
+    練習整組回收，轉換會刪掉這台的 Resource 並把申請單標成已消耗，練習就
+    少一台；轉換途中練習到期或被結束，回收還會把正在轉換的母機刪掉。
+    判斷與 ``deletion_service._ensure_deletable_on_its_own`` 一致：練習已
+    回收完（status 為 reclaimed）卻留下的機器不算。管理員也不例外。
+    """
+    if source is None or source.request_id is None:
+        return
+    in_live_practice = session.exec(
+        select(QuickPracticeSessionMachine.id)
+        .join(
+            QuickPracticeSession,
+            col(QuickPracticeSession.id) == col(QuickPracticeSessionMachine.session_id),
+        )
+        .where(
+            QuickPracticeSessionMachine.vm_request_id == source.request_id,
+            QuickPracticeSession.status != "reclaimed",
+        )
+    ).first()
+    if in_live_practice is not None:
+        raise ConflictError(
+            t("template.sourceVmIsQuickPracticeMachine", vmid=vmid)
+        )
+
+
 # ---------------------------------------------------------------------------
 # 建立（VM → 範本）
 # ---------------------------------------------------------------------------
@@ -382,7 +463,9 @@ async def create_template(
     """
     template = await run_in_threadpool(_prepare_create, session, user, data)
     record = await _enqueue_convert(session=session, user=user, template=template)
-    return _to_public(template), record
+    # 入列會 commit、讓 template 屬性過期：組公開回應也要在 threadpool 讀
+    public = await run_in_threadpool(_public_for, template, user)
+    return public, record
 
 
 def _lock_against_gpu_apply(session: Session, vmid: int) -> None:
@@ -396,6 +479,158 @@ def _lock_against_gpu_apply(session: Session, vmid: int) -> None:
     """
     reset_service._lock_reset_enqueue(session, vmid)
     gpu_change_guard.ensure_not_applying(session, vmid, rollback=True)
+    # 進行中的重置／備份／還原任務會停機、rollback 或覆寫磁碟，與轉換搶同一台
+    # 機器：鎖內查 TaskRecord（排隊中或執行中都算），擋下時先 rollback 放鎖。
+    # backup_service 已 import reset_service，只能延後 import。
+    from app.services.resource import backup_service
+
+    if backup_service._has_active_machine_task(session, vmid):
+        session.rollback()
+        raise ConflictError(t("template.machineTaskRunning"))
+
+
+def _reject_held_machine(session: Session, user: User, vmid: int) -> None:
+    """因疑似挖礦被扣住的機器只有管理員能轉成範本。
+
+    轉換會把關機的母機開起來重設 cloud-init、改寫磁碟，轉完又移除資源紀錄：擁有者
+    先停止再轉範本，就能在管理員判定前把機器開起來並改掉現場。被擋下時先 rollback，
+    放掉 ``_lock_against_gpu_apply`` 拿的交易鎖。
+    """
+    try:
+        mining_guard.ensure_start_allowed(session, vmid, actor_id=user.id)
+    except ConflictError:
+        session.rollback()
+        raise
+
+
+def _require_source_not_in_trash(session: Session, vmid: int) -> None:
+    """來源機器在資源回收桶裡時擋下（建立與重試轉換共用）。
+
+    回收桶裡的機器還在 PVE 上，但對平台是不存在的：不擋的話管理員能把回收桶
+    裡的機器再登記成新範本，或把失敗轉換的母機重試成範本，機器就同時是
+    可用的範本母機與回收桶裡的列。只用 ``session.get`` 查不到回收桶的列，
+    所以要連範本母機與資源列一起查（含回收桶）。
+    """
+    if template_repo.is_pve_vmid_in_trash(session=session, pve_vmid=vmid):
+        raise NotFoundError(t("template.sourceVmNotFound", vmid=vmid))
+    trashed_source = get_with_trashed(session, Resource, vmid)
+    if trashed_source is not None and trashed_source.trashed_at is not None:
+        raise NotFoundError(t("template.sourceVmNotFound", vmid=vmid))
+
+
+def _recheck_source_not_in_trash_after_lock(session: Session, vmid: int) -> None:
+    """拿到交易鎖之後再查一次來源沒有在回收桶裡。
+
+    首次檢查到拿鎖之間來源可能剛被移進回收桶；鎖內重查才能把那段空窗擋住。
+    擋下時先 rollback，放掉 ``_lock_against_gpu_apply`` 拿的交易鎖。
+
+    鎖的順序一律是先 advisory lock、再鎖資源列，和刪除路徑一致，所以不可以在
+    拿 advisory lock 之前鎖列。資源列要用鎖定查詢並 ``populate_existing``
+    強制重讀：呼叫端在鎖內重查之前已經用 ``session.get`` 載入來源列，
+    ``session.get`` 的重查只會回 identity map 裡的舊物件，看不到別的交易
+    剛寫入的 ``trashed_at``。列鎖握到呼叫端的 commit，期間移進回收桶的
+    UPDATE 會等待。查不到列時維持現況：未登記的機器由管理員轉換。
+    """
+    try:
+        if template_repo.is_pve_vmid_in_trash(session=session, pve_vmid=vmid):
+            raise NotFoundError(t("template.sourceVmNotFound", vmid=vmid))
+        trashed_source = session.exec(
+            with_trashed(
+                select(Resource)
+                .where(Resource.vmid == vmid)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).first()
+        if trashed_source is not None and trashed_source.trashed_at is not None:
+            raise NotFoundError(t("template.sourceVmNotFound", vmid=vmid))
+    except NotFoundError:
+        session.rollback()
+        raise
+
+
+def _reject_update_temp_vm(
+    session: Session, source: Resource | None, vmid: int
+) -> None:
+    """範本更新循環進行中的暫存母機不能再轉成另一個範本。
+
+    暫存母機登記成擁有者的一般 Resource，資源頁與建立範本的來源下拉都會
+    提供它；轉換完成會刪掉它的 Resource 列，正在更新的那個範本就再也
+    完成不了（只能取消、回到舊版）。刪除與顯卡調整都用
+    ``deletion_service.updating_template_of_temp_vm`` 擋下這台，轉範本這條
+    要用同一份判斷。延後匯入：deletion_service 會反過來匯入本模組。
+    """
+    if source is None:
+        return
+    from app.services.resource import deletion_service
+
+    template = deletion_service.updating_template_of_temp_vm(session, source)
+    if template is not None:
+        raise ConflictError(
+            t("template.sourceVmIsUpdateTemp", vmid=vmid, name=template.name)
+        )
+
+
+def _reject_open_mining_incident(session: Session, vmid: int) -> None:
+    """有未結挖礦事件（detected 或 suspended）的機器不能轉成範本。
+
+    ``_reject_held_machine`` 只擋被扣住（suspended／banned）的機器：只是
+    detected、還在跑的機器照樣能轉，轉換會刪掉 Resource 列並把機器標成
+    ready 範本，事件只記 vmid、不跟著結案，擁有者就能克隆出沒有事件的新機。
+    轉換是破壞性的，不只是開機，所以不分管理員與否都要先等管理員審核結案；
+    擋下時先 rollback，放掉 ``_lock_against_gpu_apply`` 拿的交易鎖。
+    """
+    if mining_repo.has_open_incident(session=session, vmid=vmid):
+        session.rollback()
+        raise ConflictError(
+            t("template.sourceVmHasOpenMiningIncident", vmid=vmid)
+        )
+
+
+def _close_stale_failed_template(session: Session, vmid: int) -> bool:
+    """VMID 已被新機器接走時，把同 VMID 的 failed 範本結案成 deleted。
+
+    轉換失敗時範本保留 pve_vmid；母機被刪掉後 PVE 會把這個 VMID 配給下一台
+    新機器，新擁有者的 Resource 建立時間會比 failed 範本晚。舊列不結案的話，
+    新擁有者轉範本時會被 ``get_template_by_pve_vmid`` 擋下（回收桶裡的舊列
+    則被 ``is_pve_vmid_in_trash`` 擋下），只能找管理員。只結案「來源機器
+    已不是當初那台」的舊列：Resource 建立時間比範本晚才算接走，母機還在
+    （建立時間較早）時維持 409，讓擁有者走重試。結案只 flush，真正的 commit
+    由後面的 ``template_repo.create_template`` 帶著一起寫；後續校驗失敗時
+    rollback 會把這次結案也撤掉。
+    """
+    failed = session.exec(
+        with_trashed(
+            select(VMTemplate).where(
+                VMTemplate.pve_vmid == vmid,
+                VMTemplate.status == VMTemplateStatus.failed,
+            )
+        )
+    ).first()
+    if failed is None:
+        return False
+    owned = session.get(Resource, vmid)
+    if owned is None or owned.created_at <= failed.created_at:
+        return False
+    failed.status = VMTemplateStatus.deleted
+    clear_trashed(failed)
+    session.add(failed)
+    session.flush()
+    return True
+
+
+def _recheck_held_machine(task_id: uuid.UUID, vmid: int) -> None:
+    """worker 動機器之前再檢查一次：入列到執行之間機器可能剛被暫停。
+
+    操作者是入列任務的人；查不到任務紀錄時當成不是管理員。
+    """
+    with Session(engine) as session:
+        if not mining_guard.is_held(session, vmid):
+            return
+        record = session.get(TaskRecord, task_id)
+        mining_guard.ensure_start_allowed(
+            session, vmid, actor_id=record.user_id if record is not None else None
+        )
 
 
 def _prepare_create(session: Session, user: User, data: VMTemplateCreate) -> VMTemplate:
@@ -404,6 +639,9 @@ def _prepare_create(session: Session, user: User, data: VMTemplateCreate) -> VMT
 
     require_template_manage(user)
 
+    # 轉換失敗的舊列若已被新機器接走的 VMID 佔據，先結案舊列再建新列；
+    # 母機還在時維持下面的重複擋下（該走重試，不是新建）
+    _close_stale_failed_template(session, data.source_vmid)
     # 只有未刪除的範本會擋重複；PVE 回收 VMID 後一律建新列，
     # 已刪除的舊列保留給歷史引用（課程版本、任務紀錄）
     existing = template_repo.get_template_by_pve_vmid(
@@ -411,15 +649,7 @@ def _prepare_create(session: Session, user: User, data: VMTemplateCreate) -> VMT
     )
     if existing is not None:
         raise ConflictError(t("template.vmidAlreadyRegistered", vmid=data.source_vmid))
-    # 資源回收桶裡的機器與範本還在 PVE 上，但對平台其他功能是不存在的：
-    # 不擋的話管理員能把回收桶裡的機器（或範本的母機）再登記成新範本
-    if template_repo.is_pve_vmid_in_trash(
-        session=session, pve_vmid=data.source_vmid
-    ):
-        raise NotFoundError(t("template.sourceVmNotFound", vmid=data.source_vmid))
-    trashed_source = get_with_trashed(session, Resource, data.source_vmid)
-    if trashed_source is not None and trashed_source.trashed_at is not None:
-        raise NotFoundError(t("template.sourceVmNotFound", vmid=data.source_vmid))
+    _require_source_not_in_trash(session, data.source_vmid)
 
     try:
         pve_resource = proxmox_ops.find_resource(data.source_vmid)
@@ -448,8 +678,13 @@ def _prepare_create(session: Session, user: User, data: VMTemplateCreate) -> VMT
             t("template.sourceVmBelongsToOther", vmid=data.source_vmid)
         )
     _require_not_class_machine(user, owned, data.source_vmid)
+    _require_not_live_quick_practice_machine(session, owned, data.source_vmid)
+    _reject_update_temp_vm(session, owned, data.source_vmid)
 
     _lock_against_gpu_apply(session, data.source_vmid)
+    _recheck_source_not_in_trash_after_lock(session, data.source_vmid)
+    _reject_held_machine(session, user, data.source_vmid)
+    _reject_open_mining_incident(session, data.source_vmid)
     # create_template 的 commit 才放掉上面那把交易鎖：在那之前不可以 commit
     return template_repo.create_template(
         session=session,
@@ -477,22 +712,44 @@ def _convert_payload(template: VMTemplate) -> dict[str, Any]:
     }
 
 
+def _public_for(template: VMTemplate, viewer: User) -> VMTemplatePublic:
+    """``_to_public`` 的 threadpool 包裝：讀取過期的屬性會發 DB 查詢，不能在 loop 上做。"""
+    return _to_public(template, viewer=viewer)
+
+
+def _mark_convert_enqueue_failed(
+    session: Session, template: VMTemplate, exc: Exception
+) -> None:
+    """入列失敗時把範本標成 failed（同步 DB 寫入，在 threadpool 執行）。"""
+    template.status = VMTemplateStatus.failed
+    template.error_message = f"無法啟動轉換任務: {exc}"[:1000]
+    template_repo.touch(session=session, template=template)
+
+
+def _convert_enqueue_args(
+    user: User, template: VMTemplate
+) -> tuple[dict[str, Any], uuid.UUID, uuid.UUID]:
+    """在 threadpool 內組 payload 並取出入列要用的 id（準備階段可能已 commit）。"""
+    return _convert_payload(template), user.id, template.id
+
+
 async def _enqueue_convert(
     *, session: Session, user: User, template: VMTemplate
 ) -> TaskRecord:
     """把轉換任務入列；入列失敗時把範本標成 failed 再把例外往外丟。"""
+    payload, user_id, template_id = await run_in_threadpool(
+        _convert_enqueue_args, user, template
+    )
     try:
         return await enqueue_task(
             session=session,
             task_type=TASK_CONVERT,
-            user_id=user.id,
-            template_id=template.id,
-            payload=_convert_payload(template),
+            user_id=user_id,
+            template_id=template_id,
+            payload=payload,
         )
     except Exception as exc:
-        template.status = VMTemplateStatus.failed
-        template.error_message = f"無法啟動轉換任務: {exc}"[:1000]
-        template_repo.touch(session=session, template=template)
+        await run_in_threadpool(_mark_convert_enqueue_failed, session, template, exc)
         raise
 
 
@@ -506,9 +763,11 @@ async def retry_template_conversion(
         _prepare_retry, session, user, template_id
     )
     if finished is not None:
-        return _to_public(template), finished
+        public = await run_in_threadpool(_public_for, template, user)
+        return public, finished
     record = await _enqueue_convert(session=session, user=user, template=template)
-    return _to_public(template), record
+    public = await run_in_threadpool(_public_for, template, user)
+    return public, record
 
 
 def _prepare_retry(
@@ -524,6 +783,8 @@ def _prepare_retry(
     _reconcile_failed_template_tasks(session, [template])
     if template.status != VMTemplateStatus.failed:
         raise ConflictError(t("template.retryOnlyFailed"))
+    # 回收桶裡的母機不能重試成範本（與 create_template 一樣，先擋再找 PVE）
+    _require_source_not_in_trash(session, template.pve_vmid)
 
     try:
         pve_resource = proxmox_ops.find_resource(template.pve_vmid)
@@ -539,6 +800,8 @@ def _prepare_retry(
             t("template.sourceVmBelongsToOther", vmid=template.pve_vmid)
         )
     _require_not_class_machine(user, owned, template.pve_vmid)
+    _require_not_live_quick_practice_machine(session, owned, template.pve_vmid)
+    _reject_update_temp_vm(session, owned, template.pve_vmid)
     if pve_resource.get("template") == 1:
         # 已轉成 PVE 範本（轉換成功但收尾失敗，或更新循環收尾失敗）：
         # 轉換成功時母機的 Resource 已移除，因此這裡只擋「屬於別人」
@@ -577,6 +840,9 @@ def _prepare_retry(
         )
 
     _lock_against_gpu_apply(session, template.pve_vmid)
+    _recheck_source_not_in_trash_after_lock(session, template.pve_vmid)
+    _reject_held_machine(session, user, template.pve_vmid)
+    _reject_open_mining_incident(session, template.pve_vmid)
     # touch 的 commit 才放掉上面那把交易鎖：在那之前不可以 commit
     template.node = str(pve_resource["node"])
     template.resource_type = "lxc" if pve_resource.get("type") == "lxc" else "qemu"
@@ -618,7 +884,7 @@ def update_template(
     if template.requires_gpu and template.resource_type == "lxc":
         raise BadRequestError(t("template.lxcGpuUnsupported"))
     template_repo.touch(session=session, template=template)
-    return _to_public(template)
+    return _to_public(template, viewer=user)
 
 
 # ---------------------------------------------------------------------------
@@ -648,20 +914,80 @@ def list_attachments(
     return _template_attachments(session, template.id)
 
 
+def _template_from_update_history(
+    session: Session, *, source_vmid: int, resource_created_at: datetime
+) -> tuple[bool, VMTemplate | None]:
+    """範本更新過後，依更新任務紀錄把舊 VMID 反查回同一列範本。
+
+    更新循環會把 ``VMTemplate.pve_vmid`` 換成新 VMID，克隆機的
+    ``Resource.template_id`` 仍是克隆當時的舊 VMID，單純以 pve_vmid 反查
+    會落空（舊 VMID 被重用時還可能對到別的範本）。更新任務的 payload
+    記了 ``old_pve_vmid`` 與範本列的 ``template_id``（UUID），取機器建立
+    之後第一筆舊 VMID 相符、且確實換過 VMID（狀態 succeeded）的更新任務
+    即可對回同一列範本，不看它現在的 pve_vmid。回傳 ``(found, template)``：
+    ``found`` 為 False 表示沒有這種紀錄，呼叫端才可退回以 pve_vmid 直接查；
+    ``found`` 為 True 但 template 為 None 表示紀錄指向的範本已刪除或不在
+    了，不可再退回直接查。
+    """
+    records = session.exec(
+        select(TaskRecord)
+        .where(
+            TaskRecord.task_type == TASK_UPDATE_CONVERT,
+            TaskRecord.status == TaskRecordStatus.succeeded,
+            TaskRecord.template_id.is_not(None),
+            col(TaskRecord.created_at) > resource_created_at,
+        )
+        .order_by(col(TaskRecord.created_at).asc())
+    ).all()
+    for record in records:
+        if (record.payload or {}).get("old_pve_vmid") != source_vmid:
+            continue
+        if record.template_id is None:
+            continue
+        template = session.get(VMTemplate, record.template_id)
+        if template is None or template.status == VMTemplateStatus.deleted:
+            return True, None
+        return True, template
+    return False, None
+
+
 def get_manual_for_cloned_resource(
     *, session: Session, vmid: int
 ) -> tuple[VMTemplate | None, list[TemplateAttachment]]:
     """克隆機來源範本的手冊（依 Resource.template_id = 範本 pve_vmid 反查）。
 
     權限由呼叫端以資源擁有權驗證；刻意不檢查範本可見範圍——
-    範本事後轉私人，已克隆機的擁有者仍應拿得到手冊。
+    範本事後轉私人，已克隆機的擁有者仍應拿得到手冊。範本更新過、pve_vmid
+    已換掉時改依更新任務紀錄反查（見 ``_template_from_update_history``）。
     """
     resource = session.get(Resource, vmid)
     if resource is None or not resource.template_id:
         return None, []
+    # 先查更新歷史：範本更新過後 pve_vmid 已換掉，舊 VMID 被重用時直接查
+    # 會對到別的範本（即使那筆範本比機器還早建立）。只有完全沒有換版紀錄
+    # 時才退回以 pve_vmid 直接查，並保留建立時間檢查擋掉後來的範本。
+    resource_created = getattr(resource, "created_at", None)
+    if resource_created is not None:
+        found, template = _template_from_update_history(
+            session,
+            source_vmid=resource.template_id,
+            resource_created_at=resource_created,
+        )
+        if found:
+            if template is None:
+                return None, []
+            return template, _template_attachments(session, template.id)
     template = template_repo.get_template_by_pve_vmid(
         session=session, pve_vmid=resource.template_id
     )
+    template_created = getattr(template, "created_at", None)
+    if (
+        template is not None
+        and template_created is not None
+        and resource_created is not None
+        and template_created > resource_created
+    ):
+        return None, []
     if template is None:
         return None, []
     return template, _template_attachments(session, template.id)
@@ -712,24 +1038,38 @@ def add_attachment(
         )
     if len(data) > template_files.ATTACHMENT_MAX_BYTES:
         raise BadRequestError(t("template.attachmentTooLarge"))
-    existing = list_attachments(session=session, user=user, template_id=template_id)
+    # 數量上限要算回收桶裡的檔案：刪除只是 mark_trashed，實體檔還留 30 天，
+    # 只算看得見的列可以反覆刪掉再上傳，磁碟用量不受上限約束
+    existing = _template_attachments(
+        session, template.id, include_trashed=True
+    )
     if len(existing) >= template_files.ATTACHMENT_MAX_COUNT:
         raise BadRequestError(
             t(
-                "template.attachmentLimitReached",
+                "template.attachmentLimitReachedWithTrash",
                 limit=template_files.ATTACHMENT_MAX_COUNT,
             )
         )
 
+    # content_type 是上傳端自稱的值，欄位上限 100 字：截斷而不是讓 commit
+    # 在 PostgreSQL 寫入時失敗（檔案已寫、沒有資料列指向它）
+    normalized_content_type = (content_type or "").strip()[:100] or None
     attachment = TemplateAttachment(
         template_id=template.id,
         filename=safe_name[:255],
-        content_type=(content_type or None),
+        content_type=normalized_content_type,
         size_bytes=len(data),
     )
     template_files.save_attachment(template.id, attachment.id, data)
-    session.add(attachment)
-    session.commit()
+    try:
+        session.add(attachment)
+        session.commit()
+    except Exception:
+        # 寫檔成功但資料列沒寫進去時，剛寫的檔案會變成沒有資料列指向的
+        # 孤兒檔：rollback 後刪掉檔案再把例外往外拋
+        session.rollback()
+        template_files.delete_attachment(template.id, attachment.id)
+        raise
     session.refresh(attachment)
     return attachment
 
@@ -865,6 +1205,30 @@ def _open_batch_job_count(session: Session, template_id: uuid.UUID) -> int:
     return count
 
 
+def _has_active_task(
+    session: Session, template_id: uuid.UUID, task_types: tuple[str, ...]
+) -> bool:
+    """這個範本是否已有指定種類、排隊中或執行中的背景任務。"""
+    return (
+        session.exec(
+            select(TaskRecord).where(
+                TaskRecord.template_id == template_id,
+                col(TaskRecord.task_type).in_(task_types),
+                col(TaskRecord.status).in_(
+                    [TaskRecordStatus.queued, TaskRecordStatus.running]
+                ),
+            )
+        ).first()
+        is not None
+    )
+
+
+def _ensure_no_active_update_task(session: Session, template: VMTemplate) -> None:
+    """更新循環的開始／完成／取消不能在另一個更新任務還沒結束時再入列。"""
+    if _has_active_task(session, template.id, _UPDATE_TASK_TYPES):
+        raise ConflictError(t("template.updateTaskRunning"))
+
+
 def _environments_referencing(session: Session, template: VMTemplate) -> list[str]:
     """引用這個母範本的教學環境名稱（不分版本狀態，草稿也算）。
 
@@ -935,19 +1299,28 @@ def purge_template(
 ) -> TaskRecord | None:
     """真正刪除範本（回收桶的永久刪除與到期清除）：排進 PVE 的刪除工作。
 
-    先把範本移出回收桶再入列：刪除工作失敗時範本帶著錯誤訊息回到範本清單，
-    不會卡在一個看不到的狀態。``actor_id`` 是 None（到期清除）時工作記在擁有者名下。
+    範本留在回收桶裡直到刪除工作成功：等待期間它對平台各處都隱形，
+    不會以 ready 重新公開給克隆、申請或更新循環。刪除失敗時工作
+    會把範本移出回收桶、帶著錯誤訊息回到範本清單，不會卡在看不到的狀態。
+    ``actor_id`` 是 None（到期清除）時工作記在擁有者名下。
     從同步的呼叫端（路由的 threadpool、排程的執行緒）呼叫。
     """
+    if template.status == VMTemplateStatus.deleted:
+        # 已結案的舊列沒有可刪的母機：只拿掉回收桶標記，不再入列 PVE 刪除，
+        # 否則舊的 pve_vmid 若已被新範本接走，會刪到新範本的母機。
+        clear_trashed(template)
+        session.add(template)
+        session.commit()
+        return None
     _ensure_deletable(session, template)
-    clear_trashed(template)
-    session.add(template)
-    session.commit()
-    return enqueue_task_sync(
+    if _has_active_task(session, template.id, (TASK_DELETE,)):
+        raise ConflictError(t("template.deleteInProgress"))
+    record = enqueue_task_sync(
         session=session,
         task_type=TASK_DELETE,
         user_id=actor_id or template.owner_id,
         template_id=template.id,
+        job_id=f"template_delete:{template.id}",
         payload={
             "template_id": str(template.id),
             "pve_vmid": template.pve_vmid,
@@ -955,10 +1328,16 @@ def purge_template(
             "node": template.node,
         },
     )
+    if record is None:
+        # 固定 job_id 被去重：已有同一範本的刪除工作在排隊或執行中
+        raise ConflictError(t("template.deleteInProgress"))
+    return record
 
 
 def _ensure_deletable(session: Session, template: VMTemplate) -> None:
-    """範本能不能刪：更新中、仍被子機／申請／批量／環境引用都不行。"""
+    """範本能不能刪：建立中、更新中、仍被子機／申請／批量／環境引用都不行。"""
+    if template.status == VMTemplateStatus.creating:
+        raise ConflictError(t("template.creatingInProgress"))
     if template.status == VMTemplateStatus.updating:
         raise ConflictError(t("template.updateCycleInProgress"))
 
@@ -1042,12 +1421,28 @@ def _is_update_temp_vm(
     elif resource is not None:
         return False
     try:
-        pve_resource = proxmox_ops.find_resource(temp_vmid)
+        # 嚴格查詢：連線列不出清單時拋 ProxmoxConnectionUnavailableError
+        # 往外傳（不可把「答不出來」當成「已不存在」，否則會刪掉平台
+        # 紀錄卻把機器留在 PVE）；呼叫端失敗後範本留在 updating 可重試
+        pve_resource = proxmox_ops.find_resource(temp_vmid, strict=True)
     except NotFoundError:
         return False
     if pve_resource.get("template") == 1:
         return False
     return str(pve_resource.get("name") or "") == _update_temp_vm_name(pve_vmid)
+
+
+def _update_clone_enqueue_args(
+    user: User, template: VMTemplate
+) -> tuple[uuid.UUID, uuid.UUID, str, dict[str, Any]]:
+    """在 threadpool 內取出入列要用的 id、job id 與 payload（準備階段已 commit）。"""
+    return user.id, template.id, f"template_update_clone:{template.id}", {
+        "template_id": str(template.id),
+        "pve_vmid": template.pve_vmid,
+        "resource_type": template.resource_type,
+        "node": template.node,
+        "name": template.name,
+    }
 
 
 async def start_update_cycle(
@@ -1057,19 +1452,20 @@ async def start_update_cycle(
     template = await run_in_threadpool(
         _prepare_update_start, session, user, template_id
     )
-    return await enqueue_task(
+    user_id, template_id_value, job_id, payload = await run_in_threadpool(
+        _update_clone_enqueue_args, user, template
+    )
+    record = await enqueue_task(
         session=session,
         task_type=TASK_UPDATE_CLONE,
-        user_id=user.id,
-        template_id=template.id,
-        payload={
-            "template_id": str(template.id),
-            "pve_vmid": template.pve_vmid,
-            "resource_type": template.resource_type,
-            "node": template.node,
-            "name": template.name,
-        },
+        user_id=user_id,
+        template_id=template_id_value,
+        job_id=job_id,
+        payload=payload,
     )
+    if record is None:
+        raise ConflictError(t("template.updateTaskRunning"))
+    return record
 
 
 def _prepare_update_start(
@@ -1080,12 +1476,36 @@ def _prepare_update_start(
     _require_owner(user, template)
     if template.status != VMTemplateStatus.ready:
         raise ConflictError(
-            t("template.mustBeReadyForUpdate", status=template.status.value)
+            t("template.mustBeReadyForUpdate", status=describe_template_status(template.status))
+        )
+    _ensure_no_active_update_task(session, template)
+    # 變成 updating 之後，批次建機的每一台都要範本是 ready 才克隆得下去；
+    # 有未結束的批量工作時先擋下（比照刪除流程），免得剩下的機器全部失敗
+    open_batch_jobs = _open_batch_job_count(session, template.id)
+    if open_batch_jobs:
+        raise ConflictError(
+            t("template.updateBlockedByBatchJobs", count=open_batch_jobs)
         )
 
     template.status = VMTemplateStatus.updating
+    # 更新循環中 source_vmid 只指向這一輪的暫存母機，克隆完成才寫入；
+    # 先清掉舊值，_register_update_clone 才分得出這輪是不是已經有暫存母機
+    template.source_vmid = None
     template_repo.touch(session=session, template=template)
     return template
+
+
+def _update_convert_enqueue_args(
+    user: User, template: VMTemplate, temp_vmid: int
+) -> tuple[uuid.UUID, uuid.UUID, str, dict[str, Any]]:
+    """在 threadpool 內取出入列要用的 id、job id 與 payload（準備階段已 commit）。"""
+    return user.id, template.id, f"template_update_convert:{template.id}", {
+        "template_id": str(template.id),
+        "old_pve_vmid": template.pve_vmid,
+        "temp_vmid": temp_vmid,
+        "resource_type": template.resource_type,
+        "node": template.node,
+    }
 
 
 async def finish_update_cycle(
@@ -1095,19 +1515,20 @@ async def finish_update_cycle(
     template, temp_vmid = await run_in_threadpool(
         _prepare_update_finish, session, user, template_id
     )
-    return await enqueue_task(
+    user_id, template_id_value, job_id, payload = await run_in_threadpool(
+        _update_convert_enqueue_args, user, template, temp_vmid
+    )
+    record = await enqueue_task(
         session=session,
         task_type=TASK_UPDATE_CONVERT,
-        user_id=user.id,
-        template_id=template.id,
-        payload={
-            "template_id": str(template.id),
-            "old_pve_vmid": template.pve_vmid,
-            "temp_vmid": temp_vmid,
-            "resource_type": template.resource_type,
-            "node": template.node,
-        },
+        user_id=user_id,
+        template_id=template_id_value,
+        job_id=job_id,
+        payload=payload,
     )
+    if record is None:
+        raise ConflictError(t("template.updateTaskRunning"))
+    return record
 
 
 def _prepare_update_finish(
@@ -1118,6 +1539,7 @@ def _prepare_update_finish(
     _require_owner(user, template)
     if template.status != VMTemplateStatus.updating:
         raise ConflictError(t("template.notInUpdateCycle"))
+    _ensure_no_active_update_task(session, template)
     temp_vmid = template.source_vmid
     if temp_vmid is None or temp_vmid == template.pve_vmid:
         raise ConflictError(t("template.updateCloneNotReady"))
@@ -1128,7 +1550,19 @@ def _prepare_update_finish(
         temp_vmid=temp_vmid,
     ):
         raise ConflictError(t("template.updateCloneMismatch", vmid=temp_vmid))
+    # 暫存母機平常可以開機使用，一樣會被偵測；完成更新走的是同一段轉換流程
+    _reject_held_machine(session, user, temp_vmid)
     _clear_retry_error(session, template)
+    # 暫存母機雖然登記成一般 Resource，但更新循環期間重置／備份／還原的
+    # 入列都會被 ``reset_service._has_active_template_conversion`` 擋下；
+    # 這裡仍在與轉換共用的交易鎖內查一次已入列的任務，擋下時先 rollback
+    # 放鎖（檢查放最後，鎖拿到後不可以再 commit，免得放鎖後才入列）。
+    reset_service._lock_reset_enqueue(session, temp_vmid)
+    from app.services.resource import backup_service
+
+    if backup_service._has_active_machine_task(session, temp_vmid):
+        session.rollback()
+        raise ConflictError(t("template.machineTaskRunning"))
     return template, temp_vmid
 
 
@@ -1139,25 +1573,39 @@ def _clear_retry_error(session: Session, template: VMTemplate) -> None:
         template_repo.touch(session=session, template=template)
 
 
+def _update_cancel_enqueue_args(
+    user: User, template: VMTemplate
+) -> tuple[uuid.UUID, uuid.UUID, str, dict[str, Any]]:
+    """在 threadpool 內取出入列要用的 id、job id 與 payload（準備階段可能已 commit）。"""
+    return user.id, template.id, f"template_update_cancel:{template.id}", {
+        "template_id": str(template.id),
+        "temp_vmid": template.source_vmid,
+        "pve_vmid": template.pve_vmid,
+        "resource_type": template.resource_type,
+        "node": template.node,
+    }
+
+
 async def cancel_update_cycle(
     *, session: Session, user: User, template_id: uuid.UUID
 ) -> TaskRecord:
     template = await run_in_threadpool(
         _prepare_update_cancel, session, user, template_id
     )
-    return await enqueue_task(
+    user_id, template_id_value, job_id, payload = await run_in_threadpool(
+        _update_cancel_enqueue_args, user, template
+    )
+    record = await enqueue_task(
         session=session,
         task_type=TASK_UPDATE_CANCEL,
-        user_id=user.id,
-        template_id=template.id,
-        payload={
-            "template_id": str(template.id),
-            "temp_vmid": template.source_vmid,
-            "pve_vmid": template.pve_vmid,
-            "resource_type": template.resource_type,
-            "node": template.node,
-        },
+        user_id=user_id,
+        template_id=template_id_value,
+        job_id=job_id,
+        payload=payload,
     )
+    if record is None:
+        raise ConflictError(t("template.updateTaskRunning"))
+    return record
 
 
 def _prepare_update_cancel(
@@ -1167,6 +1615,7 @@ def _prepare_update_cancel(
     _require_owner(user, template)
     if template.status != VMTemplateStatus.updating:
         raise ConflictError(t("template.notInUpdateCycle"))
+    _ensure_no_active_update_task(session, template)
     _clear_retry_error(session, template)
     return template
 
@@ -1214,11 +1663,40 @@ def _wait_until_stopped(
 def _ensure_stopped(
     node: str, vmid: int, resource_type: proxmox_ops.ResourceType
 ) -> None:
-    """優雅關機，逾時強制斷電；仍停不下來就放棄（convert/delete 都要求 stopped）。"""
+    """優雅關機，逾時強制斷電；仍停不下來就放棄（convert/delete 都要求 stopped）。
+
+    呼叫端都在操作租約內執行，``control("shutdown")`` 會等 PVE 關機任務
+    結束：客體不理 ACPI 時任務以非 OK 結束（``PveTaskFailedError``，任務已
+    確定結束），要先查一次狀態、還沒停就走強制 ``stop``；任務等待逾時
+    （``TimeoutError``，任務可能還在跑）則只再等它停下，不送強制 ``stop``。
+    其他例外照舊往上拋。
+    """
     status = proxmox_ops.get_status(node, vmid, resource_type)
     if status.get("status") == "stopped":
         return
-    proxmox_ops.control(node, vmid, resource_type, "shutdown")
+    try:
+        proxmox_ops.control(node, vmid, resource_type, "shutdown")
+    except PveTaskFailedError as exc:
+        logger.warning(
+            "Graceful shutdown task of %s %s ended with failure (%s); "
+            "checking status before forcing stop",
+            resource_type,
+            vmid,
+            exc,
+        )
+    except TimeoutError as exc:
+        logger.warning(
+            "Graceful shutdown of %s %s timed out while waiting for the task "
+            "(%s); waiting for it to stop",
+            resource_type,
+            vmid,
+            exc,
+        )
+        if _wait_until_stopped(
+            node, vmid, resource_type, _SHUTDOWN_TIMEOUT_SECONDS
+        ):
+            return
+        raise RuntimeError(f"VM {vmid} 無法停止") from exc
     if _wait_until_stopped(node, vmid, resource_type, _SHUTDOWN_TIMEOUT_SECONDS):
         return
     proxmox_ops.control(node, vmid, resource_type, "stop")
@@ -1258,14 +1736,32 @@ _BOOT_AGENT_TIMEOUT_SECONDS = 120
 
 
 def _wait_for_guest_agent(node: str, vmid: int, timeout: float) -> bool:
-    """輪詢 agent ping 直到回應或逾時（開機後 agent 起來需時）。"""
+    """輪詢 agent ping 直到回應或逾時（開機後 agent 起來需時）。
+
+    暫時性的連線錯誤（PVE 暫時問不到、逾時）不算 agent 沒起來：記下
+    例外、睡一個間隔再試；期限到了最後一次仍是連線錯誤就把它拋出來，
+    不要回 False 把「PVE 問不到」當成「agent 沒起來」。401／403 與
+    認證錯誤立即往外拋，不等滿期限。
+    """
     from app.infrastructure.proxmox import guest
 
     deadline = time.monotonic() + timeout
+    last_transient: Exception | None = None
     while time.monotonic() < deadline:
-        if guest.ping_qemu_agent(node, vmid):
-            return True
+        try:
+            if guest.ping_qemu_agent(node, vmid):
+                return True
+        except Exception as exc:
+            if not guest.is_transient_agent_ping_error(exc):
+                raise
+            last_transient = exc
+        else:
+            # 這一輪問得到 PVE、只是 agent 還沒回應：之前的連線錯誤
+            # 已不再是「最後一次」的結果，逾時時應回 False 而非拋錯
+            last_transient = None
         time.sleep(_POLL_INTERVAL_SECONDS)
+    if last_transient is not None:
+        raise last_transient
     return False
 
 
@@ -1291,7 +1787,7 @@ def _reset_cloud_init_state(
             # 關機的母機先開機重設；轉換流程接著會把它關回去
             proxmox_ops.control(node, vmid, resource_type, "start")
             if not _wait_for_guest_agent(node, vmid, _BOOT_AGENT_TIMEOUT_SECONDS):
-                logger.warning(
+                logger.error(
                     "VM %d booted for cloud-init reset but guest agent "
                     "did not come up within %ds; skipping reset",
                     vmid,
@@ -1313,7 +1809,7 @@ def _reset_cloud_init_state(
             command = ["/bin/sh", "-c", _CLOUD_INIT_RESET_SCRIPT]
         code, _out, err = guest.exec_qemu(node, vmid, command)
         if code != 0:
-            logger.warning(
+            logger.error(
                 "cloud-init reset failed for VM %d (exit %d): %s",
                 vmid,
                 code,
@@ -1322,7 +1818,9 @@ def _reset_cloud_init_state(
             return False
         return True
     except Exception as exc:
-        logger.warning("cloud-init reset skipped for VM %d: %s", vmid, exc)
+        logger.error(
+            "cloud-init reset skipped for VM %d: %s", vmid, exc, exc_info=True
+        )
         return False
 
 
@@ -1413,17 +1911,28 @@ def _detect_password_settable(
 qemu_boot_disk = proxmox_ops.qemu_boot_disk
 
 
+# PVE 寫 size 的單位：不是整數 MiB 時用 K、不是整數 KiB 時直接寫位元組數
+# （見 pve-common 的 JSONSchema::format_size），沒有單位就是位元組。
+_DISK_SIZE_UNIT_BYTES = {
+    "": 1,
+    "K": 1024,
+    "M": 1024**2,
+    "G": 1024**3,
+    "T": 1024**4,
+}
+
+
 def _parse_disk_size_gb(raw: str) -> int | None:
-    match = re.search(r"size=(\d+)([MGT]?)", raw)
+    match = re.search(r"size=(\d+(?:\.\d+)?)([A-Za-z]*)", raw)
     if match is None:
         return None
-    value = int(match.group(1))
-    unit = match.group(2) or "G"
-    if unit == "M":
-        return max(1, (value + 1023) // 1024)
-    if unit == "T":
-        return value * 1024
-    return value
+    multiplier = _DISK_SIZE_UNIT_BYTES.get(match.group(2))
+    if multiplier is None:
+        return None
+    value = Decimal(match.group(1))
+    if value <= 0:
+        return 0
+    return max(1, math.ceil(value * multiplier / Decimal(1024**3)))
 
 
 def _detect_template_disk_gb(
@@ -1451,29 +1960,58 @@ def _detect_template_disk_gb(
 
 def _strip_hostpci_for_convert(
     node: str, vmid: int, resource_type: proxmox_ops.ResourceType
-) -> None:
+) -> bool:
     """轉範本前剝離 hostpci 直通裝置（best-effort，失敗不擋轉換）。
 
     範本不該綁實體 PCI 裝置：克隆機繼承 raw passthrough / SR-IOV VF 會
     導致同裝置只能一台開機、跨節點開機失敗，且 GPU 用量掃描（見
     gpu_service._build_usage_map）會把範本與克隆機都算進佔用，繞過
-    申請流程。僅 qemu 有 hostpci；LXC 直接略過。
+    申請流程。僅 qemu 有 hostpci；LXC 直接略過。回傳是否成功剝離
+    （沒有 hostpci 或非 qemu 算成功）；失敗記 ERROR 並回 False，
+    呼叫端要把警告寫進任務結果與範本的 error_message。
     """
     if resource_type != "qemu":
-        return
+        return True
     try:
         config = proxmox_ops.get_config(node, vmid, resource_type)
         keys = [f"hostpci{i}" for i in range(16) if config.get(f"hostpci{i}")]
         if not keys:
-            return
+            return True
         proxmox_ops.update_config(node, vmid, resource_type, delete=",".join(keys))
         logger.info(
             "Stripped %s from VM %d before template convert",
             ",".join(keys),
             vmid,
         )
+        return True
     except Exception as exc:
-        logger.warning("hostpci strip skipped for VM %d: %s", vmid, exc)
+        logger.error(
+            "hostpci strip skipped for VM %d: %s", vmid, exc, exc_info=True
+        )
+        return False
+
+
+def _conversion_warnings(
+    *,
+    cloud_init_reset: bool,
+    hostpci_stripped: bool,
+    resource_type: proxmox_ops.ResourceType,
+) -> list[str]:
+    """轉範本時 cloud-init 未重設／直通裝置未移除的使用者可見警告。
+
+    兩步都刻意不阻擋轉換，但失敗要讓使用者看得到：克隆機共用
+    machine-id 與 SSH host key（Windows 的 Cloudbase-Init 不會重跑），
+    或繼承直通裝置繞過顯卡申請流程。LXC 沒有 cloud-init 與 hostpci，
+    不列入警告。
+    """
+    if resource_type != "qemu":
+        return []
+    warnings: list[str] = []
+    if not cloud_init_reset:
+        warnings.append(t("template.cloudInitResetFailed"))
+    if not hostpci_stripped:
+        warnings.append(t("template.hostpciStripFailed"))
+    return warnings
 
 
 def _set_template_error(
@@ -1482,9 +2020,13 @@ def _set_template_error(
     *,
     status: VMTemplateStatus | None = None,
 ) -> None:
-    """記錄錯誤訊息；status 為 None 時保留原狀態。"""
+    """記錄錯誤訊息；status 為 None 時保留原狀態。
+
+    用 ``get_with_trashed`` 讀：轉換期間範本可能已進回收桶，狀態與錯誤
+    仍要記得，否則還原後範本會永遠停在 creating。
+    """
     with Session(engine) as session:
-        template = session.get(VMTemplate, template_id)
+        template = get_with_trashed(session, VMTemplate, template_id)
         if template is None:
             return
         if status is not None:
@@ -1493,13 +2035,162 @@ def _set_template_error(
         template_repo.touch(session=session, template=template)
 
 
+def _set_template_error_if_updating(template_id: uuid.UUID, error: str) -> None:
+    """更新循環任務失敗時記錯誤，但只記給還在 updating 的範本。
+
+    重複的完成／取消任務在另一個任務已經把範本改回 ready 後才失敗時，
+    不可在正常的範本上留下錯誤訊息。
+    """
+    with Session(engine) as session:
+        template = session.get(VMTemplate, template_id)
+        if template is None or template.status != VMTemplateStatus.updating:
+            return
+    _set_template_error(template_id, error)
+
+
+def _get_template_with_trashed_locked(
+    session: Session, template_id: uuid.UUID
+) -> VMTemplate | None:
+    """鎖住範本列（回收桶裡的也算）再讀，給刪除任務動 PVE 前的重新校驗用。"""
+    return session.exec(
+        with_trashed(
+            select(VMTemplate)
+            .where(VMTemplate.id == template_id)
+            .with_for_update()
+        )
+    ).first()
+
+
+def _mark_delete_failed_and_restore(template_id: uuid.UUID, error: str) -> None:
+    """刪除失敗：記錯誤並把範本移出回收桶，回到清單讓使用者可再試。"""
+    _set_template_error(template_id, error)
+    with Session(engine) as session:
+        template = get_with_trashed(session, VMTemplate, template_id)
+        if template is not None and template.trashed_at is not None:
+            clear_trashed(template)
+            session.add(template)
+            session.commit()
+
+
+def _purge_backups_best_effort(
+    *,
+    node: str,
+    vmid: int,
+    user_id: uuid.UUID | None = None,
+    session: Session | None = None,
+    owner_token: int | None = None,
+) -> None:
+    """機器已轉成範本母機或已從 PVE 刪除：清掉 SkyLab 為它建立的備份。
+
+    PVE 刪機器不會刪備份檔，備份清單與刪除又都要先有 Resource 列；母機的
+    資源列一刪，備份檔就再也沒有入口看得到。失敗只記 log，不擋範本收尾；
+    清不掉的份數若有使用者可歸屬就留下待重試的紀錄，由排程補清，否則
+    備份儲存暫時連不上時檔案會一直留在儲存空間上。
+    """
+    try:
+        from app.services.resource import backup_service
+
+        _removed, failures = backup_service.purge_backups_for_removed_machine_report(
+            node=node, vmid=vmid, session=session
+        )
+        if failures:
+            logger.error(
+                "Backup purge incomplete for removed resource %s: %s",
+                vmid,
+                failures,
+            )
+            if owner_token is None and session is not None:
+                try:
+                    # 包在 savepoint 裡：讀取出錯時只回滾這一步，呼叫端同一個
+                    # session 的後續查詢與 commit 仍可用
+                    with session.begin_nested():
+                        resource = get_with_trashed(session, Resource, vmid)
+                    if resource is not None and getattr(resource, "created_at", None):
+                        owner_token = backup_service._owner_token(resource.created_at)
+                except Exception:
+                    logger.error(
+                        "Could not read owner token for pending backup purge "
+                        "of vmid=%s",
+                        vmid,
+                        exc_info=True,
+                    )
+            if user_id is not None:
+                try:
+                    with Session(engine) as retry_session:
+                        backup_service.record_pending_backup_purge(
+                            session=retry_session,
+                            node=node,
+                            vmid=vmid,
+                            user_id=user_id,
+                            failures=failures,
+                            owner_token=owner_token,
+                        )
+                except Exception:
+                    logger.error(
+                        "Failed to record pending backup purge for removed "
+                        "resource %s",
+                        vmid,
+                        exc_info=True,
+                    )
+    except Exception:
+        logger.error(
+            "Failed to purge backups of removed resource %s", vmid, exc_info=True
+        )
+
+
+def _cancel_open_spec_change_requests(
+    session: Session, *, vmid: int, comment: str
+) -> None:
+    """機器轉成範本母機時作廢該 VMID 未結的規格調整申請。
+
+    資源列刪除後外鍵會 SET NULL，審核與套用都只會以機器不存在拒絕，
+    申請單卻永遠停在待審或已核准；VMID 之後被新機器回收時，舊殘單還會
+    擋住新機器自己的調整。轉換已持有租約，不會有套用中的任務在跑，
+    所以連套用鎖定期內的申請也一併作廢。
+    """
+    from app.repositories import spec_change_request as spec_request_repo
+
+    cancelled = spec_request_repo.cancel_open_spec_change_requests_for_vmid(
+        session=session,
+        vmid=vmid,
+        comment=comment,
+        commit=False,
+        cancel_in_flight=True,
+    )
+    if cancelled:
+        logger.info(
+            "Cancelled %s open spec change request(s) for vmid=%s", cancelled, vmid
+        )
+
+
 def run_convert_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
-    """建立範本：重設 cloud-init → 關機 → 鎖定母機 → 標記 ready、移除母機 Resource。"""
+    """建立範本：重設 cloud-init → 關機 → 鎖定母機 → 標記 ready、移除母機 Resource。
+
+    整段轉換持有這台機器的操作租約，與重置／備份／還原、電源操作等其他
+    會動 PVE 的工作互斥（入列端的檢查只擋還沒入列的任務，已經入列的任務
+    仍可能在 worker 端同時跑）。租約被別人持有時回 409，範本留在
+    creating，任務失敗後由對帳把狀態收尾，擁有者可以重試。
+    """
+    pve_vmid = int(payload["pve_vmid"])
+    with Session(engine) as lease_session:
+        with operation_lease_service.lease(
+            lease_session,
+            pve_vmid,
+            "template_convert",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return _run_convert_task_unlocked(task_id, payload)
+
+
+def _run_convert_task_unlocked(
+    task_id: uuid.UUID, payload: dict[str, Any]
+) -> dict[str, Any]:
     template_id = uuid.UUID(payload["template_id"])
     pve_vmid = int(payload["pve_vmid"])
     resource_type = _as_resource_type(payload["resource_type"])
     node = str(payload["node"])
     try:
+        _recheck_held_machine(task_id, pve_vmid)
         report_progress(task_id, 10)
         cloud_init_reset = _reset_cloud_init_state(node, pve_vmid, resource_type)
         guest_cloud_init = _probe_guest_cloud_init(node, pve_vmid, resource_type)
@@ -1507,8 +2198,13 @@ def run_convert_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, A
         _ensure_stopped(node, pve_vmid, resource_type)
         report_progress(task_id, 40)
         # 關機後才剝離，避免變更卡在 pending 被一起帶進範本
-        _strip_hostpci_for_convert(node, pve_vmid, resource_type)
+        hostpci_stripped = _strip_hostpci_for_convert(node, pve_vmid, resource_type)
         report_progress(task_id, 60)
+        # 先撤 NAT 與反向代理再回收 IP 與資源列：撤不掉就往外拋，範本停在
+        # failed、IP 與 Resource 都不動，擁有者可以重試；若先刪 Resource，
+        # nat_rule 的 CASCADE 會把規則列連帶刪掉，Gateway 就不會重寫設定，
+        # 殘留的轉發在 IP 重配給別台後會導流到新住戶。
+        _withdraw_published_routes(pve_vmid)
         # 平台範本：PVE 端不轉換（厚配置 LVM 放不了 PVE 範本），母機維持一般
         # 關機的機器並開 protection，範本身分以 DB 為準
         proxmox_ops.protect_template_guest(node, pve_vmid, resource_type)
@@ -1520,34 +2216,68 @@ def run_convert_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, A
     password_settable = _detect_password_settable(
         node, pve_vmid, resource_type, guest_cloud_init
     )
+    warnings = _conversion_warnings(
+        cloud_init_reset=cloud_init_reset,
+        hostpci_stripped=hostpci_stripped,
+        resource_type=resource_type,
+    )
     with Session(engine) as session:
-        template = session.get(VMTemplate, template_id)
-        if template is not None:
-            template.status = VMTemplateStatus.ready
-            template.error_message = None
-            if detected_disk is not None:
-                template.default_disk = detected_disk
-            if password_settable is not None:
-                template.password_settable = password_settable
-            template_repo.touch(session=session, template=template, commit=False)
+        # 範本列不存在時不要動資源與 IP：這台機器並未成為可用的範本
+        template = get_with_trashed(session, VMTemplate, template_id)
+        if template is None:
+            result: dict[str, Any] = {
+                "vmid": pve_vmid,
+                "cloud_init_reset": cloud_init_reset,
+            }
+            if warnings:
+                result["warning"] = "; ".join(warnings)
+            return result
+        template.status = VMTemplateStatus.ready
+        # cloud-init 未重設／直通裝置未移除不阻擋轉換，但要留在範本上讓
+        # 擁有者看得到，否則克隆機共用身分或繼承直通裝置時無人察覺
+        template.error_message = "; ".join(warnings) if warnings else None
+        if detected_disk is not None:
+            template.default_disk = detected_disk
+        if password_settable is not None:
+            template.password_settable = password_settable
+        template_repo.touch(session=session, template=template, commit=False)
+        # 轉換期間母機若被移進回收桶，資源列仍要刪掉：用回收桶版讀取，
+        # 否則範本就緒、資源列卻留在回收桶，之後還原或永久刪除都會和
+        # ready 範本打架（刪除端對 creating 範本的檢查是第一道防線，這裡
+        # 是收尾的兜底）
+        resource = get_with_trashed(session, Resource, pve_vmid)
+        # 資源列一刪，備份清單與刪除就再也沒有入口；先清掉這台留下的備份
+        _purge_backups_best_effort(
+            node=node, vmid=pve_vmid, user_id=template.owner_id, session=session
+        )
+        _cancel_open_spec_change_requests(
+            session,
+            vmid=pve_vmid,
+            comment=RESOURCE_CONVERTED_TO_TEMPLATE_MARKER,
+        )
         # 母機已成為範本母機，從資源列表移除（克隆端會重新配置 IP/防火牆）
-        resource = session.get(Resource, pve_vmid)
         if resource is not None:
             session.delete(resource)
-        # 母機網路資源一併回收：IP 若留在已配置狀態會永久佔用，gateway
-        # 上殘留的 NAT 埠轉發在 IP 重配給別台 VM 後會導流到新住戶
+            # 先把刪除送出：釋放 IP 出錯時回滾 savepoint 不會把這次刪除
+            # 撤銷，也不會把刪除的錯誤誤記成「釋放 IP 失敗」
+            session.flush()
+        # NAT 與反向代理已在上面撤除，這裡只剩釋放 IP：失敗只記 ERROR
+        # 並寫進任務結果，不擋範本就緒（IP 仍保留，不會被配給別台）。
+        # 包在 savepoint 裡：資料庫層的錯誤只回滾這一步，後面的標記與
+        # commit 仍可用同一個 session 繼續，否則交易中止後整段收尾都會失敗
         try:
             from app.services.network import ip_management_service
 
-            ip_management_service.release_ip(session, pve_vmid)
+            with session.begin_nested():
+                ip_management_service.release_ip(session, pve_vmid)
         except Exception as exc:
-            logger.warning("Failed to release IP for VM %s: %s", pve_vmid, exc)
-        try:
-            from app.services.network import nat_service
-
-            nat_service.remove_nat_rules_for_vmid(session, pve_vmid)
-        except Exception as exc:
-            logger.warning("Failed to remove NAT rules for VM %s: %s", pve_vmid, exc)
+            logger.error(
+                "Failed to release IP for VM %s: %s",
+                pve_vmid,
+                exc,
+                exc_info=True,
+            )
+            warnings.append(t("template.ipReleaseFailed", vmid=pve_vmid))
         # 母機若來自申請單，一併標為已消耗；否則排程器會反覆嘗試
         # 啟動範本，資源頁也會把申請單復活成「建立失敗」placeholder
         from app.services.resource import resource_service
@@ -1558,35 +2288,209 @@ def run_convert_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, A
             marker=RESOURCE_CONVERTED_TO_TEMPLATE_MARKER,
         )
         session.commit()
-    return {"vmid": pve_vmid, "cloud_init_reset": cloud_init_reset}
+    result = {"vmid": pve_vmid, "cloud_init_reset": cloud_init_reset}
+    if warnings:
+        result["warning"] = "; ".join(warnings)
+    return result
+
+
+def _is_template_mother(
+    found: dict[str, Any],
+    node: str,
+    *,
+    template_status: VMTemplateStatus | None = None,
+) -> bool:
+    """嚴格查詢找到的機器是不是這份範本的母機。
+
+    PVE 範本（``template`` 旗標）或就緒狀態的平台範本、且在範本登記的
+    節點上才算：VMID 被刪後又配給別台一般機器時，不可把那台誤刪。
+    轉換失敗的範本來源仍是一般機器，不算母機，刪除時只結案平台紀錄。
+    查詢不到節點資訊（舊資料）時視為母機，刪除端已先鎖列校驗過範本身分。
+    """
+    if found.get("template") == 1:
+        return True
+    return (
+        template_status == VMTemplateStatus.ready
+        and found.get("node") in (None, node)
+    )
+
+
+def _has_resource_row(pve_vmid: int) -> bool:
+    """這個 VMID 目前是否還有平台 Resource 列（連回收桶裡的也算）。
+
+    範本轉換完成時會刪掉母機的 Resource 列；若仍有列，代表母機已被刪、
+    VMID 已配給別台一般機器，刪除範本時不可再動 PVE 上那台。
+    """
+    with Session(engine) as session:
+        return get_with_trashed(session, Resource, pve_vmid) is not None
 
 
 def run_delete_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
-    """刪除範本：PVE 端存在才刪，成功後標記 deleted（軟刪除保留紀錄）。"""
+    """刪除範本：PVE 端存在才刪，成功後標記 deleted（軟刪除保留紀錄）。
+
+    範本在入列後仍留在回收桶裡；動 PVE 之前鎖列重跑刪除校驗
+    （入列後可能又出現子機、申請單或批量工作），失敗時把範本移出
+    回收桶並記錯誤，讓使用者可再處理。成功時才把回收桶標記一併清掉。
+    整段持有母機的操作租約，與電源操作等其他會動 PVE 的工作互斥。
+    """
+    pve_vmid = int(payload["pve_vmid"])
+    with Session(engine) as lease_session:
+        with operation_lease_service.lease(
+            lease_session,
+            pve_vmid,
+            "template_delete",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return _run_delete_task_unlocked(task_id, payload)
+
+
+def _has_other_live_template(
+    session: Session, *, template_id: uuid.UUID, pve_vmid: int
+) -> bool:
+    """同一個 pve_vmid 是否還有另一筆未刪除的範本（回收桶裡的也算）。"""
+    return (
+        session.exec(
+            with_trashed(
+                select(VMTemplate).where(
+                    VMTemplate.pve_vmid == pve_vmid,
+                    VMTemplate.id != template_id,
+                    VMTemplate.status != VMTemplateStatus.deleted,
+                )
+            )
+        ).first()
+        is not None
+    )
+
+
+def _run_delete_task_unlocked(
+    task_id: uuid.UUID, payload: dict[str, Any]
+) -> dict[str, Any]:
     template_id = uuid.UUID(payload["template_id"])
     pve_vmid = int(payload["pve_vmid"])
     resource_type = _as_resource_type(payload["resource_type"])
     node = str(payload["node"])
+    template_status: VMTemplateStatus | None = None
+    template_owner_id: uuid.UUID | None = None
+    stale_record = False
+    try:
+        with Session(engine) as session:
+            template = _get_template_with_trashed_locked(session, template_id)
+            if template is not None and template.trashed_at is None:
+                # 已被還原：刪除工作入列後範本又回到清單，這份任務不再適用，
+                # 不動 PVE、不改狀態，直接結束任務。
+                logger.info(
+                    "Skipping template delete task for restored template %s",
+                    template_id,
+                )
+                return {"vmid": pve_vmid}
+            if template is not None:
+                template_status = template.status
+                template_owner_id = template.owner_id
+                # 已結案、或同 VMID 已有新範本接走時，這份紀錄只是舊列：
+                # PVE 上那台是新範本的母機，不可解除保護、刪除或清備份，
+                # 只把這份紀錄結案。也要先於 _ensure_deletable 判斷，
+                # 否則新範本的子機／申請會把舊列的結案擋下來。
+                stale_record = template_status == VMTemplateStatus.deleted or (
+                    _has_other_live_template(
+                        session, template_id=template_id, pve_vmid=pve_vmid
+                    )
+                )
+                if not stale_record:
+                    _ensure_deletable(session, template)
+    except ConflictError as exc:
+        _mark_delete_failed_and_restore(template_id, str(exc))
+        raise
+    unprotected = False
+    target_node = node
     try:
         report_progress(task_id, 10)
-        try:
-            proxmox_ops.find_vm_template(pve_vmid)
-            exists = True
-        except NotFoundError:
-            exists = False
-        if exists:
-            proxmox_ops.unprotect_template_guest(node, pve_vmid, resource_type)
-            proxmox_ops.delete_resource(node, pve_vmid, resource_type)
+        if stale_record:
+            # 舊列已失效：跳過 PVE 查詢與刪除，下方只結案這份紀錄。
+            found = None
+        else:
+            try:
+                found = proxmox_ops.find_resource(pve_vmid, strict=True)
+            except NotFoundError:
+                # 所有連線都確認沒有這台：母機真的不在 PVE 上了
+                found = None
+        # 非 NotFoundError 的例外（連線列不出清單、機器在 pool 外）往外拋，
+        # 不可把「答不出來」當成「已不存在」：母機還在 PVE 上卻把範本
+        # 標成 deleted 之後，就沒有入口再刪它了。find_vm_template 還會把
+        # 回收桶裡的範本直接回 NotFound，這個任務執行時範本正是回收桶裡的。
+        # VMID 已被新機器沿用（仍有 Resource 列）時，PVE 上那台不是母機：
+        # 不解除保護、不刪除，也不清它的備份；只結案這份已失效的範本紀錄。
+        # 只有就緒的平台範本（或 PVE 範本）才動 PVE：轉換失敗的範本來源
+        # 仍是一般機器，刪除它只結案平台紀錄，不碰那台機器也不清備份。
+        # 舊列已失效時當成 VMID 已被接走：不刪 PVE、不清備份。
+        reused = True if stale_record else _has_resource_row(pve_vmid)
+        purge_backups = False
+        if found is not None and not reused:
+            actual_node = found.get("node")
+            if (
+                template_status == VMTemplateStatus.ready
+                and found.get("template") != 1
+                and actual_node not in (None, node)
+            ):
+                # 母機被搬到別的節點：確認不了這是不是母機，不可在別的
+                # 節點上直接刪，也不可標成 deleted 把它留在 PVE 上。
+                # 讓任務失敗、範本帶錯誤訊息回到清單，等管理員確認。
+                raise RuntimeError(
+                    t(
+                        "template.deleteMotherNodeMismatch",
+                        vmid=pve_vmid,
+                        registered_node=node,
+                        actual_node=actual_node,
+                    )
+                )
+            if _is_template_mother(
+                found, node, template_status=template_status
+            ):
+                target_node = str(found.get("node") or node)
+                proxmox_ops.unprotect_template_guest(
+                    target_node, pve_vmid, resource_type
+                )
+                unprotected = True
+                proxmox_ops.delete_resource(target_node, pve_vmid, resource_type)
+                purge_backups = True
+        elif found is None and not reused and template_status == VMTemplateStatus.ready:
+            purge_backups = True
+        # 母機已刪（或確認不在了）：清掉它留下的 SkyLab 備份，否則檔案
+        # 會一直留在備份儲存空間，介面也看不到
+        if purge_backups:
+            _purge_backups_best_effort(
+                node=node, vmid=pve_vmid, user_id=template_owner_id
+            )
         report_progress(task_id, 90)
     except Exception as exc:
-        # 刪除失敗不改變狀態（範本仍可用），只記錄錯誤
-        _set_template_error(template_id, str(exc))
+        # 刪除失敗不改變狀態（範本仍可用），只記錄錯誤；但保護若已解除
+        # 還沒設回去，母機就失去 PVE 端唯一的防誤刪設定，儘量補回
+        error = str(exc)
+        if unprotected:
+            try:
+                proxmox_ops.protect_template_guest(
+                    target_node, pve_vmid, resource_type
+                )
+            except Exception as protect_exc:
+                logger.error(
+                    "Failed to re-protect template guest %s on %s after "
+                    "failed delete: %s",
+                    pve_vmid,
+                    target_node,
+                    protect_exc,
+                    exc_info=True,
+                )
+                error = (
+                    f"{error}；"
+                    f"{t('template.reprotectFailed', vmid=pve_vmid)}"
+                )
+        _mark_delete_failed_and_restore(template_id, error)
         raise
     with Session(engine) as session:
-        template = session.get(VMTemplate, template_id)
+        template = _get_template_with_trashed_locked(session, template_id)
         if template is not None:
             template.status = VMTemplateStatus.deleted
             template.error_message = None
+            clear_trashed(template)
             template_repo.touch(session=session, template=template, commit=False)
         # 資源回收桶裡的附件也一起清：範本沒了，它們沒有地方可以還原
         for attachment in _template_attachments(
@@ -1601,71 +2505,276 @@ def run_delete_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, An
 def run_update_clone_task(
     task_id: uuid.UUID, payload: dict[str, Any]
 ) -> dict[str, Any]:
-    """更新循環第一步：full clone 出暫存母機並登記為擁有者的 Resource。"""
+    """更新循環第一步：分配 IP → full clone 出暫存母機 → 重寫網路設定 → 登記。
+
+    範本母機的 PVE 設定（VM 的 ipconfig0、LXC 的 net0）還留著轉範本時已經
+    收回的 IP，PVE 複製會原樣抄過來；暫存母機要給擁有者開機修改，所以和一般
+    克隆一樣要有自己的 IP。改好網路設定才登記成 Resource，在那之前沒有人能
+    把它開機。
+    """
     template_id = uuid.UUID(payload["template_id"])
     pve_vmid = int(payload["pve_vmid"])
     resource_type = _as_resource_type(payload["resource_type"])
     node = str(payload["node"])
+    clone_name = _update_temp_vm_name(pve_vmid)
+    new_vmid: int | None = None
+    ip_allocated = False
+    cloned = False
+    from app.services.network import ip_management_service
     from app.services.proxmox.provisioning_service import allocate_free_vmid
 
     try:
         with proxmox_ops.vmid_allocation_lock():
-            # next_vmid 只讀 PVE 的 nextid；排程已在 DB 預留、尚未 clone 的 VMID
-            # 也要跳過，否則會和那台機器撞號
-            with Session(engine) as vmid_session:
-                new_vmid = allocate_free_vmid(vmid_session)
+            with Session(engine) as session:
+                # next_vmid 只讀 PVE 的 nextid；排程已在 DB 預留、尚未 clone 的
+                # VMID 也要跳過，否則會和那台機器撞號
+                new_vmid = allocate_free_vmid(session)
+                net_cfg = ip_management_service.get_network_config_for_vm(session)
+                allocated_ip = ip_management_service.allocate_ip(
+                    session, new_vmid, "lxc" if resource_type == "lxc" else "vm"
+                )
+                # 先提交，避免克隆期間（可能數分鐘）併發任務拿到同一個 IP
+                session.commit()
+                ip_allocated = True
             report_progress(task_id, 10)
-            clone_name = _update_temp_vm_name(pve_vmid)
             pool = get_proxmox_settings_for_node(node).pool_name
-            # 範本更新需要可獨立寫入的完整副本，一律 full clone
-            if resource_type == "lxc":
-                proxmox_ops.clone_lxc(
-                    node,
-                    pve_vmid,
-                    newid=new_vmid,
-                    hostname=clone_name,
-                    full=1,
-                    pool=pool,
+            # 克隆與網路重寫持有新機的操作租約，與電源操作等其他會動
+            # PVE 的工作互斥；租約要到 VMID 分配出來才拿得到
+            with Session(engine) as lease_session:
+                with operation_lease_service.lease(
+                    lease_session,
+                    new_vmid,
+                    "template_update_clone",
+                    ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+                ):
+                    # 範本更新需要可獨立寫入的完整副本，一律 full clone
+                    if resource_type == "lxc":
+                        proxmox_ops.clone_lxc(
+                            node,
+                            pve_vmid,
+                            newid=new_vmid,
+                            hostname=clone_name,
+                            full=1,
+                            pool=pool,
+                        )
+                    else:
+                        proxmox_ops.clone_vm(
+                            node,
+                            pve_vmid,
+                            newid=new_vmid,
+                            name=clone_name,
+                            full=1,
+                            pool=pool,
+                        )
+                    cloned = True
+        report_progress(task_id, 70)
+        with Session(engine) as lease_session:
+            with operation_lease_service.lease(
+                lease_session,
+                new_vmid,
+                "template_update_clone",
+                ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+            ):
+                _write_update_clone_network(
+                    node=node,
+                    vmid=new_vmid,
+                    resource_type=resource_type,
+                    net_cfg=net_cfg,
+                    allocated_ip=allocated_ip,
                 )
-            else:
-                proxmox_ops.clone_vm(
-                    node,
-                    pve_vmid,
-                    newid=new_vmid,
-                    name=clone_name,
-                    full=1,
-                    pool=pool,
+                report_progress(task_id, 80)
+                registered = _register_update_clone(
+                    template_id, pve_vmid=pve_vmid, new_vmid=new_vmid, node=node
                 )
-        report_progress(task_id, 80)
     except Exception as exc:
-        # 克隆失敗 → 回復 ready，讓使用者可重新發起
-        _set_template_error(template_id, str(exc), status=VMTemplateStatus.ready)
+        # 克隆失敗 → 清掉半成品與 IP、回復 ready，讓使用者可重新發起
+        error = str(exc)
+        if (
+            new_vmid is not None
+            and ip_allocated
+            and not _discard_update_clone(
+                node=node,
+                vmid=new_vmid,
+                resource_type=resource_type,
+                clone_name=clone_name,
+                cloned=cloned,
+            )
+        ):
+            leftover = t("template.updateCloneLeftover", vmid=new_vmid)
+            # 訊息長度有上限，讓「要人工處理的機器」排在前面才不會被截掉
+            error = f"{leftover} {error}"
+        _set_template_error(template_id, error, status=VMTemplateStatus.ready)
         raise
+    if registered:
+        return {"vmid": new_vmid}
+
+    # 克隆期間更新被取消（或已有另一台暫存母機）：這台沒有人會收，當場刪掉
+    if not _discard_update_clone(
+        node=node,
+        vmid=new_vmid,
+        resource_type=resource_type,
+        clone_name=clone_name,
+        cloned=True,
+    ):
+        raise RuntimeError(t("template.updateCloneLeftover", vmid=new_vmid))
+    return {
+        "vmid": None,
+        "warning": t("template.updateCloneDiscarded", vmid=new_vmid),
+    }
+
+
+def _write_update_clone_network(
+    *,
+    node: str,
+    vmid: int,
+    resource_type: proxmox_ops.ResourceType,
+    net_cfg: dict[str, Any],
+    allocated_ip: str,
+) -> None:
+    """把暫存母機的網路設定改成它自己的 IP（與 clone_service 的重配置同一套）。
+
+    只動網路：主機名稱是辨識暫存母機的依據（見 ``_is_update_temp_vm``），帳密
+    與規格沿用範本。ipconfig0 改變會讓 PVE 產生新的 cloud-init instance-id，
+    下次開機 guest 就會套用新位址。
+    """
+    from app.services.network import nic_config
+
+    if resource_type == "lxc":
+        updates = {"net0": nic_config.lxc_net0(net_cfg, allocated_ip)}
+    else:
+        updates = {
+            "net0": nic_config.qemu_net0(net_cfg),
+            "ipconfig0": (
+                f"ip={allocated_ip}/{net_cfg['prefix_len']},gw={net_cfg['gateway']}"
+            ),
+        }
+    if net_cfg.get("dns_servers"):
+        updates["nameserver"] = net_cfg["dns_servers"]
+    proxmox_ops.update_config(node, vmid, resource_type, **updates)
+
+
+def _register_update_clone(
+    template_id: uuid.UUID, *, pve_vmid: int, new_vmid: int, node: str
+) -> bool:
+    """把克隆好的暫存母機記到範本上，並登記成擁有者的資源、連上它的 IP。
+
+    鎖住範本列再確認這輪更新還在等暫存母機：克隆要好幾分鐘，期間擁有者可以
+    取消更新，取消後又可以重新開始。不是的話回 False，由呼叫端刪掉機器。
+    """
+    from app.services.network import ip_management_service
+
     with Session(engine) as session:
-        template = session.get(VMTemplate, template_id)
-        if template is not None:
-            template.source_vmid = new_vmid
-            template.error_message = None
-            template_repo.touch(session=session, template=template, commit=False)
-            # 暫存母機登記為擁有者的資源，讓擁有者能在資源頁開機/進 console 修改
-            if template.owner_id is not None:
-                session.add(
-                    Resource(
-                        vmid=new_vmid,
-                        connection_id=get_connection_id_for_node(node),
-                        user_id=template.owner_id,
-                        environment_type=UPDATE_TEMP_ENVIRONMENT_TYPE,
-                        created_at=datetime.now(timezone.utc),
-                    )
+        template = session.get(VMTemplate, template_id, with_for_update=True)
+        if (
+            template is None
+            or template.status != VMTemplateStatus.updating
+            or template.pve_vmid != pve_vmid
+            or template.source_vmid not in (None, pve_vmid)
+        ):
+            return False
+        template.source_vmid = new_vmid
+        template.error_message = None
+        template_repo.touch(session=session, template=template, commit=False)
+        # 暫存母機登記為擁有者的資源，讓擁有者能在資源頁開機/進 console 修改
+        if template.owner_id is not None:
+            session.add(
+                Resource(
+                    vmid=new_vmid,
+                    connection_id=get_connection_id_for_node(node),
+                    user_id=template.owner_id,
+                    environment_type=UPDATE_TEMP_ENVIRONMENT_TYPE,
+                    created_at=datetime.now(timezone.utc),
                 )
+            )
+            # resource_vmid 是外鍵，資源列要先寫進去
+            session.flush()
+            ip_management_service.link_ip_to_resource(session, new_vmid)
         session.commit()
-    return {"vmid": new_vmid}
+    return True
+
+
+def _discard_update_clone(
+    *,
+    node: str,
+    vmid: int,
+    resource_type: proxmox_ops.ResourceType,
+    clone_name: str,
+    cloned: bool,
+) -> bool:
+    """丟棄沒有登記成功的暫存母機：刪掉機器、釋放 IP。回傳機器是否確定清掉了。
+
+    ``cloned``：克隆已經成功。還沒成功時機器可能不存在（PVE 自己會清），也可能
+    是複製完才在後續步驟失敗，要先向 PVE 確認名稱對得上才刪，免得 VMID 撞號時
+    刪到別人的機器。
+
+    克隆成功卻刪不掉的機器，設定裡可能已經寫了這個 IP，所以 IP 跟著保留；
+    管理員從資源頁刪掉那台機器時會一併釋放。
+    """
+    removed = True
+    try:
+        if cloned or _has_leftover_update_clone(node, vmid, clone_name):
+            # 複製會把母機的 protection 一起抄來，沒解除就刪不掉
+            proxmox_ops.unprotect_template_guest(node, vmid, resource_type)
+            proxmox_ops.delete_resource(node, vmid, resource_type)
+            _purge_backups_best_effort(node=node, vmid=vmid)
+    except Exception:
+        logger.error(
+            "Failed to remove unregistered template update clone %s on %s",
+            vmid,
+            node,
+            exc_info=True,
+        )
+        if cloned:
+            return False
+        removed = False
+
+    from app.services.network import ip_management_service
+
+    try:
+        with Session(engine) as session:
+            ip_management_service.release_ip(session, vmid)
+            session.commit()
+    except Exception:
+        logger.error(
+            "Failed to release the IP of template update clone %s", vmid, exc_info=True
+        )
+    return removed
+
+
+def _has_leftover_update_clone(node: str, vmid: int, clone_name: str) -> bool:
+    """克隆失敗後 PVE 上是否留下了這次的暫存母機（節點與名稱都要對得上）。"""
+    try:
+        found = proxmox_ops.find_resource(vmid, strict=True)
+    except NotFoundError:
+        return False
+    return (
+        str(found.get("node") or "") == node
+        and str(found.get("name") or "") == clone_name
+    )
 
 
 def run_update_convert_task(
     task_id: uuid.UUID, payload: dict[str, Any]
 ) -> dict[str, Any]:
-    """更新循環收尾：暫存機轉範本 → 汰換舊版 → DB 換 vmid、版本 +1。"""
+    """更新循環收尾：暫存機轉範本 → 汰換舊版 → DB 換 vmid、版本 +1。
+
+    整段持有暫存母機的操作租約，與對暫存機的重置／備份／還原與電源
+    操作互斥；租約被持有時回 409，範本留在 updating，擁有者可以重試。
+    """
+    temp_vmid = int(payload["temp_vmid"])
+    with Session(engine) as lease_session:
+        with operation_lease_service.lease(
+            lease_session,
+            temp_vmid,
+            "template_convert",
+            ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+        ):
+            return _run_update_convert_task_unlocked(task_id, payload)
+
+
+def _run_update_convert_task_unlocked(
+    task_id: uuid.UUID, payload: dict[str, Any]
+) -> dict[str, Any]:
     template_id = uuid.UUID(payload["template_id"])
     old_pve_vmid = int(payload["old_pve_vmid"])
     temp_vmid = int(payload["temp_vmid"])
@@ -1688,6 +2797,7 @@ def run_update_convert_task(
             )
         if not verified:
             raise RuntimeError(t("template.updateCloneMismatch", vmid=temp_vmid))
+        _recheck_held_machine(task_id, temp_vmid)
         report_progress(task_id, 10)
         cloud_init_reset = _reset_cloud_init_state(node, temp_vmid, resource_type)
         guest_cloud_init = _probe_guest_cloud_init(node, temp_vmid, resource_type)
@@ -1695,57 +2805,163 @@ def run_update_convert_task(
         _ensure_stopped(node, temp_vmid, resource_type)
         report_progress(task_id, 40)
         # 修改期間可能掛上 GPU：與建立範本一樣在關機後剝離
-        _strip_hostpci_for_convert(node, temp_vmid, resource_type)
+        hostpci_stripped = _strip_hostpci_for_convert(node, temp_vmid, resource_type)
+        report_progress(task_id, 50)
+        # 還沒動到舊版母機，撤不掉就停在這裡讓擁有者重試
+        _withdraw_published_routes(temp_vmid)
         report_progress(task_id, 55)
         proxmox_ops.protect_template_guest(node, temp_vmid, resource_type)
         report_progress(task_id, 70)
     except Exception as exc:
         # 保持 updating：使用者可修好後重試 finish，或 cancel 丟棄暫存機
-        _set_template_error(template_id, str(exc))
+        # 已被另一個任務收尾的範本（不再 updating）不寫錯誤
+        _set_template_error_if_updating(template_id, str(exc))
         raise
-    warning: str | None = None
-    try:
-        proxmox_ops.unprotect_template_guest(node, old_pve_vmid, resource_type)
-        proxmox_ops.delete_resource(node, old_pve_vmid, resource_type)
-    except Exception as exc:  # 舊版可能仍有 linked clone 子機，容忍失敗
-        warning = f"舊版範本 {old_pve_vmid} 刪除失敗: {exc}"
-    report_progress(task_id, 90)
+    warnings = _conversion_warnings(
+        cloud_init_reset=cloud_init_reset,
+        hostpci_stripped=hostpci_stripped,
+        resource_type=resource_type,
+    )
     detected_disk = _detect_template_disk_gb(node, temp_vmid, resource_type)
     # 更新循環裡可能裝上或移除 cloud-init，重新偵測
     password_settable = _detect_password_settable(
         node, temp_vmid, resource_type, guest_cloud_init
     )
-    with Session(engine) as session:
-        template = session.get(VMTemplate, template_id)
-        if template is not None:
+    # 先把新 VMID 寫進資料庫並 commit，成功後才刪舊母機：若寫入失敗
+    # （例如新 VMID 撞到別筆未刪除範本的唯一索引），舊母機還在、範本
+    # 仍停在 updating，擁有者可以重試；先刪再寫會讓範本指向已不存在的
+    # 舊 VMID 且無法回復。
+    update_owner_id: uuid.UUID | None = None
+    try:
+        with Session(engine) as session:
+            # 鎖住範本列再確認這輪更新還沒被另一個任務收尾：重複入列的任務
+            # 不得再把版本加一次、改回 ready 或留下「舊版刪除失敗」的訊息
+            template = session.get(VMTemplate, template_id, with_for_update=True)
+            if (
+                template is None
+                or template.status != VMTemplateStatus.updating
+                or template.pve_vmid != old_pve_vmid
+                or template.source_vmid != temp_vmid
+            ):
+                session.rollback()
+                return {"vmid": temp_vmid, "cloud_init_reset": cloud_init_reset}
+            # commit 後屬性會過期，刪舊母機時清備份還要用擁有者
+            update_owner_id = template.owner_id
             template.pve_vmid = temp_vmid
             template.source_vmid = temp_vmid
             template.version += 1
             template.status = VMTemplateStatus.ready
-            template.error_message = warning
+            template.error_message = "; ".join(warnings) if warnings else None
             if detected_disk is not None:
                 template.default_disk = detected_disk
             if password_settable is not None:
                 template.password_settable = password_settable
             template_repo.touch(session=session, template=template, commit=False)
-        # 申請單以 PVE VMID 指向範本；還沒開出機器的單要跟著換到新版，
-        # 否則舊版被刪後，開通時會找不到範本而失敗
-        _repoint_open_requests(
-            session, old_pve_vmid=old_pve_vmid, new_pve_vmid=temp_vmid
+            # 申請單以 PVE VMID 指向範本；還沒開出機器的單要跟著換到新版，
+            # 否則舊版被刪後，開通時會找不到範本而失敗
+            _repoint_open_requests(
+                session, old_pve_vmid=old_pve_vmid, new_pve_vmid=temp_vmid
+            )
+            # 教學環境與班級節點以「自訂來源」直接存母機 VMID，批次工作的
+            # template_params 也存了同一份快照：舊母機一刪，這些引用就全斷，
+            # 要在同一個交易裡跟著換到新 VMID
+            _repoint_custom_source_references(
+                session, old_pve_vmid=old_pve_vmid, new_pve_vmid=temp_vmid
+            )
+            # 暫存機已轉為範本（關機、不再開機）：收回它的 IP。母機設定裡留著的
+            # 位址無妨，克隆與下一輪更新都會重寫網路設定
+            from app.services.network import ip_management_service
+
+            ip_management_service.release_ip(session, temp_vmid)
+            # 暫存機轉成範本母機後，未結的規格調整申請同樣要作廢（同
+            # run_convert_task：資源列刪除後外鍵 SET NULL，申請單會殘留）
+            _cancel_open_spec_change_requests(
+                session,
+                vmid=temp_vmid,
+                comment=RESOURCE_CONVERTED_TO_TEMPLATE_MARKER,
+            )
+            # 撤下資源列表紀錄；轉換期間暫存機若被移進回收桶也要刪掉
+            temp_resource = get_with_trashed(session, Resource, temp_vmid)
+            if _is_own_temp_resource(temp_resource, template.owner_id):
+                # 資源列一刪，備份清單與刪除就再也沒有入口；先清掉暫存母機
+                # 留下的備份，讀得到回收桶裡記的舊 storage。重複入列提早
+                # return 的任務不會走到這裡，不會清到別人的備份。
+                _purge_backups_best_effort(
+                    node=node,
+                    vmid=temp_vmid,
+                    user_id=template.owner_id,
+                    session=session,
+                )
+                session.delete(temp_resource)
+            session.commit()
+    except Exception as exc:
+        # 寫入沒成功：範本仍停在 updating，記下錯誤讓擁有者重試
+        _set_template_error_if_updating(template_id, str(exc))
+        raise
+    report_progress(task_id, 90)
+    # 舊母機的刪除失敗是容忍的（可能仍有 linked clone 子機），但必須記
+    # ERROR 留下線索；protection 已解除就設回去，免得它變成無保護、平台
+    # 也不認得的機器。
+    unprotected = False
+    try:
+        proxmox_ops.unprotect_template_guest(node, old_pve_vmid, resource_type)
+        unprotected = True
+        proxmox_ops.delete_resource(node, old_pve_vmid, resource_type)
+        _purge_backups_best_effort(
+            node=node, vmid=old_pve_vmid, user_id=update_owner_id
         )
-        # 暫存機已轉為範本，撤下資源列表紀錄
-        temp_resource = session.get(Resource, temp_vmid)
-        if _is_own_temp_resource(
-            temp_resource, template.owner_id if template is not None else None
-        ):
-            session.delete(temp_resource)
-        session.commit()
+    except Exception as exc:
+        logger.error(
+            "Failed to delete superseded template mother %s on %s: %s",
+            old_pve_vmid,
+            node,
+            exc,
+            exc_info=True,
+        )
+        if unprotected:
+            try:
+                proxmox_ops.protect_template_guest(
+                    node, old_pve_vmid, resource_type
+                )
+            except Exception as protect_exc:
+                logger.error(
+                    "Failed to re-protect superseded template mother %s on %s "
+                    "after failed delete: %s",
+                    old_pve_vmid,
+                    node,
+                    protect_exc,
+                    exc_info=True,
+                )
+        warnings.append(f"舊版範本 {old_pve_vmid} 刪除失敗: {exc}")
+        # 範本已經是 ready，刪除失敗的訊息要補寫回去，否則下一次更新
+        # 把 error_message 清掉之前，使用者看不到這件事
+        try:
+            with Session(engine) as session:
+                template = session.get(
+                    VMTemplate, template_id, with_for_update=True
+                )
+                if template is not None:
+                    template.error_message = (
+                        "; ".join(warnings) if warnings else None
+                    )
+                    template_repo.touch(
+                        session=session, template=template, commit=False
+                    )
+                    session.commit()
+        except Exception:
+            logger.error(
+                "Failed to record superseded template mother %s delete failure "
+                "on template %s",
+                old_pve_vmid,
+                template_id,
+                exc_info=True,
+            )
     result: dict[str, Any] = {
         "vmid": temp_vmid,
         "cloud_init_reset": cloud_init_reset,
     }
-    if warning:
-        result["warning"] = warning
+    if warnings:
+        result["warning"] = "; ".join(warnings)
     return result
 
 
@@ -1771,6 +2987,52 @@ def _repoint_open_requests(
         session.add(request)
 
 
+def _repoint_custom_source_references(
+    session: Session, *, old_pve_vmid: int, new_pve_vmid: int
+) -> None:
+    """把以「自訂來源」直接存母機 VMID 的引用改指新版母機。
+
+    教學環境節點（所有版本，含已發布）與班級機器節點的
+    ``custom_image_ref``、以及尚未結束的批次工作 ``template_params`` 裡的
+    ``template_id`` 都是字串／整數形式的 VMID 快照，舊母機被刪後這些
+    引用會全部失效；選範本（``source_template_id``／``vm_template_id``）
+    的寫法以 UUID 參照範本本身，不受 VMID 換號影響。LXC 的自訂來源存
+    的是 ostemplate 路徑不是 VMID，不動。
+    """
+    old_ref = str(old_pve_vmid)
+    new_ref = str(new_pve_vmid)
+    for model in (CourseEnvironmentNode, TeachingClassMachineNode):
+        nodes = session.exec(
+            select(model).where(
+                col(model.source_type) == "custom",
+                col(model.resource_type) == "qemu",
+                col(model.custom_image_ref) == old_ref,
+            )
+        ).all()
+        for node in nodes:
+            node.custom_image_ref = new_ref
+            session.add(node)
+    jobs = session.exec(
+        select(BatchProvisionJob).where(
+            col(BatchProvisionJob.resource_type) == "qemu",
+            col(BatchProvisionJob.status).in_(
+                [
+                    BatchProvisionJobStatus.pending_review,
+                    BatchProvisionJobStatus.approved,
+                    BatchProvisionJobStatus.pending,
+                    BatchProvisionJobStatus.running,
+                ]
+            ),
+        )
+    ).all()
+    for job in jobs:
+        params = batch_provision_repo.job_params(job)
+        if str(params.get("template_id") or "") != old_ref:
+            continue
+        job.template_params = {**params, "template_id": new_pve_vmid}
+        session.add(job)
+
+
 def run_update_cancel_task(
     task_id: uuid.UUID, payload: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1780,49 +3042,146 @@ def run_update_cancel_task(
     resource_type = _as_resource_type(payload["resource_type"])
     node = str(payload["node"])
     raw_temp = payload.get("temp_vmid")
-    temp_vmid = int(raw_temp) if raw_temp is not None else None
     removed = False
     try:
         report_progress(task_id, 10)
-        if temp_vmid is not None and temp_vmid != pve_vmid:
-            # 只刪確認仍是這次更新的暫存母機；已不存在或 VMID 已被別台
-            # 機器接走（暫存母機先被刪掉）時只重設 DB 狀態
-            with Session(engine) as session:
-                template = session.get(VMTemplate, template_id)
-                is_temp = _is_update_temp_vm(
-                    session,
-                    owner_id=template.owner_id if template is not None else None,
-                    pve_vmid=pve_vmid,
-                    temp_vmid=temp_vmid,
-                )
-            if is_temp:
-                _ensure_stopped(node, temp_vmid, resource_type)
-                proxmox_ops.delete_resource(node, temp_vmid, resource_type)
-                removed = True
-            else:
-                logger.warning(
-                    "Template %s update cancel: VMID %s is no longer the "
-                    "update clone; leaving it untouched",
-                    template_id,
+        temp_vmid = _resolve_cancel_target(
+            template_id,
+            pve_vmid=pve_vmid,
+            temp_vmid=int(raw_temp) if raw_temp is not None else None,
+        )
+        if temp_vmid is None:
+            return {"vmid": pve_vmid, "temp_removed": False}
+        # 只刪確認仍是這次更新的暫存母機；已不存在或 VMID 已被別台
+        # 機器接走（暫存母機先被刪掉）時不動 PVE
+        with Session(engine) as session:
+            template = session.get(VMTemplate, template_id)
+            owner_id = template.owner_id if template is not None else None
+            is_temp = _is_update_temp_vm(
+                session,
+                owner_id=owner_id,
+                pve_vmid=pve_vmid,
+                temp_vmid=temp_vmid,
+            )
+            # 平台紀錄（Resource、IP）還是這次更新的，但 PVE 上認不出那台機器：
+            # 確定機器已經不在才可以收回，否則還在跑的機器會失去它的 IP
+            clear_records = is_temp or (
+                _owns_temp_vm_records(session, owner_id, temp_vmid)
+                and _is_gone_from_pve(temp_vmid)
+            )
+        if is_temp:
+            # 關機與刪除持有暫存機的操作租約，與電源操作等其他會動
+            # PVE 的工作互斥（租約要等確認這是暫存母機之後才拿）
+            with Session(engine) as lease_session:
+                with operation_lease_service.lease(
+                    lease_session,
                     temp_vmid,
-                )
+                    "template_update_cancel",
+                    ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
+                ):
+                    _ensure_stopped(node, temp_vmid, resource_type)
+                    if clear_records:
+                        _withdraw_published_routes(temp_vmid)
+                    proxmox_ops.delete_resource(node, temp_vmid, resource_type)
+                    _purge_backups_best_effort(
+                        node=node, vmid=temp_vmid, user_id=owner_id
+                    )
+                    removed = True
+        else:
+            logger.warning(
+                "Template %s update cancel: VMID %s is no longer the "
+                "update clone; leaving it untouched",
+                template_id,
+                temp_vmid,
+            )
+            if clear_records:
+                _withdraw_published_routes(temp_vmid)
         report_progress(task_id, 80)
     except Exception as exc:
-        _set_template_error(template_id, str(exc))
+        _set_template_error_if_updating(template_id, str(exc))
         raise
     with Session(engine) as session:
-        template = session.get(VMTemplate, template_id)
-        if template is not None:
-            template.status = VMTemplateStatus.ready
-            template.source_vmid = None
-            template.error_message = None
-            template_repo.touch(session=session, template=template, commit=False)
-        if temp_vmid is not None and temp_vmid != pve_vmid:
+        # 鎖住範本列再確認這輪更新還在：已被完成更新收尾的範本不要再改回，
+        # 也不要把它的暫存機紀錄當成取消的對象再清一次
+        template = session.get(VMTemplate, template_id, with_for_update=True)
+        if (
+            template is None
+            or template.status != VMTemplateStatus.updating
+            or template.pve_vmid != pve_vmid
+        ):
+            session.rollback()
+            return {"vmid": pve_vmid, "temp_removed": removed}
+        template.status = VMTemplateStatus.ready
+        template.source_vmid = None
+        template.error_message = None
+        template_repo.touch(session=session, template=template, commit=False)
+        if clear_records:
+            from app.services.network import ip_management_service
+
+            ip_management_service.release_ip(session, temp_vmid)
             temp_resource = session.get(Resource, temp_vmid)
-            if _is_own_temp_resource(
-                temp_resource,
-                template.owner_id if template is not None else None,
-            ):
+            if _is_own_temp_resource(temp_resource, owner_id):
                 session.delete(temp_resource)
         session.commit()
     return {"vmid": pve_vmid, "temp_removed": removed}
+
+
+def _resolve_cancel_target(
+    template_id: uuid.UUID, *, pve_vmid: int, temp_vmid: int | None
+) -> int | None:
+    """取消更新要銷毀的暫存母機；沒有時直接把範本改回 ready 並回 None。
+
+    暫存母機還在克隆時就能送出取消，payload 裡沒有它的 VMID；排隊期間它可能
+    已經登記完成，所以鎖住範本列重讀一次。仍然沒有就在同一把鎖裡改回 ready：
+    克隆任務登記前也鎖同一列（見 ``_register_update_clone``），看到範本已經
+    不在更新就會自己刪掉機器、釋放 IP。
+    """
+    if temp_vmid is not None and temp_vmid != pve_vmid:
+        return temp_vmid
+    with Session(engine) as session:
+        template = session.get(VMTemplate, template_id, with_for_update=True)
+        if template is None or template.status != VMTemplateStatus.updating:
+            return None
+        if template.source_vmid is not None and template.source_vmid != pve_vmid:
+            return template.source_vmid
+        template.status = VMTemplateStatus.ready
+        template.source_vmid = None
+        template.error_message = None
+        template_repo.touch(session=session, template=template)
+    return None
+
+
+def _owns_temp_vm_records(
+    session: Session, owner_id: uuid.UUID | None, temp_vmid: int
+) -> bool:
+    """這個 VMID 的平台紀錄是否仍屬於這次更新的暫存母機。
+
+    範本沒有擁有者時不會登記 Resource，所以要沒有任何 Resource 才算。
+    """
+    resource = session.get(Resource, temp_vmid)
+    if owner_id is None:
+        return resource is None
+    return _is_own_temp_resource(resource, owner_id)
+
+
+def _is_gone_from_pve(vmid: int) -> bool:
+    """機器確定不在 PVE 上了；有連線列不出清單時往外拋，不猜。"""
+    try:
+        proxmox_ops.find_resource(vmid, strict=True)
+    except NotFoundError:
+        return True
+    return False
+
+
+def _withdraw_published_routes(vmid: int) -> None:
+    """撤掉暫存母機對外的 NAT 轉發與反向代理，要在釋放它的 IP 之前做。
+
+    IP 重配給別台機器後，Gateway 上殘留的轉發會導流到新住戶。撤不掉就往外拋：
+    範本停在 updating、IP 仍保留，擁有者可以重試完成或取消更新。
+    """
+    from app.services.network import nat_service, reverse_proxy_service
+
+    with Session(engine) as session:
+        nat_service.remove_nat_rules_for_vmid(session, vmid)
+        reverse_proxy_service.remove_reverse_proxy_rules_for_vmid(session, vmid)
+        session.commit()

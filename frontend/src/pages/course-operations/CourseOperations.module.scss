@@ -1251,7 +1251,8 @@ button.heatAttentionChip {
 /* ── 班級工作區：流程分頁列與概覽 ── */
 .workspaceContent {
   min-width: 0;
-  overflow: hidden;
+  /* 用 clip 而非 hidden：hidden 會建立捲動容器，裡面的 sticky 批量列會黏不住頁面捲動 */
+  overflow: clip;
 }
 
 .readinessPanel {
@@ -1731,8 +1732,9 @@ button.heatAttentionChip {
   opacity: 0.55;
 }
 
-/* 剛建立好的那個環境：只給淡底提示；左側主色條留給「已選」，兩者才分得開 */
-.envChoiceSuggested {
+/* 剛建立好的那個環境：只給淡底提示；左側主色條留給「已選」，兩者才分得開。
+   選擇器帶 .envChoices>button 才蓋得過上面的 transparent 底色 */
+.envChoices>button.envChoiceSuggested {
   background: color-mix(in srgb, var(--color-primary) 5%, var(--color-surface));
 }
 
@@ -1940,10 +1942,6 @@ button.heatAttentionChip {
 
 .topologyCanvas :global(.react-flow__edge path) {
   stroke-opacity: 1 !important;
-}
-
-.topologyCanvas :global(.react-flow__node.selected) {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-primary) 35%, transparent);
 }
 
 .topologyCanvas :global(.react-flow__edge.selected path) {
@@ -2548,6 +2546,12 @@ button.heatAttentionChip {
     padding-left: 10px;
   }
 
+  /* 直欄後圖例不再靠右：歸零基底的 margin-left: auto，否則會抵銷 stretch 並把圖例推到右側 */
+  .heatLegend {
+    justify-content: flex-start;
+    margin-left: 0;
+  }
+
   .broadcastTools {
     align-items: stretch;
     flex-wrap: wrap;
@@ -2563,21 +2567,6 @@ button.heatAttentionChip {
 
   .memberList {
     padding: 10px 12px 14px;
-  }
-
-  .classFacts {
-    grid-template-columns: 1fr;
-  }
-
-  .classFacts>div,
-  .classFacts>div:nth-child(odd),
-  .classFacts>div:nth-last-child(-n + 2) {
-    border-right: 0;
-    border-bottom: 1px solid var(--color-divider);
-  }
-
-  .classFacts>div:last-child {
-    border-bottom: 0;
   }
 
   .currentWeekSummary {
@@ -2674,18 +2663,6 @@ button.heatAttentionChip {
   }
 
   .heatBoard {
-    padding-right: 16px;
-    padding-left: 16px;
-  }
-
-  /* 手機時清單換到座位格下方，撐滿整行 */
-  .heatAttention {
-    flex-basis: 100%;
-  }
-
-  .heatLegend {
-    flex-wrap: wrap;
-    justify-content: flex-start;
     padding-right: 16px;
     padding-left: 16px;
   }

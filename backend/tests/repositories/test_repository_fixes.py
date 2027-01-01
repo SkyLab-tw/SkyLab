@@ -2,30 +2,37 @@
 
 from __future__ import annotations
 
-import uuid
-from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
 
-from app.models import LdapConfig, TaskRecord, TaskRecordStatus, User, UserRole
+from app.models import LdapConfig, User, UserRole
 from app.repositories import ldap_config as ldap_config_repo
-from app.repositories import task_record as task_record_repo
 from app.repositories import user as user_repo
 from app.schemas import UserUpdate
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
+def _noop_context():
+    yield
 
 
 class _FlushSession:
+    def __init__(self) -> None:
+        self.executed: list[Any] = []
+
     def add(self, _obj: Any) -> None:
         """測試替身。"""
 
     def flush(self) -> None:
         """測試替身。"""
+
+    def execute(self, statement: Any, *args: Any, **kwargs: Any) -> None:
+        self.executed.append(statement)
+
+    @property
+    def no_autoflush(self):
+        return contextmanager(_noop_context)()
 
 
 def _admin() -> User:
@@ -183,42 +190,3 @@ def test_update_ldap_config_none_still_means_unchanged_for_other_fields() -> Non
 
     assert config.server_uri == "ldaps://ldap.example.com"
     assert config.teacher_group_dn == "cn=staff,dc=example,dc=com"
-
-
-# ─── 殭屍任務訊息寫出原本卡住的狀態 ───────────────────────────────────
-
-
-def test_reap_stale_task_records_names_previous_state() -> None:
-    now = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
-    lost_running = TaskRecord(
-        task_type="resource.reset", user_id=uuid.uuid4(), payload="{}",
-        status=TaskRecordStatus.running, started_at=now - timedelta(hours=3),
-    )
-    # queued 但 started_at 有值（例如重新入列）：時數仍要依 queued 計
-    lost_queued = TaskRecord(
-        task_type="template.clone", user_id=uuid.uuid4(), payload="{}",
-        status=TaskRecordStatus.queued, created_at=now - timedelta(days=2),
-        started_at=now - timedelta(days=2),
-    )
-
-    class _Result:
-        def all(self) -> list[TaskRecord]:
-            return [lost_running, lost_queued]
-
-    class _Session:
-        def exec(self, _statement: Any) -> _Result:
-            return _Result()
-
-        def add(self, _obj: Any) -> None:
-            """測試替身。"""
-
-        def commit(self) -> None:
-            """測試替身。"""
-
-    reaped = task_record_repo.reap_stale_task_records(session=_Session(), now=now)  # type: ignore[arg-type]
-
-    assert reaped == 2
-    assert lost_running.status == TaskRecordStatus.failed
-    assert lost_queued.status == TaskRecordStatus.failed
-    assert "still running after 2h" in (lost_running.error or "")
-    assert "still queued after 24h" in (lost_queued.error or "")

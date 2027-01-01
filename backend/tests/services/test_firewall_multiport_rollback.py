@@ -45,14 +45,21 @@ def env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     monkeypatch.setattr(fw, "_get_publishable_vm_ip", lambda vmid, session: "10.0.0.50")
 
+    def numbered_rules() -> list[dict]:
+        # 照 PVE：pos 一律等於目前的索引，每次讀取重新編號，刪除後後面的規則往前遞補
+        return [{**rule, "pos": index} for index, rule in enumerate(state.rules)]
+
     def fake_create_rule(node: str, vmid: int, rtype: str, rule: dict) -> None:
-        state.rules.append({**rule, "pos": len(state.rules)})
+        state.rules.append({k: v for k, v in rule.items() if k != "pos"})
 
     def fake_delete_rule_by_pos(node: str, vmid: int, rtype: str, pos: int) -> None:
-        state.rules = [r for r in state.rules if r["pos"] != pos]
+        del state.rules[pos]
 
     monkeypatch.setattr(fw, "create_rule", fake_create_rule)
-    monkeypatch.setattr(fw, "get_vm_firewall_rules", lambda node, vmid, rtype: list(state.rules))
+    monkeypatch.setattr(fw, "get_vm_firewall_rules", lambda node, vmid, rtype: numbered_rules())
+    monkeypatch.setattr(
+        fw, "list_vm_firewall_rules_strict", lambda node, vmid, rtype: numbered_rules()
+    )
     monkeypatch.setattr(fw, "delete_rule_by_pos", fake_delete_rule_by_pos)
 
     def fake_apply_nat(**kwargs: Any) -> SimpleNamespace:
@@ -107,6 +114,11 @@ def test_later_domain_failure_removes_earlier_port_forward(env: SimpleNamespace)
 def test_later_port_forward_failure_removes_earlier_domain_and_forward(
     env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # 機器原本就有不相關的規則：回滾只能刪這次建的三條，預先放一條驗證
+    # 由後往前刪（pos 遞補）才不會刪錯或漏刪
+    env.rules.append(
+        {"type": "in", "action": "ACCEPT", "comment": "owner:manual-rule"}
+    )
     calls = {"nat": 0}
     original_fail = ProxmoxError("nginx -t failed")
 
@@ -125,7 +137,7 @@ def test_later_port_forward_failure_removes_earlier_domain_and_forward(
 
     assert [r.external_port for r in env.nat_removed] == [30022]
     assert [r.domain for r in env.proxy_removed] == ["web.example.com"]
-    assert env.rules == []
+    assert [r["comment"] for r in env.rules] == ["owner:manual-rule"]
 
 
 def test_single_port_failure_behaves_as_before(env: SimpleNamespace) -> None:
@@ -148,6 +160,31 @@ def test_all_ports_succeed_nothing_removed(env: SimpleNamespace) -> None:
     assert env.nat_removed == []
     assert env.proxy_removed == []
     assert len(env.rules) == 2
+
+
+def test_existing_inbound_rule_is_not_touched_by_rollback(env: SimpleNamespace) -> None:
+    """機器原本就有同 port 的入站規則時先回 400，連 NAT 都不建，原本的規則不動。
+
+    以前會先插第二條同 comment 的規則，後面失敗回滾時依 comment 刪，
+    原本正常的 80/tcp 服務就被一起刪掉。
+    """
+    env.rules.append(
+        {
+            "type": "in",
+            "action": "ACCEPT",
+            "comment": "SkyLab:gateway->150:80/tcp",
+            "pos": 0,
+        }
+    )
+    env.fail_nat = ProxmoxError("external port already in use")
+
+    with pytest.raises(BadRequestError):
+        fw.create_connection(None, 150, [SSH, WEB], session=object())
+
+    assert len(env.rules) == 1
+    assert env.rules[0]["comment"] == "SkyLab:gateway->150:80/tcp"
+    assert env.nat_applied == []
+    assert env.proxy_applied == []
 
 
 def test_gateway_rollback_failure_keeps_original_error(
@@ -193,14 +230,27 @@ def test_remove_reverse_proxy_rules_cleans_dns_before_db_and_syncs_once(
         rp_repo, "delete_rule", lambda session, rule: events.append(("db", rule.id))
     )
     monkeypatch.setattr(
-        reverse_proxy_service, "_sync_nginx", lambda session: events.append(("sync", None))
+        reverse_proxy_service,
+        "_sync_nginx",
+        lambda session, *, exclude_rule_ids=None: events.append(
+            ("sync", exclude_rule_ids)
+        ),
     )
 
     reverse_proxy_service.remove_reverse_proxy_rules(
         object(), [SimpleNamespace(id="a"), SimpleNamespace(id="b")]
     )
 
-    assert events == [("dns", "a"), ("db", "a"), ("dns", "b"), ("db", "b"), ("sync", None)]
+    # 先同步排除待刪規則後的 nginx、再清 DNS、最後才刪 DB：
+    # 同步失敗時 DNS 與 DB 都還在，重試才找得到規則；清 DNS 失敗時
+    # DB 還在，之後可重試並再同步一次把網域補回。
+    assert events == [
+        ("sync", {"a", "b"}),
+        ("dns", "a"),
+        ("dns", "b"),
+        ("db", "a"),
+        ("db", "b"),
+    ]
 
 
 def test_remove_reverse_proxy_rules_with_nothing_is_a_no_op(
@@ -220,9 +270,10 @@ def test_apply_nat_rule_returns_the_created_rule(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(nat_repo, "create_rule", lambda session, rule: rule)
     monkeypatch.setattr(nat_service, "_sync_nginx_stream", lambda session: None)
     monkeypatch.setattr(nat_service, "check_port_available", lambda *a, **k: None)
+    monkeypatch.setattr(nat_service, "assert_publishable_vm_ip", lambda *a, **k: None)
 
     created = nat_service.apply_nat_rule(
-        session=object(),
+        session=SimpleNamespace(get=lambda *_a, **_k: SimpleNamespace(vmid=150)),
         vmid=150,
         vm_ip="10.0.0.5",
         external_port=18080,

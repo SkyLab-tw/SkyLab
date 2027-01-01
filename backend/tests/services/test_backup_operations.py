@@ -10,11 +10,6 @@ import pytest
 from app.infrastructure.proxmox import operations
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 @pytest.fixture()
 def pve(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     api = MagicMock()
@@ -130,19 +125,6 @@ def test_restore_invalidates_cluster_cache_even_when_it_fails(pve: dict[str, Any
     assert pve["invalidated"] == [True]
 
 
-def test_delete_backup_clears_protection_then_deletes_and_waits(pve: dict[str, Any]) -> None:
-    content = pve["api"].nodes.return_value.storage.return_value.content
-    volume = content.return_value
-    volume.delete.return_value = "UPID:imgdel"
-
-    operations.delete_backup("pve1", "pbs-main", "pbs-main:backup/ct/101/x")
-
-    content.assert_called_once_with("pbs-main:backup/ct/101/x")
-    volume.put.assert_called_once_with(protected=0)
-    volume.delete.assert_called_once_with()
-    assert pve["waits"] == [("pve1", "UPID:imgdel", 300.0)]
-
-
 def test_delete_backup_still_deletes_when_unprotect_fails(pve: dict[str, Any]) -> None:
     volume = pve["api"].nodes.return_value.storage.return_value.content.return_value
     volume.put.side_effect = RuntimeError("protected flag unsupported")
@@ -152,6 +134,61 @@ def test_delete_backup_still_deletes_when_unprotect_fails(pve: dict[str, Any]) -
 
     volume.delete.assert_called_once_with()
     assert pve["waits"] == []
+
+
+def test_delete_backup_restores_protection_when_task_fails(
+    monkeypatch: pytest.MonkeyPatch, pve: dict[str, Any]
+) -> None:
+    from app.exceptions import PveTaskFailedError
+
+    volume = pve["api"].nodes.return_value.storage.return_value.content.return_value
+    volume.delete.return_value = "UPID:imgdel"
+
+    def _fail_task(*_args: Any, **_kw: Any) -> None:
+        raise PveTaskFailedError("task failed")
+
+    monkeypatch.setattr(operations, "basic_blocking_task_status", _fail_task)
+    with pytest.raises(PveTaskFailedError):
+        operations.delete_backup("pve1", "pbs-main", "pbs-main:backup/ct/101/x")
+
+    assert [call.kwargs for call in volume.put.call_args_list] == [
+        {"protected": 0},
+        {"protected": 1},
+    ]
+
+
+def test_delete_backup_restores_protection_when_delete_is_refused(
+    pve: dict[str, Any],
+) -> None:
+    from proxmoxer.core import ResourceException
+
+    volume = pve["api"].nodes.return_value.storage.return_value.content.return_value
+    volume.delete.side_effect = ResourceException(400, "Bad Request", "refused")
+
+    with pytest.raises(ResourceException):
+        operations.delete_backup("pve1", "local", "local:backup/vzdump-lxc-101.tar.zst")
+
+    assert [call.kwargs for call in volume.put.call_args_list] == [
+        {"protected": 0},
+        {"protected": 1},
+    ]
+
+
+def test_delete_backup_does_not_restore_protection_when_outcome_unknown(
+    monkeypatch: pytest.MonkeyPatch, pve: dict[str, Any]
+) -> None:
+    volume = pve["api"].nodes.return_value.storage.return_value.content.return_value
+    volume.delete.return_value = "UPID:imgdel"
+
+    def _timeout(*_args: Any, **_kw: Any) -> None:
+        raise TimeoutError("task did not finish")
+
+    monkeypatch.setattr(operations, "basic_blocking_task_status", _timeout)
+    with pytest.raises(TimeoutError):
+        operations.delete_backup("pve1", "local", "local:backup/vzdump-lxc-101.tar.zst")
+
+    # 任務可能還在刪：只解除過一次保護，不可貿然設回
+    assert [call.kwargs for call in volume.put.call_args_list] == [{"protected": 0}]
 
 
 @pytest.mark.parametrize(

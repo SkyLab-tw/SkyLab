@@ -82,11 +82,14 @@ describe("machinePasswordIssues properties", () => {
     );
   });
 
-  it("flags whitespace exactly when the password is empty or contains \\s", async () => {
+  it("flags whitespace exactly when the password is empty or contains Python whitespace", async () => {
     await fc.assert(
       fc.property(fc.string({ unit: "binary", maxLength: 80 }), (password) => {
-        expect(machinePasswordIssues(password).includes("noWhitespace")).toBe(password === "" || /\s/.test(password));
+        expect(machinePasswordIssues(password).includes("noWhitespace")).toBe(
+          password === "" || [...password].some((ch) => PYTHON_SPACE.has(ch)),
+        );
       }),
+      { examples: [["abcdefg\x1c"], ["abcdefg\x85"], ["abcdefg\ufeff"]] },
     );
   });
 });

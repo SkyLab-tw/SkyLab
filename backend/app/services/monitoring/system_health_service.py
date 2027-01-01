@@ -22,11 +22,12 @@ AI 以 runtime key 問 LiteLLM：gateway 活著、DB 連上、各模型背景健
 
 from __future__ import annotations
 
+import html as html_lib
 import logging
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -37,6 +38,7 @@ from sqlalchemy import func, text
 from sqlmodel import Session, select
 
 from app.core import metrics
+from app.core.config import settings
 from app.core.db import engine
 from app.infrastructure.ai import litellm_runtime
 from app.infrastructure.queue.arq_client import QUEUE_NAME
@@ -72,10 +74,25 @@ _ARQ_HEALTH_KEY = f"{QUEUE_NAME}:health-check"
 GATEWAY_EXEC_TIMEOUT_SECONDS = 10
 
 # 探測專用的執行緒池：卡住的探測 future 逾時就放棄等待。
-# 外部依賴（PVE、Gateway、AI）與核心依賴（DB、Redis）分開兩個池：
-# 外部探測卡死佔滿執行緒時，/ready 與 DB／Redis 檢查仍然有執行緒可用
+# 外部依賴（PVE、Gateway、AI）、DB 與 Redis 各用自己的池：任一類探測
+# 卡死佔滿執行緒時，其他類別的檢查仍然有執行緒可用。DB 探測只用一條
+# 執行緒並採單一飛行（見 _run_db）：engine.connect() 卡住時逾時停不掉
+# 執行中的工作，同一時間只跑一筆探測，後到的呼叫端共用同一筆
+# 進行中的 Future 等待，不再另外送出探測把池裡排滿。任務紀錄統計
+# 查詢的回傳值不同（見 _task_record_counts），用自己的單一執行緒池與
+# 自己的單一飛行（見 _run_task_record_counts），不會佔住 DB 探測
+# 的那條執行緒。
 _probe_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="health-probe")
-_core_probe_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="health-core")
+_db_probe_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="health-db")
+_task_record_counts_pool = ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="health-task-counts"
+)
+_redis_probe_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="health-redis")
+
+_db_probe_lock = threading.Lock()
+_db_probe_future: Future[Any] | None = None
+_task_record_counts_lock = threading.Lock()
+_task_record_counts_future: Future[Any] | None = None
 
 
 def _run_with_timeout(
@@ -90,8 +107,52 @@ def _run_with_timeout(
         raise
 
 
-def _run_core(fn: Callable[[], T], timeout: float) -> T:
-    return _run_with_timeout(fn, timeout, pool=_core_probe_pool)
+def _run_db(fn: Callable[[], T], timeout: float) -> T:
+    """DB 探測：同一時間只跑一筆，後到的呼叫端共用同一筆進行中的探測。
+
+    鎖內保存目前的 Future，已經結束或沒有時才送出新的；後到的呼叫端
+    對同一個 Future 等待，最多等 ``timeout`` 秒。逾時放棄等待時不可
+    呼叫 ``cancel()``，否則會連帶取消共用這筆探測的其他呼叫端。
+    用 ``Future.done()`` 判斷，不需要額外的進行中旗標，探測真的
+    卡住時（例如等連線池 30 秒）每一輪呼叫端都等滿逾時才回
+    timeout，但只佔一條執行緒。
+    """
+    global _db_probe_future
+    with _db_probe_lock:
+        future = _db_probe_future
+        if future is None or future.done():
+            future = _db_probe_pool.submit(fn)
+            _db_probe_future = future
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeout:
+        # 共用的 Future 不可取消：取消會影響其他正在等待的呼叫端
+        raise
+
+
+def _run_task_record_counts(fn: Callable[[], T], timeout: float) -> T:
+    """任務紀錄統計查詢：自己的單一執行緒池與單一飛行。
+
+    前一筆統計還沒結束時這一輪直接略過（呼叫端把結果當成查不到
+    處理），不佔住 DB 探測的執行緒，也不和 ``SELECT 1`` 探測共用
+    Future（兩者的回傳值不同）。逾時放棄等待時同樣不可取消
+    進行中的查詢，否則後續呼叫會在同一條執行緒上排隊等待。
+    """
+    global _task_record_counts_future
+    with _task_record_counts_lock:
+        future = _task_record_counts_future
+        if future is not None and not future.done():
+            raise FutureTimeout("task record count already in progress")
+        future = _task_record_counts_pool.submit(fn)
+        _task_record_counts_future = future
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeout:
+        raise
+
+
+def _run_redis(fn: Callable[[], T], timeout: float) -> T:
+    return _run_with_timeout(fn, timeout, pool=_redis_probe_pool)
 
 
 def _component(
@@ -127,7 +188,7 @@ def check_database() -> dict[str, Any]:
 
     started = time.perf_counter()
     try:
-        _run_core(probe, PROBE_TIMEOUT_SECONDS)
+        _run_db(probe, PROBE_TIMEOUT_SECONDS)
     except Exception as exc:
         return _component("database", "PostgreSQL", "down", detail=_short_error(exc))
     return _component(
@@ -141,7 +202,7 @@ def check_redis() -> dict[str, Any]:
         return _component("redis", "Redis", "disabled")
     started = time.perf_counter()
     try:
-        _run_core(client.ping, PROBE_TIMEOUT_SECONDS)
+        _run_redis(client.ping, PROBE_TIMEOUT_SECONDS)
     except Exception as exc:
         return _component("redis", "Redis", "down", detail=_short_error(exc))
     return _component(
@@ -168,7 +229,7 @@ def check_worker(*, redis_ok: bool) -> dict[str, Any]:
         return health, int(queued or 0)
 
     try:
-        health, queued = _run_core(probe, PROBE_TIMEOUT_SECONDS)
+        health, queued = _run_redis(probe, PROBE_TIMEOUT_SECONDS)
     except Exception as exc:
         return _component("worker", "Worker", "unknown", detail=_short_error(exc))
     if not health:
@@ -201,6 +262,50 @@ def _probe_pve_connection(connection_id: int) -> None:
     get_proxmox_api(connection_id).version.get()
 
 
+def _probe_pve_connection_timed(connection_id: int) -> float:
+    """探測一條 PVE 連線，回傳延遲（毫秒）；失敗時把例外往上拋。"""
+    started = time.perf_counter()
+    _probe_pve_connection(connection_id)
+    return (time.perf_counter() - started) * 1000
+
+
+def _probe_pve_connections(connections: list[tuple[int, str]]) -> list[dict[str, Any]]:
+    """各連線同時探測，每條最多等 ``PVE_PROBE_TIMEOUT_SECONDS``；結果維持連線清單的順序。
+
+    依序探測時幾條連線同時無回應就會疊加各自的逾時，整份檢查被拖過
+    前端的逾時上限。用專屬執行緒池而不是共用的 ``_probe_pool``：探測量
+    大時不要把 Gateway／AI 探測擠到排隊。逾時放棄等待後不等卡住的
+    執行緒（``shutdown(wait=False)``），探測本身仍有逾時保護。
+    """
+    started_at = time.monotonic()
+    pool = ThreadPoolExecutor(
+        max_workers=len(connections), thread_name_prefix="health-pve"
+    )
+    try:
+        futures = [
+            pool.submit(partial(_probe_pve_connection_timed, connection_id))
+            for connection_id, _name in connections
+        ]
+        components: list[dict[str, Any]] = []
+        for (connection_id, name), future in zip(connections, futures, strict=True):
+            label = f"Proxmox VE · {name}"
+            remaining = PVE_PROBE_TIMEOUT_SECONDS - (time.monotonic() - started_at)
+            try:
+                latency_ms = future.result(timeout=max(0.0, remaining))
+            except Exception as exc:
+                future.cancel()
+                components.append(
+                    _component(f"pve:{connection_id}", label, "down", detail=_short_error(exc))
+                )
+                continue
+            components.append(
+                _component(f"pve:{connection_id}", label, "ok", latency_ms=latency_ms)
+            )
+        return components
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def check_pve(*, use_cache: bool = True) -> list[dict[str, Any]]:
     """每個啟用中的 PVE 連線各回一個元件（name = ``pve:<id>``）。"""
     now = time.monotonic()
@@ -214,30 +319,10 @@ def check_pve(*, use_cache: bool = True) -> list[dict[str, Any]]:
         logger.debug("Listing PVE connections failed", exc_info=True)
         return [_component("pve", "Proxmox VE", "unknown", detail=_short_error(exc))]
 
-    components: list[dict[str, Any]] = []
     if not connections:
-        components.append(_component("pve", "Proxmox VE", "disabled", detail="not configured"))
-    for connection_id, name in connections:
-        started = time.perf_counter()
-        label = f"Proxmox VE · {name}"
-        try:
-            _run_with_timeout(
-                partial(_probe_pve_connection, connection_id),
-                PVE_PROBE_TIMEOUT_SECONDS,
-            )
-        except Exception as exc:
-            components.append(
-                _component(f"pve:{connection_id}", label, "down", detail=_short_error(exc))
-            )
-            continue
-        components.append(
-            _component(
-                f"pve:{connection_id}",
-                label,
-                "ok",
-                latency_ms=(time.perf_counter() - started) * 1000,
-            )
-        )
+        components = [_component("pve", "Proxmox VE", "disabled", detail="not configured")]
+    else:
+        components = _probe_pve_connections(connections)
 
     with _PveCache.lock:
         _PveCache.components = [dict(c) for c in components]
@@ -542,50 +627,131 @@ def _confirmed(findings: list[health_policy.SystemFinding]) -> list[health_polic
     return [f for f in findings if streaks[f.target] >= FINDING_CONFIRMATIONS]
 
 
-def _notify_admins(session: Session, created: list[AlertEvent]) -> None:
-    from app.services.monitoring.alert_service import list_active_admin_emails
+@dataclass(frozen=True)
+class _SystemAlertPayload:
+    """寄信需要的純資料：從 ORM 物件取完後關閉 Session，才逐封寄 SMTP。"""
+
+    target: str
+    message: str
+    created_at: datetime
+
+
+def _system_alert_email_payload(alert: AlertEvent) -> _SystemAlertPayload:
+    return _SystemAlertPayload(
+        target=alert.target,
+        message=alert.message,
+        created_at=alert.created_at,
+    )
+
+
+def _send_system_alert_emails(
+    emails: list[str], payloads: list[_SystemAlertPayload]
+) -> None:
+    """只用純資料寄信，不碰 Session；逐封失敗記 ERROR 並附上例外內容。"""
     from app.utils import send_email
 
-    emails = list_active_admin_emails(session)
-    for alert in created:
-        subject = f"[SkyLab 系統告警] {alert.target}"
+    if payloads and emails and not settings.emails_enabled:
+        logger.error(
+            "Email notifications are not configured; %d system alert email(s) "
+            "for %d alert(s) were not sent",
+            len(emails) * len(payloads),
+            len(payloads),
+        )
+        return
+    for payload in payloads:
+        subject = f"[SkyLab 系統告警] {payload.target}"
+        # message 來自例外原文與上游回傳內容，target 來自連線名稱等可編輯
+        # 資料：未跳脫直接放進 HTML 會被郵件軟體當成標籤解讀
         html = (
-            f"<p>{alert.message}</p>"
-            f"<p>目標：{alert.target}<br/>"
-            f"時間：{alert.created_at:%Y-%m-%d %H:%M:%S %Z}</p>"
+            f"<p>{html_lib.escape(payload.message)}</p>"
+            f"<p>目標：{html_lib.escape(payload.target)}<br/>"
+            f"時間：{payload.created_at:%Y-%m-%d %H:%M:%S %Z}</p>"
             "<p>請到「系統監控 → 系統健康」查看目前狀態。</p>"
         )
         for email in emails:
             try:
                 send_email(email_to=email, subject=subject, html_content=html)
             except Exception:
-                logger.warning("Failed to send system alert email to %s for %s", email, alert.target)
+                # logger.exception 附上例外內容與 traceback，否則認證失敗、
+                # 連線逾時與未設定郵件無法區分
+                logger.exception(
+                    "Failed to send system alert email to %s for %s",
+                    email,
+                    payload.target,
+                )
+
+
+def _refresh_dependency_caches() -> None:
+    """刷新 AI、Gateway、PVE 三個探測的快取。
+
+    不受 ``alerts_enabled`` 與告警檢查間隔控制：排程每 60 秒一輪，
+    而各探測本身的快取（20～60 秒）會限制實際探測頻率。告警的評估
+    與寫入仍由呼叫端依設定決定，不在此處理。
+    """
+    check_ai()
+    check_gateway()
+    check_pve()
+
+
+@dataclass(frozen=True)
+class _SystemAlertConfigSnapshot:
+    """治理設定的純資料快照：讀完後關閉 Session，才去做慢速探測。"""
+
+    alerts_enabled: bool
+    alert_check_interval_seconds: int
+    alert_cooldown_minutes: int
+    alert_email_enabled: bool
+
+
+def _system_config_snapshot(config: Any) -> _SystemAlertConfigSnapshot:
+    return _SystemAlertConfigSnapshot(
+        alerts_enabled=bool(getattr(config, "alerts_enabled", True)),
+        alert_check_interval_seconds=int(
+            getattr(config, "alert_check_interval_seconds", 60)
+        ),
+        alert_cooldown_minutes=int(config.alert_cooldown_minutes),
+        alert_email_enabled=bool(getattr(config, "alert_email_enabled", True)),
+    )
 
 
 def process_system_health_alerts() -> int:
-    """Scheduler tick：平台健康問題 → AlertEvent（scope=system）。回傳新建事件數。"""
+    """Scheduler tick：平台健康問題 → AlertEvent（scope=system）。回傳新建事件數。
+
+    資料庫交易不跨慢速 I/O：第一段 Session 只讀治理設定後關閉，
+    再做 PVE／Gateway／AI 探測；評估與寫入用第二段 Session，commit
+    後先把收件人與信件內容取成純資料、關閉 Session，才逐封寄 SMTP。
+    關閉 ``alerts_enabled`` 只停止新建告警與寄信，解除評估仍執行，
+    否則關閉期間已恢復的告警會永遠停在進行中。
+    """
     # 例外不在這裡吞：交給 runner 記錄，心跳才會把這個任務標成失敗
+    _refresh_dependency_caches()
     with Session(engine) as session:
-        config = governance_repo.get_governance_config(session=session)
-        if not config.alerts_enabled:
-            return 0
+        config = _system_config_snapshot(
+            governance_repo.get_governance_config(session=session)
+        )
         now_mono = time.monotonic()
         interval = max(MIN_ALERT_INTERVAL_SECONDS, float(config.alert_check_interval_seconds))
         last_run = _alert_state.last_run_monotonic
         if last_run is not None and now_mono - last_run < interval:
             return 0
         _alert_state.last_run_monotonic = now_mono
+    # Session 已關閉：探測期間不佔用資料庫連線
 
-        now_ts = time.time()
-        components = collect_components()
-        loops, tasks, _source = _heartbeat_view(now_ts)
-        raw_findings = health_policy.build_findings(components, loops, tasks)
-        # 連續出現確認只用來「開」告警；收告警看這一輪實際有沒有問題，
-        # 否則重啟後計數歸零的第一輪會把仍在發生的告警全部收掉
-        findings = _confirmed(raw_findings)
+    now_ts = time.time()
+    components = collect_components()
+    loops, tasks, _source = _heartbeat_view(now_ts)
+    raw_findings = health_policy.build_findings(components, loops, tasks)
+    # 連續出現確認只用來「開」告警；收告警看這一輪實際有沒有問題，
+    # 否則重啟後計數歸零的第一輪會把仍在發生的告警全部收掉
+    findings = _confirmed(raw_findings)
 
-        now = datetime.now(timezone.utc)
-        cooldown = timedelta(minutes=int(config.alert_cooldown_minutes))
+    now = datetime.now(timezone.utc)
+    cooldown = timedelta(minutes=config.alert_cooldown_minutes)
+    created: list[AlertEvent] = []
+    resolved: set[str] = set()
+    emails: list[str] = []
+    payloads: list[_SystemAlertPayload] = []
+    with Session(engine) as session:
         open_alerts = governance_repo.get_open_system_alerts(session=session)
         recent = governance_repo.get_system_alerts_since(session=session, since=now - cooldown)
         last_created: dict[str, float] = {}
@@ -603,19 +769,20 @@ def process_system_health_alerts() -> int:
             current_targets=[finding.target[:255] for finding in raw_findings],
         )
 
-        created: list[AlertEvent] = []
-        for finding in decision.new_findings:
-            event = AlertEvent(
-                scope=AlertScope.system,
-                target=finding.target[:255],
-                metric=AlertMetric.health,
-                value=finding.value,
-                threshold=finding.threshold,
-                message=finding.message,
-                created_at=now,
-            )
-            session.add(event)
-            created.append(event)
+        # 關閉時不新建（也不寄信），但下方解除評估照常執行
+        if config.alerts_enabled:
+            for finding in decision.new_findings:
+                event = AlertEvent(
+                    scope=AlertScope.system,
+                    target=finding.target[:255],
+                    metric=AlertMetric.health,
+                    value=finding.value,
+                    threshold=finding.threshold,
+                    message=finding.message,
+                    created_at=now,
+                )
+                session.add(event)
+                created.append(event)
 
         resolved = set(decision.resolved_targets)
         for alert in open_alerts:
@@ -623,17 +790,27 @@ def process_system_health_alerts() -> int:
                 alert.resolved_at = now
                 session.add(alert)
 
-        session.commit()
-        for event in created:
-            session.refresh(event)
-
+        if created or resolved:
+            session.commit()
         if created:
-            logger.warning("System health alerts created: %s", [e.target for e in created])
+            logger.warning(
+                "System health alerts created: %s", [e.target for e in created]
+            )
             if config.alert_email_enabled:
-                _notify_admins(session, created)
-        if resolved:
-            logger.info("System health alerts resolved: %s", sorted(resolved))
-        return len(created)
+                from app.services.monitoring.alert_service import (
+                    list_active_admin_emails,
+                )
+
+                emails = list_active_admin_emails(session)
+                payloads = [
+                    _system_alert_email_payload(event) for event in created
+                ]
+    # Session 已關閉：寄信期間不佔用資料庫連線
+    if payloads:
+        _send_system_alert_emails(emails, payloads)
+    if resolved:
+        logger.info("System health alerts resolved: %s", sorted(resolved))
+    return len(created)
 
 
 # ─── /metrics collect hook ────────────────────────────────────────────────
@@ -663,11 +840,32 @@ def _task_record_counts() -> dict[str, int]:
     return counts
 
 
+# 上一輪 collect_metrics 設過的元件名稱：這一輪沒出現的要清掉 gauge，
+# 否則移除的模型、刪除的 PVE 連線會停在上一次的值直到行程重啟。
+_previous_dependency_names: set[str] = set()
+# _task_record_counts 永遠回這四個狀態；查詢失敗時要把舊樣本一併清掉。
+_TASK_RECORD_STATUSES = ("queued", "running", "failed_24h", "succeeded_24h")
+
+
+def _remove_series(gauge: Any, *label_values: str) -> None:
+    """移除一個 gauge 的 label 組合（prometheus_client 未安裝時不做事）。"""
+    if not getattr(metrics, "_AVAILABLE", True) or not hasattr(gauge, "remove"):
+        return
+    gauge.remove(*label_values)
+
+
+def _remove_dependency_series(name: str) -> None:
+    _remove_series(metrics.DEPENDENCY_UP, name)
+    _remove_series(metrics.DEPENDENCY_LATENCY, name)
+
+
 def collect_metrics() -> None:
     """更新依賴元件、佇列與任務紀錄 gauge（在執行緒裡跑）。"""
+    global _previous_dependency_names
     database = check_database()
     redis = check_redis()
     worker = check_worker(redis_ok=redis["status"] == "ok")
+    seen_names: set[str] = set()
     for component in (
         database,
         redis,
@@ -676,33 +874,60 @@ def collect_metrics() -> None:
         *cached_gateway_components(),
         *cached_ai_components(),
     ):
+        name = str(component["name"])
+        seen_names.add(name)
         if component["status"] in ("disabled", "unknown", "pending"):
+            # 狀態無法判定或功能關閉時不留舊樣本，面板要顯示無資料而非上次的值。
+            _remove_dependency_series(name)
             continue
         # attention（例如憑證快到期）服務仍然可用，不算 down
-        metrics.DEPENDENCY_UP.labels(component=component["name"]).set(
+        metrics.DEPENDENCY_UP.labels(component=name).set(
             1 if component["status"] in ("ok", "attention") else 0
         )
         if component.get("latency_ms") is not None:
-            metrics.DEPENDENCY_LATENCY.labels(component=component["name"]).set(
+            metrics.DEPENDENCY_LATENCY.labels(component=name).set(
                 component["latency_ms"] / 1000
             )
+        else:
+            # down 時沒有延遲可量，不留上次正常探測的延遲。
+            _remove_series(metrics.DEPENDENCY_LATENCY, name)
+    for stale_name in _previous_dependency_names - seen_names:
+        _remove_dependency_series(stale_name)
+    _previous_dependency_names = seen_names
 
+    queued_total: int | None = None
     client = get_sync_redis()
     if redis["status"] == "ok" and client is not None:
         try:
-            queued = _run_core(partial(client.zcard, QUEUE_NAME), PROBE_TIMEOUT_SECONDS)
-            metrics.QUEUE_JOBS.labels(queue=QUEUE_NAME).set(int(queued or 0))
+            queued_total = int(
+                _run_redis(partial(client.zcard, QUEUE_NAME), PROBE_TIMEOUT_SECONDS) or 0
+            )
         except Exception:
             logger.debug("Queue length probe failed", exc_info=True)
 
+    counts: dict[str, int] | None = None
     if database["status"] == "ok":
         try:
-            counts = _run_core(_task_record_counts, PROBE_TIMEOUT_SECONDS)
+            counts = _run_task_record_counts(_task_record_counts, PROBE_TIMEOUT_SECONDS)
         except Exception:
             logger.debug("Task record count failed", exc_info=True)
-        else:
-            for status, count in counts.items():
-                metrics.TASK_RECORDS.labels(status=status).set(count)
+
+    if counts is None:
+        for status in _TASK_RECORD_STATUSES:
+            _remove_series(metrics.TASK_RECORDS, status)
+    else:
+        for status, count in counts.items():
+            metrics.TASK_RECORDS.labels(status=status).set(count)
+
+    if queued_total is None or counts is None:
+        # 佇列長度或執行中數量查不到時，舊的積壓數字不能繼續顯示。
+        _remove_series(metrics.QUEUE_JOBS, QUEUE_NAME)
+    else:
+        # arq 開始執行 job 時不會把它從佇列 sorted set 移除，要到完成才
+        # zrem，所以 zcard 含執行中的任務；減掉 DB 記的 running 才等於
+        # 等待中的數量。Retry 延後的任務已退回 queued，仍應算在積壓裡。
+        waiting = max(0, queued_total - int(counts.get("running", 0) or 0))
+        metrics.QUEUE_JOBS.labels(queue=QUEUE_NAME).set(waiting)
 
 
 async def collect_metrics_hook() -> None:

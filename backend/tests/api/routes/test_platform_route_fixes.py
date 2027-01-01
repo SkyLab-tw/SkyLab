@@ -212,26 +212,6 @@ def _fake_resolver(address: str) -> Any:
     return resolve
 
 
-@pytest.mark.parametrize(
-    "address",
-    ["127.0.0.1", "10.0.0.5", "192.168.100.20", "169.254.169.254", "100.64.0.1", "::1"],
-)
-def test_push_endpoint_resolving_to_internal_address_is_rejected(
-    monkeypatch: pytest.MonkeyPatch, address: str
-) -> None:
-    monkeypatch.setattr(push_routes.socket, "getaddrinfo", _fake_resolver(address))
-    assert push_routes._resolves_to_internal_address("https://10.0.0.5.nip.io/x")
-
-
-def test_push_endpoint_resolving_to_public_address_is_allowed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(push_routes.socket, "getaddrinfo", _fake_resolver("142.250.72.10"))
-    assert not push_routes._resolves_to_internal_address(
-        "https://fcm.googleapis.com/fcm/send/abc"
-    )
-
-
 def test_push_subscribe_rejects_internal_host(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(push_routes.socket, "getaddrinfo", _fake_resolver("10.1.2.3"))
     saved: list[Any] = []

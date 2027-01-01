@@ -75,6 +75,28 @@ def test_connection_falls_back_to_account_token_verify(client_env) -> None:
     assert client_env.verified == [client_env.config]
 
 
+@pytest.mark.parametrize("status", ["disabled", "expired", "unknown"])
+def test_connection_non_active_status_is_not_success(
+    client_env, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    """verify 回非 active 時不算驗證成功，也不能更新上次驗證時間。"""
+
+    def fake_verify(self: _FakeClient) -> dict:
+        _FakeClient.calls.append(("user",))
+        result: dict = {}
+        if status != "unknown":
+            result["status"] = status
+        return result
+
+    monkeypatch.setattr(_FakeClient, "verify_token", fake_verify)
+
+    result = cf.test_connection(object())
+
+    assert result.success is False
+    assert result.token_status == status
+    assert client_env.verified == []
+
+
 def test_connection_without_account_id_surfaces_user_verify_error(client_env) -> None:
     client_env.config = _config(None)
 

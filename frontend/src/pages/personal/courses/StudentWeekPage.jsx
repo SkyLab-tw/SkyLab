@@ -48,6 +48,8 @@ function createGuideDemoWeek(t) {
   return {
     loading: false,
     failed: false,
+    machinesFailed: false,
+    retryMachines: null,
     course: { id: "demo", title: t("StudentWeekPage.guideDemoCourseTitle") },
     week: {
       id: "demo-week-1",
@@ -107,6 +109,8 @@ export default function StudentWeekPage() {
     view = {
       loading: live && (courseView.loading || weeksView.loading || machinesView.loading),
       failed: Boolean(weeksView.error),
+      machinesFailed: Boolean(machinesView.error),
+      retryMachines: machinesView.retry,
       course: courseQuery.data ?? null,
       week: weeks.find((item) => String(item.id) === String(weekId)) ?? null,
       machines: Array.isArray(machinesQuery.data) ? machinesQuery.data : EMPTY,
@@ -208,7 +212,8 @@ export default function StudentWeekPage() {
       <aside className={styles.side}>
         <section className={styles.panel} data-guide="course-week-machine">
           <div className={styles.panelHeading}><span><MIcon name="dns" size={20} /></span><div><h2>{t("StudentWeekPage.machineTitle")}</h2><p>{t("StudentWeekPage.machineAllHint")}</p></div></div>
-          {view.machines.length ? <div className={styles.machineList}>{view.machines.map((machine) => <article className={styles.machineCard} key={machine.machine_node_id}>
+          {view.machinesFailed ? <ErrorState onRetry={view.retryMachines} />
+            : view.machines.length ? <div className={styles.machineList}>{view.machines.map((machine) => <article className={styles.machineCard} key={machine.machine_node_id}>
             <div className={styles.machineCopy}><span><MIcon name={machine.resource_type === "lxc" ? "terminal" : "desktop_windows"} size={20} /></span><div><strong>{machine.name}</strong><small>{machine.role}{machine.vmid ? ` · VMID ${machine.vmid}` : ""}</small></div></div>
             <div className={styles.machineActions}>
               {machine.public_url ? <a href={machine.public_url} target="_blank" rel="noreferrer"><MIcon name="language" size={17} />{t("StudentWeekPage.openWebsite")}</a> : (machine.forward_endpoints ?? []).length === 0 && <span className={styles.urlPending}><MIcon name="link_off" size={16} />{t("StudentWeekPage.urlPending")}</span>}

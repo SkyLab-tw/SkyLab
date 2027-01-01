@@ -5,7 +5,7 @@ from datetime import date, datetime, timezone
 
 from sqlmodel import Session, col, select
 
-from app.models import IpAllocation, Resource, ResourceNetwork
+from app.models import IpAllocation, Resource, ResourceNetwork, TeachingClass
 from app.models.trash import get_with_trashed, with_trashed
 
 logger = logging.getLogger(__name__)
@@ -175,6 +175,25 @@ def assign_to_teaching_class(
     resource.allocation_scope = "teaching_class"
     resource.control_policy = "class_member"
     session.add(resource)
+    # 掛上機器就表示班級的資源還沒回收完：回收旗標殘留（例如封存後
+    # 直接呼叫回收、worker 還在 clone 時就誤寫）會擋住排程的自動重試
+    # 與班級頁的重試按鈕。同一筆交易清掉，掛機與清旗標一起生效；
+    # commit=False 的呼叫端由自己的 commit／flush 收尾。
+    teaching_class = session.get(TeachingClass, teaching_class_id)
+    if teaching_class is not None:
+        # 鎖住班級列並重讀現值再掛機：worker 建機時用的到期日是送出工作
+        # 時寫死進 template_params 的快照，班級在 clone 期間被延長時，
+        # 延長先 commit 時這裡讀得到新的結束日；掛機先 commit 時延長
+        # 的 get_resources_by_teaching_class 找得到這台。兩邊用同一把
+        # FOR NO KEY UPDATE 鎖一前一後，不會一邊讀到舊日期、一邊改了
+        # 沒人接住。呼叫端在這裡之前只鎖工作列（認回路徑），順序和
+        # 其他工作 → 班級的路徑一致。
+        session.refresh(teaching_class, with_for_update={"key_share": True})
+        resource.expiry_date = teaching_class.end_date
+        session.add(resource)
+        if teaching_class.resources_reclaimed_at is not None:
+            teaching_class.resources_reclaimed_at = None
+            session.add(teaching_class)
     if commit:
         session.commit()
         session.refresh(resource)
@@ -251,21 +270,32 @@ def sync_ip_cache(*, session: Session, vmid: int, live_ip: str | None) -> str | 
     關機的機器 Proxmox 查不到 IP；若它從未在開機狀態下被觀測過，快取也是空的，
     但佈建時分配的固定 IP 就在 ip_allocation 裡，拿來顯示不會錯。
 
-    快取讀寫是唯讀流程裡的順手動作，失敗一律不往外拋。但 flush／查詢一旦出錯
-    （連線中斷、約束衝突），session 會停在無效交易，之後同一個 session 的任何查詢
-    都會 PendingRollbackError，所以這裡必須 rollback 讓呼叫端能繼續用同一個 session。
+    寫回走獨立的短交易並立即 commit（見 ``_persist_ip_cache``）：API 請求的
+    session 不會 commit，寫在裡面不但會被丟掉，UPDATE 的列鎖還會一路持有到
+    請求結束。寫入失敗只記錄，不動呼叫端的交易。讀取一旦出錯（連線中斷），
+    session 會停在無效交易，之後同一個 session 的任何查詢都會
+    PendingRollbackError，所以讀取失敗時這裡必須 rollback 讓呼叫端能繼續用
+    同一個 session。
     """
     if live_ip:
         try:
-            update_ip_address(session=session, vmid=vmid, ip_address=live_ip)
+            cached_ip = get_cached_ip_address(session=session, vmid=vmid)
         except Exception:
             _rollback_quietly(session)
-            logger.warning(
-                "VMID=%s IP 快取寫入失敗，已 rollback（ip=%s）",
-                vmid,
-                live_ip,
-                exc_info=True,
-            )
+            logger.warning("VMID=%s IP 快取讀取失敗，已 rollback", vmid, exc_info=True)
+            return live_ip
+        if cached_ip != live_ip:
+            try:
+                _persist_ip_cache(session, {vmid: live_ip})
+            except Exception:
+                # _persist_ip_cache 本身已吞錯並記錄；這裡只防備它意外的例外，
+                # 寫不進快取不影響回傳即時 IP，也不動呼叫端的交易。
+                logger.warning(
+                    "VMID=%s IP 快取寫入失敗（ip=%s）",
+                    vmid,
+                    live_ip,
+                    exc_info=True,
+                )
         return live_ip
 
     try:
@@ -364,19 +394,31 @@ def _persist_ip_cache(session: Session, changes: dict[int, str]) -> None:
             for vmid, ip in changes.items():
                 if vmid not in existing:
                     continue
-                network = rows.get(vmid)
-                if network is None:
-                    network = ResourceNetwork(
-                        resource_vmid=vmid, created_at=now, ip_address=ip
+                # 每一筆各自包 savepoint：resource_networks.ip_address 有
+                # unique 約束，一筆撞到（例如機器被改成別台的 IP）只略過
+                # 那一台，其他照常 commit，不要讓整批一起回滾。
+                try:
+                    with write_session.begin_nested():
+                        network = rows.get(vmid)
+                        if network is None:
+                            network = ResourceNetwork(
+                                resource_vmid=vmid, created_at=now, ip_address=ip
+                            )
+                        network.ip_address = ip
+                        network.source = "proxmox"
+                        network.cached_at = now
+                        network.updated_at = now
+                        write_session.add(network)
+                        write_session.flush()
+                except Exception:
+                    logger.warning(
+                        "VMID=%s IP 快取寫入失敗，已略過（ip=%s）",
+                        vmid,
+                        ip,
+                        exc_info=True,
                     )
-                network.ip_address = ip
-                network.source = "proxmox"
-                network.cached_at = now
-                network.updated_at = now
-                write_session.add(network)
             write_session.commit()
     except Exception:
-        # 例如兩台機器互換 IP 撞到 unique：下次清單刷新再寫，顯示照樣用即時 IP
         logger.warning("IP 快取寫回失敗（%s 筆）", len(changes), exc_info=True)
 
 

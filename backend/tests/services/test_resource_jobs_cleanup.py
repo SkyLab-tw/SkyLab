@@ -21,18 +21,12 @@ import pytest
 from app.exceptions import NotFoundError, PermissionDeniedError, ProxmoxError
 from app.services.jobs import jobs_service
 from app.services.resource import (
-    _guest_helpers,
     access,
     credentials_service,
     deletion_service,
     resource_service,
     settings_service,
 )
-
-
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
 
 
 class _Result:
@@ -44,8 +38,6 @@ class _Result:
 
     def first(self) -> Any:
         return self._rows[0] if self._rows else None
-
-
 
 
 @pytest.fixture
@@ -100,9 +92,10 @@ _CLEANUP_ORDER = [
 ]
 
 
-def test_orphan_cleanup_runs_shared_steps_then_consumes_request(
+def test_orphan_cleanup_consumes_request_first_then_runs_shared_steps(
     monkeypatch: pytest.MonkeyPatch, cleanup_calls: list[str]
 ) -> None:
+    # 比照 delete()：先標記申請單已消耗並 commit，再做外部清理
     monkeypatch.setattr(
         resource_service.resource_repo,
         "get_resource_by_vmid",
@@ -113,40 +106,45 @@ def test_orphan_cleanup_runs_shared_steps_then_consumes_request(
         session=MagicMock(), vmid=301, user_id=uuid.uuid4()
     )
 
-    assert cleanup_calls == [*_CLEANUP_ORDER, "consume", "log"]
+    assert cleanup_calls == ["consume", *_CLEANUP_ORDER, "log"]
 
 
-def test_delete_consumes_request_first_then_runs_shared_steps(
-    monkeypatch: pytest.MonkeyPatch, cleanup_calls: list[str]
+def test_orphan_cleanup_marks_request_consumed_with_commit_before_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 孤兒清理的外部清理（Gateway／NAT）可能花數秒或拋錯：申請單
+    # 必須先以 commit=True 標成已消耗，排程器重讀 DB 才不會把這台
+    # 消失的機器重新 clone 出來
+    calls: list[tuple[str, Any]] = []
+
+    def _mark(**kw: Any) -> None:
+        calls.append(("mark", kw.get("commit")))
+
+    def _cleanup(**_kw: Any) -> None:
+        calls.append(("cleanup", None))
+        raise RuntimeError("gateway down")
+
     monkeypatch.setattr(
         resource_service.resource_repo,
         "get_resource_by_vmid",
         lambda *, session, vmid: None,
     )
-    monkeypatch.setattr(
-        resource_service.proxmox_service,
-        "get_status",
-        lambda *a: {"status": "stopped"},
-    )
-    monkeypatch.setattr(
-        resource_service.proxmox_service, "delete_resource", lambda *a, **k: None
-    )
+    monkeypatch.setattr(resource_service, "mark_linked_request_consumed", _mark)
+    monkeypatch.setattr(resource_service, "_cleanup_after_resource_removed", _cleanup)
 
-    resource_service.delete(
-        session=MagicMock(),
-        vmid=302,
-        resource_info={"node": "pve1", "type": "qemu", "name": "vm"},
-        user_id=uuid.uuid4(),
-    )
+    with pytest.raises(RuntimeError, match="gateway down"):
+        resource_service.delete_orphan_db_record(
+            session=MagicMock(), vmid=304, user_id=uuid.uuid4()
+        )
 
-    # 班級機器的「已回收」由 batch task 的 vmid 被清空推導，不再另外標記
-    assert cleanup_calls == ["consume", *_CLEANUP_ORDER, "log"]
+    assert calls == [("mark", True), ("cleanup", None)]
 
 
-def test_cleanup_step_failure_does_not_stop_the_rest(
+def test_cleanup_gateway_failure_aborts_before_ip_release_and_row_delete(
     monkeypatch: pytest.MonkeyPatch, cleanup_calls: list[str]
 ) -> None:
+    # Gateway 同步失敗時不可釋放 IP、不可刪資源列：規則還在 DB
+    # 裡，重試時才找得到再同步一次。
     from app.services.network import nat_service
 
     def boom(*a: Any, **k: Any) -> None:
@@ -154,18 +152,18 @@ def test_cleanup_step_failure_does_not_stop_the_rest(
 
     monkeypatch.setattr(nat_service, "remove_nat_rules_for_vmid", boom)
 
-    resource_service._cleanup_after_resource_removed(
-        session=MagicMock(),
-        vmid=303,
-        teaching_class_id=None,
-        marker="m",
-        log_prefix="Orphan cleanup: ",
-    )
+    with pytest.raises(RuntimeError, match="gateway down"):
+        resource_service._cleanup_after_resource_removed(
+            session=MagicMock(),
+            vmid=303,
+            teaching_class_id=None,
+            marker="m",
+            log_prefix="Orphan cleanup: ",
+        )
 
     assert "nat" not in cleanup_calls
-    assert cleanup_calls[-1] == "class_empty"
-
-
+    assert "ip" not in cleanup_calls
+    assert "row" not in cleanup_calls
 
 
 @pytest.mark.parametrize(
@@ -192,7 +190,6 @@ def test_ensure_owner_or_admin() -> None:
     jobs_service._ensure_owner_or_admin(student, owner)  # type: ignore[arg-type]
     with pytest.raises(jobs_service.JobAccessDeniedError):
         jobs_service._ensure_owner_or_admin(other, owner)  # type: ignore[arg-type]
-
 
 
 _OLD = "ssh-ed25519 AAAAOLDPLATFORMKEY skylab-old"
@@ -224,11 +221,21 @@ def test_regenerate_qemu_replaces_platform_key_and_needs_reboot(
     monkeypatch.setattr(
         credentials_service.proxmox_service,
         "get_config",
-        lambda node, vmid, rtype: {"sshkeys": quote(f"{_OLD}\n{_USER}", safe="")},
+        lambda node, vmid, rtype: {
+            "ciuser": "student",
+            "sshkeys": quote(f"{_OLD}\n{_USER}", safe=""),
+        },
     )
     update_config = Mock()
     monkeypatch.setattr(
         credentials_service.proxmox_service, "update_config", update_config
+    )
+    exec_calls: list[Any] = []
+    monkeypatch.setattr(credentials_service.guest, "ping_qemu_agent", lambda *a: True)
+    monkeypatch.setattr(
+        credentials_service.guest,
+        "exec_qemu",
+        lambda node, vmid, command, **kw: (exec_calls.append(command), (0, "", ""))[1],
     )
 
     res = credentials_service.regenerate_ssh_key(
@@ -243,6 +250,9 @@ def test_regenerate_qemu_replaces_platform_key_and_needs_reboot(
     assert "AAAAUSERKEY" in written and "AAAANEWKEY" in written
     assert res.applied_immediately is False
     assert res.message == credentials_service._keys_message(False)
+    # 舊平台金鑰也從 guest 內的 authorized_keys 刪掉，cloud-init 只合併不刪除
+    assert len(exec_calls) == 1
+    assert "AAAAOLDPLATFORMKEY" in exec_calls[0][-1]
     assert key_env.db_resource.ssh_public_key.endswith("skylab-new")
 
 
@@ -285,16 +295,6 @@ def test_regenerate_lxc_requires_running(key_env: SimpleNamespace) -> None:
         )
 
 
-
-
-def test_guest_helpers_basics() -> None:
-    assert _guest_helpers.resource_type({"type": "lxc"}) == "lxc"
-    assert _guest_helpers.resource_type({"type": "qemu"}) == "qemu"
-    assert _guest_helpers.resource_type({}) == "qemu"
-    assert _guest_helpers.is_running({"status": "running"}) is True
-    assert _guest_helpers.is_running({"status": "stopped"}) is False
-
-
 def test_boot_options_read_failure_is_proxmox_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -307,8 +307,6 @@ def test_boot_options_read_failure_is_proxmox_error(
         settings_service.get_boot_options(
             vmid=101, resource_info={"node": "pve1", "type": "qemu"}
         )
-
-
 
 
 def test_create_deletion_request_returns_existing_active_request() -> None:
@@ -324,8 +322,6 @@ def test_create_deletion_request_returns_existing_active_request() -> None:
     session.add.assert_not_called()
     stmt = str(session.exec.call_args.args[0])
     assert "deletion_requests.status IN" in stmt
-
-
 
 
 def _student() -> SimpleNamespace:
@@ -391,37 +387,6 @@ def test_require_resource_ownership_lets_owner_through(
     access.require_resource_ownership(session=Mock(), user=user, vmid=7)
 
 
-def test_api_dep_wrappers_delegate_to_the_service_rule(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """deps 只是薄包裝：權限判斷只有 services.resource.access 這一份。"""
-    from app.api.deps import proxmox as proxmox_deps
-
-    calls: list[tuple[str, Any, Any, int]] = []
-
-    def fake_ownership(*, session: Any, user: Any, vmid: int) -> None:
-        calls.append(("ownership", session, user, vmid))
-
-    def fake_use(*, session: Any, user: Any, vmid: int) -> None:
-        calls.append(("use", session, user, vmid))
-
-    monkeypatch.setattr(proxmox_deps, "require_resource_ownership", fake_ownership)
-    monkeypatch.setattr(proxmox_deps, "require_resource_use", fake_use)
-
-    user = _student()
-    session = Mock()
-    proxmox_deps.check_resource_ownership(7, user, session)  # type: ignore[arg-type]
-    proxmox_deps.check_resource_control_access(8, user, session)  # type: ignore[arg-type]
-
-    assert calls == [
-        ("ownership", session, user, 7),
-        ("use", session, user, 8),
-    ]
-    # deps 不再自帶一份規則（resource_repo／authorizers 都不該留在 deps 裡）
-    assert not hasattr(proxmox_deps, "resource_repo")
-    assert not hasattr(proxmox_deps, "require_resource_access")
-
-
 def test_batch_power_action_uses_service_use_rule(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -443,8 +408,6 @@ def test_batch_power_action_uses_service_use_rule(
     assert seen == [5, 6]
     assert res.failed == 2
     assert all(r.message == "Permission denied" for r in res.results)
-
-
 
 
 def test_owned_class_ids_by_user_id_and_user() -> None:

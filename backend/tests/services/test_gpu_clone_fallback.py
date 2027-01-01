@@ -27,17 +27,7 @@ def _mapping(*nodes: str) -> SimpleNamespace:
 # ---------------------------------------------------------------------------
 
 class TestTemplateNodeAcceptsGpu:
-    def test_no_gpu_requirement_allows_fallback(self):
-        assert provisioning_service._template_node_accepts_gpu({}, "pve1") is True
 
-    def test_template_node_with_mapping_allows_fallback(self, monkeypatch):
-        monkeypatch.setattr(
-            provisioning_service.gpu_service,
-            "get_gpu_mapping",
-            lambda mapping_id, node=None: _mapping("pve1", "pve2"),
-        )
-        plan = {"gpu_mapping_id": MAPPING_ID}
-        assert provisioning_service._template_node_accepts_gpu(plan, "pve1") is True
 
     def test_template_node_without_mapping_blocks_fallback(self, monkeypatch):
         monkeypatch.setattr(

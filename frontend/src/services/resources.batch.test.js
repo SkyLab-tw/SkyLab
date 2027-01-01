@@ -5,22 +5,15 @@
  */
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { BATCH_CHUNK_SIZE, ResourcesService } from "./resources";
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
-
-const jsonRes = (status, body = {}) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  json: async () => body,
-});
+import {
+  BATCH_CHUNK_SIZE,
+  batchOutcomeCounts,
+  PVE_TASK_TIMEOUT_MS,
+  SHUTDOWN_BATCH_CHUNK_SIZE,
+  ResourcesService,
+  withBatchUnknownNotice,
+} from "./resources";
+import { fakeStorage, jsonRes } from "../testUtils";
 
 function okFor(vmids) {
   return jsonRes(200, {
@@ -55,6 +48,19 @@ describe("ResourcesService.batchActionInChunks", () => {
     expect(result).toMatchObject({ total: 102, succeeded: 102, failed: 0 });
   });
 
+  test("關機預設一批一台，不用等整批在逾時內做完", async () => {
+    expect(SHUTDOWN_BATCH_CHUNK_SIZE).toBe(1);
+
+    const result = await ResourcesService.batchActionInChunks(range(3), "shutdown");
+
+    const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(sent).toHaveLength(3);
+    expect(sent.every((body) => body.vmids.length === 1 && body.action === "shutdown")).toBe(
+      true,
+    );
+    expect(result).toMatchObject({ total: 3, succeeded: 3, failed: 0 });
+  });
+
   test("某一批請求失敗只算那批失敗，後面照送", async () => {
     fetchMock
       .mockImplementationOnce(async (_url, init) => okFor(JSON.parse(init.body).vmids))
@@ -65,6 +71,62 @@ describe("ResourcesService.batchActionInChunks", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(result).toMatchObject({ total: 25, succeeded: 15, failed: 10 });
     expect(result.results.filter((item) => !item.success).map((item) => item.vmid)).toEqual(range(25).slice(10, 20));
+  });
+
+  test("batchAction 20 秒才回也不算逾時（後端逐台等 PVE 任務）", async () => {
+    expect(PVE_TASK_TIMEOUT_MS).toBe(120_000);
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockImplementation((_url, init) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(okFor(JSON.parse(init.body).vmids)), 20_000);
+        init.signal.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(new DOMException("aborted", "AbortError"));
+        });
+      }));
+
+      const pending = ResourcesService.batchAction([1001, 1002], "start");
+      pending.catch(() => {});
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      await expect(pending).resolves.toMatchObject({ succeeded: 2, failed: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("某一批逾時標成結果未知，其餘批次照送", async () => {
+    const batchAction = vi.spyOn(ResourcesService, "batchAction")
+      .mockRejectedValueOnce({ status: 408, timeout: true, message: "請求逾時" })
+      .mockResolvedValueOnce({
+        total: 5,
+        succeeded: 5,
+        failed: 0,
+        results: range(15).slice(10).map((vmid) => ({ vmid, success: true, message: "ok" })),
+      });
+
+    const result = await ResourcesService.batchActionInChunks(range(15), "start", { chunkSize: 10 });
+
+    expect(batchAction).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ total: 15, succeeded: 5, failed: 10, unknown: 10 });
+    expect(result.results.slice(0, 10).every((item) => item.success === false && item.unknown === true)).toBe(true);
+    expect(result.results.slice(10).every((item) => item.unknown === undefined)).toBe(true);
+    batchAction.mockRestore();
+  });
+
+  test("batchOutcomeCounts 沒有逐台結果時用 failed 扣掉 unknown", () => {
+    expect(batchOutcomeCounts({ total: 3, succeeded: 1, failed: 2, unknown: 1, results: [] }))
+      .toEqual({ succeeded: 1, failed: 1, unknown: 1 });
+    expect(batchOutcomeCounts({ total: 2, succeeded: 2, failed: 0 }))
+      .toEqual({ succeeded: 2, failed: 0, unknown: 0 });
+  });
+
+  test("withBatchUnknownNotice 沒有未知時回傳原提示，有未知時接上仍在處理的說明", () => {
+    const t = (key, options) => (options?.count !== undefined ? `${key}:${options.count}` : key);
+    expect(withBatchUnknownNotice(t, "基本提示", 0)).toBe("基本提示");
+    const message = withBatchUnknownNotice(t, "基本提示", 2);
+    expect(message).toContain("基本提示");
+    expect(message).toContain("BatchResult.unknownStillProcessing:2");
   });
 
   test("每送完一批回報進度", async () => {

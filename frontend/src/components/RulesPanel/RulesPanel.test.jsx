@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
@@ -29,42 +28,23 @@ vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { role: "
 
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import RulesPanel from "./RulesPanel";
+import { deferred, flush, host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-/* TanStack Query 的通知排在 setTimeout(0)：先等一個 timer tick 再等 microtask */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
-
-let host;
-let root;
 let client;
 
 beforeEach(() => {
   Object.values(fw).forEach((fn) => fn.mockReset());
   client = createTestQueryClient();
   dialogProps.current = null;
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 const renderPanel = (node, props = {}) =>
   act(async () =>
@@ -126,6 +106,65 @@ test("a failed first load shows the error; a failed reload after a write keeps t
   expect(fw.updateVmRule).toHaveBeenCalledWith(5, 1, { enable: 0 });
   expect(host.textContent).toContain("keep-me");
   expect(host.textContent).not.toContain("reload failed");
+});
+
+test("a failed first load keeps showing the error while a refetch is in flight, and the retry button reloads", async () => {
+  fw.getVmRules.mockRejectedValueOnce(new Error("pve down"));
+  fw.getVmOptions.mockResolvedValue({ enable: 1 });
+  await renderPanel({ vmid: 6, name: "F" });
+  await flush();
+  expect(host.textContent).toContain("pve down");
+  expect(document.querySelector("[data-testid='loading']")).toBeNull();
+
+  /* 重抓進行中（例如被 invalidate）錯誤不該閃回載入中：先掛一個還沒回來的請求。
+     invalidateQueries 要等重抓完成才 resolve，這裡不 await 它 */
+  const pending = deferred();
+  fw.getVmRules.mockReturnValueOnce(pending.promise);
+  await act(async () => {
+    void client.invalidateQueries();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await flush();
+  expect(host.textContent).toContain("pve down");
+  expect(document.querySelector("[data-testid='loading']")).toBeNull();
+
+  await act(async () => pending.resolve([{ pos: 1, type: "in", action: "ACCEPT", enable: 1, comment: "recovered" }]));
+  await flush();
+  expect(host.textContent).toContain("recovered");
+  expect(host.textContent).not.toContain("pve down");
+});
+
+test("the retry button refetches both the rules and the options", async () => {
+  fw.getVmRules.mockRejectedValueOnce(new Error("pve down"));
+  fw.getVmOptions.mockResolvedValue({ enable: 1 });
+  await renderPanel({ vmid: 7, name: "R" });
+  await flush();
+  expect(host.textContent).toContain("pve down");
+
+  fw.getVmRules.mockResolvedValue([{ pos: 1, type: "in", action: "ACCEPT", enable: 1, comment: "after-retry" }]);
+  const retry = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("Error.retry"));
+  expect(retry).toBeTruthy();
+  await act(async () => retry.click());
+  await flush();
+  expect(host.textContent).toContain("after-retry");
+  expect(fw.getVmRules).toHaveBeenCalledTimes(2);
+  expect(fw.getVmOptions).toHaveBeenCalledTimes(2);
+});
+
+test("a rule shows its macro, source port and interface instead of looking like an all-allow rule", async () => {
+  fw.getVmRules.mockResolvedValue([
+    { pos: 0, type: "in", action: "ACCEPT", enable: 1, macro: "SSH", sport: "1024-65535", iface: "eth0" },
+    { pos: 1, type: "in", action: "ACCEPT", enable: 1, source: "10.0.0.0/24", proto: "tcp", sport: "1024-65535", dport: "22" },
+  ]);
+  fw.getVmOptions.mockResolvedValue({ enable: 1 });
+  await renderPanel({ vmid: 21, name: "M" });
+  await flush();
+  /* 用 macro 的規則沒有 proto／dport：只剩「IN ACCEPT」會被誤認成全部放行 */
+  expect(host.textContent).toContain("SSH");
+  expect(host.textContent).toContain("eth0");
+  expect(host.textContent).toContain("sport:1024-65535");
+  expect(host.textContent).toContain("tcp:22");
+  expect(host.textContent).toContain("10.0.0.0/24");
 });
 
 test("a machine you cannot manage says why: class machine, quick practice, or no permission", async () => {

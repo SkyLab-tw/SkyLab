@@ -17,7 +17,7 @@ const UID = {
 // Every task of the last 30 days; the admin sees all, other roles only their own.
 function jobs(m) {
   const L = m.L;
-  const vmTitle = (host, cores, mem) => L(`VM request: ${host} (${cores} cores / ${mem} MB)`, `開機申請：${host}（${cores} cores / ${mem} MB）`);
+  const vmTitle = (host, cores, mem) => L(`VM request: ${host} (${cores} cores / ${mem} MB)`, `VM 申請：${host}（${cores} cores / ${mem} MB）`);
   const j = (id, kind, title, status, progress, email, created, updated, extra = {}) => ({
     id, kind, title, status, progress, message: null, user_id: UID[email], user_email: email,
     created_at: created, updated_at: updated,

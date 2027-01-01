@@ -77,7 +77,7 @@ export function myUsage(m, preset = "30d") {
   };
 }
 
-// As many calls as the 30-day usage summary counts, one every 4 hours: four pages of 50 in Call Details.
+// As many calls as the 30-day usage summary counts, one every 4 hours: ten records per page in Call Details.
 export function myUsageRecords(m, total = myUsage(m, "30d").total_requests) {
   const creds = myCredentials(m);
   return Array.from({ length: total }, (_, i) => {
@@ -153,9 +153,14 @@ export function aiApiMocks(m, opts = {}) {
     }],
     ["GET", /^\/api\/v1\/ai-api\/usage\/records\/my$/, ({ query }) => {
       const all = myUsageRecords(m);
+      const filtered = query.status === "success"
+        ? all.filter((r) => r.status === "success")
+        : query.status === "failed"
+          ? all.filter((r) => r.status !== "success")
+          : all;
       const skip = Number(query.skip || 0);
       const limit = Number(query.limit || 20);
-      return { data: all.slice(skip, skip + limit), count: all.length };
+      return { data: filtered.slice(skip, skip + limit), count: filtered.length };
     }],
     ["GET", /^\/api\/v1\/ai-proxy\/models$/, () => modelList()],
     // The Models tab: signed-in users see the catalogue without a key, sorted by name.
@@ -323,10 +328,14 @@ export function monitoringMocks(m, opts = {}) {
       if (opts.overviewError) return { __status: 500, __body: { detail: "error" } };
       const hourly = query.bucket === "hour";
       const days = Math.round((Date.parse(query.end_date) - Date.parse(query.start_date)) / D);
-      const n = hourly ? days * 24 : days;
       const step = hourly ? H : D;
+      // 從 start_date 所在的格子開始、到 end_date 所在的格子為止，首尾都要有資料，
+      // 否則前端補 0 時圖的左端會從 0 竄上去。
+      const first = Math.floor(Date.parse(query.start_date) / step) * step;
+      const last = Math.floor(Date.parse(query.end_date) / step) * step;
+      const n = Math.round((last - first) / step) + 1;
       const series = Array.from({ length: n }, (_, i) => {
-        const t = NOW - (n - 1 - i) * step;
+        const t = first + i * step;
         const hour = new Date(t + 8 * H).getUTCHours();
         const day = new Date(t + 8 * H).getUTCDay();
         const scale = hourly ? (hour >= 8 && hour <= 22 ? 1 : 0.15) * (day === 0 || day === 6 ? 0.45 : 1) : (day === 0 || day === 6 ? 0.5 : 1);

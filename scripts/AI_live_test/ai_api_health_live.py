@@ -9,8 +9,8 @@
 
     AI_API_PUBLIC_BASE_URL=https://example.test/api/v1
     CCAI_API_KEY_01=ccai_...        # 至少 5 把、屬於不同的非管理員帳號
-    AI_API_CAPACITY=model-a=60      # 模型容量 C（queue.* 用；排隊上限 Q = floor(1.65 * C)）
-    AI_API_SEATS=model-a=24         # 模型處理席位 S（combo.* 用）
+    AI_API_CAPACITY=model-a=60      # 模型容量 C（queue.* 與 combo.* 用；排隊上限 Q = floor(1.65 * C)）
+    AI_API_SEATS=model-a=24         # 模型處理席位 S（combo.* 用；combo 另需 AI_API_CAPACITY）
 
 用法（在專案根目錄）：
 
@@ -47,13 +47,16 @@
     points.unlimited-account (full)          點數無限的帳號不出現 429
     queue.burst / queue.fairness             合併排隊：全 200、公平性（需 AI_API_CAPACITY）
     queue.overflow / queue.retry-storm (full) 超出佇列回 503＋Retry-After、被拒重送不出錯
-    queue.unlimited-model (full)             不限速模型不排隊（需 --allow-admin 與管理員 key）
+    queue.unlimited-model (full)             平台不限速模型不排隊（需 --allow-admin、管理員 key
+                                             與 --unlimited-model 指定平台不限速模型；
+                                             每人上限為不限不代表平台不限速）
     keepalive.calibrate / .nonstream / .stream  量速度後長生成：30 秒送 headers、每 15 秒保活
     keepalive.long-prompt / .disconnect (full)  長 prompt（需 --prompt-tokens）、斷線釋放席位
-    combo.long-under-queue (full, --yes)     席位數＋2 個長生成同時送（需 AI_API_SEATS）
+    combo.long-under-queue (full, --yes)     席位數＋2 個長生成同時送（需 AI_API_SEATS 與 AI_API_CAPACITY）
 
 --suite 會跑該組全部檢查（不看 profile）；--only 優先於 profile。其餘旗標（--capacity、
---seats、--long-model、--max-calls、--per-key、--keys、--env-file…）見 --help 與手冊「真實環境健檢」。
+--seats、--unlimited-model、--long-model、--max-calls、--per-key、--keys、--env-file…）
+見 --help 與手冊「真實環境健檢」。
 
 退出碼：0 全 PASS（或只有 SKIP）、1 有 FAIL（--strict 時 SKIP 也算）、2 設定錯誤、130 中斷。
 報告：``test-results/ai-api-health/latest.json``；金鑰一律遮蔽，只記主機名稱。

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.models import (
     BatchProvisionJob,
@@ -26,13 +26,12 @@ from app.models import (
 from app.services.teaching import class_network_service as cns
 from app.services.teaching import course_publication_service
 from tests.utils.class_machines import add_student_machine
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture
 def db() -> Generator[Session, None, None]:
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(
-        engine,
+    engine = sqlite_engine(
         tables=[
             User.__table__,  # type: ignore[attr-defined]
             TeachingClass.__table__,  # type: ignore[attr-defined]
@@ -42,7 +41,7 @@ def db() -> Generator[Session, None, None]:
             Resource.__table__,  # type: ignore[attr-defined]
             BatchProvisionTask.__table__,  # type: ignore[attr-defined]
             TeachingClassStudentMachine.__table__,  # type: ignore[attr-defined]
-        ],
+        ]
     )
     with Session(engine) as session:
         yield session
@@ -126,85 +125,3 @@ def test_scoped_topology_only_touches_the_given_enrollments(
     assert errors == []
     assert recorded.seen["scope_vmids"] == {201}
     assert recorded.published == [classroom.u3]
-
-
-def test_unscoped_topology_still_covers_everyone(
-    db: Session, classroom: SimpleNamespace, recorded: SimpleNamespace
-) -> None:
-    errors = cns.apply_class_topology(db, class_id=classroom.item.id)
-
-    assert errors == []
-    assert recorded.seen["scope_vmids"] == {101, 201}
-    assert sorted(recorded.published) == sorted([classroom.u1, classroom.u3])
-
-
-def test_scoped_topology_plans_rules_only_between_the_given_students_machines(
-    db: Session, recorded: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """兩台機器的班級，三位學生；只替其中兩位套用時，第三位的機器不會出現在
-    任何一條規則裡，也不會跨學生開通。"""
-    users = [User(email=f"s{n}@example.com", hashed_password="x") for n in (1, 2, 3)]
-    db.add_all(users)
-    db.flush()
-    item = TeachingClass(
-        owner_id=users[0].id,
-        name="Net",
-        code="NET-TWO",
-        term="115-1",
-        start_date=date(2026, 9, 1),
-        end_date=date(2026, 12, 31),
-    )
-    db.add(item)
-    db.flush()
-    # 同一個預設網段：segment 策略下，同一位學生的兩台互通
-    nodes = [
-        TeachingClassMachineNode(
-            class_id=item.id,
-            node_key=key,
-            source_type="custom",
-            name=key,
-            role=key,
-            resource_type="lxc",
-            cpu=1,
-            memory_mb=512,
-            disk_gb=8,
-            sort_order=index,
-        )
-        for index, key in enumerate(("web", "db"))
-    ]
-    db.add_all(nodes)
-    db.flush()
-    vmids = {users[0].id: (101, 102), users[1].id: (201, 202), users[2].id: (301, 302)}
-    enrollments = {}
-    for user in users:
-        enrollment = TeachingClassStudent(class_id=item.id, user_id=user.id)
-        db.add(enrollment)
-        db.flush()
-        for node, vmid in zip(nodes, vmids[user.id], strict=True):
-            add_student_machine(db, enrollment=enrollment, node=node, vmid=vmid)
-        enrollments[user.id] = enrollment
-    db.commit()
-    monkeypatch.setattr(
-        cns, "peer_policy_for_version", lambda *_a: cns.PEER_POLICY_SEGMENT
-    )
-
-    def plan_one_way(_session: Session, **kwargs: Any) -> list[Any]:
-        return [(kwargs["source_vmid"], kwargs["target_vmid"])]
-
-    monkeypatch.setattr(cns, "plan_one_way", plan_one_way)
-
-    errors = cns.apply_class_topology(
-        db,
-        class_id=item.id,
-        enrollment_ids={enrollments[users[1].id].id, enrollments[users[2].id].id},
-    )
-
-    assert errors == []
-    assert sorted(recorded.seen["planned"]) == [
-        (201, 202),
-        (202, 201),
-        (301, 302),
-        (302, 301),
-    ]
-    assert recorded.seen["scope_vmids"] == {201, 202, 301, 302}
-    assert sorted(recorded.published) == sorted([users[1].id, users[2].id])

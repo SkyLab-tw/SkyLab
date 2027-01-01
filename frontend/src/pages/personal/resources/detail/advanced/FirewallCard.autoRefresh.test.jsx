@@ -5,7 +5,6 @@
  * 同一串失敗只跳一次 toast，成功過再失敗才再跳。從沒載到的規則表照舊提示，但背景重試期間不閃回載入中。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const fw = vi.hoisted(() => ({
@@ -35,29 +34,14 @@ import { firewallKeys } from "../../../../../queries/firewall";
 import { LIST_REFRESH_INTERVAL } from "../../../../../queries/queryClient";
 import { createTestQueryClient, withQueryClient } from "../../../../../queries/testing";
 import FirewallCard from "./FirewallCard";
+import { deferred, flush, host, root, setupRoot } from "../../../../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
 
 const SSH = { pos: 0, type: "in", action: "ACCEPT", proto: "tcp", dport: "22", comment: "ssh", enable: 1 };
 const WEB = { pos: 1, type: "in", action: "ACCEPT", proto: "tcp", dport: "80", comment: "web", enable: 1 };
 const TOPOLOGY = { nodes: [{ vmid: 101, name: "web-01", node_type: "vm", can_manage: true }], edges: [] };
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
@@ -65,18 +49,16 @@ beforeEach(() => {
   toast.error.mockReset();
   toast.success.mockReset();
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
   fw.getVmOptions.mockResolvedValue({ enable: 1, policy_in: "DROP", policy_out: "ACCEPT" });
   fw.getVmRules.mockResolvedValue([SSH, WEB]);
   fw.getVmTopology.mockResolvedValue(TOPOLOGY);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 const renderCard = async () => {
   await act(async () => root.render(withQueryClient(<FirewallCard vmid={101} canManage />, client)));

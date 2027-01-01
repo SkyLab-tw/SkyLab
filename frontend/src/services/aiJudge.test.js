@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import i18n from "../i18n";
 import {
   AiJudgeService,
   RUBRIC_POLISH_PROMPT,
@@ -52,12 +53,14 @@ describe("AiJudgeService persistent sessions", () => {
     expect(fetchMock.mock.calls[1][0]).toContain("/run-batches?limit=10&artifact_set_id=active-set");
     expect(fetchMock.mock.calls[2][0]).not.toContain("artifact_set_id");
   });
-  test("session 清單不再傳送進行中或已封存的狀態分類", async () => {
+  test("session 清單不帶分頁參數，讓後端回傳全部", async () => {
     await AiJudgeService.listSessions("class-1");
 
     const [url] = fetchMock.mock.calls[0];
     expect(url).toContain("/api/v1/teaching-classes/class-1/judge/sessions/");
     expect(url).not.toContain("status=");
+    expect(url).not.toContain("skip=");
+    expect(url).not.toContain("limit=");
   });
 
   test("評分環境提供 PostgreSQL 模板", () => {
@@ -65,39 +68,53 @@ describe("AiJudgeService persistent sessions", () => {
     expect(getTemplateLabel("postgresql")).toBe("PostgreSQL");
   });
 
-  test("blank 建立請求會帶上檢查表名稱與多選環境", async () => {
-    await AiJudgeService.createSession("class-1", {
-      title: "期中環境檢查",
-      creationMode: "blank",
-      rubricName: "期中檢查表",
-      environmentKeys: ["python", "linux"],
-      selectedFileId: null,
-    });
-
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toContain("/api/v1/teaching-classes/class-1/judge/sessions/");
-    expect(JSON.parse(init.body)).toEqual({
-      title: "期中環境檢查",
-      selected_file_id: null,
-      creation_mode: "blank",
-      rubric_name: "期中檢查表",
-      environment_keys: ["python", "linux"],
-    });
+  test("Linux 環境名稱在切換語言後依目前語言翻譯", async () => {
+    expect(getTemplateLabel("linux")).toBe("一般 Linux/LXC");
+    try {
+      await i18n.changeLanguage("en");
+      expect(getTemplateLabel("linux")).toBe("General Linux/LXC");
+    } finally {
+      await i18n.changeLanguage("zh-TW");
+    }
+    expect(getTemplateLabel("linux")).toBe("一般 Linux/LXC");
   });
 
-  test("existing 建立請求只綁定已保存的檢查表", async () => {
-    await AiJudgeService.createSession("class-1", {
-      title: "既有文件檢查",
-      creationMode: "existing",
-      selectedFileId: "file-1",
-    });
+  test("對話超過一頁時依游標往前讀，較早的訊息不會消失", async () => {
+    const latestPage = Array.from({ length: 50 }, (_, index) => ({ id: `m${index + 3}` }));
+    const olderPage = [{ id: "m1" }, { id: "m2" }];
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(latestPage))
+      .mockResolvedValueOnce(jsonResponse(olderPage));
 
-    const [, init] = fetchMock.mock.calls[0];
-    expect(JSON.parse(init.body)).toEqual({
-      title: "既有文件檢查",
-      selected_file_id: "file-1",
-      creation_mode: "existing",
-    });
+    const rows = await AiJudgeService.listSessionMessages("class-1", "session-1");
+
+    expect(rows.map((row) => row.id)).toEqual(
+      Array.from({ length: 52 }, (_, index) => `m${index + 1}`),
+    );
+    expect(fetchMock.mock.calls[0][0]).toContain("limit=50");
+    expect(fetchMock.mock.calls[0][0]).not.toContain("before=");
+    expect(fetchMock.mock.calls[1][0]).toContain("before=m3");
+    expect(fetchMock.mock.calls[1][0]).toContain("limit=50");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  test("帶 before 只讀一頁較舊的訊息，不再往前翻", async () => {
+    const page = Array.from({ length: 50 }, (_, index) => ({ id: `m${index + 1}` }));
+    fetchMock.mockResolvedValueOnce(jsonResponse(page));
+
+    const rows = await AiJudgeService.listSessionMessages("class-1", "session-1", "m51");
+
+    expect(rows).toEqual(page);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toContain("before=m51");
+  });
+
+  test("已無呼叫端的建立與腳本管理函式不保留在 service 上", () => {
+    expect(AiJudgeService.createSession).toBeUndefined();
+    expect(AiJudgeService.listScripts).toBeUndefined();
+    expect(AiJudgeService.approveScript).toBeUndefined();
+    expect(AiJudgeService.deleteScript).toBeUndefined();
+    expect(AiJudgeService.renameScript).toBeUndefined();
   });
 
   test("釘選使用 server-owned is_pinned 欄位", async () => {
@@ -158,18 +175,6 @@ describe("AiJudgeService persistent sessions", () => {
     expect(shouldDisplayChatMessage({ role: "user", content: RUBRIC_REASSESS_PROMPT })).toBe(false);
   });
 
-  test("refine assistant 結果保留為一般可見 Chat 訊息", () => {
-    expect(shouldDisplayChatMessage({
-      role: "assistant",
-      content: "重新核對後還缺少服務 Port。",
-      message_type: "chat",
-      metadata_json: {
-        status: "needs_information",
-        script_ready: false,
-      },
-    })).toBe(true);
-  });
-
   test("只送出一則新訊息，不回傳 client history", async () => {
     await AiJudgeService.sendSessionMessage("class-1", "session-1", "檢查 nginx");
 
@@ -211,14 +216,21 @@ describe("AiJudgeService persistent sessions", () => {
     expect(init.body.get("file").name).toBe("requirements.md");
   });
 
-  test("AI 提案請求可攜帶目前檢查表 revision", async () => {
-    await AiJudgeService.sendSessionMessage("class-1", "check-1", "補充檢查步驟", 4);
+  test("進頁還原未送出附件時讀取 session 的附件清單", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse([
+      { id: "att-1", original_filename: "notes.md", status: "ready" },
+    ]));
 
-    const [, init] = fetchMock.mock.calls[0];
-    expect(JSON.parse(init.body)).toEqual({
-      content: "補充檢查步驟",
-      analysis_revision: 4,
-    });
+    const rows = await AiJudgeService.listPendingAttachments("class-1", "session-1");
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toContain(
+      "/api/v1/teaching-classes/class-1/judge/sessions/session-1/attachments",
+    );
+    expect(init.method).toBe("GET");
+    expect(rows).toEqual([
+      { id: "att-1", original_filename: "notes.md", status: "ready" },
+    ]);
   });
 
   test("潤飾檢查表請求會沿用目前檢查表 revision 並啟用 refine 模式", async () => {
@@ -364,12 +376,5 @@ describe("AiJudgeService persistent sessions", () => {
       "/api/v1/teaching-classes/class-1/judge/sessions/session-1",
     );
     expect(init.method).toBe("DELETE");
-  });
-
-  test("session filter 會限制腳本 library", async () => {
-    await AiJudgeService.listScripts("class-1", "session/1");
-
-    const [url] = fetchMock.mock.calls[0];
-    expect(url).toContain("/judge/scripts/?session_id=session%2F1");
   });
 });

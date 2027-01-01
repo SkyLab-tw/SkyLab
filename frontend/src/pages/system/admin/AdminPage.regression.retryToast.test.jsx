@@ -9,12 +9,12 @@
  * pending 狀態來不及 render，所以沒測出來）。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import AdminPage from "./AdminPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { userKeys } from "../../../queries/users";
+import { flushChain as flush, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -45,19 +45,7 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => null }));
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 
-let root;
-let host;
 let client;
-
-/* TanStack Query 以 macrotask 批次通知：多等幾個 timer tick，確保重試中的 pending 狀態已經 render */
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
 
 function slowFailure() {
   let reject;
@@ -69,18 +57,14 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: true, approval_required: false, google_signup_enabled: true });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [] });
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 test("a slow background retry of a never-loaded user list does not toast the same failure again", async () => {
   const retry = slowFailure();
@@ -105,7 +89,7 @@ test("a slow background retry of a never-loaded user list does not toast the sam
 
 test("a slow background retry of never-loaded registration settings does not toast the same failure again", async () => {
   const retry = slowFailure();
-  mocks.listAll.mockResolvedValue([]);
+  mocks.listAll.mockResolvedValue({ data: [], count: 0, truncated: false });
   mocks.listPendingRegistrations.mockReset();
   mocks.listPendingRegistrations
     .mockRejectedValueOnce(new Error("pending failed"))

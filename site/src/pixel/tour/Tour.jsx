@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Octo from "../Octo";
 import { CHAPTERS } from "./chapters";
@@ -180,6 +180,13 @@ export default function Tour({
     return () => window.clearTimeout(id);
   }, [cheer]);
 
+  /* 換章（或重看同一章）時把主體捲回頂端：.body 是同一個 DOM，不重設的話
+     捲動位置會帶到新的一章，手機上講話區又固定在上方，會蓋住新章開頭 */
+  const bodyRef = useRef(null);
+  useLayoutEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [ch, round]);
+
   const goChapter = useCallback((index) => {
     window.clearTimeout(timer.current);
     setAutoNext(null);
@@ -275,7 +282,7 @@ export default function Tour({
         </button>
       </header>
 
-      <div className={styles.body} data-fill={Scene ? "" : undefined}>
+      <div className={styles.body} data-fill={Scene ? "" : undefined} ref={bodyRef}>
         {/* 章名在上面的章節列已經反白，這裡不再重複；手機上這一塊固定在頂部，捲到遊戲下方也看得到指示 */}
         <aside className={styles.narrator} data-no-octo={chapter.hideNarrator || undefined}>
           <p key={`${ch}-${beat}`} className={styles.bubble} aria-live="polite">

@@ -134,23 +134,61 @@ export function isEnvironmentEditorPath(path = "") {
   return /^\/course-template-management\/[^/?]+(?:\?|$)/.test(path);
 }
 
+/** 網址裡 returnTo 指向的班級 id；returnTo 不是建立班級精靈時回 null */
+export function returnToClassId(path = "") {
+  const [, search = ""] = String(path ?? "").split("?");
+  const returnTo = new URLSearchParams(search).get("returnTo");
+  if (!returnTo) return null;
+  const [returnPage, returnSearch = ""] = returnTo.split("?");
+  return returnPage === "/class-setup" ? new URLSearchParams(returnSearch).get("classId") : null;
+}
+
+/** 拿掉網址裡的 returnTo，保留其他查詢參數 */
+export function withoutReturnTo(path = "") {
+  const [pathname, search = ""] = String(path ?? "").split("?");
+  const params = new URLSearchParams(search);
+  params.delete("returnTo");
+  const rest = params.toString();
+  return rest ? `${pathname}?${rest}` : pathname;
+}
+
+/** resumePath 的 returnTo 是否指向這個班級的建立精靈（沒有 returnTo 就不算） */
+function resumeTargetsClass(resumePath, classId) {
+  return returnToClassId(resumePath) === classId;
+}
+
 /**
  * 「建立教學環境」流程的步驟只換編輯頁的分頁：已經在某個環境的編輯頁（或先前去過）就留在
  * 那個環境，否則開新的；從建立班級過去時帶上回到原班級的網址。
+ * 目前就在建立班級精靈時，一律用目前班級覆寫 returnTo：先前去過的編輯頁可能帶著
+ * 別個班級的 returnTo（或根本沒有），沿用會把人帶回錯的班級。先前那個環境只有
+ * returnTo 指向同一個班級時才留著。
  */
 export function environmentStepPath(currentPath, resumePath, tab) {
+  const [currentPage, currentSearch = ""] = String(currentPath ?? "").split("?");
+  const currentClassId = currentPage === "/class-setup"
+    ? new URLSearchParams(currentSearch).get("classId") : null;
   const base = isEnvironmentEditorPath(currentPath) ? currentPath
-    : isEnvironmentEditorPath(resumePath) ? resumePath : "/course-template-management/new";
+    : isEnvironmentEditorPath(resumePath) && (!currentClassId || resumeTargetsClass(resumePath, currentClassId))
+      ? resumePath : "/course-template-management/new";
   const [pathname, search = ""] = base.split("?");
   const params = new URLSearchParams(search);
   params.set("tab", tab === "machines" ? "machines" : "basic");
-  if (!isEnvironmentEditorPath(base) || base === "/course-template-management/new") {
-    const [currentPage, currentSearch = ""] = currentPath.split("?");
-    const classId = new URLSearchParams(currentSearch).get("classId");
-    if (currentPage === "/class-setup" && classId) {
-      const back = new URLSearchParams({ classId, step: "3" });
-      params.set("returnTo", `/class-setup?${back}`);
-    }
+  if (currentClassId) {
+    const back = new URLSearchParams({ classId: currentClassId, step: "3" });
+    params.set("returnTo", `/class-setup?${back}`);
   }
   return `${pathname}?${params}`;
+}
+
+/** 教學環境編輯頁裡既有環境的 id；/new（還沒存過的新環境）與非編輯頁回 null */
+export function environmentEditorId(path = "") {
+  const match = /^\/course-template-management\/([^/?#]+)/.exec(String(path ?? ""));
+  return match && match[1] !== "new" ? match[1] : null;
+}
+
+/** 建立班級精靈網址裡的 classId；其他頁回 null */
+export function classSetupClassId(path = "") {
+  const [pathname, search = ""] = String(path ?? "").split("?");
+  return pathname === "/class-setup" ? new URLSearchParams(search).get("classId") : null;
 }

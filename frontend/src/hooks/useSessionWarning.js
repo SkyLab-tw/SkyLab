@@ -69,10 +69,16 @@ export default function useSessionWarning(userId) {
 
     if (active) {
       const activeId = sessionWarningId(active);
-      const isStillCurrent = statuses.some(
+      const current = statuses.find(
         (status) => status.should_warn && sessionWarningId(status) === activeId,
       );
-      if (!isStillCurrent) setActive(null);
+      if (!current) {
+        setActive(null);
+        return;
+      }
+      /* 警告還在就換成這一輪輪詢回來的那筆：剩餘分鐘數等會隨時間變少，
+         顯示停在第一次跳出的舊數字會讓人誤判還剩多少時間 */
+      if (current !== active) setActive(current);
       return;
     }
 

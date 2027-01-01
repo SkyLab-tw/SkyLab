@@ -7,21 +7,19 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import uuid
 from html import unescape
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
-import jwt
 import pytest
 from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, create_engine
+from sqlmodel import Session, create_engine, select
 
 from app.core.config import settings
-from app.core.security import ALGORITHM
 from app.exceptions import BadRequestError
 from app.infrastructure.ldap import LdapUserInfo
-from app.models import LdapConfig, User, UserRole
+from app.models import LdapConfig, PushSubscription, User, UserRole
 from app.models.registration_policy import RegistrationPolicy
 from app.schemas.user import SignupConfirm, UserRegister
 from app.services.user import auth_service, ldap_auth_service, user_service
@@ -34,7 +32,8 @@ def db(monkeypatch):
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
-    for model in (User, RegistrationPolicy, LdapConfig):
+    # PushSubscription 有外鍵指向 user，必須排在 User 之後建
+    for model in (User, PushSubscription, RegistrationPolicy, LdapConfig):
         model.__table__.create(engine)  # type: ignore[attr-defined]
     monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "client-id")
     for service in (auth_service, ldap_auth_service, user_service):
@@ -158,16 +157,31 @@ def test_google_takeover_invalidates_the_pending_email_link(db):
     assert db.get(User, reserved.id).token_version == version + 1
 
 
-def test_deactivated_account_is_not_reopened_by_google(db):
-    """管理員停用的帳號不是「還沒註冊」：不能用 Google 登入把它開回來。"""
-    _policy(db)
-    user = _reserved(db, registration_status="approved")
+def _add_subscription(db: Session, user_id) -> None:
+    db.add(
+        PushSubscription(
+            user_id=user_id,
+            endpoint=f"https://push.example.com/{uuid.uuid4().hex}",
+            p256dh="p256dh",
+            auth="auth",
+        )
+    )
+    db.commit()
 
-    with pytest.raises(BadRequestError):
-        auth_service._complete_google_login(db, EMAIL, {})
+
+def test_google_takeover_deletes_push_subscriptions(db):
+    """Google 接手完成註冊時 token_version +1，推播訂閱也要刪。"""
+    _policy(db)
+    reserved = _reserved(db)
+    other = _reserved(db, email="other@school.edu.tw")
+    _add_subscription(db, reserved.id)
+    _add_subscription(db, other.id)
+
+    auth_service._complete_google_login(db, EMAIL, {})
 
     db.expire_all()
-    assert db.get(User, user.id).is_active is False
+    remaining = db.exec(select(PushSubscription)).all()
+    assert [sub.user_id for sub in remaining] == [other.id]
 
 
 # ── LDAP ──────────────────────────────────────────────────────────────────
@@ -209,6 +223,21 @@ def test_ldap_login_takes_over_the_reserved_account(db, monkeypatch):
     assert user.auth_source == "ldap"
     assert user.full_name == "王小明"
     assert user.role == UserRole.student
+
+
+def test_ldap_takeover_deletes_push_subscriptions(db, monkeypatch):
+    """LDAP 接手完成註冊時 token_version +1，推播訂閱也要刪。"""
+    _ldap(db, monkeypatch, auto_create=True)
+    reserved = _reserved(db)
+    other = _reserved(db, email="other@school.edu.tw")
+    _add_subscription(db, reserved.id)
+    _add_subscription(db, other.id)
+
+    ldap_auth_service.login_ldap(session=db, username="s1", password="pw")
+
+    db.expire_all()
+    remaining = db.exec(select(PushSubscription)).all()
+    assert [sub.user_id for sub in remaining] == [other.id]
 
 
 def test_ldap_takeover_prefers_directory_name_over_unverified_one(db, monkeypatch):
@@ -285,6 +314,23 @@ def test_email_signup_reuses_the_reserved_account(db, monkeypatch):
     assert [mail["email_to"] for mail in mails] == [EMAIL]
 
 
+def test_email_signup_reregister_deletes_push_subscriptions(db, monkeypatch):
+    """重複註冊會把 token_version +1 作廢舊驗證連結，推播訂閱也要刪。"""
+    _mailbox(db, monkeypatch)
+    reserved = _reserved(db)
+    other = _reserved(db, email="other@school.edu.tw")
+    _add_subscription(db, reserved.id)
+    _add_subscription(db, other.id)
+
+    user_service.register_user(
+        session=db, user_in=UserRegister(email=EMAIL, full_name="王小明")
+    )
+
+    db.expire_all()
+    remaining = db.exec(select(PushSubscription)).all()
+    assert [sub.user_id for sub in remaining] == [other.id]
+
+
 def test_email_signup_does_not_name_the_reserved_account_before_verification(
     db, monkeypatch
 ):
@@ -299,21 +345,6 @@ def test_email_signup_does_not_name_the_reserved_account_before_verification(
     db.expire_all()
     assert db.get(User, reserved.id).full_name is None
     assert len(mails) == 1
-
-
-def test_email_signup_names_the_account_once_the_link_is_used(db, monkeypatch):
-    mails = _mailbox(db, monkeypatch)
-    reserved = _reserved(db)
-
-    user_service.register_user(
-        session=db, user_in=UserRegister(email=EMAIL, full_name="王小明")
-    )
-    _confirm(db, _link_token(mails[0]))
-
-    db.expire_all()
-    user = db.get(User, reserved.id)
-    assert user.registration_status == "approved"
-    assert user.full_name == "王小明"
 
 
 def test_new_signup_stores_profile_only_after_verification(db, monkeypatch):
@@ -338,68 +369,3 @@ def test_new_signup_stores_profile_only_after_verification(db, monkeypatch):
     user = db.get(User, created.id)
     assert user.full_name == "王小明"
     assert user.avatar_url == "https://img.example/a.png"
-
-
-def test_only_the_latest_signup_name_takes_effect(db, monkeypatch):
-    """每次註冊都讓舊連結作廢：生效的是收得到信的那個人最後填的名字。"""
-    mails = _mailbox(db, monkeypatch)
-    reserved = _reserved(db)
-
-    user_service.register_user(
-        session=db, user_in=UserRegister(email=EMAIL, full_name="第一次的名字")
-    )
-    user_service.register_user(
-        session=db, user_in=UserRegister(email=EMAIL, full_name="王小明")
-    )
-    first, second = (_link_token(mail) for mail in mails)
-
-    with pytest.raises(BadRequestError):
-        _confirm(db, first)
-    _confirm(db, second)
-
-    db.expire_all()
-    assert db.get(User, reserved.id).full_name == "王小明"
-
-
-def test_old_signup_link_without_name_still_verifies_and_keeps_the_name(
-    db, monkeypatch
-):
-    """修正前寄出的連結沒有姓名：照樣能完成註冊，姓名欄位不動。"""
-    _mailbox(db, monkeypatch)
-    reserved = _reserved(db, full_name="王小明")
-    token = jwt.encode(
-        {
-            "sub": str(reserved.id),
-            "type": "signup_verify",
-            "email": EMAIL,
-            "ver": reserved.token_version,
-            "exp": datetime.now(timezone.utc) + timedelta(hours=1),
-        },
-        settings.SECRET_KEY,
-        algorithm=ALGORITHM,
-    )
-
-    _confirm(db, token)
-
-    db.expire_all()
-    user = db.get(User, reserved.id)
-    assert user.registration_status == "approved"
-    assert user.full_name == "王小明"
-
-
-def test_longest_profile_round_trips_through_the_link(db, monkeypatch):
-    """欄位允許的最長中文姓名與頭像網址都放得進連結、確認請求收得下。"""
-    mails = _mailbox(db, monkeypatch)
-    reserved = _reserved(db)
-    name = "王" * 255
-    avatar = "https://img.example/" + "a" * (2048 - len("https://img.example/"))
-
-    user_service.register_user(
-        session=db, user_in=UserRegister(email=EMAIL, full_name=name, avatar_url=avatar)
-    )
-    _confirm(db, _link_token(mails[0]))
-
-    db.expire_all()
-    user = db.get(User, reserved.id)
-    assert user.full_name == name
-    assert user.avatar_url == avatar

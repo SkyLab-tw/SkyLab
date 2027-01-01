@@ -9,4 +9,6 @@ httpx>=0.25
 PyYAML>=6.0
 
 # Benchmark（async_bench／ShareGPT benchmark）
-openai>=1.0
+# 1.57.0 起提供 DefaultAsyncHttpxClient，benchmark 的 loopback client 用它
+# 保留 SDK 預設的連線池上限與 follow_redirects（見 benchmark/_common.py）。
+openai>=1.57.0

@@ -11,7 +11,7 @@ beforeAll(() => i18n.loadLanguages(["en", "ja"]));
 
 const personalT = (lng) => i18n.getFixedT(lng, "personal");
 
-test.each(["gpu_change", "resource_node_move"])("%s 三語都有譯文", (action) => {
+test.each(["gpu_change", "resource_node_move", "ai_guest_diagnostic"])("%s 三語都有譯文", (action) => {
   const zh = actionLabel(action, personalT("zh-TW"));
   expect(zh).not.toBe(action);
   for (const lng of ["en", "ja"]) {

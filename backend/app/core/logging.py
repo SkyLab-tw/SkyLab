@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import logging.handlers
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -96,10 +97,46 @@ class ColoredConsoleFormatter(logging.Formatter):
         return line
 
 
+# WebSocket handshake logs carry the access token / VNC ticket in the query
+# string (e.g. "/ws/vnc/100?token=...&vnc_ticket=..."). Strip everything from
+# the "?" of a /ws/ path to the end of that URL token, keeping the status.
+_WS_QUERY_RE = re.compile(r"(/ws/[^\s\"'?]*)\?[^\s\"']*")
+
+
+def _strip_ws_query(text: str) -> str:
+    return _WS_QUERY_RE.sub(r"\1", text)
+
+
 class WebSocketNoiseFilter(logging.Filter):
-    """Hide successful WebSocket connection chatter while keeping errors."""
+    """Hide successful WebSocket connection chatter while keeping errors.
+
+    Rejected handshakes (e.g. 403) are kept, but with the query string of
+    any /ws/ path removed so tokens never reach the log files or stdout.
+    """
+
+    @staticmethod
+    def _sanitize(record: logging.LogRecord) -> None:
+        if record.name != "uvicorn.error" or "WebSocket /ws/" not in record.getMessage():
+            return
+        if isinstance(record.msg, str):
+            record.msg = _strip_ws_query(record.msg)
+        args = record.args
+        if isinstance(args, tuple):
+            record.args = tuple(
+                _strip_ws_query(arg) if isinstance(arg, str) else arg for arg in args
+            )
+        elif isinstance(args, list):
+            record.args = [
+                _strip_ws_query(arg) if isinstance(arg, str) else arg for arg in args
+            ]
+        elif isinstance(args, dict):
+            record.args = {
+                key: _strip_ws_query(value) if isinstance(value, str) else value
+                for key, value in args.items()
+            }
 
     def filter(self, record: logging.LogRecord) -> bool:
+        self._sanitize(record)
         if record.levelno >= logging.WARNING:
             return True
         message = record.getMessage()

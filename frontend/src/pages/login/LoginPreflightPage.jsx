@@ -47,9 +47,11 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const FIRST_RUN = Object.freeze({ attempt: 0, refresh: false });
 const CHECKING = Object.freeze({ phase: "checking", result: null, revealed: 0, error: null });
 
-/** 單項的狀態：checking（圈圈轉）／ok／fail／skipped */
+/** 單項的狀態：checking（圈圈轉）／ok／fail／skipped／unknown（檢查請求本身失敗，沒拿到任何結果） */
 function rowStatus(key, index, state) {
-  if (state.phase === "error") return "fail";
+  /* 整份檢查都沒回來時不能把每一項都說成壞掉：六列一律「未知」，
+     學生端也不要沿用「打叉的功能暫時不能用」的文案（見下方 errorTitle／errorNotice） */
+  if (state.phase === "error") return "unknown";
   if (index >= state.revealed) return "checking";
   const check = state.result?.checks?.find((item) => item.key === key);
   return check?.status ?? "skipped";
@@ -57,10 +59,11 @@ function rowStatus(key, index, state) {
 
 function StatusRing({ status }) {
   return (
-    <span className={`${styles.ring} ${styles[`ring_${status}`]}`} aria-hidden="true">
+    <span className={`${styles.ring} ${styles[`ring_${status}`] ?? ""}`} aria-hidden="true">
       {status === "ok" && <MIcon name="check" size={16} />}
       {status === "fail" && <MIcon name="close" size={16} />}
       {status === "skipped" && <MIcon name="remove" size={16} />}
+      {status === "unknown" && <MIcon name="help" size={16} />}
     </span>
   );
 }
@@ -137,7 +140,8 @@ export default function LoginPreflightPage() {
   if (state.phase === "passed") title = t(`LoginPreflight.${role}.passedTitle`);
   if (state.phase === "failed") title = t(`LoginPreflight.${role}.failedTitle`);
   if (state.phase === "error") {
-    title = admin ? t("LoginPreflight.admin.errorTitle") : t("LoginPreflight.user.failedTitle");
+    /* 檢查請求本身失敗時沒有任何一項的結果，學生端也不能說成「部分功能不能用」 */
+    title = admin ? t("LoginPreflight.admin.errorTitle") : t("LoginPreflight.user.errorTitle");
   }
 
   const skip = () => finishLoginPreflight();
@@ -192,7 +196,7 @@ export default function LoginPreflightPage() {
                       {admin ? ADMIN_LABELS[key] : t(`LoginPreflight.steps.${key}`)}
                     </span>
                     {admin && (
-                      <span className={`${styles.rowStatus} ${styles[`rowStatus_${shown}`]}`}>
+                      <span className={`${styles.rowStatus} ${styles[`rowStatus_${shown}`] ?? ""}`}>
                         {t(`LoginPreflight.status.${shown}`)}
                       </span>
                     )}
@@ -241,7 +245,9 @@ export default function LoginPreflightPage() {
                       message: state.error?.message || String(state.error?.status ?? ""),
                     })
                   : t("LoginPreflight.admin.failedNotice")
-                : t("LoginPreflight.user.failedNotice")}
+                : state.phase === "error"
+                  ? t("LoginPreflight.user.errorNotice")
+                  : t("LoginPreflight.user.failedNotice")}
             </span>
           </div>
         )}

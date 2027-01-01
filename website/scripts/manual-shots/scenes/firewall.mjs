@@ -18,9 +18,9 @@ function teacherTopology(m) {
   vm(211, "course-site", "10.20.0.31");
   vm(212, "grading-db", "10.20.0.32");
   vm(213, "teacher-jupyter", "10.20.0.33", { vm_type: "qemu" });
-  students.forEach((o, i) => vm(260 + i, `netsec-lab-${String(i + 1).padStart(2, "0")}`, `10.20.0.${60 + i}`,
+  students.forEach((o, i) => vm(260 + i, `netsec-1-${i + 1}`, `10.20.0.${60 + i}`,
     { owner_name: o, teaching_class_name: sec, machine_kind: "teaching_class", class_relation: "teacher" }));
-  students.slice(0, 5).forEach((o, i) => vm(280 + i, `cloud-web-${String(i + 1).padStart(2, "0")}`, `10.20.0.${80 + i}`,
+  students.slice(0, 5).forEach((o, i) => vm(280 + i, `cloudweb-1-${i + 1}`, `10.20.0.${80 + i}`,
     { owner_name: o, teaching_class_name: cloud, machine_kind: "teaching_class", class_relation: "teacher" }));
   const e = (source_vmid, target_vmid, ports, extra = {}) => ({ source_vmid, target_vmid, ports, direction: "one_way", topology_managed: false, ...extra });
   const edges = [
@@ -160,7 +160,19 @@ export default {
       ]);
       await s.shot(3, dlg(s).getByRole("button", { name: s.t("Publish", "發布") }));
     },
-    // s07 Write a raw firewall rule
+    // s07 Edit a published service
+    async (s) => {
+      await openMap(s);
+      const conn = label(s, "jupyter-alex.ntubcloud.tw");
+      await s.click(conn, { wait: 700 });
+      await s.shot(1, conn, mapCrop(s));
+      const edit = s.page.getByRole("button", { name: s.t("Edit service", "編輯服務") }).first();
+      await s.shot(2, edit, mapCrop(s));
+      await s.click(edit, { wait: 700 });
+      await s.fill(dlg(s).locator("#cd-prefix"), "jupyter-lab", { wait: 1200 });
+      await s.shot(3, [dlg(s).locator("#cd-prefix"), dlg(s).getByRole("button", { name: s.t("Save changes", "儲存變更") })]);
+    },
+    // s08 Write a raw firewall rule
     async (s) => {
       await openDialog(s);
       const c = card(s, "Write a rule myself", "自己寫規則");
@@ -177,7 +189,7 @@ export default {
       await s.shot(3, [dlg(s).locator("#cd-rule-addr"), dlg(s).locator("#cd-rule-comment")]);
       await s.shot(4, dlg(s).getByRole("button", { name: s.t("Add rule", "新增規則") }));
     },
-    // s08 Manage a machine's rules (taller window so the whole rules panel fits without scrolling)
+    // s09 Manage a machine's rules (taller window so the whole rules panel fits without scrolling)
     async (s) => {
       await viewport(s, 1240);
       await s.go("/firewall", { wait: 1500 });
@@ -192,7 +204,7 @@ export default {
       await s.shot(5, [rows.nth(7).locator('[class*="_ruleActions_"]'), rows.nth(8).locator('[class*="_ruleActions_"]')], o);
       await s.shot(6, s.page.getByRole("link", { name: s.t("Open resource detail", "前往資源詳情") }), o);
     },
-    // s09 Delete a connection
+    // s10 Delete a connection
     async (s) => {
       await openMap(s);
       await s.click(label(s, "Redis (6379)"), { wait: 700 });
@@ -201,7 +213,7 @@ export default {
       const confirm = s.page.getByRole("alertdialog").or(s.page.getByRole("dialog")).last();
       await s.shot(2, confirm.getByRole("button", { name: s.t("Delete", "刪除"), exact: true }));
     },
-    // s10 Arrange and filter the map (teacher with two classes: grouped by default)
+    // s11 Arrange and filter the map (teacher with two classes: grouped by default)
     {
       role: "teacher",
       mocks(m) {

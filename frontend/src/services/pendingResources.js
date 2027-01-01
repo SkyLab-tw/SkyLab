@@ -38,12 +38,6 @@ export function isCreatingRequest(req) {
   return req.status === "approved" && req.vmid == null;
 }
 
-/** 取得目前使用者尚未開通完成的 VM Request（資源列表 placeholder 用） */
-export async function fetchPendingResources() {
-  const res = await VmRequestsService.list();
-  return (res?.data ?? []).filter(isCreatingRequest);
-}
-
 /** 取消尚未進入開通階段的 VM Request */
 export function cancelVmRequest(requestId) {
   return VmRequestsService.cancel(requestId);

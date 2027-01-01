@@ -25,8 +25,9 @@
  * - fixedVmid        鎖定機器為這台 VM（資源詳情頁用）；fixedName 為顯示名稱備援
  * - initialSource / initialTarget  拉線帶入的兩端（"internet" 或 vmid 字串），能推導出意圖就直接跳過選意圖
  * - initialTab       "rule" 時預選「自己寫規則」（仍可更改）
- * - service          只給 templateMode 用：編輯模板裡既有的一條發布（鎖定意圖與機器、單一 port），
- *                    結果照樣交給 onSubmit；目前 CourseTemplateEditorPage 尚未帶入，保留作為編輯入口
+ * - service          編輯既有的一條發布：templateMode 時是模板裡的發布（鎖定意圖與機器、單一 port，
+ *                    結果照樣交給 onSubmit）；非 templateMode 時是機器上既有的對外服務，預填原值，
+ *                    呼叫端沒給 onSubmit 時送出只換這一個 port 的發布方式
  * - onDone(result)   全部成功後回呼（呼叫端負責關閉與重新載入）
  * - onChanged()      可選；多筆發布途中失敗時，已成功的部分會先通知一次
  * - onClose / closing
@@ -41,6 +42,7 @@ import MIcon from "../MIcon";
 import Modal from "../Modal/Modal";
 import SegmentedControl from "../SegmentedControl/SegmentedControl";
 import { focusInvalidField } from "../../utils/focusField";
+import { useLoadError } from "../../hooks/useQueryLoadState";
 import { useFirewallTopologyQuery } from "../../queries/firewall";
 import { useReverseProxySetupContextQuery } from "../../queries/reverseProxy";
 import { toDialogNodes } from "./topologyNodes";
@@ -55,8 +57,9 @@ import {
   isPortless,
   previewTemplateHostname,
   removePublishedRows,
+  validPort,
 } from "./connectionPayload";
-import { submitRequest } from "./submitConnection";
+import { submitEditedService, submitRequest } from "./submitConnection";
 import { INTENT, INTENT_ORDER, INTERNET_KEY, deriveInitialState, endsOf, isVmKey } from "./intents";
 import IntentPicker from "./IntentPicker";
 
@@ -77,6 +80,43 @@ const uid = () => ++_uid;
 const newPortRow = (init = {}) => ({ id: uid(), port: "", protocol: "tcp", ...init });
 const newForwardRow = (init = {}) => ({ id: uid(), externalPort: "", internalPort: "", protocol: "tcp", ...init });
 
+/* 送出驗證失敗時，找出第一個該標紅的 port 欄位在表單裡的位置（[data-port-input] 的順序）：
+   每列一個 port 的表單，第一個非空但超出範圍的列；全空時就是第一列 */
+function firstInvalidPortInputIndex(rows) {
+  const bad = rows.findIndex((row) => !isPortless(row.protocol) && row.port && !validPort(Number(row.port)));
+  if (bad >= 0) return bad;
+  return rows.findIndex((row) => !isPortless(row.protocol));
+}
+/* 對外 port 轉發：每列兩個欄位（對外、內部），第一個非空但超出範圍、或只填一邊的欄位 */
+function firstInvalidForwardInputIndex(rows) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const externalBad = Boolean(row.externalPort) && !validPort(Number(row.externalPort));
+    const internalBad = Boolean(row.internalPort) && !validPort(Number(row.internalPort));
+    const partial = Boolean(row.externalPort) !== Boolean(row.internalPort);
+    if (externalBad || internalBad || partial) {
+      if (!row.externalPort || externalBad) return i * 2;
+      return i * 2 + 1;
+    }
+  }
+  return 0;
+}
+function focusFirstInvalidPortInput(form, index) {
+  const inputs = form.querySelectorAll("[data-port-input]");
+  focusInvalidField(inputs[index] ?? inputs[0]);
+}
+
+/* 網域結尾的匹配要取名稱最長的那個：example.edu 與 lab.example.edu 同時存在時，
+   app.lab.example.edu 應該拆成開頭 app 加 lab.example.edu，而不是開頭 app.lab */
+function zoneMatchesDomain(zone, domain) {
+  return domain === zone.name || domain.endsWith(`.${zone.name}`);
+}
+function longestMatchingZone(zones, domain) {
+  return zones
+    .filter((z) => zoneMatchesDomain(z, domain))
+    .reduce((best, z) => (!best || z.name.length > best.name.length ? z : best), null);
+}
+
 function modeMeta(mode) {
   if (mode === "domain") return { icon: "language", labelKey: "ConnectionDialog.modeDomain" };
   if (mode === "port_forward") return { icon: "swap_horiz", labelKey: "ConnectionDialog.modePortForward" };
@@ -91,11 +131,15 @@ function PortRows({ rows, setRows, protocols, invalid, single }) {
   const update = (id, key, val) =>
     setRows((r) => r.map((x) => (x.id === id ? { ...x, [key]: val } : x)));
 
+  /* 有一列超出範圍時只標那一列（空列被驗證忽略）；全空時才標所有空列 */
+  const anyBadPort = rows.some((row) => !isPortless(row.protocol) && row.port && !validPort(Number(row.port)));
   return (
     <div className={styles.portSection}>
       {rows.map((row) => {
         const portless = isPortless(row.protocol);
-        const missing = invalid && !portless && !row.port;
+        const missing = invalid && !portless && (anyBadPort
+          ? Boolean(row.port) && !validPort(Number(row.port))
+          : !row.port);
         return (
           <div key={row.id} className={styles.portRow}>
             <PortInput
@@ -137,13 +181,22 @@ function PortRows({ rows, setRows, protocols, invalid, single }) {
 }
 
 /* ── 一列一組對外 port → 內部 port ── */
-function ForwardRows({ rows, setRows, invalid }) {
+function ForwardRows({ rows, setRows, invalid, single = false }) {
   const { t } = useTranslation("components");
   const add = () => setRows((r) => [...r, newForwardRow()]);
   const remove = (id) => setRows((r) => (r.length > 1 ? r.filter((x) => x.id !== id) : r));
   const update = (id, key, val) =>
     setRows((r) => r.map((x) => (x.id === id ? { ...x, [key]: val } : x)));
 
+  /* 只有一列有問題時只標那一列的壞欄位（空列被驗證忽略）；全空時才標所有欄位 */
+  const anyFilled = rows.some((row) => row.externalPort || row.internalPort);
+  const rowHasBadField = (row) => (Boolean(row.externalPort) && !validPort(Number(row.externalPort)))
+    || (Boolean(row.internalPort) && !validPort(Number(row.internalPort)))
+    || Boolean(row.externalPort) !== Boolean(row.internalPort);
+  const fieldInvalid = (row, value) => Boolean(invalid)
+    && (anyFilled
+      ? rowHasBadField(row) && (!value || !validPort(Number(value)))
+      : !value);
   return (
     <div className={styles.portSection}>
       <div className={styles.forwardRowHeader}>
@@ -160,13 +213,13 @@ function ForwardRows({ rows, setRows, invalid }) {
             placeholder={t("ConnectionDialog.externalPlaceholder")}
             value={row.externalPort}
             onChange={(v) => update(row.id, "externalPort", v)}
-            invalid={Boolean(invalid && !row.externalPort)}
+            invalid={fieldInvalid(row, row.externalPort)}
           />
           <PortInput
             placeholder={t("ConnectionDialog.internalPlaceholder")}
             value={row.internalPort}
             onChange={(v) => update(row.id, "internalPort", v)}
-            invalid={Boolean(invalid && !row.internalPort)}
+            invalid={fieldInvalid(row, row.internalPort)}
           />
           <select
             value={row.protocol}
@@ -179,17 +232,19 @@ function ForwardRows({ rows, setRows, invalid }) {
             type="button"
             className={styles.removeBtn}
             onClick={() => remove(row.id)}
-            disabled={rows.length === 1}
+            disabled={single || rows.length === 1}
             aria-label={t("ConnectionDialog.removeRow")}
           >
             <MIcon name="close" size={16} />
           </button>
         </div>
       ))}
-      <button type="button" className={styles.addBtn} onClick={add}>
-        <MIcon name="add" size={16} />
-        {t("ConnectionDialog.addMapping")}
-      </button>
+      {!single && (
+        <button type="button" className={styles.addBtn} onClick={add}>
+          <MIcon name="add" size={16} />
+          {t("ConnectionDialog.addMapping")}
+        </button>
+      )}
       <p className={styles.fieldHint}>{t("ConnectionDialog.portForwardHint")}</p>
     </div>
   );
@@ -223,7 +278,12 @@ export default function ConnectionDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [portsInvalid, setPortsInvalid] = useState(false);
-  const editRows = (setter) => (updater) => { setPortsInvalid(false); setError(""); setter(updater); };
+  const modeTouched = useRef(editing);
+  const editRows = (setter) => (updater) => {
+    /* 編輯過 port 列就算動過發布欄位：網域環境回來時不要再把發布方式換掉 */
+    modeTouched.current = true;
+    setPortsInvalid(false); setError(""); setter(updater);
+  };
 
   /* ── 意圖與機器 ── */
   const [initial] = useState(() =>
@@ -243,8 +303,10 @@ export default function ConnectionDialog({
   /* ── 節點清單：沒給就自己抓（與防火牆頁共用拓撲快取；對話框開著時不輪詢）──
      抓不到就當沒有機器，不擋住對話框（與原本相同） */
   const topologyQuery = useFirewallTopologyQuery({ enabled: !nodes, refetchInterval: false });
+  /* useLoadError：沒有資料時背景重抓會把 isError 暫時清掉，直接看它畫面會在載入中與失敗間跳 */
+  const topologyLoad = useLoadError(topologyQuery);
   const topology = topologyQuery.data;
-  const topologyFailed = topology === undefined && topologyQuery.isError;
+  const topologyFailed = Boolean(topologyLoad.error);
   const fetchedNodes = useMemo(() => {
     if (topology !== undefined) return toDialogNodes(topology?.nodes);
     return topologyFailed ? EMPTY : null;
@@ -259,46 +321,81 @@ export default function ConnectionDialog({
     return list;
   }, [nodes, fetchedNodes, fixedKey, fixedVmid, fixedName]);
 
+  /* 機器暫時不在清單裡時，記住最後一次看到的名稱，讓下拉顯示原本那台而不是清單第一台 */
+  const [lastSeenNames, setLastSeenNames] = useState({});
+  useEffect(() => {
+    setLastSeenNames((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const n of vmNodes) {
+        if (n.name && next[n.key] !== n.name) {
+          next[n.key] = n.name;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [vmNodes]);
+
   const labelOf = (key) =>
     key === INTERNET_KEY
       ? t("ConnectionDialog.gatewayLabel")
       : (vmNodes.find((n) => n.key === key)?.name ?? key);
   const getVmid = (key) => (key === INTERNET_KEY ? null : (vmNodes.find((n) => n.key === key)?.vmid ?? null));
 
-  /* 清單載入後修正無效的機器（拉線帶入的 key 不存在、或還沒選） */
+  /* 只在還沒選過（空值）時補預設值：選過或拉線帶入的機器即使暫時不在清單裡
+     （例如某條 PVE 連線短暫列不出機器）也保留原本的 key，不要無聲換成清單第一台 */
   useEffect(() => {
     if (nodesLoading) return;
-    const known = (k) => isVmKey(k) && vmNodes.some((n) => n.key === k);
     const fallback = fixedKey ?? vmNodes[0]?.key ?? "";
-    setVmKey((k) => (known(k) ? k : fallback));
-    setPeerSourceKey((k) => (known(k) ? k : fallback));
+    setVmKey((k) => (k ? k : fallback));
+    setPeerSourceKey((k) => (k ? k : fallback));
   }, [nodesLoading, vmNodes, fixedKey]);
 
-  /* 互通的另一端必須是另一台已知的機器；來源改成跟目標同一台時目標自動讓位 */
+  /* 互通的另一端必須跟來源不同：來源改成跟目標同一台時目標讓位；
+     目標只是暫時不在清單裡時保留原本的 key，不自動換成別台 */
   useEffect(() => {
     if (nodesLoading) return;
     setPeerTargetKey((k) => {
-      const ok = isVmKey(k) && k !== peerSourceKey && vmNodes.some((n) => n.key === k);
-      return ok ? k : (vmNodes.find((n) => n.key !== peerSourceKey)?.key ?? "");
+      if (!k || k === peerSourceKey) {
+        return vmNodes.find((n) => n.key !== peerSourceKey)?.key ?? "";
+      }
+      return k;
     });
   }, [nodesLoading, vmNodes, peerSourceKey]);
+
+  const keyMissing = (key) => !nodesLoading && isVmKey(key) && !vmNodes.some((n) => n.key === key);
+  const vmKeyMissing = keyMissing(vmKey);
+  const peerSourceMissing = keyMissing(peerSourceKey);
+  const peerTargetMissing = keyMissing(peerTargetKey);
 
   const { sourceKey, targetKey } = endsOf(intent, { vmKey, peerSourceKey, peerTargetKey });
 
   /* ── 入站：發布方式 ── */
   /* 呼叫端已經有 zones（課程編輯器）就不再抓一次；查不到或失敗一律當成沒有可用網址 */
   const setupContextQuery = useReverseProxySetupContextQuery({ enabled: !zonesProp });
+  const setupContextLoad = useLoadError(setupContextQuery);
   const setupContext = zonesProp
     ? null
-    : (setupContextQuery.data ?? (setupContextQuery.isError ? NO_SETUP_CONTEXT : null));
+    : (setupContextQuery.data ?? (setupContextLoad.error ? NO_SETUP_CONTEXT : null));
+  /* 還沒拿到結果時先不顯示發布方式的表單：等預設方式確定再顯示，避免填到一半被換掉 */
+  const setupContextPending = !zonesProp && setupContext === null;
   const zones = useMemo(() => zonesProp ?? setupContext?.zones ?? EMPTY, [zonesProp, setupContext]);
   const domainReady = zonesProp
     ? zones.length > 0
     : Boolean(setupContext) && setupContext.enabled !== false && zones.length > 0;
 
-  const [mode, setModeState] = useState(service?.mode ?? "port_forward");
-  const modeTouched = useRef(editing);
-  const setMode = (m) => { modeTouched.current = true; setModeState(m); };
+  /* 編輯既有發布時，拓撲給的 port 沒有 mode 欄位：由網域／對外 port 反推，
+     跟 buildFlow 的 portMode 同一個規則（呼叫端傳 mode 時照傳的用） */
+  const [mode, setModeState] = useState(() => service?.mode
+    ?? (service?.domain ? "domain" : service?.external_port ? "port_forward" : service ? "firewall_only" : "port_forward"));
+  const setMode = (m) => {
+    modeTouched.current = true;
+    /* 換方式時上一種方式的錯誤與紅框一起清掉，不要套到新方式的欄位上 */
+    setError("");
+    setPortsInvalid(false);
+    setModeState(m);
+  };
   /* 網址可用時預設用網址（使用者還沒選過、也不是編輯既有發布才改）；網址不可用時退回對外 port */
   useEffect(() => {
     if (!setupContext && !zonesProp) return;
@@ -315,16 +412,33 @@ export default function ConnectionDialog({
   const [prefix, setPrefix] = useState(service?.hostname_prefix ?? "");
   const [enableHttps, setEnableHttps] = useState(service?.enable_https ?? true);
   /* 機器的網站預設不讓搜尋引擎收錄，個人網站之類想被搜到的再勾（課程模板的網址一律不收錄，沒有這格） */
-  const [allowIndexing, setAllowIndexing] = useState(false);
+  const [allowIndexing, setAllowIndexing] = useState(service?.allow_indexing ?? false);
   const [availability, setAvailability] = useState(null); // { available, reason, message, checking }
 
-  /* zones 抓回來後：目前的 zone 不在清單裡（或還沒選）就預設第一個 */
+  /* zones 抓回來後：目前的 zone 不在清單裡（或還沒選）就預設第一個。
+     編輯既有網址時，完整網域要拆回「開頭＋zone」：zones 載入前拆不了，
+     一到就找尾綴對得上的 zone 還原，免得開頭被換成第一個 zone */
+  const domainSplitDone = useRef(false);
   useEffect(() => {
     if (!zones.length) return;
+    if (editing && !templateMode && service?.domain && !domainSplitDone.current) {
+      const zone = longestMatchingZone(zones, service.domain);
+      if (zone) {
+        domainSplitDone.current = true;
+        setZoneId(zone.id);
+        setPrefix(service.domain === zone.name ? "" : service.domain.slice(0, -(zone.name.length + 1)));
+        return;
+      }
+    }
+    if (domainSplitDone.current) return;
     setZoneId((cur) => (cur && zones.some((z) => z.id === cur) ? cur : zones[0].id));
-  }, [zones]);
+  }, [zones, editing, templateMode, service]);
 
   const selectedZone = zones.find((z) => z.id === zoneId);
+  /* 編輯既有網址時，原網域的結尾不在清單裡（例如 zone 已被移除）：預填第一個 zone
+     並留空開頭之外，要明說原網域已不在清單裡，不能讓使用者以為網址沒變 */
+  const domainZoneMissing = Boolean(editing && !templateMode && service?.domain && zones.length > 0
+    && !longestMatchingZone(zones, service.domain));
   const cleanPrefix = prefix.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
   const fullDomain = templateMode
     ? (selectedZone && cleanPrefix ? previewTemplateHostname(cleanPrefix, selectedZone.name) : "")
@@ -339,6 +453,11 @@ export default function ConnectionDialog({
       setAvailability(null);
       return undefined;
     }
+    /* 編輯時網址沒變就是自己的：即時檢查會把自己算成占用，後端替換時已排除自己的紀錄 */
+    if (editing && !templateMode && service?.domain && fullDomain === service.domain) {
+      setAvailability({ available: true });
+      return undefined;
+    }
     let cancelled = false;
     setAvailability({ checking: true });
     const timer = setTimeout(() => {
@@ -347,7 +466,7 @@ export default function ConnectionDialog({
         .catch(() => !cancelled && setAvailability(null));
     }, AVAILABILITY_DEBOUNCE_MS);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [templateMode, isInbound, mode, fullDomain, prefixMultiLevel]);
+  }, [templateMode, isInbound, mode, fullDomain, prefixMultiLevel, editing, service]);
 
   /* port 列 */
   /* 模板模式的對外 port 只填內部 port 與協定：對外 port 開課時逐位學生配號 */
@@ -356,8 +475,20 @@ export default function ConnectionDialog({
       ? { port: String(service.port), protocol: service.protocol }
       : {}),
   ]);
-  const [fwdRows, setFwdRows] = useState(() => [newForwardRow()]);
-  const [fwRows, setFwRows] = useState(() => [newPortRow()]);
+  const [fwdRows, setFwdRows] = useState(() => [
+    editing && !templateMode && service?.external_port
+      ? newForwardRow({
+        externalPort: String(service.external_port),
+        internalPort: String(service.port ?? ""),
+        protocol: service.protocol ?? "tcp",
+      })
+      : newForwardRow(),
+  ]);
+  const [fwRows, setFwRows] = useState(() => [
+    editing && !templateMode && !service?.domain && !service?.external_port && service?.port
+      ? newPortRow({ port: String(service.port), protocol: service.protocol ?? "tcp" })
+      : newPortRow(),
+  ]);
   const [vmRows, setVmRows] = useState(() => [newPortRow()]);
   const [direction, setDirection] = useState("one_way");
 
@@ -381,6 +512,15 @@ export default function ConnectionDialog({
     return t(err.key, params);
   };
 
+  /* 逾時時後端可能還在依序查 Cloudflare、寫 PVE 規則並同步 Gateway：送出流程
+     會在錯誤上帶 timeout 旗標（408 或逾時錯誤），據此判斷。不要當成確定失敗——
+     先讓呼叫端重抓拓撲，提示使用者確認後再決定要不要重送 */
+  const isTimeoutResult = (res) => Boolean(res?.error?.timeout);
+  const showTimeout = () => {
+    onChanged?.();
+    setError(t("ConnectionDialog.timeoutMayStillApply"));
+  };
+
   async function handleSubmit(e) {
     e.preventDefault();
     const form = e.currentTarget;
@@ -399,6 +539,7 @@ export default function ConnectionDialog({
       const res = await submit({ kind: "rule", vmKey, vmid, body: built.body });
       setSubmitting(false);
       if (res.ok) onDone?.(res.result);
+      else if (isTimeoutResult(res)) showTimeout();
       else setError(describeError(res.error));
       return;
     }
@@ -425,17 +566,34 @@ export default function ConnectionDialog({
         setError(describeError(built.error));
         if (built.invalid) {
           setPortsInvalid(true);
-          focusInvalidField(form.querySelector("[data-port-input]"));
+          const index = mode === "port_forward" && !templateMode
+            ? firstInvalidForwardInputIndex(fwdRows)
+            : firstInvalidPortInputIndex(mode === "port_forward" ? tplFwdRows : fwRows);
+          focusFirstInvalidPortInput(form, index);
         }
+        return;
+      }
+      if (editing && !templateMode && !onSubmit) {
+        /* 編輯既有對外服務：只換這一個 port 的發布方式（呼叫端給了 onSubmit 時不走這裡） */
+        setSubmitting(true);
+        const res = await submitEditedService({
+          vmid,
+          current: { port: service.port, protocol: service.protocol ?? "tcp" },
+          publish: built.publish,
+          raw: built.raw,
+        });
+        setSubmitting(false);
+        if (res.ok) { onDone?.(res.result); return; }
+        if (isTimeoutResult(res)) { showTimeout(); return; }
+        setError(describeError(res.error));
         return;
       }
       setSubmitting(true);
       const res = await submit({ kind: "inbound", vmKey, vmid, publish: built.publish, raw: built.raw, service });
       setSubmitting(false);
       if (res.ok) { onDone?.(res.result); return; }
-      /* 已經成功的那幾條要先讓呼叫端刷新，否則畫面上看不到它們；
-         同時從表單拿掉，重送才不會先撞上「此 port 已發布」 */
-      if (res.partialDone > 0) onChanged?.();
+      /* 已經成功的那幾條先從表單拿掉，逾時與一般失敗都要做：重送才不會先撞上
+         「此 port 已發布」。onChanged 只在下面兩條路徑擇一呼叫一次 */
       if (res.published?.length && !templateMode) {
         if (mode === "port_forward") {
           setFwdRows((rows) => {
@@ -449,6 +607,9 @@ export default function ConnectionDialog({
           });
         }
       }
+      if (isTimeoutResult(res)) { showTimeout(); return; }
+      /* 已經成功的那幾條要先讓呼叫端刷新，否則畫面上看不到它們 */
+      if (res.partialDone > 0) onChanged?.();
       setError(describeError(res.error));
       return;
     }
@@ -461,7 +622,7 @@ export default function ConnectionDialog({
       if (built.error) {
         setError(describeError(built.error));
         setPortsInvalid(true);
-        focusInvalidField(form.querySelector("[data-port-input]"));
+        focusFirstInvalidPortInput(form, firstInvalidPortInputIndex(vmRows));
         return;
       }
       ports = built.ports;
@@ -487,6 +648,7 @@ export default function ConnectionDialog({
     });
     setSubmitting(false);
     if (res.ok) onDone?.(res.result);
+    else if (isTimeoutResult(res)) showTimeout();
     else setError(describeError(res.error));
   }
 
@@ -506,9 +668,10 @@ export default function ConnectionDialog({
             ? t("ConnectionDialog.publish")
             : t("ConnectionDialog.createConnection");
   const machineReady = isVmToVm
-    ? isVmKey(peerSourceKey) && isVmKey(peerTargetKey)
-    : isVmKey(vmKey);
+    ? isVmKey(peerSourceKey) && isVmKey(peerTargetKey) && !peerSourceMissing && !peerTargetMissing
+    : isVmKey(vmKey) && !vmKeyMissing;
   const submitDisabled = submitting || nodesLoading || !intent || !machineReady
+    || (isInbound && setupContextPending)
     || (!templateMode && isInbound && mode === "domain"
       && (prefixMultiLevel || availability?.checking || availability?.available === false));
 
@@ -546,6 +709,9 @@ export default function ConnectionDialog({
   const machineField = (id, label, value, onPick, { exclude } = {}) => {
     const locked = editing || (fixedKey !== null && value === fixedKey);
     const options = vmNodes.filter((n) => n.key !== exclude);
+    /* 選過的機器暫時不在清單裡時，補一個停用的選項維持原本的 value，
+       否則瀏覽器會顯示清單第一台、使用者改選畫面上那台也不會觸發 change */
+    const showMissingOption = !locked && keyMissing(value);
     return (
       <div className={styles.field}>
         <label className={styles.fieldLabel} htmlFor={id}>{label}</label>
@@ -562,6 +728,11 @@ export default function ConnectionDialog({
             onChange={(e) => onPick(e.target.value)}
             disabled={nodesLoading}
           >
+            {showMissingOption && (
+              <option value={value} disabled>
+                {lastSeenNames[value] ?? value}
+              </option>
+            )}
             {/* 名稱（含擁有者）後面補機器來源，同名機器與老師開放的機器一眼可辨 */}
             {options.map((n) => (
               <option key={n.key} value={n.key}>
@@ -571,7 +742,18 @@ export default function ConnectionDialog({
           </select>
         )}
         {nodesLoading && <span className={styles.fieldHint}>{t("ConnectionDialog.loadingNodes")}</span>}
-        {!nodesLoading && !locked && options.length === 0 && (
+        {topologyFailed && !locked && (
+          <>
+            <span className={styles.fieldHint}>{t("ConnectionDialog.nodesLoadFailed")}</span>
+            <button type="button" className={styles.addBtn} onClick={() => topologyLoad.retry()}>
+              {t("ConnectionDialog.retry")}
+            </button>
+          </>
+        )}
+        {!nodesLoading && !locked && !topologyFailed && keyMissing(value) && (
+          <span className={styles.fieldHint}>{t("ConnectionDialog.machineUnavailable")}</span>
+        )}
+        {!nodesLoading && !locked && !topologyFailed && !keyMissing(value) && options.length === 0 && (
           <span className={styles.fieldHint}>{t("ConnectionDialog.noNodes")}</span>
         )}
       </div>
@@ -628,12 +810,20 @@ export default function ConnectionDialog({
               className={styles.dirToggle}
               options={modeCards.map((m) => {
                 const meta = modeMeta(m);
-                return { value: m, label: t(meta.labelKey), icon: meta.icon };
+                return {
+                  value: m,
+                  label: t(meta.labelKey),
+                  icon: meta.icon,
+                  buttonProps: setupContextPending ? { disabled: true } : undefined,
+                };
               })}
               value={mode}
               onChange={setMode}
               ariaLabel={t("ConnectionDialog.publishMethod")}
             />
+            {setupContextPending && (
+              <span className={styles.fieldHint}>{t("ConnectionDialog.loadingPublishMethods")}</span>
+            )}
             {(setupContext || zonesProp) && !domainReady && (
               <span className={styles.fieldHint}>
                 {templateMode
@@ -643,7 +833,7 @@ export default function ConnectionDialog({
             )}
           </div>
 
-          {mode === "domain" && (
+          {!setupContextPending && mode === "domain" && (
             <>
               <div className={styles.formGrid}>
                 {/* port 佔滿第一欄，與下一列「網址開頭」同寬同欄線；HTTPS 勾選對齊第二欄 */}
@@ -652,13 +842,13 @@ export default function ConnectionDialog({
                   <PortInput
                     id="cd-domain-port"
                     value={domainPort}
-                    onChange={(v) => { setError(""); setDomainPort(v); }}
+                    onChange={(v) => { modeTouched.current = true; setError(""); setDomainPort(v); }}
                     placeholder="80"
                   />
                 </div>
                 <div className={`${styles.field} ${styles.fieldAlignEnd}`}>
                   <label className={styles.checkRow}>
-                    <input type="checkbox" checked={enableHttps} onChange={(e) => setEnableHttps(e.target.checked)} />
+                    <input type="checkbox" checked={enableHttps} onChange={(e) => { modeTouched.current = true; setEnableHttps(e.target.checked); }} />
                     <span>{t("ConnectionDialog.enableHttps")}</span>
                   </label>
                 </div>
@@ -674,17 +864,23 @@ export default function ConnectionDialog({
                     aria-invalid={prefixMultiLevel || undefined}
                     aria-describedby={!templateMode && fullDomain ? "cd-domain-hint" : undefined}
                     value={prefix}
-                    onChange={(e) => { setError(""); setPrefix(e.target.value); }}
+                    onChange={(e) => { modeTouched.current = true; setError(""); setPrefix(e.target.value); }}
                     placeholder={templateMode ? t("ConnectionDialog.templateHostnamePlaceholder") : t("ConnectionDialog.prefixPlaceholder")}
                   />
                 </div>
                 <div className={styles.field}>
                   <label className={styles.fieldLabel} htmlFor="cd-zone">{t("ConnectionDialog.zoneLabel")}</label>
-                  <select id="cd-zone" className={styles.select} value={zoneId} onChange={(e) => setZoneId(e.target.value)}>
+                  <select id="cd-zone" className={styles.select} value={zoneId} onChange={(e) => { modeTouched.current = true; setZoneId(e.target.value); }}>
                     {zones.map((z) => <option key={z.id} value={z.id}>.{z.name}</option>)}
                   </select>
                 </div>
               </div>
+              {domainZoneMissing && (
+                <span className={`${styles.hintLine} ${styles.hintWarn}`}>
+                  <MIcon name="warning" size={14} />
+                  {t("ConnectionDialog.domainZoneMissing", { domain: service.domain })}
+                </span>
+              )}
               {templateMode ? (
                 <span className={styles.fieldHint}>
                   {t("ConnectionDialog.templateHostnameHint", { example: fullDomain || previewTemplateHostname("app", selectedZone?.name) })}
@@ -699,7 +895,7 @@ export default function ConnectionDialog({
               {!templateMode && (
                 <div className={styles.field}>
                   <label className={styles.checkRow}>
-                    <input type="checkbox" checked={allowIndexing} onChange={(e) => setAllowIndexing(e.target.checked)} />
+                    <input type="checkbox" checked={allowIndexing} onChange={(e) => { modeTouched.current = true; setAllowIndexing(e.target.checked); }} />
                     <span>{t("ConnectionDialog.allowIndexing")}</span>
                   </label>
                   <span className={styles.fieldHint}>{t("ConnectionDialog.allowIndexingHint")}</span>
@@ -708,7 +904,7 @@ export default function ConnectionDialog({
             </>
           )}
 
-          {mode === "port_forward" && templateMode && (
+          {!setupContextPending && mode === "port_forward" && templateMode && (
             <>
               <p className={styles.fieldHint}>{t("ConnectionDialog.templateForwardHint")}</p>
               <PortRows
@@ -721,11 +917,11 @@ export default function ConnectionDialog({
             </>
           )}
 
-          {mode === "port_forward" && !templateMode && (
-            <ForwardRows rows={fwdRows} setRows={editRows(setFwdRows)} invalid={portsInvalid} />
+          {!setupContextPending && mode === "port_forward" && !templateMode && (
+            <ForwardRows rows={fwdRows} setRows={editRows(setFwdRows)} invalid={portsInvalid} single={editing} />
           )}
 
-          {mode === "firewall_only" && (
+          {!setupContextPending && mode === "firewall_only" && (
             <>
               <p className={styles.fieldHint}>{t("ConnectionDialog.firewallOnlyHint")}</p>
               <PortRows
@@ -733,6 +929,7 @@ export default function ConnectionDialog({
                 setRows={editRows(setFwRows)}
                 protocols={CONNECTION_PROTOCOLS}
                 invalid={portsInvalid}
+                single={editing}
               />
             </>
           )}

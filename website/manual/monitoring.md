@@ -32,7 +32,7 @@ If Redis is unavailable, a note says that only the heartbeats recorded by the ba
 ### Read the cluster overview
 
 1. Below the health card, three cards show **CPU Usage**, **Memory Usage** and **Disk Usage** summed across all PVE connections. A fourth card shows **Nodes Online**, **VM Running** and **LXC Running**; the number after the slash is the total.
-2. If PVE cannot be reached, the message "Unable to fetch monitoring data; please check the Proxmox connection status." replaces these cards. The health card and the alert tabs stay available.
+2. Only when no data has ever been loaded and PVE cannot be reached do these cards show "Unable to fetch monitoring data; please check the Proxmox connection status." Once data has been loaded, the cards keep the last successfully fetched figures and show a note above them: "The latest data is unavailable; showing the last successfully fetched data." If only some PVE connections are unavailable, the note instead says "Some PVE connections are unavailable, so these usage figures may be incomplete." The health card and the alert tabs stay available.
 
 ![Read the cluster overview (numbers match the steps above)](/manual-shots/en/monitoring/s02.webp)
 
@@ -49,11 +49,32 @@ If Redis is unavailable, a note says that only the heartbeats recorded by the ba
 Machines whose CPU stays maxed out for a long time are detected automatically. With automatic suspension turned on in Resource Policies, the platform takes an evidence snapshot and suspends the machine (a VM is paused, an LXC is stopped); it then raises an alert and emails the administrators and the teachers of the owner's classes. Class machines and GPU machines get the evidence snapshot but are not suspended. Whether a VM has a GPU is read from the GPUs actually attached to it on PVE, so a GPU added or removed later counts. If that cannot be read, the machine is not suspended automatically that time either; the evidence snapshot, alert and email still go out, and the alert and email add a note that the GPU status could not be read and someone should check by hand. The final decision is always made by an administrator here.
 
 1. Open the **Mining Incidents** tab. The number on the tab is the count of open incidents (status **Detected** or **Suspended**); open incidents are listed first.
-2. Check the row: **VMID** (click it to open the resource detail page and look at the machine's purpose and CPU history), **Owner**, **Avg. CPU**, **Observation Window**, **Evidence Snapshot** ("Snapshot failed" if it could not be taken), **Status** and **Detected At**.
+2. Check the row: **VMID** (click it to open the resource detail page and look at the machine's purpose and CPU history), **Owner**, **Avg. CPU**, **Observation Window**, **Evidence Snapshot** ("No evidence snapshot" when there is none — automatic suspension may be turned off, the snapshot may still be being taken, or taking it may have failed), **Status** and **Detected At**.
 3. Decide:
-   - If it is mining, click **Ban**, then **Confirm Ban**. The owner's account is disabled (it can no longer sign in) and the machine stays suspended to preserve evidence. An administrator can re-enable the account later in [User Management](/manual/admin-users).
-   - If it is a false positive, click **Dismiss as False Positive**. In the dialog, optionally tick **Also add this resource to the exemption list (won't be detected again)** and enter a **Note (optional)**, then click **Confirm Dismiss**. The platform tries to resume the machine and deletes the evidence snapshot.
-4. Closed incidents stay on the list with status **Banned** or **Dismissed**. If resuming the machine or deleting the snapshot failed, a warning notice appears and the reason is shown under the status; start the machine by hand in that case.
+   - If it is mining, click **Ban**, then **Confirm Ban**. The owner's account is disabled (it can no longer sign in) and the machine stays suspended to preserve evidence; if an administrator had started it again before the review, it is stopped once more. An administrator can re-enable the account later in [User Management](/manual/admin-users).
+   - If it is a false positive, click **Dismiss as False Positive**. In the dialog, optionally tick **Also add this resource to the exemption list (won't be detected again)** and enter a **Note (optional)**, then click **Confirm Dismiss**. The platform tries to get the machine running again (one that is already running is left alone) and deletes the evidence snapshot.
+4. Closed incidents stay on the list with status **Banned** or **Dismissed**. If resuming the machine or deleting the snapshot failed, or a ban could not confirm that the machine is stopped or could not turn off **Start at boot**, a warning notice appears and the reason is shown under the status; follow it: start the machine by hand, check yourself that it has stopped, or turn the option off on PVE.
+
+Below the incident table, **Mining detection exemptions** lists the machines that are currently exempt from mining detection. Each row shows the VMID (click it to open the resource detail page), an **Exempt** badge and a **Remove exemption** button; an incident row for an exempt machine also shows **Exempt** next to its status. Click **Remove exemption**, then **Confirm removal** in the confirmation dialog to end the exemption. The machine is then monitored for mining again, so future high CPU load may create a new incident.
+
+While an incident is **Suspended**, the machine is held for review and only an administrator can operate it as usual. When anyone else, including the owner, tries one of the actions below, it is refused with "This machine was suspended for suspected mining. It cannot be started, rebooted, reset, restored from a backup or rolled back to a snapshot until an administrator has reviewed it":
+
+- starting, rebooting or force-resetting the machine, or resetting it to its initial state;
+- restoring a snapshot or a backup;
+- applying an approved spec or GPU change.
+
+Machines the platform would otherwise delete by itself also wait for the review, so the evidence is still there when you look at it. This covers machines whose expiry grace period has run out, and machines being reclaimed because a class was archived, a student was removed or a quick practice ended. They wait while any incident is open, **Detected** or **Suspended**, and are deleted automatically within about 15 minutes of the last incident being closed.
+
+Turning the machine into a template (creating it or retrying the conversion) is stricter: while any incident is still open, **Detected** or **Suspended**, it is refused with 409 for everyone, including administrators. Close the incident first, then convert.
+
+Spec and GPU change requests for the machine can still be approved; that does not affect the review. While a VM is still paused, though, not even an administrator can apply a change that needs a shutdown, and the request shows why. Apply the change once the machine is running again, that is, after the incident has been dismissed or an administrator has started the machine.
+
+Scheduled boots for usage windows and class sessions skip the machine as well, without notifying anyone. A machine whose incident is only **Detected** is not held for the actions above; only turning it into a template is still blocked until the incident is closed.
+
+What happens after the decision:
+
+- **Dismissed**: the hold ends and everyone can use the machine as before.
+- **Banned**: the machine stays held, and only administrators can do the things above, even after the owner's account has been re-enabled; the message then says that an administrator confirmed the mining. To release the machine, exempt it from mining detection. A closed incident has no button for this, so an administrator has to call the API: `PUT /api/v1/mining-incidents/exemptions/<vmid>` with `{"exempt": true}` (see [REST API](/reference/api)).
 
 ![Handle a mining incident (numbers match the steps above)](/manual-shots/en/monitoring/s04.webp)
 
@@ -87,7 +108,7 @@ Machines whose CPU stays maxed out for a long time are detected automatically. W
 | Failures in a row | Consecutive failed runs of a scheduled task | Starts again from zero after a successful run |
 | Avg. CPU | Average CPU of the machine over the observation window | The threshold and the window are set in Resource Policies |
 | Evidence Snapshot | Snapshot taken when the incident was detected | Deleted when the incident is dismissed |
-| Exemption | Turns off mining detection for that machine | Can be set when dismissing an incident |
+| Exemption | Turns off mining detection for that machine | Set when dismissing an incident; listed below the incident table, where **Remove exemption** ends it |
 | Note | Free text kept with a dismissed incident | Up to 1024 characters |
 
 ## Limits and behaviour to know
@@ -95,6 +116,8 @@ Machines whose CPU stays maxed out for a long time are detected automatically. W
 - **Acknowledge** does not close an alert; alerts disappear on their own when the condition is gone.
 - **Ban** and **Dismiss as False Positive** are only offered for open incidents. A closed incident cannot be reopened from this page.
 - If automatic suspension is turned off in Resource Policies, incidents stay **Detected** without a snapshot or suspension, and every action is manual.
+- When PVE does not confirm an automatic suspension, the platform checks the machine itself. If the machine has stopped or is paused, the incident is marked **Suspended** as usual; if that cannot be confirmed, it stays **Detected** and an administrator has to deal with the machine by hand.
+- Automatic suspension also turns off the machine's **Start at boot** option on PVE. If that fails, the incident is still marked **Suspended**, but the "Suspended for mining" record in the [Audit Log](/manual/audit) says "onboot could not be turned off" and the backend log has an error. Turn the option off on PVE yourself; otherwise the machine starts by itself when its PVE host reboots. A ban turns the option off again; if that fails, the reason is shown under the incident's status.
 - Node trends always cover the last day and refresh every 60 seconds while a row is expanded.
 - The health card and the alert tabs do not depend on PVE, so they keep working while the cluster overview shows an error.
 

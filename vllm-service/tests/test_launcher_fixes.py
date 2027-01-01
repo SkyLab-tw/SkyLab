@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import socket
 import sys
@@ -19,6 +20,7 @@ import main as launcher_main
 from config.multi_model import load_model_instances, probe_host
 from config.settings import SERVICE_ENV_FILE_VAR, Settings
 from core.engine import VLLMEngine
+from utils.health_utils import SystemHealth
 from utils.logging_utils import get_logger
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -59,6 +61,7 @@ class _FakeEngine:
         self.base_url = "http://127.0.0.1:8000"
         self.stopped = False
         self._process = None
+        self._returncode_hook = None
         _FakeEngine.instances.append(self)
 
     def start(self, wait_ready: bool = True, timeout: int = 1800) -> None:
@@ -67,8 +70,18 @@ class _FakeEngine:
 
     def stop(self) -> None:
         self.stopped = True
+        self._process = None
         if _FakeEngine.stop_hook is not None:
             _FakeEngine.stop_hook(self)
+
+    def returncode(self) -> int | None:
+        # _supervise_single 改為輪詢 returncode()，不再阻塞在 _process.wait()
+        if self._returncode_hook is not None:
+            return self._returncode_hook()
+        return None
+
+    def is_running(self) -> bool:
+        return self._process is not None
 
     def print_status(self) -> None:
         pass
@@ -100,7 +113,8 @@ def test_sigterm_while_single_model_is_running_stops_engine(
     _patch_single_settings(monkeypatch)
 
     def start_hook(engine: _FakeEngine) -> None:
-        engine._process = SimpleNamespace(wait=_deliver_sigterm)
+        engine._process = object()
+        engine._returncode_hook = _deliver_sigterm
 
     fake_engine.start_hook = start_hook
     monkeypatch.setattr(sys, "argv", ["main.py", "single", "--skip-check", "--no-wait"])
@@ -219,6 +233,54 @@ def test_second_signal_during_cleanup_is_ignored(monkeypatch) -> None:
         launcher_main._request_shutdown(signal.SIGTERM, None)
     # 清理中再收到信號不可再丟例外，否則會打斷 engine.stop()。
     launcher_main._request_shutdown(signal.SIGTERM, None)
+
+
+# ---------------------------------------------------------------------------
+# 收到停止信號時寫入 stopping 標記，供啟動腳本辨識正在關閉
+# ---------------------------------------------------------------------------
+
+
+def test_request_shutdown_writes_stopping_marker_with_own_pid(
+    monkeypatch, tmp_path: Path
+) -> None:
+    marker = tmp_path / "multi-model-cluster.stopping"
+    monkeypatch.setenv(launcher_main.STOPPING_MARKER_ENV_VAR, str(marker))
+    monkeypatch.setattr(launcher_main._shutdown, "requested", False)
+
+    with pytest.raises(KeyboardInterrupt):
+        launcher_main._request_shutdown(signal.SIGTERM, None)
+
+    assert marker.read_text(encoding="utf-8").strip() == str(os.getpid())
+    # 清理期間再收到信號不可重寫標記或再丟例外。
+    launcher_main._request_shutdown(signal.SIGTERM, None)
+    assert marker.read_text(encoding="utf-8").strip() == str(os.getpid())
+
+
+def test_request_shutdown_still_raises_when_stopping_marker_cannot_be_written(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv(
+        launcher_main.STOPPING_MARKER_ENV_VAR, str(blocker / "cluster.stopping")
+    )
+    monkeypatch.setattr(launcher_main._shutdown, "requested", False)
+
+    with pytest.raises(KeyboardInterrupt):
+        launcher_main._request_shutdown(signal.SIGTERM, None)
+
+    assert launcher_main._shutdown.requested is True
+    assert "無法寫入停止標記" in capsys.readouterr().err
+
+
+def test_request_shutdown_without_marker_env_writes_nothing(monkeypatch) -> None:
+    monkeypatch.delenv(launcher_main.STOPPING_MARKER_ENV_VAR, raising=False)
+    monkeypatch.setattr(launcher_main._shutdown, "requested", False)
+
+    with pytest.raises(KeyboardInterrupt):
+        launcher_main._request_shutdown(signal.SIGTERM, None)
+
+    assert launcher_main._shutdown.requested is True
 
 
 # ---------------------------------------------------------------------------
@@ -469,3 +531,520 @@ def test_legacy_alias_with_malformed_date_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="YYYY-MM-DD"):
         load_models(path)
+
+
+# ---------------------------------------------------------------------------
+# 預檢查的模型完整性與本機路徑／HF repo 判定
+# ---------------------------------------------------------------------------
+
+
+class _RecordingLogger:
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def info(self, message: str, *args, **kwargs) -> None:
+        self.messages.append(message)
+
+    def warning(self, message: str, *args, **kwargs) -> None:
+        self.messages.append(message)
+
+    def error(self, message: str, *args, **kwargs) -> None:
+        self.messages.append(message)
+
+    def success(self, message: str, *args, **kwargs) -> None:
+        self.messages.append(message)
+
+    def section(self, *args, **kwargs) -> None:
+        pass
+
+
+def _precheck_settings(resolved: Path | str, model_name: str, offline: int = 0):
+    return SimpleNamespace(
+        resolved_model_path=str(resolved),
+        model_name=model_name,
+        hf_hub_offline=offline,
+    )
+
+
+def _write_model_dir(path: Path, files: dict[str, str]) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    for name, content in files.items():
+        target = path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    return path
+
+
+def _safetensors_index(*shards: str) -> str:
+    # 每個分片放兩個張量：去重後的分片數少於張量數是正常情況，
+    # 完整性判斷不可拿兩者相等當條件。
+    weight_map: dict[str, str] = {}
+    for i, shard in enumerate(shards):
+        weight_map[f"layer.{i}"] = shard
+        weight_map[f"layer.{i}.alt"] = shard
+    return json.dumps(
+        {
+            "metadata": {"total_size": 1},
+            "weight_map": weight_map,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "./AImodels/Qwen3-14B-FP",
+        "/srv/models/Qwen3-14B-FP",
+        "../models/Qwen3-14B-FP",
+        "~/models/Qwen3-14B-FP",
+        "a/b/c",
+        "plain-model",
+        "C:/models/Qwen3-14B-FP",
+    ],
+)
+def test_missing_local_path_is_not_treated_as_hf_download(tmp_path: Path, model_name: str) -> None:
+    logger = _RecordingLogger()
+    settings = _precheck_settings(tmp_path / "missing", model_name)
+
+    assert launcher_main.validate_model_integrity(settings, logger) is False
+    assert any("模型路徑不存在" in message for message in logger.messages)
+    assert not any("將從 HuggingFace 下載" in message for message in logger.messages)
+
+
+def test_missing_hf_repo_allows_download_only_when_online(tmp_path: Path) -> None:
+    missing = tmp_path / "missing"
+
+    logger = _RecordingLogger()
+    assert (
+        launcher_main.validate_model_integrity(
+            _precheck_settings(missing, "org/model", offline=0), logger
+        )
+        is True
+    )
+
+    logger = _RecordingLogger()
+    assert (
+        launcher_main.validate_model_integrity(
+            _precheck_settings(missing, "org/model", offline=1), logger
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected"),
+    [
+        ("org/model", True),
+        ("Qwen/Qwen3-14B-FP8", True),
+        ("./AImodels/Qwen3-14B-FP8", False),
+        ("/srv/models/Qwen3-14B-FP8", False),
+        ("a/b/c", False),
+        ("plain-model", False),
+        ("", False),
+    ],
+)
+def test_is_huggingface_repo_id(model_name: str, expected: bool) -> None:
+    assert launcher_main._is_huggingface_repo_id(model_name) is expected
+
+
+def test_validate_complete_local_model_passes(tmp_path: Path) -> None:
+    model_dir = _write_model_dir(
+        tmp_path / "model",
+        {
+            "config.json": "{}",
+            "model.safetensors": "weights",
+            "tokenizer.json": "{}",
+            "tokenizer_config.json": "{}",
+            "special_tokens_map.json": "{}",
+        },
+    )
+    logger = _RecordingLogger()
+
+    assert (
+        launcher_main.validate_model_integrity(
+            _precheck_settings(model_dir, "./AImodels/model"), logger
+        )
+        is True
+    )
+
+
+def test_validate_missing_index_shard_fails_for_local_path(tmp_path: Path) -> None:
+    model_dir = _write_model_dir(
+        tmp_path / "model",
+        {
+            "config.json": "{}",
+            "model-00001-of-00002.safetensors": "weights",
+            "model.safetensors.index.json": _safetensors_index(
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ),
+        },
+    )
+    logger = _RecordingLogger()
+
+    assert (
+        launcher_main.validate_model_integrity(
+            _precheck_settings(model_dir, "./AImodels/model"), logger
+        )
+        is False
+    )
+    assert any("model-00002-of-00002.safetensors" in m for m in logger.messages)
+
+
+def test_validate_partial_hf_snapshot_resumes_by_repo_id_when_online(tmp_path: Path) -> None:
+    model_dir = _write_model_dir(
+        tmp_path / "snapshot",
+        {
+            "config.json": "{}",
+            "model-00001-of-00002.safetensors": "weights",
+            "model.safetensors.index.json": _safetensors_index(
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ),
+        },
+    )
+    settings = _precheck_settings(model_dir, "org/model", offline=0)
+    settings._cached_model_path = str(model_dir)
+    logger = _RecordingLogger()
+
+    assert launcher_main.validate_model_integrity(settings, logger) is True
+    # 後續組 --model 時必須用 repo id，讓 huggingface_hub 續傳缺失分片。
+    assert settings._cached_model_path == "org/model"
+
+
+def test_validate_partial_hf_snapshot_fails_when_offline(tmp_path: Path) -> None:
+    model_dir = _write_model_dir(
+        tmp_path / "snapshot",
+        {
+            "config.json": "{}",
+            "model-00001-of-00002.safetensors": "weights",
+            "model.safetensors.index.json": _safetensors_index(
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ),
+        },
+    )
+    logger = _RecordingLogger()
+
+    assert (
+        launcher_main.validate_model_integrity(
+            _precheck_settings(model_dir, "org/model", offline=1), logger
+        )
+        is False
+    )
+    assert any("model-00002-of-00002.safetensors" in m for m in logger.messages)
+
+
+def test_validate_only_config_dir_resumes_for_hf_but_fails_for_local(tmp_path: Path) -> None:
+    model_dir = _write_model_dir(tmp_path / "model", {"config.json": "{}"})
+
+    assert (
+        launcher_main.validate_model_integrity(
+            _precheck_settings(model_dir, "org/model", offline=0), _RecordingLogger()
+        )
+        is True
+    )
+    assert (
+        launcher_main.validate_model_integrity(
+            _precheck_settings(model_dir, "./AImodels/model"), _RecordingLogger()
+        )
+        is False
+    )
+
+
+def test_validate_corrupt_index_fails_for_local_path(tmp_path: Path) -> None:
+    model_dir = _write_model_dir(
+        tmp_path / "model",
+        {
+            "config.json": "{}",
+            "model.safetensors": "weights",
+            "model.safetensors.index.json": "{not-json",
+        },
+    )
+
+    assert (
+        launcher_main.validate_model_integrity(
+            _precheck_settings(model_dir, "./AImodels/model"), _RecordingLogger()
+        )
+        is False
+    )
+
+
+def test_validate_complete_multi_shard_model_with_shared_shards_passes(
+    tmp_path: Path,
+) -> None:
+    # 每個分片對應多個張量，去重後分片數少於張量數仍是完整模型。
+    model_dir = _write_model_dir(
+        tmp_path / "model",
+        {
+            "config.json": "{}",
+            "model-00001-of-00002.safetensors": "weights",
+            "model-00002-of-00002.safetensors": "weights",
+            "model.safetensors.index.json": _safetensors_index(
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ),
+        },
+    )
+
+    assert (
+        launcher_main.validate_model_integrity(
+            _precheck_settings(model_dir, "./AImodels/model"), _RecordingLogger()
+        )
+        is True
+    )
+
+
+def test_validate_non_string_shard_in_index_fails_for_local_path(
+    tmp_path: Path,
+) -> None:
+    model_dir = _write_model_dir(
+        tmp_path / "model",
+        {
+            "config.json": "{}",
+            "model.safetensors": "weights",
+            "model.safetensors.index.json": json.dumps(
+                {
+                    "metadata": {"total_size": 1},
+                    "weight_map": {
+                        "layer.0": "model.safetensors",
+                        "layer.1": 123,
+                    },
+                }
+            ),
+        },
+    )
+    logger = _RecordingLogger()
+
+    assert (
+        launcher_main.validate_model_integrity(
+            _precheck_settings(model_dir, "./AImodels/model"), logger
+        )
+        is False
+    )
+    assert any("非字串分片" in message for message in logger.messages)
+
+
+def test_validate_incomplete_local_dir_without_dot_slash_does_not_resume(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # model_name 沒有 ./ 前綴，但相對路徑在本機存在時仍是本機目錄：
+    # Settings.resolved_model_path 優先用本機路徑，不可走 HF 續傳分支。
+    monkeypatch.chdir(tmp_path)
+    model_dir = _write_model_dir(
+        tmp_path / "org" / "model",
+        {
+            "config.json": "{}",
+            "model-00001-of-00002.safetensors": "weights",
+            "model.safetensors.index.json": _safetensors_index(
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ),
+        },
+    )
+    settings = _precheck_settings(model_dir, "org/model", offline=0)
+    settings._cached_model_path = str(model_dir)
+    logger = _RecordingLogger()
+
+    assert launcher_main.validate_model_integrity(settings, logger) is False
+    assert settings._cached_model_path == str(model_dir)
+    assert any("model-00002-of-00002.safetensors" in m for m in logger.messages)
+    assert not any("將以 HuggingFace repo id" in m for m in logger.messages)
+
+
+def test_validate_offline_incomplete_hf_cache_reports_missing_files_with_real_settings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 用真的 Settings：不完整 snapshot 時 resolved_model_path 回傳 repo id，
+    # 離線預檢查要回到 HF 快取指出缺哪些檔案，而不是只說模型不存在。
+    for name in (
+        "API_KEY",
+        "API_HOST",
+        "MODEL_NAME",
+        "HF_CACHE_DIR",
+        "HF_HUB_OFFLINE",
+        "SERVED_MODEL_NAME",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    cache_dir = tmp_path / "hf-cache"
+    snapshot = cache_dir / "models--org--model" / "snapshots" / "abc123"
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text("{}", encoding="utf-8")
+    (snapshot / "model-00001-of-00002.safetensors").write_text(
+        "weights", encoding="utf-8"
+    )
+    (snapshot / "model.safetensors.index.json").write_text(
+        _safetensors_index(
+            "model-00001-of-00002.safetensors",
+            "model-00002-of-00002.safetensors",
+        ),
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        model_name="org/model",
+        hf_cache_dir=str(cache_dir),
+        api_key="test-key",
+        hf_hub_offline=1,
+    )
+    assert settings.resolved_model_path == "org/model"
+
+    logger = _RecordingLogger()
+    assert launcher_main.validate_model_integrity(settings, logger) is False
+    assert any("model-00002-of-00002.safetensors" in m for m in logger.messages)
+    assert any("不完整" in m for m in logger.messages)
+    assert any("HF_HUB_OFFLINE=1" in m for m in logger.messages)
+
+
+def test_validate_offline_safetensors_complete_with_bin_index_is_used(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 用真的 Settings：safetensors 索引與分片齊全、但另有沒有
+    # .bin 分片的 pytorch_model.bin.index.json 時，離線也要採用
+    # snapshot，validate_model_integrity 通過。
+    for name in (
+        "API_KEY",
+        "API_HOST",
+        "MODEL_NAME",
+        "HF_CACHE_DIR",
+        "HF_HUB_OFFLINE",
+        "SERVED_MODEL_NAME",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    cache_dir = tmp_path / "hf-cache"
+    snapshot = cache_dir / "models--org--model" / "snapshots" / "abc123"
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text("{}", encoding="utf-8")
+    (snapshot / "model-00001-of-00002.safetensors").write_text(
+        "weights", encoding="utf-8"
+    )
+    (snapshot / "model-00002-of-00002.safetensors").write_text(
+        "weights", encoding="utf-8"
+    )
+    (snapshot / "model.safetensors.index.json").write_text(
+        _safetensors_index(
+            "model-00001-of-00002.safetensors",
+            "model-00002-of-00002.safetensors",
+        ),
+        encoding="utf-8",
+    )
+    (snapshot / "pytorch_model.bin.index.json").write_text(
+        _safetensors_index(
+            "pytorch_model-00001-of-00002.bin",
+            "pytorch_model-00002-of-00002.bin",
+        ),
+        encoding="utf-8",
+    )
+    settings = Settings(
+        _env_file=None,
+        model_name="org/model",
+        hf_cache_dir=str(cache_dir),
+        api_key="test-key",
+        hf_hub_offline=1,
+    )
+    assert settings.resolved_model_path == str(snapshot)
+
+    logger = _RecordingLogger()
+    assert launcher_main.validate_model_integrity(settings, logger) is True
+
+
+# ---------------------------------------------------------------------------
+# NVML 讀不到已用量時，啟動前／啟動後檢查不可把佔位 0 當成真的 0
+# ---------------------------------------------------------------------------
+
+
+def _gpu_health(*, used_gb: float, unknown: bool) -> SystemHealth:
+    return SystemHealth(
+        cpu_percent=10.0,
+        memory_percent=20.0,
+        memory_available_gb=64.0,
+        disk_usage_percent=30.0,
+        gpu_count=1,
+        gpu_memory_used_gb=[used_gb],
+        gpu_memory_total_gb=[80.0],
+        gpu_utilization=[0.0],
+        gpu_memory_used_unknown=[unknown],
+        gpu_utilization_unknown=[unknown],
+    )
+
+
+def _patch_pre_launch_checks(monkeypatch, logger: _RecordingLogger, health: SystemHealth) -> None:
+    monkeypatch.setattr(launcher_main, "get_logger", lambda name: logger)
+    monkeypatch.setattr(launcher_main, "check_dependency_compatibility", lambda logger: True)
+    monkeypatch.setattr(launcher_main, "check_runtime_cache_permissions", lambda logger: True)
+    monkeypatch.setattr(launcher_main, "check_native_build_toolchain", lambda logger: True)
+    monkeypatch.setattr(launcher_main, "validate_model_integrity", lambda settings, logger: True)
+    monkeypatch.setattr(launcher_main, "check_port_available", lambda host, port, logger: True)
+    monkeypatch.setattr(launcher_main, "check_system_health", lambda: health)
+
+
+def _pre_launch_settings() -> SimpleNamespace:
+    return SimpleNamespace(
+        api_host="127.0.0.1",
+        api_port=8000,
+        triton_ptxas_path="does-not-exist-ptxas",
+    )
+
+
+def test_pre_launch_check_reports_unknown_gpu_memory_instead_of_full_availability(
+    monkeypatch,
+) -> None:
+    logger = _RecordingLogger()
+    _patch_pre_launch_checks(monkeypatch, logger, _gpu_health(used_gb=0.0, unknown=True))
+
+    assert launcher_main.pre_launch_check(settings=_pre_launch_settings()) is True
+    assert any(
+        "GPU 0: 已用量未知（NVML 不可用） / 80.0 GB 總計" in message
+        for message in logger.messages
+    )
+    assert not any("80.0 GB 可用" in message for message in logger.messages)
+    assert not any("GPU 0 可用記憶體不足 10GB" in message for message in logger.messages)
+
+
+def test_pre_launch_check_does_not_warn_low_availability_from_unknown_gpu_memory(
+    monkeypatch,
+) -> None:
+    # 佔位值若被當成真實用量（79/80），可用量會算成 1GB 並誤報不足；
+    # 未知時必須跳過 total - used 與低於 10GB 的判斷。
+    logger = _RecordingLogger()
+    _patch_pre_launch_checks(monkeypatch, logger, _gpu_health(used_gb=79.0, unknown=True))
+
+    assert launcher_main.pre_launch_check(settings=_pre_launch_settings()) is True
+    assert any("已用量未知（NVML 不可用）" in message for message in logger.messages)
+    assert not any("1.0 GB 可用" in message for message in logger.messages)
+    assert not any("GPU 0 可用記憶體不足 10GB" in message for message in logger.messages)
+
+
+def _patch_single_health_check(monkeypatch, logger: _RecordingLogger, health: SystemHealth) -> None:
+    _patch_single_settings(monkeypatch)
+    monkeypatch.setattr(launcher_main, "get_logger", lambda name: logger)
+    monkeypatch.setattr(launcher_main, "check_system_health", lambda: health)
+
+
+def test_quick_start_single_reports_unknown_gpu_memory_without_percentage(
+    monkeypatch, fake_engine
+) -> None:
+    logger = _RecordingLogger()
+    _patch_single_health_check(monkeypatch, logger, _gpu_health(used_gb=0.0, unknown=True))
+
+    engine = launcher_main.quick_start_single(skip_check=True, wait_ready=True)
+
+    assert engine is not None
+    assert any(
+        "GPU 0 記憶體使用: 已用量未知（NVML 不可用） / 80.0 GB 總計" in message
+        for message in logger.messages
+    )
+    assert not any("0.0%" in message for message in logger.messages)
+    assert not any("0.0/80.0 GB" in message for message in logger.messages)
+
+
+def test_quick_start_single_still_reports_known_gpu_memory_percentage(
+    monkeypatch, fake_engine
+) -> None:
+    logger = _RecordingLogger()
+    _patch_single_health_check(monkeypatch, logger, _gpu_health(used_gb=40.0, unknown=False))
+
+    engine = launcher_main.quick_start_single(skip_check=True, wait_ready=True)
+
+    assert engine is not None
+    assert any("GPU 0 記憶體使用: 40.0/80.0 GB (50.0%)" in message for message in logger.messages)

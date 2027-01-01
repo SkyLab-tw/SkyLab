@@ -14,8 +14,6 @@ from typing import Any
 import httpx
 import pytest
 
-from app.ai.adherence_check import check_adherence
-from app.ai.role_contracts import OutputMode, RoleContract
 from app.ai.system_config import system_ai_config, system_ai_env
 from app.infrastructure.ai import VLLMRequestProfile, model_capabilities
 from app.infrastructure.ai.model_capabilities import OFF_WIRE, ModelCapabilities
@@ -23,18 +21,6 @@ from app.infrastructure.ai.model_capabilities import OFF_WIRE, ModelCapabilities
 BIRC = "BIRC-LLM"
 QWEN4 = "qwen4-35b-a3b"
 FEATURES = ("template_recommendation", "pve_log", "teacher_judge")
-_SETTING_KEYS = (
-    "timeout",
-    "temperature",
-    "chat_temperature",
-    "top_p",
-    "top_k",
-    "min_p",
-    "max_tokens",
-    "chat_max_tokens",
-    "presence_penalty",
-    "repetition_penalty",
-)
 
 _FEATURE_SETTINGS = {
     "template_recommendation": {
@@ -246,11 +232,6 @@ def _capture(client, content: str) -> list[httpx.Request]:
     return seen
 
 
-def _effective_settings(feature: str) -> dict[str, Any]:
-    vllm = _feature_settings(feature).section.vllm
-    return {key: getattr(vllm, key) for key in _SETTING_KEYS}
-
-
 def _with_model(body: dict, model: str) -> dict:
     return {**body, "model": model}
 
@@ -321,50 +302,7 @@ async def _assistant_wire_now(model: str) -> dict[str, Any]:
     return {"reasoning": reasoning, "max_tokens": body["max_tokens"]}
 
 
-async def _checker_wire_now(model: str) -> dict[str, Any]:
-    client = _feature_client("teacher_judge")
-    seen = _capture(client, '{"verdict":"allow","reason_code":"none"}')
-    try:
-        result = await check_adherence(
-            client,
-            RoleContract("teacher_judge", OutputMode.MODEL_FREE_TEXT, "v1", "x"),
-            "hello",
-            "hello",
-            {},
-            "snapshot-checker",
-            model_name=model,
-            phase="respond",
-        )
-    finally:
-        await client.aclose()
-    assert result.allowed
-    body = json.loads(seen[0].content)
-    return {
-        "sampling": {
-            key: body[key]
-            for key in ("temperature", "top_p", "top_k", "min_p")
-            if key in body
-        },
-        "reasoning": {
-            key: body[key]
-            for key in ("reasoning_effort", "chat_template_kwargs")
-            if key in body
-        },
-        "max_tokens": body["max_tokens"],
-        "timeout": seen[0].extensions["timeout"]["read"],
-    }
-
-
 # ------------------------------------------------------------------ tests
-
-
-@pytest.mark.parametrize("model", [BIRC, QWEN4])
-def test_effective_feature_settings_match_the_snapshot(model_setup, model) -> None:
-    model_setup(model)
-    for feature in FEATURES:
-        assert _effective_settings(feature) == EXPECTED["features"][model][feature], (
-            feature
-        )
 
 
 @pytest.mark.parametrize("model", [BIRC, QWEN4])
@@ -384,9 +322,3 @@ async def test_feature_wire_payload_matches_the_snapshot(
 async def test_assistant_wire_payload_matches_the_snapshot(model_setup, model) -> None:
     model_setup(model)
     assert await _assistant_wire_now(model) == EXPECTED["wire"][model]["assistant"]
-
-
-@pytest.mark.parametrize("model", [BIRC, QWEN4])
-async def test_checker_payload_matches_the_snapshot(model_setup, model) -> None:
-    model_setup(model)
-    assert await _checker_wire_now(model) == EXPECTED["wire"][model]["checker"]

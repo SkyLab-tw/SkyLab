@@ -5,23 +5,7 @@
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { ProxmoxConfigService } from "./proxmoxConfig";
-
-/** 假 localStorage */
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
-
-/** 模擬 fetch Response */
-const jsonRes = (status, body = {}) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  json: async () => body,
-});
+import { fakeStorage, jsonRes } from "../testUtils";
 
 let fetchMock;
 
@@ -79,23 +63,14 @@ describe("ProxmoxConfigService 多連線", () => {
     expect(options.method).toBe("DELETE");
   });
 
-  test("testConnectionById 走 POST /connections/{id}/test", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes(200, { success: true }));
+  test("resetNodeHostKey 走 POST /nodes/{id}/reset-host-key", async () => {
+    fetchMock.mockResolvedValueOnce(jsonRes(200, { message: "ok" }));
 
-    await ProxmoxConfigService.testConnectionById(2);
-
-    const [url, options] = fetchMock.mock.calls[0];
-    expect(url).toContain("/api/v1/proxmox-config/connections/2/test");
-    expect(options.method).toBe("POST");
-  });
-
-  test("syncConnection 走 POST /connections/{id}/sync", async () => {
-    fetchMock.mockResolvedValueOnce(jsonRes(200, { success: true, nodes: [] }));
-
-    await ProxmoxConfigService.syncConnection(2);
+    const res = await ProxmoxConfigService.resetNodeHostKey(1);
 
     const [url, options] = fetchMock.mock.calls[0];
-    expect(url).toContain("/api/v1/proxmox-config/connections/2/sync");
+    expect(url).toContain("/api/v1/proxmox-config/nodes/1/reset-host-key");
     expect(options.method).toBe("POST");
+    expect(res.message).toBe("ok");
   });
 });

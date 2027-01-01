@@ -214,7 +214,7 @@ def test_ai_proxy_chat_relays_and_records_usage(
     monkeypatch.setattr(ai_api_settings, "ai_api_api_key", "restricted-service-key")
 
     response = client.post(
-        f"{settings.API_V1_STR}/ai-proxy/chat/completions?include=usage",
+        f"{settings.API_V1_STR}/ai-proxy/chat/completions?model=node-model-b",
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -231,9 +231,7 @@ def test_ai_proxy_chat_relays_and_records_usage(
     assert response.json()["choices"][0]["message"]["content"] == "OK"
     outbound = captured["chat_requests"][0]
     assert isinstance(outbound, httpx.Request)
-    assert str(outbound.url) == (
-        "http://litellm.test:4000/v1/chat/completions?include=usage"
-    )
+    assert str(outbound.url) == "http://litellm.test:4000/v1/chat/completions"
     assert outbound.headers["authorization"] == "Bearer restricted-service-key"
     assert outbound.headers["x-request-id"] == "campus-ci"
     assert api_key.encode() not in outbound.content

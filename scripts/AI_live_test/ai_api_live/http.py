@@ -7,6 +7,7 @@ import asyncio
 import json
 import math
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -148,9 +149,12 @@ def _rejection_fields(response: httpx.Response) -> dict[str, Any]:
 def _request_payload(
     model: str, *, stream: bool, max_tokens: int, prompt: str = DEFAULT_PROMPT
 ) -> dict[str, Any]:
+    # 代理會快取完全相同的請求並瞬間重放；每次加隨機前綴，確保測到的是真的生成
+    # （報告仍對原始 prompt 記指紋，見 load.build_report）。
+    nonce = uuid.uuid4().hex
     return {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": f"[run {nonce}] {prompt}"}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": stream,
@@ -227,7 +231,13 @@ async def _request_one(
                 or not isinstance(usage, dict)
                 or not any(
                     first_choice["message"].get(key) not in (None, "", [])
-                    for key in ("content", "tool_calls", "function_call")
+                    for key in (
+                        "content",
+                        "tool_calls",
+                        "function_call",
+                        "reasoning_content",
+                        "reasoning",
+                    )
                 )
             ):
                 return _result(
@@ -315,7 +325,13 @@ async def _request_one(
                 delta = first_choice.get("delta")
                 if isinstance(delta, dict) and any(
                     delta.get(key) not in (None, "", [])
-                    for key in ("content", "tool_calls", "function_call")
+                    for key in (
+                        "content",
+                        "tool_calls",
+                        "function_call",
+                        "reasoning_content",
+                        "reasoning",
+                    )
                 ):
                     saw_content = True
                     if first_token_ms is None:

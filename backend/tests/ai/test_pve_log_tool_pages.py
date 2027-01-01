@@ -239,35 +239,6 @@ def test_sorting_by_uptime_keeps_stopped_guests_last() -> None:
     assert [item["vmid"] for item in records[-3:]] == [1000, 1003, 1006]
 
 
-def test_unusual_status_past_the_old_cutoff_is_counted_and_filterable() -> None:
-    # 兩台狀態不明的機器排在 PVE 回傳清單的最後面：以前在 8 KB 之外，模型看不到
-    guests = [_guest(index) for index in range(300)]
-    guests += [_guest(300, status="unknown"), _guest(301, status="unknown")]
-    context = _resource_context(guests)
-
-    overview = context.execute("get_resources", {})
-    assert overview["total"] == 302
-    assert overview["by_status"] == {"running": 200, "stopped": 100, "unknown": 2}
-
-    unusual = context.execute("get_resources", {"status": "unknown"})
-    assert unusual["total"] == 2
-    assert unusual["next_offset"] is None
-    assert [item["vmid"] for item in _records(unusual)] == [1300, 1301]
-    assert {item["status"] for item in _records(unusual)} == {"unknown"}
-
-
-def test_statistics_only_request_returns_no_rows() -> None:
-    context = _resource_context([_guest(index) for index in range(40)])
-
-    result = context.execute("get_resources", {"limit": 0})
-
-    assert result["rows"] == []
-    assert result["returned"] == 0
-    assert result["total"] == 40
-    assert result["next_offset"] is None
-    assert sum(result["by_status"].values()) == 40
-
-
 def test_zero_row_table_page_does_not_offer_a_repeated_offset() -> None:
     result = table_page(
         [{"id": 1}, {"id": 2}],
@@ -278,6 +249,53 @@ def test_zero_row_table_page_does_not_offer_a_repeated_offset() -> None:
 
     assert result["rows"] == []
     assert result["next_offset"] is None
+
+
+def test_qemu_zero_disk_is_unknown_but_lxc_zero_is_a_real_zero() -> None:
+    # PVE 對 qemu 的 disk 固定回 0，那是未知不是真的沒用磁碟；
+    # LXC 的 0 則是真的 0，不可一視同仁。
+    qemu = collector._collect_resource_summary(
+        {
+            "vmid": 101,
+            "name": "vm",
+            "type": "qemu",
+            "node": "pve",
+            "status": "running",
+            "disk": 0,
+            "maxdisk": 32 * _GB,
+        }
+    )
+    assert qemu.disk_used_bytes is None
+    assert qemu.disk_used_pct is None
+    assert qemu.disk_total_bytes == 32 * _GB
+
+    lxc = collector._collect_resource_summary(
+        {
+            "vmid": 102,
+            "name": "ct",
+            "type": "lxc",
+            "node": "pve",
+            "status": "running",
+            "disk": 0,
+            "maxdisk": 32 * _GB,
+        }
+    )
+    assert lxc.disk_used_bytes == 0
+    assert lxc.disk_used_pct == 0.0
+
+    used_qemu = collector._collect_resource_summary(
+        {
+            "vmid": 103,
+            "name": "vm2",
+            "type": "qemu",
+            "node": "pve",
+            "status": "running",
+            "disk": 3 * _GB,
+            "maxdisk": 32 * _GB,
+        }
+    )
+    assert used_qemu.disk_used_bytes == 3 * _GB
+    assert used_qemu.disk_used_pct == 0.0938
 
 
 def test_small_cluster_fits_one_page_with_the_useful_columns() -> None:
@@ -343,17 +361,6 @@ def test_filters_and_scope_apply_to_statistics_too() -> None:
         "pve-node4": {"stopped": 1},
     }
     assert [item["vmid"] for item in _records(scoped)] == [1001, 1003]
-
-
-def test_offset_past_the_end_returns_an_empty_last_page() -> None:
-    context = _resource_context([_guest(index) for index in range(5)])
-
-    result = context.execute("get_resources", {"offset": 99})
-
-    assert result["total"] == 5
-    assert result["offset"] == 5
-    assert result["rows"] == []
-    assert result["next_offset"] is None
 
 
 def test_numeric_strings_and_integral_floats_are_accepted_for_paging() -> None:

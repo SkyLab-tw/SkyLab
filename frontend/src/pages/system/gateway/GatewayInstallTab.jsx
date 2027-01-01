@@ -9,6 +9,7 @@ import { useToast } from "../../../hooks/useToast";
 import { GatewayService } from "../../../services/gateway";
 import { useGatewayCacheUpdater, useGatewayInstallStatusQuery } from "../../../queries/gateway";
 import { ReverseProxyService } from "../../../services/reverseProxy";
+import { formatDateTime } from "../../../utils/formatDate";
 import {
   firstIpv4,
   hasCoreServices,
@@ -30,12 +31,6 @@ const COMPONENTS = [
   ["wireguard", "WireGuard"],
   ["ufw", "UFW"],
 ];
-
-function formatTime(value) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString();
-}
 
 function InterfaceSelect({ label, value, interfaces, onChange, disabled }) {
   const { t } = useTranslation("system");
@@ -66,6 +61,10 @@ export default function GatewayInstallTab({ gatewayReady, onGoToConnection }) {
   const [syncing, setSyncing] = useState(false);
   /* 手動重新整理中（安裝中的背景輪詢不轉重新整理鈕） */
   const [refreshing, setRefreshing] = useState(false);
+  /* 第一次看到「安裝完成」時沒有看到安裝過程，無法確認規則是否已同步 */
+  const [syncUnconfirmed, setSyncUnconfirmed] = useState(false);
+  /* 進分頁後是否已有一次成功抓取：還沒有成功時，畫面上的狀態可能是上一個 Gateway 主機的快取 */
+  const [hadFreshSuccess, setHadFreshSuccess] = useState(false);
   const prevStateRef = useRef(null);
   const logRef = useRef(null);
   const gatewayCache = useGatewayCacheUpdater();
@@ -76,17 +75,27 @@ export default function GatewayInstallTab({ gatewayReady, onGoToConnection }) {
   const statusQuery = useGatewayInstallStatusQuery({ enabled: gatewayReady });
   const status = statusQuery.data ?? null;
   const loading = refreshing || (status === null && (statusQuery.isPending || statusQuery.isFetching));
-  const loadError = status === null && statusQuery.isError
-    ? statusQuery.error?.message ?? t("Error.generic", { ns: "common" })
-    : null;
+  const fetchErrorMessage = statusQuery.error?.message ?? t("Error.generic", { ns: "common" });
+  const loadError = status === null && statusQuery.isError ? fetchErrorMessage : null;
+  /* 進分頁後第一次抓取就失敗時，畫面上的狀態還可能是上一個主機的快取，要明確標示連不上，
+     不能讓舊的「安裝完成」看起來像剛確認過的現況；已經成功抓過之後的輪詢失敗仍維持不打擾 */
+  const staleFetchError = Boolean(status) && statusQuery.isError && !hadFreshSuccess && !statusQuery.isFetching;
   const statusUpdatedAt = statusQuery.dataUpdatedAt;
+
+  useEffect(() => {
+    if (statusQuery.isFetchedAfterMount && statusQuery.isSuccess && !hadFreshSuccess) {
+      setHadFreshSuccess(true);
+    }
+  }, [statusQuery.isFetchedAfterMount, statusQuery.isSuccess, hadFreshSuccess]);
 
   const syncRules = useCallback(async () => {
     setSyncing(true);
     try {
       const res = await ReverseProxyService.syncRules();
+      setSyncUnconfirmed(false);
       toast.success(res?.message ?? t("GatewayPage.toastInstallRulesSynced"));
     } catch (err) {
+      setSyncUnconfirmed(true);
       toast.error(err?.message ?? t("GatewayPage.toastInstallRulesSyncFailed"));
     } finally {
       setSyncing(false);
@@ -94,25 +103,42 @@ export default function GatewayInstallTab({ gatewayReady, onGoToConnection }) {
   }, [t, toast]);
 
   /* 每拿到一份新狀態（輪詢、重新整理或開始安裝的回應）：表單第一次用偵測到的預設值填好；
-     只有親眼看到「安裝中 → 結束」才提示，重新整理頁面看到舊結果不會再跳 */
+     只有親眼看到「安裝中 → 結束」才提示，重新整理頁面看到舊結果不會再跳。
+     進分頁後第一次抓取還在路上、或第一次抓取就失敗時，畫面上的狀態可能是上一個 Gateway
+     主機的快取，不用它填表單，也不當成看到安裝進度；第一次就看到「安裝完成」時，規則同步
+     可能還沒執行，要提醒使用者手動同步 */
   useEffect(() => {
     if (!status) return;
+    if ((statusQuery.isFetching && !statusQuery.isFetchedAfterMount) || (statusQuery.isError && !hadFreshSuccess)) return;
     setForm((current) => current ?? toInstallForm(status.defaults));
     const prev = prevStateRef.current;
     prevStateRef.current = status.state;
-    if (prev !== "running") return;
+    if (prev !== "running") {
+      if (prev === null && status.state === "succeeded") setSyncUnconfirmed(true);
+      return;
+    }
     if (status.state === "succeeded") {
       toast.success(t("GatewayPage.toastInstallSucceeded"));
-      // 重跑 install.sh 會清空自動產生的 http.conf／stream.conf，要把 DB 規則寫回去
+      // 安裝完成後 Gateway 上的 http.conf／stream.conf 可能是新建的空檔或舊內容，要把 DB 規則寫回去
       syncRules();
     } else if (status.state === "failed" || status.state === "interrupted") {
       toast.error(t("GatewayPage.toastInstallFailed"));
     }
   }, [statusUpdatedAt, status, syncRules, t, toast]);
 
-  function refresh() {
+  async function refresh() {
     setRefreshing(true);
-    statusQuery.refetch().finally(() => setRefreshing(false));
+    try {
+      const result = await statusQuery.refetch();
+      /* 背景輪詢失敗不打擾；使用者主動按重新整理失敗時要提示，否則畫面仍是上一次的狀態 */
+      if (result.isError && status) {
+        toast.error(result.error?.message ?? t("GatewayPage.toastInstallRefreshFailed"));
+      }
+    } catch (err) {
+      if (status) toast.error(err?.message ?? t("GatewayPage.toastInstallRefreshFailed"));
+    } finally {
+      setRefreshing(false);
+    }
   }
 
   // 安裝中日誌持續長出來，捲到最底
@@ -195,8 +221,8 @@ export default function GatewayInstallTab({ gatewayReady, onGoToConnection }) {
     [t("GatewayPage.wireGuardClientSubnet"), status.wireguard_client_subnet],
     [t("GatewayPage.wireGuardVmSubnet"), status.wireguard_vm_subnet],
     [t("GatewayPage.installOs"), status.os_name ?? "—"],
-    [t("GatewayPage.installStartedAt"), formatTime(status.started_at)],
-    [t("GatewayPage.installFinishedAt"), running ? "—" : formatTime(status.finished_at)],
+    [t("GatewayPage.installStartedAt"), formatDateTime(status.started_at)],
+    [t("GatewayPage.installFinishedAt"), running ? "—" : formatDateTime(status.finished_at)],
   ];
 
   return (
@@ -246,6 +272,25 @@ export default function GatewayInstallTab({ gatewayReady, onGoToConnection }) {
             );
           })}
         </div>
+
+        {staleFetchError && (
+          <div className={styles.warningNote}>
+            <MIcon name="warning" size={18} />
+            <div className={styles.noteText}>
+              <strong>{t("GatewayPage.installConnectErrorTitle")}</strong>
+              <span>{fetchErrorMessage}</span>
+            </div>
+          </div>
+        )}
+
+        {status.state === "succeeded" && syncUnconfirmed && (
+          <div className={styles.warningNote}>
+            <MIcon name="warning" size={18} />
+            <div className={styles.noteText}>
+              <span>{t("GatewayPage.installSyncReminder")}</span>
+            </div>
+          </div>
+        )}
 
         {!status.root_access && (
           <div className={styles.warningNote}>
@@ -309,7 +354,7 @@ export default function GatewayInstallTab({ gatewayReady, onGoToConnection }) {
                 min={1}
                 max={65535}
                 value={form.listen_port}
-                onChange={(e) => setField("listen_port", e.target.value)}
+                readOnly
                 disabled={running}
               />
             </label>

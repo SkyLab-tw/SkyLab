@@ -44,8 +44,13 @@ export function UnsavedChangesProvider({ children }) {
   const confirm = useConfirm();
   const navigate = useNavigate();
   const dirtyRef = useRef(false);
+  // guard 目前登記的 dirty 值（setDirty 的來源），與 dirtyRef 分開記錄：
+  // 同意離開後 dirtyRef 會暫時放行這一次導覽，但 guard 仍登記 dirty 時
+  // 不能永久清掉，否則導到同一個路徑或後續動作失敗、頁面沒卸載時就不再攔截。
+  const registeredDirtyRef = useRef(false);
 
   const setDirty = useCallback((value) => {
+    registeredDirtyRef.current = Boolean(value);
     dirtyRef.current = Boolean(value);
   }, []);
 
@@ -57,7 +62,16 @@ export function UnsavedChangesProvider({ children }) {
       confirmText: t("UnsavedGuard.leave"),
       danger: true,
     });
-    if (ok) dirtyRef.current = false;
+    if (ok) {
+      // 只放行這一次導覽：呼叫端接著 navigate 時舊頁 guard 的 cleanup
+      // 會把 registeredDirtyRef 設為 false，下一 tick 的還原就不會復活；
+      // 若頁面仍掛著且 guard 還登記 dirty（同路徑導覽、後續動作失敗），
+      // 還原攔截，後續的連結、側欄與 beforeunload 才不會被放掉。
+      dirtyRef.current = false;
+      setTimeout(() => {
+        if (registeredDirtyRef.current) dirtyRef.current = true;
+      }, 0);
+    }
     return ok;
   }, [confirm, t]);
 

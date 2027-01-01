@@ -223,10 +223,9 @@ def test_chosen_cluster_hosts_every_machine_and_is_the_roomiest(data: st.DataObj
     eligibility = _eligibility(data.draw, nodes)
     caps = data.draw(capacities())
     clusters = data.draw(st.sets(st.sampled_from([1, 2, None]), min_size=1))
-    student_count = data.draw(st.integers(min_value=1, max_value=60))
     with _patched():
         chosen = cc.choose_class_cluster(
-            nodes=nodes, student_count=student_count, clusters=clusters,
+            nodes=nodes, clusters=clusters,
             eligibility=eligibility, capacities=caps,
         )
         usable = [

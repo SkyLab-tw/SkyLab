@@ -18,6 +18,7 @@ import { withQueryClient } from "../../../queries/testing";
 import { TeachingClassesService } from "../../../services/teachingClasses";
 import { ClassroomService } from "../../../services/classroom";
 import i18n from "../../../i18n";
+import { advance } from "../../../testUtils";
 
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn() } }));
 vi.mock("../../../components/Classroom/ClassroomWatchDialog", () => ({ default: () => null }));
@@ -28,12 +29,6 @@ const classItem = {
   nodes: [{ id: "n1", name: "Web", resource_type: "qemu" }],
   students: [{ id: "s1", full_name: "Amy", email: "amy@example.com", machines: [{ vmid: 101, status: "running", machine_node_id: "n1" }] }],
 };
-
-async function advance(ms) {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms);
-  });
-}
 
 beforeEach(() => {
   vi.useFakeTimers();

@@ -58,11 +58,14 @@
           },
           "expr": "max(up{job=\"skylab-backend\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "short",
           "mappings": [
             {
@@ -140,11 +143,14 @@
           },
           "expr": "sum(rate(http_requests_total{job=\"skylab-backend\"}[5m]))",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "reqps",
           "decimals": 1,
           "mappings": [],
@@ -201,13 +207,16 @@
             "type": "prometheus",
             "uid": "skylab-prometheus"
           },
-          "expr": "sum(rate(http_requests_total{job=\"skylab-backend\",status=~\"5..\"}[5m])) / clamp_min(sum(rate(http_requests_total{job=\"skylab-backend\"}[5m])), 1e-9)",
+          "expr": "(sum(rate(http_requests_total{job=\"skylab-backend\",status=~\"5..\"}[5m])) or vector(0)) / clamp_min(sum(rate(http_requests_total{job=\"skylab-backend\"}[5m])), 1e-9)",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "percentunit",
           "decimals": 2,
           "mappings": [],
@@ -274,11 +283,14 @@
           },
           "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{job=\"skylab-backend\",workload=\"general_api\"}[5m])))",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "s",
           "decimals": 2,
           "mappings": [],
@@ -345,11 +357,14 @@
           },
           "expr": "sum(skylab_websocket_connections{job=\"skylab-backend\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "short",
           "mappings": [],
           "color": {
@@ -407,11 +422,14 @@
           },
           "expr": "sum(skylab_queue_jobs{job=\"skylab-backend\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "short",
           "mappings": [],
           "color": {
@@ -662,7 +680,7 @@
             "type": "prometheus",
             "uid": "skylab-prometheus"
           },
-          "expr": "topk(15, histogram_quantile(0.95, sum by (le, method, path) (rate(http_request_duration_seconds_bucket{job=\"skylab-backend\",workload=\"general_api\"}[15m]))))",
+          "expr": "topk(15, histogram_quantile(0.95, sum by (le, method, path) (rate(http_request_duration_seconds_bucket{job=\"skylab-backend\",workload=\"general_api\"}[15m]))) >= 0)",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -756,7 +774,7 @@
             "type": "prometheus",
             "uid": "skylab-prometheus"
           },
-          "expr": "topk(15, sum by (method, path, status) (increase(http_requests_total{job=\"skylab-backend\",status=~\"5..\"}[1h]))) > 0",
+          "expr": "topk(15, sum by (method, path, status) ((increase(http_requests_total{job=\"skylab-backend\",status=~\"5..\"}[1h]) + (min_over_time(http_requests_total{job=\"skylab-backend\",status=~\"5..\"}[1h]) unless http_requests_total{job=\"skylab-backend\",status=~\"5..\"} offset 1h)) or increase(http_requests_total{job=\"skylab-backend\",status=~\"5..\"}[1h]) or (min_over_time(http_requests_total{job=\"skylab-backend\",status=~\"5..\"}[1h]) unless http_requests_total{job=\"skylab-backend\",status=~\"5..\"} offset 1h))) > 0",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
@@ -1030,7 +1048,7 @@
             "type": "prometheus",
             "uid": "skylab-prometheus"
           },
-          "expr": "sum by (task) (increase(skylab_scheduler_task_runs_total{job=\"skylab-backend\",result=\"failure\"}[15m])) > 0",
+          "expr": "sum by (task) ((increase(skylab_scheduler_task_runs_total{job=\"skylab-backend\",result=\"failure\"}[15m]) + (min_over_time(skylab_scheduler_task_runs_total{job=\"skylab-backend\",result=\"failure\"}[15m]) unless skylab_scheduler_task_runs_total{job=\"skylab-backend\",result=\"failure\"} offset 15m)) or increase(skylab_scheduler_task_runs_total{job=\"skylab-backend\",result=\"failure\"}[15m]) or (min_over_time(skylab_scheduler_task_runs_total{job=\"skylab-backend\",result=\"failure\"}[15m]) unless skylab_scheduler_task_runs_total{job=\"skylab-backend\",result=\"failure\"} offset 15m)) > 0",
           "legendFormat": "{{task}}",
           "refId": "A"
         }
@@ -1266,11 +1284,14 @@
           },
           "expr": "sum(skylab_task_records{job=\"skylab-backend\",status=\"failed_24h\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "short",
           "mappings": [],
           "color": {
@@ -1336,11 +1357,14 @@
           },
           "expr": "sum(skylab_task_records{job=\"skylab-backend\",status=\"succeeded_24h\"})",
           "legendFormat": "",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "short",
           "mappings": [],
           "color": {
@@ -1411,11 +1435,14 @@
           },
           "expr": "max by (component) (skylab_dependency_up{job=\"skylab-backend\"})",
           "legendFormat": "{{component}}",
-          "refId": "A"
+          "refId": "A",
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
+          "noValue": "無資料",
           "unit": "short",
           "mappings": [
             {

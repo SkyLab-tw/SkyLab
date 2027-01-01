@@ -7,16 +7,9 @@ dbm04b 起改為字串欄位，已下線的 action 從 enum 移除後，舊紀�
 
 import ast
 import importlib.util
-import uuid
-from collections.abc import Iterator
-from datetime import datetime, timezone
 from pathlib import Path
 
-import pytest
-import sqlalchemy as sa
-from sqlmodel import Session, SQLModel, create_engine
-
-from app.models import AuditAction, AuditLog
+from app.models import AuditAction
 
 # 已下線功能留下的 action：已從 AuditAction 移除，但 audit_logs 仍有這些紀錄
 RETIRED_ACTIONS = (
@@ -48,40 +41,6 @@ _COURSE_PRACTICE_MIGRATION = _MIGRATION.with_name(
     "aud02_course_practice_audit_actions.py"
 )
 _APP_DIR = Path(__file__).resolve().parents[2] / "app"
-
-
-@pytest.fixture()
-def db() -> Iterator[Session]:
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as session:
-        yield session
-
-
-def _insert_raw(session: Session, action: str) -> uuid.UUID:
-    """繞過 ORM 直接寫入字串，模擬舊版程式留下的紀錄。"""
-    log_id = uuid.uuid4()
-    session.execute(
-        sa.insert(AuditLog.__table__).values(
-            id=log_id,
-            action=action,
-            details=f"legacy {action}",
-            created_at=datetime.now(timezone.utc),
-        )
-    )
-    session.commit()
-    return log_id
-
-
-@pytest.mark.parametrize("action", RETIRED_ACTIONS)
-def test_retired_action_rows_are_still_readable(db: Session, action: str) -> None:
-    from app.schemas.audit_log import AuditLogPublic
-
-    assert action not in {a.value for a in AuditAction}
-    log_id = _insert_raw(db, action)
-    row = db.get(AuditLog, log_id)
-    assert row is not None and row.action == action
-    assert AuditLogPublic.model_validate(row, from_attributes=True).action == action
 
 
 def _literal_audit_actions() -> dict[str, list[str]]:

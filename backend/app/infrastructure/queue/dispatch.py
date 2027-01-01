@@ -4,8 +4,10 @@
 threadpool 的 sync 路由用（把 arq 的 async enqueue 丟回主 event loop 等結果）。
 
 分工原則：``_dispatch`` 這個 coroutine 只碰 Redis／本機 runner，不碰 DB
-session。TaskRecord 的建立、去重時的刪除、入列失敗時標 failed，一律在
-呼叫端自己的執行緒做，session 不會跨執行緒使用。
+session。``enqueue_task`` 的 TaskRecord 建立、去重時的刪除、入列失敗時標
+failed 一律透過 ``run_db_in_threadpool`` 移到 worker thread（呼叫端是
+async 路由，同步 DB 寫入留在 loop 上會凍住整個行程）；``enqueue_task_sync``
+的呼叫端本身就跑在 threadpool，寫入留在呼叫端執行緒即可。
 """
 
 from __future__ import annotations
@@ -19,6 +21,8 @@ from typing import Any
 from sqlmodel import Session
 
 from app.core.config import settings
+from app.core.db import run_db_in_threadpool
+from app.core.i18n import get_current_language
 from app.models import TaskRecord, TaskRecordStatus
 from app.repositories import task_record as task_record_repo
 
@@ -47,13 +51,19 @@ async def enqueue_task(
 
     ``job_id`` 指定 arq job id 以做跨行程去重：同 id 的 job 還在排隊或執行中
     時不會再入列，剛建立的 TaskRecord 會被刪掉並回傳 None。未指定時以
-    TaskRecord id 當 job id（永不重複）。
+    TaskRecord id 當 job id（永不重複）。入列當下的語言會隨任務傳給 worker，
+    讓背景任務產生的警告與錯誤用呼叫端的語言翻譯（不寫進 payload，handler
+    看不到）。
     """
+    language = get_current_language()
     if job_id is not None and await _job_exists(job_id):
         # 先問再建：排程每 tick 都會對排隊中的申請單重送，這裡擋掉就不用
         # 每輪都 INSERT 再 DELETE 一筆 TaskRecord
         return None
-    record = task_record_repo.create_task_record(
+    # create_task_record 會 commit／refresh，必須在 threadpool 執行；record_id
+    # 在 threadpool 內取出，之後在 loop 上只用這個值、不再讀 record 的屬性。
+    record, record_id = await run_db_in_threadpool(
+        _create_record,
         session=session,
         task_type=task_type,
         user_id=user_id,
@@ -62,15 +72,46 @@ async def enqueue_task(
     )
     try:
         await _dispatch(
-            record_id=record.id, task_type=task_type, payload=payload, job_id=job_id
+            record_id=record_id,
+            task_type=task_type,
+            payload=payload,
+            job_id=job_id,
+            language=language,
         )
     except DuplicateJobError:
-        _discard_duplicate_record(session=session, record=record, job_id=job_id)
+        await run_db_in_threadpool(
+            _discard_duplicate_record, session=session, record=record, job_id=job_id
+        )
         return None
     except Exception as exc:
-        _mark_enqueue_failed(session=session, record=record, task_type=task_type, exc=exc)
+        await run_db_in_threadpool(
+            _mark_enqueue_failed,
+            session=session,
+            record=record,
+            task_type=task_type,
+            exc=exc,
+        )
         raise
     return record
+
+
+def _create_record(
+    *,
+    session: Session,
+    task_type: str,
+    user_id: uuid.UUID,
+    payload: dict[str, Any],
+    template_id: uuid.UUID | None = None,
+) -> tuple[TaskRecord, uuid.UUID]:
+    """在 threadpool 內建立 TaskRecord，並回傳進 loop 前取好的 record id。"""
+    record = task_record_repo.create_task_record(
+        session=session,
+        task_type=task_type,
+        user_id=user_id,
+        payload=payload,
+        template_id=template_id,
+    )
+    return record, record.id
 
 
 def enqueue_task_sync(
@@ -87,7 +128,10 @@ def enqueue_task_sync(
     TaskRecord 在呼叫端執行緒寫入；只有 arq 的 enqueue 需要 event loop，
     透過 ``run_coroutine_threadsafe`` 丟回 lifespan 綁定的主 loop 等待完成。
     在 event loop 執行緒上呼叫會直接拋錯（那裡應該 await ``enqueue_task``）。
+    語言在呼叫端執行緒讀取（ContextVar 隨 threadpool 複製），再隨任務傳給
+    worker；丟回主 loop 後再讀就只剩預設語言。
     """
+    language = get_current_language()
     from app.infrastructure.worker import (
         get_runner,
     )
@@ -131,7 +175,11 @@ def enqueue_task_sync(
     try:
         run_on_loop(
             _dispatch(
-                record_id=record.id, task_type=task_type, payload=payload, job_id=job_id
+                record_id=record.id,
+                task_type=task_type,
+                payload=payload,
+                job_id=job_id,
+                language=language,
             )
         )
     except DuplicateJobError:
@@ -182,7 +230,11 @@ async def _job_exists(job_id: str) -> bool:
     if not settings.REDIS_ENABLED:
         from app.infrastructure.worker import is_active
 
-        return is_active(job_id)
+        from .registry import is_local_retry_pending
+
+        # 等待 Retry 重排的任務已釋放背景名額，runner 內不再有它的 task；
+        # 進行中標記移到 registry，這裡一併檢查，去重才不會在等待期間失效。
+        return is_active(job_id) or is_local_retry_pending(job_id)
     from arq.jobs import Job, JobStatus
 
     pool = await get_arq_pool()
@@ -197,25 +249,39 @@ async def _dispatch(
     task_type: str,
     payload: dict[str, Any],
     job_id: str | None = None,
+    language: str | None = None,
 ) -> None:
     """把任務送進 arq（或 REDIS_ENABLED=false 時的本機 runner）。
 
     只做入列，不碰 DB；被 ``job_id`` 去重擋下時拋 ``DuplicateJobError``。
+    ``language`` 以 arq 的 keyword argument 傳給 worker（不寫進 payload，
+    handler 與 TaskRecord 都看不到）；沒給時用目前的語言，worker 執行時
+    設成 request context。
     """
+    if language is None:
+        language = get_current_language()
     if not settings.REDIS_ENABLED:
         # Import task modules lazily so their decorators populate the
         # registry without creating an import cycle during app startup.
         from app.infrastructure.worker import is_active, submit
 
         from .modules import import_task_modules
-        from .registry import run_registered_task_locally
+        from .registry import is_local_retry_pending, run_registered_task_locally
 
         import_task_modules()
         local_task_id = job_id or str(record_id)
-        if job_id is not None and is_active(local_task_id):
+        if job_id is not None and (
+            is_active(local_task_id) or is_local_retry_pending(local_task_id)
+        ):
             raise DuplicateJobError(job_id)
         submitted_id = submit(
-            run_registered_task_locally(task_type, str(record_id), payload),
+            run_registered_task_locally(
+                task_type,
+                str(record_id),
+                payload,
+                local_task_id=local_task_id,
+                language=language,
+            ),
             name=task_type,
             task_id=local_task_id,
         )
@@ -228,6 +294,7 @@ async def _dispatch(
         task_type,
         str(record_id),
         payload,
+        language=language,
         _job_id=job_id or str(record_id),
         _queue_name=QUEUE_NAME,
     )

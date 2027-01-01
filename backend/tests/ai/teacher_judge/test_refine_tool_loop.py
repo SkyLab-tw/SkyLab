@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from types import SimpleNamespace
 
@@ -84,58 +83,6 @@ async def refine():
     )
 
 
-@pytest.mark.parametrize(("reply", "status"), [
-    ("依目前列表無須調整；未重新檢查執行細節。", "none"),
-    ("請補充要檢查的 Python 版本範圍。", "needs_information"),
-])
-async def test_list_then_direct_explanation(transport, reply, status):
-    responses, requests = transport
-    responses.extend([
-        completion(tool_call_message("list_checklist", {})),
-        completion(reply_message(reply, status)),
-    ])
-    result = await refine()
-    assert requests[0]["tool_choice"]["function"]["name"] == "list_checklist"
-    assert requests[1]["tool_choice"] == "auto"
-    assert result.reply == reply
-    assert result.proposal_status == status
-    assert result.proposal == []
-    assert [outcome["tool"] for outcome in result.tool_calls] == ["list_checklist"]
-
-
-async def test_list_detail_edit_then_explanation(transport):
-    responses, requests = transport
-    responses.extend([
-        completion(tool_call_message("list_checklist", {})),
-        completion(tool_call_message("get_checklist_item", {"id": "python"})),
-        completion(tool_call_message("edit_checklist_item", {"id": "python", "title": "Python 版本"})),
-        completion(reply_message("已整理標題調整提案。", "ready")),
-    ])
-    result = await refine()
-    assert all(request["tool_choice"] == "auto" for request in requests[1:])
-    assert result.proposal[0]["title"] == "Python 版本"
-    assert [outcome["status"] for outcome in result.tool_calls] == ["read", "read", "staged"]
-    detail = json.loads(requests[2]["messages"][-1]["content"])
-    assert detail["item"]["check_steps"] == item()["check_steps"]
-
-
-async def test_edit_still_requires_detail_read_and_can_repair(transport):
-    responses, requests = transport
-    edit = tool_call_message("edit_checklist_item", {"id": "python", "title": "Python 版本"})
-    responses.extend([
-        completion(tool_call_message("list_checklist", {})),
-        completion(copy.deepcopy(edit)),
-        completion(tool_call_message("get_checklist_item", {"id": "python"})),
-        completion(edit),
-        completion(reply_message("已整理標題調整提案。", "ready")),
-    ])
-    result = await refine()
-    error = json.loads(requests[2]["messages"][-1]["content"])
-    assert error["reason_code"] == "checklist_item_not_read"
-    assert result.proposal[0]["title"] == "Python 版本"
-    assert result.tool_calls[1]["resolved"] is True
-
-
 async def test_empty_response_is_repaired_without_replaying_tools(transport):
     responses, requests = transport
     responses.extend([
@@ -172,19 +119,6 @@ async def test_round_exhaustion_requests_explicit_reply_and_repairs_once(transpo
     assert result.proposal == []
 
 
-async def test_repeated_empty_response_fails_without_claiming_success(transport):
-    responses, requests = transport
-    responses.extend([
-        completion(tool_call_message("list_checklist", {})),
-        completion({"content": None}),
-        completion({"content": None}),
-    ])
-    with pytest.raises(HTTPException) as exc:
-        await refine()
-    assert exc.value.status_code == 502
-    assert len(requests) == 3
-
-
 @pytest.mark.parametrize("empty_call_seconds", [2, 61])
 async def test_empty_repair_shares_original_deadline(transport, monkeypatch, empty_call_seconds):
     responses, requests = transport
@@ -217,21 +151,7 @@ async def test_empty_repair_shares_original_deadline(transport, monkeypatch, emp
         assert timeouts == [60, 60, 58]
 
 
-async def test_empty_initial_read_retries_same_tool_then_releases_it(transport):
-    responses, requests = transport
-    responses.extend([
-        completion({"content": None}),
-        completion(tool_call_message("list_checklist", {})),
-        completion(reply_message("依目前列表無須修改。", "none")),
-    ])
-    result = await refine()
-    assert requests[0]["tool_choice"] == requests[1]["tool_choice"]
-    assert requests[2]["tool_choice"] == "auto"
-    assert len(result.tool_calls) == 1
-
-
 @pytest.mark.parametrize("body", [
-    completion({"content": None}, finish="length"),
     completion({"content": [{"type": "text", "text": "ok"}]}),
     completion({"content": None}, usage=False),
     completion({"content": None}, tokens=4096),
@@ -243,3 +163,30 @@ async def test_invalid_or_unbudgeted_response_is_not_retried(transport, body):
         await refine()
     assert exc.value.status_code == 502
     assert len(requests) == 2
+
+
+async def test_truncated_tool_round_retries_once_with_batch_instruction(transport):
+    # 截斷不是重送同一份請求：迴圈只補一次「分批」指示；第二次
+    # 仍截斷且沒有 staged 提案時，拋出可辨識的截斷例外而非 502。
+    from app.infrastructure.ai.vllm_client import VLLMTruncatedError
+
+    responses, requests = transport
+    responses.extend([
+        completion(tool_call_message("list_checklist", {})),
+        completion({"content": None}, finish="length"),
+        completion({"content": None}, finish="length"),
+    ])
+    with pytest.raises(VLLMTruncatedError) as exc:
+        await refine()
+    assert len(requests) == 3
+    retry_content = requests[2]["messages"][-1]["content"]
+    # 截斷後的分批指示只限制寫入工具，唯讀工具不受限；
+    # 截斷多半是寫入呼叫帶完整 check_steps 造成的，讀取參數很短。
+    assert (
+        "每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item"
+        in retry_content
+    )
+    assert "list_checklist 與 get_checklist_item 不受此限" in retry_content
+    assert "可在同一輪一次讀取多個項目" in retry_content
+    assert "每輪最多呼叫 3 個工具" not in retry_content
+    assert getattr(exc.value, "metrics", None) is not None

@@ -79,13 +79,14 @@ export function useWireGuardOverviewQuery({ enabled = true, refetchInterval = LI
   });
 }
 
-/** 服務設定檔內容（編輯器：不輪詢、不因切回分頁重抓） */
+/** 服務設定檔內容（編輯器：不輪詢、不因切回分頁或網路重連重抓，免得背景重抓蓋掉未寫入的修改） */
 export function useGatewayServiceConfigQuery(service, { enabled = Boolean(service) } = {}) {
   return useQuery({
     queryKey: gatewayKeys.serviceConfig(service),
     queryFn: () => GatewayService.readServiceConfig(service),
     enabled,
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
 }
 
@@ -162,13 +163,40 @@ export function useGatewayCacheUpdater() {
     return queryClient.refetchQueries({ queryKey });
   };
   return {
-    setConfig(config) {
+    /* 存檔後就地換快取：先取消還在路上的讀取，存檔前送出的舊回應晚到時不能把剛存的設定蓋回去 */
+    async setConfig(config) {
+      const previous = queryClient.getQueryData(gatewayKeys.config);
+      await queryClient.cancelQueries({ queryKey: gatewayKeys.config });
       queryClient.setQueryData(gatewayKeys.config, config);
+      const connectionChanged = Boolean(previous) && (
+        previous.host !== config?.host
+        || previous.ssh_port !== config?.ssh_port
+        || previous.ssh_user !== config?.ssh_user
+      );
+      if (!connectionChanged) return;
+      /* 主機、埠或帳號換了，之前經舊主機查到的安裝狀態、服務狀態／設定／日誌、
+         WireGuard 摘要、憑證與平台入口狀態都不再適用；先取消還在路上的讀取再移除，
+         否則晚回來的回應會把舊主機的資料寫回快取 */
+      const hostDependentKeys = [
+        gatewayKeys.wireGuardOverview,
+        gatewayKeys.installStatus,
+        gatewayKeys.certificate,
+        gatewayKeys.certificateStatus,
+        gatewayKeys.platformEntry,
+        gatewayKeys.platformEntryStatus,
+        ["gateway", "serviceStatus"],
+        ["gateway", "serviceConfig"],
+        ["gateway", "serviceLogs"],
+      ];
+      await Promise.all(hostDependentKeys.map((queryKey) => queryClient.cancelQueries({ queryKey })));
+      hostDependentKeys.forEach((queryKey) => queryClient.removeQueries({ queryKey }));
     },
-    setCertificate(certificate) {
+    async setCertificate(certificate) {
+      await queryClient.cancelQueries({ queryKey: gatewayKeys.certificate });
       queryClient.setQueryData(gatewayKeys.certificate, certificate);
     },
-    setPlatformEntry(entry) {
+    async setPlatformEntry(entry) {
+      await queryClient.cancelQueries({ queryKey: gatewayKeys.platformEntry });
       queryClient.setQueryData(gatewayKeys.platformEntry, entry);
     },
     /** 寫入設定檔後，快取換成剛寫進去的內容（下次開分頁先顯示這份） */

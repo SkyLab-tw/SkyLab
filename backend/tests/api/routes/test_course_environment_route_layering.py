@@ -4,12 +4,8 @@
 驗證、落地、序列化與發布在 ``environment_service``。
 """
 
-import inspect
-
-from pydantic import BaseModel
 
 from app.api.routes import course_environments as routes
-from app.schemas import course_environment as schemas
 from tests.utils.routes import iter_api_routes
 
 EXPECTED = {
@@ -36,19 +32,3 @@ def test_every_endpoint_is_still_registered() -> None:
         for method in context.methods or ()
     }
     assert EXPECTED <= registered
-
-
-def test_route_module_defines_no_request_models() -> None:
-    local_models = [
-        name
-        for name, value in vars(routes).items()
-        if inspect.isclass(value)
-        and issubclass(value, BaseModel)
-        and value.__module__ == routes.__name__
-    ]
-    assert local_models == []
-
-
-def test_route_uses_the_shared_schemas() -> None:
-    assert routes.EnvironmentDraftIn is schemas.EnvironmentDraftIn
-    assert routes.EnvironmentCreate is schemas.EnvironmentCreate

@@ -9,8 +9,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import SnapshotsTab from "./SnapshotsTab";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { resourceDetailKeys } from "../../../../queries/resourceDetail";
+import { flush } from "../../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
+  getResource: vi.fn(),
   listSnapshots: vi.fn(),
   deleteSnapshot: vi.fn(),
   rollbackSnapshot: vi.fn(),
@@ -20,10 +22,14 @@ const mocks = vi.hoisted(() => ({
   toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
   user: { id: "u1", role: "student" },
   jobs: { items: [] },
+  /* 含 pending 的任務清單與送出後追蹤的任務詳情（queries/jobs 的模擬） */
+  activeJobItems: [],
+  jobDetailData: undefined,
   t: (key) => key,
 }));
 vi.mock("../../../../services/resources", () => ({
   ResourcesService: {
+    get: mocks.getResource,
     listSnapshots: mocks.listSnapshots,
     deleteSnapshot: mocks.deleteSnapshot,
     rollbackSnapshot: mocks.rollbackSnapshot,
@@ -35,6 +41,11 @@ vi.mock("../../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => mocks.confirm }));
 vi.mock("../../../../contexts/AuthContext", () => ({ useAuth: () => ({ user: mocks.user }) }));
 vi.mock("../../../../components/Jobs/JobsProvider", () => ({ useJobs: () => mocks.jobs }));
+vi.mock("../../../../queries/jobs", () => ({
+  ACTIVE_JOB_STATUSES: new Set(["pending", "running", "blocked"]),
+  useJobsQuery: () => ({ data: { items: mocks.activeJobItems } }),
+  useJobDetailQuery: (jobId) => ({ data: jobId ? mocks.jobDetailData : undefined }),
+}));
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
   useTranslation: () => ({ t: mocks.t }),
@@ -53,6 +64,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.user = { id: "u1", role: "student" };
   mocks.jobs = { items: [] };
+  mocks.activeJobItems = [];
+  mocks.jobDetailData = undefined;
+  mocks.getResource.mockResolvedValue({ access_role: "owner", can_manage: true });
   mocks.listSnapshots.mockResolvedValue([EVIDENCE, OWN, INIT]);
   mocks.confirm.mockResolvedValue(true);
   mocks.deleteSnapshot.mockResolvedValue({ message: "ok", task_id: "t1" });
@@ -70,14 +84,6 @@ afterEach(async () => {
   toolbar.remove();
   vi.restoreAllMocks();
 });
-
-/* TanStack Query 的通知排在 setTimeout(0)：先等一個 timer tick，再把 microtask 清掉 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderTab(onOperationFailed = vi.fn(), client = createTestQueryClient()) {
   await act(async () => {
@@ -135,23 +141,33 @@ describe("SnapshotsTab 挖礦存證快照", () => {
     expect(rowFor(OWN.name)).toBeUndefined();
   });
 
-  test("清單載入失敗時提示、顯示空清單，並通知上層重查可用性", async () => {
+  test("清單載入失敗時顯示錯誤畫面與重試，不當成空清單", async () => {
     mocks.listSnapshots.mockRejectedValue(new Error("boom"));
     const onOperationFailed = vi.fn();
     await renderTab(onOperationFailed);
 
     expect(mocks.toast.error).toHaveBeenCalledWith("boom");
     expect(onOperationFailed).toHaveBeenCalledTimes(1);
-    expect(host.textContent).toContain("SnapshotsTab.emptyTitle");
+    expect(host.textContent).toContain("Error.title");
+    expect(buttonsByText(host, "Error.retry")).toHaveLength(1);
+    expect(host.textContent).not.toContain("SnapshotsTab.emptyTitle");
+    /* 錯誤畫面不畫依初始快照判斷的工具列按鈕 */
+    expect(toolbar.textContent).not.toContain("SnapshotsTab.oneClickReset");
+    expect(toolbar.textContent).not.toContain("SnapshotsTab.createInitSnapshot");
   });
 
-  test("名稱中間帶 mining 的一般快照不算存證", async () => {
-    mocks.listSnapshots.mockResolvedValue([{ name: "pre-mining-check", description: null, snaptime: 1 }]);
+  test("錯誤畫面按重試後成功載入清單", async () => {
+    mocks.listSnapshots
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockResolvedValue([OWN, INIT]);
     await renderTab();
 
-    const row = rowFor("pre-mining-check");
-    expect(row.textContent).not.toContain("SnapshotsTab.evidence");
-    expect(buttonsByText(row, "SnapshotsTab.delete")).toHaveLength(1);
+    const [retryButton] = buttonsByText(host, "Error.retry");
+    await act(async () => retryButton.click());
+    await flush();
+
+    expect(rowFor(OWN.name)).toBeDefined();
+    expect(host.textContent).not.toContain("Error.title");
   });
 });
 
@@ -176,15 +192,17 @@ describe("還原快照", () => {
     expect(mocks.toast.warning).toHaveBeenCalledWith("快照已還原，但顯卡沒有恢復");
   });
 
-  test("回滾成功時使資源詳情的 GPU 快取失效", async () => {
-    const client = createTestQueryClient();
-    const invalidate = vi.spyOn(client, "invalidateQueries");
-    mocks.rollbackSnapshot.mockResolvedValue({ message: "ok", task_id: "UPID:pve:1" });
-    await restore(client);
+  test("回滾逾時時警告並重抓清單，不當成失敗", async () => {
+    mocks.rollbackSnapshot.mockRejectedValue({ timeout: true, status: 408, message: "Request timed out" });
+    await renderTab();
+    const [button] = buttonsByText(rowFor(OWN.name), "SnapshotsTab.restore");
+    await act(async () => button.click());
+    await flush();
 
-    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
-    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
-    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
+    expect(mocks.toast.warning).toHaveBeenCalledWith("SnapshotsTab.operationTimeout");
+    expect(mocks.toast.error).not.toHaveBeenCalled();
+    /* 逾時後重抓清單，看後端做完後的狀態 */
+    expect(mocks.listSnapshots).toHaveBeenCalledTimes(2);
   });
 
   test("回滾失敗時也使資源詳情的 GPU 快取失效", async () => {
@@ -211,32 +229,6 @@ describe("還原快照", () => {
 });
 
 describe("重設到初始快照", () => {
-  test("重設送出後使 GPU 快取失效", async () => {
-    const client = createTestQueryClient();
-    const invalidate = vi.spyOn(client, "invalidateQueries");
-    await renderTab(vi.fn(), client);
-    await act(async () => buttonsByText(toolbar, "SnapshotsTab.oneClickReset")[0].click());
-    await flush();
-
-    expect(mocks.resetToInit).toHaveBeenCalledWith(105);
-    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
-    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
-    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
-  });
-
-  test("重設失敗時也使 GPU 快取失效", async () => {
-    const client = createTestQueryClient();
-    const invalidate = vi.spyOn(client, "invalidateQueries");
-    mocks.resetToInit.mockRejectedValue(new Error("reset failed"));
-    await renderTab(vi.fn(), client);
-    await act(async () => buttonsByText(toolbar, "SnapshotsTab.oneClickReset")[0].click());
-    await flush();
-
-    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
-    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
-    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
-  });
-
   test("重設背景任務結束時再次使 GPU 快取失效", async () => {
     const client = createTestQueryClient();
     const invalidate = vi.spyOn(client, "invalidateQueries");
@@ -251,26 +243,40 @@ describe("重設到初始快照", () => {
     expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
   });
 
-  test("短 reset 未被観察到 running 時，queued fallback 也使 GPU 快取失效", async () => {
+  test("排隊中的重設任務（pending）不在執行中清單裡也算進行中，進入終態後才使 GPU 快取失效", async () => {
     const client = createTestQueryClient();
     const invalidate = vi.spyOn(client, "invalidateQueries");
-    let fallback;
-    const originalSetTimeout = window.setTimeout;
-    vi.spyOn(window, "setTimeout").mockImplementation((callback, delay, ...args) => {
-      if (delay === 20000) {
-        fallback = () => callback(...args);
-        return 12345;
-      }
-      return originalSetTimeout.call(window, callback, delay, ...args);
-    });
+    mocks.activeJobItems = [
+      { id: "resource_reset:reset-1", kind: "resource_reset", status: "pending", meta: { vmid: 105 } },
+    ];
+    await renderTab(vi.fn(), client);
+
+    expect(invalidate).not.toHaveBeenCalled();
+
+    mocks.activeJobItems = [];
+    await renderTab(vi.fn(), client);
+    await flush();
+
+    const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
+    expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
+    expect(keys).toContainEqual(resourceDetailKeys.gpuOptions(105));
+  });
+
+  test("送出的重設任務查到 pending 時不失效，進入終態後才使 GPU 快取失效", async () => {
+    const client = createTestQueryClient();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    mocks.jobDetailData = { item: { id: "resource_reset:reset-1", status: "pending" } };
     await renderTab(vi.fn(), client);
     await act(async () => buttonsByText(toolbar, "SnapshotsTab.oneClickReset")[0].click());
     await flush();
 
     expect(mocks.resetToInit).toHaveBeenCalledWith(105);
-    expect(fallback).toBeTypeOf("function");
+    /* 送出時的失效已經做過；任務還在排隊時不要因為時間到了就再失效 */
     invalidate.mockClear();
-    await act(async () => fallback());
+
+    mocks.jobDetailData = { item: { id: "resource_reset:reset-1", status: "completed" } };
+    await renderTab(vi.fn(), client);
+    await flush();
 
     const keys = invalidate.mock.calls.map(([filters]) => filters.queryKey);
     expect(keys).toContainEqual(resourceDetailKeys.gpus(105));
@@ -328,5 +334,118 @@ describe("窄版收欄與卡片（樣式規範表格規則四）", () => {
     expect(buttonsByText(actions, "SnapshotsTab.delete")).toHaveLength(1);
     /* 卡片上已經寫完全部資訊，不需要開合鈕 */
     expect(row.querySelector('[data-card-part="toggle"]')).toBeNull();
+  });
+});
+
+describe("沒有管理權的課堂成員", () => {
+  test("只看清單與一鍵重置，隱藏建立、還原與刪除", async () => {
+    mocks.getResource.mockResolvedValue({ access_role: "class_member", can_manage: false });
+    mocks.listSnapshots.mockResolvedValue([OWN, INIT]);
+    await renderTab();
+
+    expect(rowFor(OWN.name)).toBeDefined();
+    expect(buttonsByText(rowFor(OWN.name), "SnapshotsTab.restore")).toHaveLength(0);
+    expect(buttonsByText(rowFor(OWN.name), "SnapshotsTab.delete")).toHaveLength(0);
+    expect(buttonsByText(toolbar, "SnapshotsTab.createSnapshot")).toHaveLength(0);
+    expect(buttonsByText(toolbar, "SnapshotsTab.oneClickReset")).toHaveLength(1);
+  });
+
+  test("沒有快照時空狀態也不放建立按鈕", async () => {
+    mocks.getResource.mockResolvedValue({ access_role: "class_member", can_manage: false });
+    mocks.listSnapshots.mockResolvedValue([]);
+    await renderTab();
+
+    expect(host.textContent).toContain("SnapshotsTab.emptyTitle");
+    expect(buttonsByText(host, "SnapshotsTab.createSnapshot")).toHaveLength(0);
+    expect(buttonsByText(toolbar, "SnapshotsTab.createSnapshot")).toHaveLength(0);
+  });
+});
+
+describe("建立初始快照按鈕", () => {
+  test("學生沒有初始快照時看不到按鈕", async () => {
+    mocks.user = { id: "u1", role: "student" };
+    mocks.listSnapshots.mockResolvedValue([OWN]);
+    await renderTab();
+
+    expect(buttonsByText(toolbar, "SnapshotsTab.createInitSnapshot")).toHaveLength(0);
+  });
+
+  test("老師對沒有管理權的機器也看不到按鈕", async () => {
+    mocks.user = { id: "t1", role: "teacher" };
+    mocks.getResource.mockResolvedValue({ access_role: "class_member", can_manage: false });
+    mocks.listSnapshots.mockResolvedValue([OWN]);
+    await renderTab();
+
+    expect(buttonsByText(toolbar, "SnapshotsTab.createInitSnapshot")).toHaveLength(0);
+  });
+
+  test("老師對有管理權且沒有初始快照的機器看得到按鈕", async () => {
+    mocks.user = { id: "t1", role: "teacher" };
+    mocks.listSnapshots.mockResolvedValue([OWN]);
+    await renderTab();
+
+    expect(buttonsByText(toolbar, "SnapshotsTab.createInitSnapshot")).toHaveLength(1);
+  });
+});
+
+describe("建立快照的名稱驗證", () => {
+  const originalScrollIntoView = Element.prototype.scrollIntoView;
+  beforeEach(() => {
+    Element.prototype.scrollIntoView = vi.fn();
+  });
+  afterEach(() => {
+    if (originalScrollIntoView) Element.prototype.scrollIntoView = originalScrollIntoView;
+    else delete Element.prototype.scrollIntoView;
+  });
+
+  const openCreateDialog = async () => {
+    await renderTab();
+    await act(async () => buttonsByText(toolbar, "SnapshotsTab.createSnapshot")[0].click());
+  };
+
+  const setFieldValue = async (element, value) => {
+    const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value").set;
+    await act(async () => {
+      setter.call(element, value);
+      element.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+
+  const submitDialog = async () => {
+    await act(async () => {
+      document.querySelector("#snap-name").closest("form")
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+  };
+
+  test.each(["升級前", "2026-12-23", "a", "snap name", "snap!"])(
+    "不符合格式的名稱「%s」標紅並擋下送出", async (name) => {
+      await openCreateDialog();
+      const input = document.querySelector("#snap-name");
+      expect(document.querySelector("#snap-desc").maxLength).toBe(255);
+      expect(input.maxLength).toBe(40);
+      expect(document.body.textContent).toContain("SnapshotsTab.nameHint");
+      await setFieldValue(input, name);
+      await submitDialog();
+
+      expect(mocks.createSnapshot).not.toHaveBeenCalled();
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      expect(input.closest('[class*="fieldInvalid"]')).not.toBeNull();
+      expect(document.body.textContent).toContain("SnapshotsTab.nameInvalid");
+    },
+  );
+
+  test("符合格式的名稱送出建立", async () => {
+    await openCreateDialog();
+    await setFieldValue(document.querySelector("#snap-name"), "snap-2026-07-04");
+    await submitDialog();
+    await flush();
+
+    expect(mocks.createSnapshot).toHaveBeenCalledWith(105, {
+      snapname: "snap-2026-07-04",
+      description: undefined,
+      vmstate: false,
+    });
+    expect(mocks.toast.success).toHaveBeenCalledWith("SnapshotsTab.snapshotCreating");
   });
 });

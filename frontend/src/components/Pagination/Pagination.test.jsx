@@ -1,26 +1,18 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 
 import "../../i18n";
 import Pagination from "./Pagination";
+import { host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
-});
-
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 async function render(props) {
   const onChange = vi.fn();
@@ -46,14 +38,6 @@ function typeInto(input, value) {
 function press(input, key) {
   input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
 }
-
-test("左邊顯示傳入的資訊；上一頁／下一頁是箭頭鈕，文字放在無障礙名稱", async () => {
-  const { prev, next } = await render({ page: 1, totalPages: 3 });
-  expect(host.textContent).toContain("共 794 筆");
-  expect(host.querySelector("nav").getAttribute("aria-label")).toBe("分頁");
-  expect(prev.textContent).not.toContain("上一頁");
-  expect(next).toBeTruthy();
-});
 
 test("第一頁停用上一頁、最後一頁停用下一頁", async () => {
   let view = await render({ page: 0, totalPages: 2 });

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -98,7 +99,17 @@ def test_vm_counts_skip_templates_and_non_guests() -> None:
     assert counts == {"a": 1, "b": 1}
 
 
-def test_connection_names_falls_back_to_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+class _FakeSession:
+    def __init__(self) -> None:
+        self.rollbacks = 0
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+
+def test_connection_names_falls_back_to_empty(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     monkeypatch.setattr(
         ms.proxmox_node_repo, "get_node_connection_names", lambda _s: {"a": "lab"}
     )
@@ -108,7 +119,32 @@ def test_connection_names_falls_back_to_empty(monkeypatch: pytest.MonkeyPatch) -
         raise RuntimeError("db gone")
 
     monkeypatch.setattr(ms.proxmox_node_repo, "get_node_connection_names", broken)
-    assert ms._connection_names(object()) == {}  # type: ignore[arg-type]
+    session = _FakeSession()
+    with caplog.at_level(logging.ERROR, logger=ms.__name__):
+        assert ms._connection_names(session) == {}  # type: ignore[arg-type]
+    assert session.rollbacks == 1
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and errors[-1].exc_info is not None
+    assert "connection names" in errors[-1].getMessage()
+
+
+def test_thresholds_falls_back_with_log_and_rollback(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(*, session: Any) -> Any:
+        raise RuntimeError("db gone")
+
+    monkeypatch.setattr(ms.governance_repo, "get_governance_config", broken)
+    session = _FakeSession()
+    with caplog.at_level(logging.ERROR, logger=ms.__name__):
+        thresholds = ms._thresholds(session)  # type: ignore[arg-type]
+
+    assert thresholds.cpu == 90
+    assert thresholds.memory == 90
+    assert session.rollbacks == 1
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and errors[-1].exc_info is not None
+    assert "thresholds" in errors[-1].getMessage()
 
 
 def test_get_node_rrd_validates_and_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,7 +216,7 @@ def test_local_collect_rechecks_fresh_cache_under_lock(
 
 
 def test_local_collect_failure_returns_stale_or_raises(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     def broken() -> Any:
         raise RuntimeError("PVE unavailable")
@@ -188,8 +224,12 @@ def test_local_collect_failure_returns_stale_or_raises(
     monkeypatch.setattr(ms, "_collect_overview_with_worker_session", broken)
     _store(_overview(), 1000.0)
     monkeypatch.setattr(ms, "time", _Clock([1030.0]))
-    assert ms._get_or_collect_local_overview().data_status == "stale"
+    with caplog.at_level(logging.ERROR, logger=ms.__name__):
+        assert ms._get_or_collect_local_overview().data_status == "stale"
     assert ms._local_overview_refreshing is False
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and errors[-1].exc_info is not None
+    assert "stale local cache" in errors[-1].getMessage()
 
     with ms._local_overview_condition:
         ms._local_overview_entry = None

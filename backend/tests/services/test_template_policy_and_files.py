@@ -291,6 +291,10 @@ def _reconfigure(monkeypatch: pytest.MonkeyPatch, password: str | None) -> dict:
     monkeypatch.setattr(
         clone_service.proxmox_ops, "update_config", fake_update_config
     )
+    # 改記憶體時要讀克隆機現況確認 balloon；這裡的母機沒有設 balloon
+    monkeypatch.setattr(
+        clone_service.proxmox_ops, "get_config", lambda *a, **kw: {}
+    )
     monkeypatch.setattr(
         clone_service.proxmox_ops, "resize_disk", lambda *a, **kw: None
     )
@@ -347,7 +351,10 @@ async def test_create_template_rejects_requires_gpu_for_lxc(
     monkeypatch.setattr(
         template_service.template_repo, "is_pve_vmid_in_trash", lambda **kw: False
     )
-    session = SimpleNamespace(get=lambda *_args, **_kwargs: None)
+    session = SimpleNamespace(
+        get=lambda *_args, **_kwargs: None,
+        exec=lambda *_args, **_kwargs: SimpleNamespace(first=lambda: None),
+    )
     monkeypatch.setattr(
         template_service.proxmox_ops,
         "find_resource",
@@ -461,10 +468,12 @@ def test_add_attachment_rejects_oversize(
 def test_add_attachment_rejects_over_count_limit(
     owned_template: VMTemplate, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # 上限要算回收桶裡的檔案，檢查走 _template_attachments(include_trashed=True)
     monkeypatch.setattr(
         template_service,
-        "list_attachments",
-        lambda **kw: [SimpleNamespace()] * template_files.ATTACHMENT_MAX_COUNT,
+        "_template_attachments",
+        lambda *args, **kw: [SimpleNamespace()]
+        * template_files.ATTACHMENT_MAX_COUNT,
     )
 
     with pytest.raises(BadRequestError, match="上限"):
@@ -656,6 +665,29 @@ def test_lxc_templates_are_not_offered_as_vm_sources(
     monkeypatch.setattr(provisioning_service, "_template_ostype", lambda vm: "l26")
 
     assert [item.vmid for item in provisioning_service.get_vm_templates()] == [9002]
+
+
+def test_vm_templates_without_name_from_offline_node_stay_listed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """節點離線時 PVE 只回 vmid/node/status=unknown，name 來自該節點的統計
+    資料會缺席；缺 name 的範本不能讓整份清單拋 KeyError，退回 VMID 當名稱。"""
+    from app.services.proxmox import provisioning_service
+
+    monkeypatch.setattr(
+        provisioning_service.proxmox_service,
+        "get_vm_templates",
+        lambda: [
+            {"vmid": 9002, "type": "qemu", "name": "ubuntu", "node": "pve1"},
+            {"vmid": 9003, "type": "qemu", "status": "unknown", "node": "pve3"},
+        ],
+    )
+    monkeypatch.setattr(provisioning_service, "_template_ostype", lambda vm: "l26")
+
+    templates = provisioning_service.get_vm_templates()
+
+    assert [item.vmid for item in templates] == [9002, 9003]
+    assert templates[1].name == "9003"
 
 
 # ---------------------------------------------------------------------------

@@ -7,21 +7,25 @@ include:
     env_file: ./vllm-service/litellm/.env
 
 x-backend-env: &backend-env
-  DOMAIN: ${DOMAIN}
   FRONTEND_HOST: ${FRONTEND_HOST?Variable not set}
-  ENVIRONMENT: ${ENVIRONMENT}
+  ENVIRONMENT: ${ENVIRONMENT:?Variable not set}
   ENABLE_SIGNUP: ${ENABLE_SIGNUP:-true}
   GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
   BACKEND_CORS_ORIGINS: ${BACKEND_CORS_ORIGINS}
   SECRET_KEY: ${SECRET_KEY:?Variable not set}
   FIRST_SUPERUSER: ${FIRST_SUPERUSER?Variable not set}
   FIRST_SUPERUSER_PASSWORD: ${FIRST_SUPERUSER_PASSWORD?Variable not set}
-  SMTP_HOST: ${SMTP_HOST:-mailcatcher}
+  # 不可補 mailcatcher／範例寄件者當預設值：SMTP_HOST 與 EMAILS_FROM_EMAIL
+  # 留空時後端要能判定「未設定寄信」（emails_enabled 為 False），否則正式環境
+  # 沒設 SMTP 也會誤判已啟用、去連不存在的 MailCatcher。本機要用 MailCatcher
+  # 時在 .env 明寫 SMTP_HOST=mailcatcher、SMTP_PORT=1025、SMTP_TLS=false 與
+  # EMAILS_FROM_EMAIL。
+  SMTP_HOST: ${SMTP_HOST:-}
   SMTP_PORT: ${SMTP_PORT:-1025}
   SMTP_TLS: ${SMTP_TLS:-false}
   SMTP_USER: ${SMTP_USER}
   SMTP_PASSWORD: ${SMTP_PASSWORD}
-  EMAILS_FROM_EMAIL: ${EMAILS_FROM_EMAIL:-noreply@example.com}
+  EMAILS_FROM_EMAIL: ${EMAILS_FROM_EMAIL:-}
   # 應用程式一律經 PgBouncer（transaction pooling）連 DB；prestart 的 alembic
   # 例外，直連 db（見 prestart 服務的 environment 覆寫）。
   POSTGRES_SERVER: pgbouncer
@@ -31,12 +35,8 @@ x-backend-env: &backend-env
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD?Variable not set}
   REDIS_ENABLED: ${REDIS_ENABLED:-true}
   REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
-  PROXMOX_HOST: ${PROXMOX_HOST}
-  PROXMOX_USER: ${PROXMOX_USER}
-  PROXMOX_PASSWORD: ${PROXMOX_PASSWORD}
-  PROXMOX_VERIFY_SSL: ${PROXMOX_VERIFY_SSL:-false}
-  PROXMOX_ISO_STORAGE: ${PROXMOX_ISO_STORAGE}
-  PROXMOX_DATA_STORAGE: ${PROXMOX_DATA_STORAGE}
+  # PVE 連線（PROXMOX_*）已改存資料庫，後端不再讀這些環境變數；不在這裡
+  # 傳入，避免每次執行都印未設定警告、誤導管理員以為漏填連線。
   SENTRY_DSN: ${SENTRY_DSN}
   # 容器內預設輸出 JSON 日誌（docker logs 不帶 ANSI 色碼；監控 stack 的 Loki 靠它
   # 解析 level／request_id）。.env 明確設 LOG_JSON=false 時照舊。
@@ -145,9 +145,11 @@ services:
   # -------------------------
   # PgBouncer（連線池）
   # -------------------------
-  # backend 的 SQLAlchemy pool 上限 50、worker 再一份，直接打 Postgres 很快就
+  # backend 的 SQLAlchemy pool 上限 60、worker 再一份，直接打 Postgres 很快就
   # 撞 max_connections；PgBouncer 以 transaction pooling 把幾百條客戶端連線
-  # 收斂成幾十條 server 連線。程式碼層的配合：
+  # 收斂成幾十條 server 連線。server 池（DEFAULT_POOL_SIZE 60）要 ≥ backend
+  # 客戶端池上限，否則客戶端拿到連線後還要在這裡等 server 連線，觸發
+  # query_wait_timeout；RESERVE_POOL_SIZE 給 worker 尖峰與直連工具。程式碼層的配合：
   #   - advisory lock 一律用 *_xact_* 版本（交易結束自動釋放，不會殘留在
   #     回到池裡的 server 連線上）
   #   - 不用 SET／LISTEN／temp table 等跨交易的 session 狀態
@@ -169,8 +171,8 @@ services:
       AUTH_TYPE: scram-sha-256
       POOL_MODE: transaction
       MAX_CLIENT_CONN: 500
-      DEFAULT_POOL_SIZE: 25
-      MIN_POOL_SIZE: 5
+      DEFAULT_POOL_SIZE: 60
+      MIN_POOL_SIZE: 10
       RESERVE_POOL_SIZE: 10
       RESERVE_POOL_TIMEOUT: 3
       MAX_DB_CONNECTIONS: 150
@@ -218,8 +220,8 @@ services:
   mailcatcher:
     image: schickling/mailcatcher
     logging: *default-logging
-    # SMTP_HOST 預設就是 mailcatcher（見 x-backend-env），所以它必須跟著起來；
-    # 正式環境在 .env 設真正的 SMTP_HOST 後，這個容器只是閒置，不對外暴露。
+    # 本機開發在 .env 明寫 SMTP_HOST=mailcatcher 時才會收到信（見 x-backend-env）；
+    # 正式環境設真正的 SMTP_HOST 後，這個容器只是閒置，不對外暴露。
     restart: unless-stopped
     ports:
 
@@ -249,6 +251,11 @@ services:
       # migration（DDL、長交易）不經連線池，直連 Postgres
       POSTGRES_SERVER: db
       POSTGRES_PORT: 5432
+    # 與 backend 掛同一批上傳檔 volume：有的 migration 會讀寫上傳的檔案
+    # （tjsrc01 複製 AI 導師評分表的原檔），少掛會讀不到原檔、寫出的檔案也留不住
+    volumes:
+      - app-upload-data:/app/data
+      - app-course-file-data:/app/backend/data
     depends_on:
       db:
         condition: service_healthy
@@ -277,10 +284,19 @@ services:
       - .env
     environment:
       <<: *backend-env
-    # LDAP／AD 使用私有 CA 時才需要：掛入 CA 憑證並在 .env 設
-    # LDAP_CA_CERT_FILE=/app/certs/campus-ca.pem（worker 也要掛，見 website/guides/deployment.md）
-    # volumes:
-    #   - ./certs:/app/certs:ro
+    # 使用者上傳的檔案只存在這兩個目錄（資料庫只有檔名與大小），不掛 volume 的話
+    # 容器一重建就全部消失。程式的兩個資料根目錄各掛一個；prestart、backend、worker
+    # 三個服務要掛一樣的。備份見 website/operations/backup.md，既有部署第一次升級到
+    # 有這兩個 volume 的版本時，要先把檔案搬進來，見 website/operations/upgrade.md。
+    volumes:
+      # 範本附件、頭像、AI 導師的檔案與附件
+      - app-upload-data:/app/data
+      # 班級週次教材、教學環境文件
+      - app-course-file-data:/app/backend/data
+      # LDAP／AD 或 SMTP 使用私有 CA 時才需要：掛入 CA 憑證並在 .env 設
+      # LDAP_CA_CERT_FILE=/app/certs/campus-ca.pem、
+      # SMTP_CA_CERT_FILE=/app/certs/smtp-ca.pem（worker 也要掛，見 website/guides/deployment.md）
+      # - ./certs:/app/certs:ro
     depends_on:
       pgbouncer:
         condition: service_healthy
@@ -293,6 +309,10 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    # 關閉時背景執行器先等 30 秒、逾時才取消任務並排空 SSH 執行緒，
+    # Docker 預設的 10 秒寬限會在取消送達前就 SIGKILL，run 會停在
+    # running 等啟動回收；寬限要比背景執行器的等待時間長。
+    stop_grace_period: 90s
     # The included LiteLLM gateway shares the skylab network:
     # AI_API_BASE_URL / LITELLM_RUNTIME_BASE_URL use http://litellm:4000.
     networks:
@@ -314,10 +334,14 @@ services:
       - .env
     environment:
       <<: *backend-env
-    # LDAP／AD 使用私有 CA 時才需要：與 backend 掛同一份 CA 憑證
-    # （.env 的 LDAP_CA_CERT_FILE=/app/certs/campus-ca.pem 兩邊共用）
-    # volumes:
-    #   - ./certs:/app/certs:ro
+    # 與 backend 掛同一批上傳檔 volume：刪除範本在 worker 執行，要連附件一起刪
+    volumes:
+      - app-upload-data:/app/data
+      - app-course-file-data:/app/backend/data
+      # LDAP／AD 或 SMTP 使用私有 CA 時才需要：與 backend 掛同一份 CA 憑證
+      # （.env 的 LDAP_CA_CERT_FILE=/app/certs/campus-ca.pem 與
+      # SMTP_CA_CERT_FILE=/app/certs/smtp-ca.pem 兩邊共用）
+      # - ./certs:/app/certs:ro
     depends_on:
       pgbouncer:
         condition: service_healthy
@@ -354,13 +378,14 @@ services:
       dockerfile: frontend/Dockerfile
       args:
         VITE_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
-        ENABLE_SIGNUP: ${ENABLE_SIGNUP:-true}
         # 前端 Sentry（瀏覽器端錯誤）；留空＝不載入 SDK
         VITE_SENTRY_DSN: ${VITE_SENTRY_DSN:-}
         VITE_SENTRY_ENVIRONMENT: ${ENVIRONMENT:-local}
         VITE_SENTRY_RELEASE: ${SENTRY_RELEASE:-}
         # 帳號設定「關於」分頁顯示的 commit（CI 部署會帶 GITHUB_SHA）
         SOURCE_COMMIT: ${SOURCE_COMMIT:-}
+        # 修改版部署時，「關於」分頁的原始碼／授權連結改指自己的 repo；留空＝上游預設
+        SKYLAB_REPO_URL: ${SKYLAB_REPO_URL:-}
     ports:
       # Localhost only — public traffic goes through nginx (:80).
       # 容器內是非 root 的 nginx，聽 8080。
@@ -498,8 +523,10 @@ services:
       - loki-data:/loki
     networks:
       - skylab
+    # grafana/loki:3.7.9 是 distroless 映像，沒有 shell、wget 或 curl；
+    # 用映像自帶的 loki -health 檢查就緒狀態。
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3100/ready"]
+      test: ["CMD", "/usr/bin/loki", "-health"]
       interval: 30s
       timeout: 5s
       retries: 5
@@ -530,13 +557,43 @@ services:
   # InfluxDB 2：接收 Proxmox VE 內建 Metric Server 推送的節點／VM／儲存指標
   # （PVE → Datacenter → Metric Server → InfluxDB，不經過 SkyLab 後端）。
   # PVE 節點要連得到這裡，所以要在 .env 把 INFLUXDB_BIND_ADDRESS 改成內網 IP
-  # 並換掉預設 token，見 website/guides/monitoring.md。
+  # 並換掉預設密碼與 token，見 website/guides/monitoring.md。密碼與 token
+  # 只在第一次啟動時寫入 influxdb-data volume，之後改 .env 不會更換已
+  # 初始化的密碼與 token，處理步驟也在 monitoring.md。
   # -------------------------
   influxdb:
     image: influxdb:2.9-alpine
     logging: *default-logging
     profiles: ["monitoring"]
     restart: unless-stopped
+    # 綁到非 loopback 位址時，管理員密碼與 token 若仍是預設值或範例值
+    # （.env.example 的 changethis-*）就拒絕啟動，免得同網段的人用公開的
+    # 預設值連進來；只綁 127.0.0.1 的本機開發不受影響。密碼與 token 只在
+    # 第一次啟動時採用，之後改 .env 不會更換已初始化 volume 裡的密碼與
+    # token，拒絕啟動的訊息會說明要怎麼換。
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        case "$${INFLUXDB_BIND_ADDRESS:-127.0.0.1}" in
+          127.0.0.1|localhost|::1|"") ;;
+          *)
+            case "$${DOCKER_INFLUXDB_INIT_PASSWORD:-}" in
+              ""|change-this-influxdb-password|changethis-influxdb|changethis)
+                echo "Refusing to start InfluxDB bound to $${INFLUXDB_BIND_ADDRESS} with a default or empty admin password; set a unique INFLUXDB_ADMIN_PASSWORD. An already-initialized influxdb-data volume keeps the password and token from first setup, so changing .env alone does not replace them: while bound to 127.0.0.1, use the influx CLI to create a new operator token, switch the CLI to the new token, reset the admin password and finally delete the old token, or delete both the influxdb-data and influxdb-config volumes and reinitialize (existing metrics are lost). See website/guides/monitoring.md." >&2
+                exit 1
+                ;;
+            esac
+            case "$${DOCKER_INFLUXDB_INIT_ADMIN_TOKEN:-}" in
+              ""|change-this-influxdb-token|changethis-influxdb-token|changethis)
+                echo "Refusing to start InfluxDB bound to $${INFLUXDB_BIND_ADDRESS} with a default or empty admin token; set a unique INFLUXDB_ADMIN_TOKEN. An already-initialized influxdb-data volume keeps the password and token from first setup, so changing .env alone does not replace them: while bound to 127.0.0.1, use the influx CLI to create a new operator token, switch the CLI to the new token, reset the admin password and finally delete the old token, or delete both the influxdb-data and influxdb-config volumes and reinitialize (existing metrics are lost). See website/guides/monitoring.md." >&2
+                exit 1
+                ;;
+            esac
+            ;;
+        esac
+        exec /entrypoint.sh "$$@"
+      - influxdb
     environment:
       DOCKER_INFLUXDB_INIT_MODE: setup
       DOCKER_INFLUXDB_INIT_USERNAME: ${INFLUXDB_ADMIN_USER:-admin}
@@ -545,6 +602,7 @@ services:
       DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUXDB_BUCKET:-proxmox}
       DOCKER_INFLUXDB_INIT_RETENTION: ${INFLUXDB_RETENTION:-30d}
       DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUXDB_ADMIN_TOKEN:-change-this-influxdb-token}
+      INFLUXDB_BIND_ADDRESS: ${INFLUXDB_BIND_ADDRESS:-127.0.0.1}
       INFLUXD_REPORTING_DISABLED: "true"
     volumes:
       - influxdb-data:/var/lib/influxdb2
@@ -646,6 +704,8 @@ services:
 volumes:
   app-db-data:
   app-redis-data:
+  app-upload-data:
+  app-course-file-data:
   prometheus-data:
   grafana-data:
   loki-data:

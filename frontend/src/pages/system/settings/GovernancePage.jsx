@@ -15,7 +15,7 @@ import { useUnsavedChangesGuard } from "../../../contexts/UnsavedChangesContext"
 
 /**
  * 資源政策（系統管理 → 資源政策）：上半是治理設定——閾值警告 / TTL 回收 / 閒置偵測 /
- * 自動判斷 / 反挖礦 / 快照治理 / 克隆併發 / 班級補加學生，單一儲存鍵送出全部欄位；
+ * 自動判斷 / 反挖礦 / 快照治理 / 克隆併發 / 班級補加學生，單一儲存鍵只送有變更的欄位；
  * 中間是配額——全域預設上限與個別使用者覆寫（QuotasSection）；
  * 最後是 AI API——依角色的帳號額度（AiQuotaCard）與各模型的每人上限（AiModelLimitsSection）。各卡各自儲存。
  * 2026-09 從「系統設定」的分頁拆成獨立頁面；2026-10 把原本獨立的「配額」頁併進來（/quotas 也導向這裡）；
@@ -163,10 +163,16 @@ function GovernanceForm({ onDirtyChange }) {
     e.preventDefault();
     setSaving(true);
     try {
-      const updated = await GovernanceService.updateConfig(form);
+      /* 只送與基準值不同的欄位：頁面開著期間別人改過的設定不被整份舊值蓋回去 */
+      const patch = {};
+      for (const key of ALL_KEYS) {
+        if (form[key] !== baseline[key]) patch[key] = form[key];
+      }
+      const updated = await GovernanceService.updateConfig(patch);
       governanceCache.setConfig(updated);
+      /* 回應缺的欄位保留基準值（後端回整份設定時等於全數更新） */
       const next = {};
-      for (const key of ALL_KEYS) next[key] = updated[key];
+      for (const key of ALL_KEYS) next[key] = updated[key] !== undefined ? updated[key] : baseline[key];
       setForm(next);
       setBaseline(next);
       toast.success(t("GovernanceTab.toastSaved"));
@@ -194,6 +200,7 @@ function GovernanceForm({ onDirtyChange }) {
               <input
                 type="checkbox"
                 checked={Boolean(form[toggle.key])}
+                disabled={saving}
                 onChange={(e) => setField(toggle.key, e.target.checked)}
               />
               <span>{toggle.label}</span>
@@ -213,6 +220,7 @@ function GovernanceForm({ onDirtyChange }) {
                     step={field.step ?? 1}
                     value={form[field.key]}
                     onChange={(e) => setField(field.key, e.target.valueAsNumber)}
+                    disabled={saving}
                     required
                   />
                   {field.hint && <em className={styles.fieldHint}>{field.hint}</em>}

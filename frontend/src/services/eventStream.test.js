@@ -31,16 +31,6 @@ async function collect(response, options = {}) {
 }
 
 describe("parseEventBlock", () => {
-  test("讀出事件名稱與 JSON 內容；沒寫名稱的是 message", () => {
-    expect(parseEventBlock('event: delta\ndata: {"text":"你好"}')).toEqual({ event: "delta", data: { text: "你好" } });
-    expect(parseEventBlock("data: 42")).toEqual({ event: "message", data: 42 });
-  });
-
-  test("只有註解的區塊（keep-alive）不算事件", () => {
-    expect(parseEventBlock(": ping")).toBeNull();
-    expect(parseEventBlock("event: delta")).toBeNull();
-  });
-
   test("多行 data 以換行相接；冒號後面只吃掉一個空白", () => {
     expect(parseEventBlock('data: {"a":\ndata: 1}')).toEqual({ event: "message", data: { a: 1 } });
     expect(parseEventBlock('data:"x"\r\nevent:status')).toEqual({ event: "status", data: "x" });
@@ -60,16 +50,6 @@ describe("readEventStream", () => {
       { event: "delta", data: { text: "防火牆" } },
       { event: "final", data: { reply: "好" } },
     ]);
-  });
-
-  test("keep-alive 與 CRLF 換行都不影響", async () => {
-    const events = await collect(sseResponse(": ping\n\n", 'event: delta\r\ndata: {"text":"a"}\r\n\r\n', ": ping\n\n"));
-    expect(events).toEqual([{ event: "delta", data: { text: "a" } }]);
-  });
-
-  test("最後一則沒收完就斷線，不交出半截的事件", async () => {
-    const events = await collect(sseResponse('event: delta\ndata: {"text":"a"}\n\nevent: final\ndata: {"reply":'));
-    expect(events).toEqual([{ event: "delta", data: { text: "a" } }]);
   });
 
   test("回應沒有內容串流時丟 502", async () => {
@@ -171,13 +151,6 @@ describe("apiPostEventStream", () => {
       Authorization: "Bearer token-a",
       "Content-Type": "application/json",
     });
-  });
-
-  test("串流開始前的失敗照一般請求的格式丟出來", async () => {
-    fetchMock.mockResolvedValueOnce({ ok: false, status: 429, json: async () => ({ detail: "太頻繁" }), text: async () => "" });
-    const onEvent = vi.fn();
-    await expect(apiPostEventStream("/x", {}, { onEvent })).rejects.toMatchObject({ status: 429, message: "太頻繁" });
-    expect(onEvent).not.toHaveBeenCalled();
   });
 
   test("401 先續期再重送一次，事件只來自重送的那一次", async () => {

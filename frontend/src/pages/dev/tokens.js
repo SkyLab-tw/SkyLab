@@ -26,10 +26,28 @@ export function parseThemeTokens(source = themesSource) {
   let group = null;
   let inBlock = false;
   let blocksSeen = 0;
+  let headerSeenInBlock = false;
+  /* 值寫成多行的宣告：先收名稱與開頭的值，累積到出現分號才輸出這一筆 */
+  let pending = null;
 
   const pushGroup = (title, note = "") => {
     group = { title, note, tokens: [] };
     groups.push(group);
+  };
+
+  const pushToken = (name, value) => {
+    /* body 區塊沒有分組標頭，依名稱分開：--shadow 開頭歸 Shadows，其餘歸 Body，
+       避免 --color-track、--color-overlay 被誤歸進陰影 */
+    if (blocksSeen === 2 && !headerSeenInBlock) {
+      const isShadow = name.startsWith("--shadow");
+      const title = isShadow ? "Shadows" : "Body";
+      if (!group || group.title !== title) {
+        pushGroup(title, isShadow ? "淺色模式的陰影定義在 body 區塊，色調跟著主色走" : "");
+      }
+    } else if (!group) {
+      pushGroup("Tokens");
+    }
+    group.tokens.push({ name, value });
   };
 
   for (const rawLine of source.split(/\r?\n/)) {
@@ -38,25 +56,42 @@ export function parseThemeTokens(source = themesSource) {
       if (/^(:root|body)\s*\{/.test(line)) {
         inBlock = true;
         blocksSeen += 1;
-        if (blocksSeen === 2) pushGroup("Shadows", "淺色模式的陰影定義在 body 區塊，色調跟著主色走");
+        headerSeenInBlock = false;
       }
       continue;
     }
     if (line.startsWith("}")) {
+      pending = null;
       inBlock = false;
       if (blocksSeen >= 2) break;
       continue;
     }
+    if (pending) {
+      const semiIndex = line.indexOf(";");
+      if (semiIndex !== -1) {
+        if (line.slice(0, semiIndex)) pending.parts.push(line.slice(0, semiIndex));
+        const { name, parts } = pending;
+        pending = null;
+        pushToken(name, parts.join(" ").trim().replace(/\s+/g, " "));
+      } else if (line) {
+        pending.parts.push(line);
+      }
+      continue;
+    }
     const header = line.match(GROUP_HEADER);
     if (header) {
+      headerSeenInBlock = true;
       const { title, note } = splitHeader(header[1]);
       pushGroup(title, note);
       continue;
     }
-    const token = line.match(/^(--[a-z0-9-]+)\s*:\s*([^;]+);/i);
+    const token = line.match(/^(--[a-z0-9-]+)\s*:\s*(.*)$/i);
     if (token) {
-      if (!group) pushGroup("Tokens");
-      group.tokens.push({ name: token[1], value: token[2].trim() });
+      if (token[2].includes(";")) {
+        pushToken(token[1], token[2].split(";")[0].trim());
+      } else {
+        pending = { name: token[1], parts: token[2] ? [token[2]] : [] };
+      }
     }
   }
   return groups.filter((g) => g.tokens.length > 0);

@@ -247,7 +247,8 @@ def test_create_lxc_rolls_back_whole_machine_when_start_fails(
     assert direct_create["rolled_back"] == [("pve1", 401, "lxc")]
     assert direct_create["released"] == [401]
     session.rollback.assert_called()
-    session.commit.assert_not_called()
+    # 只有送出建立前那次（VMID 與 IP 的預留，上面已釋放），沒有提交資源紀錄
+    session.commit.assert_called_once()
 
 
 def test_create_lxc_initial_write_and_cleanup_stay_leased(

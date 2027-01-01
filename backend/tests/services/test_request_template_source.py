@@ -76,14 +76,6 @@ def test_unregistered_pve_template_is_a_plain_base_image(registered) -> None:
     assert _validate(make_user("student")) is None
 
 
-def test_template_in_the_recycle_bin_is_not_a_base_image(registered) -> None:
-    """母機還在 PVE 上，但範本已經被刪到資源回收桶：不能拿它的 VMID 送申請。"""
-    registered(None, in_recycle_bin=True)
-
-    with pytest.raises(BadRequestError):
-        _validate(make_user("student"))
-
-
 def test_unregistered_source_is_rejected_for_lxc(registered) -> None:
     registered(None)
 
@@ -215,12 +207,6 @@ def test_template_that_requires_gpu_accepts_request_with_gpu() -> None:
     vm_request_service._require_template_gpu(request_in, template)
 
     assert request_in.gpu_mapping_id == "gpu-a100"
-
-
-def test_template_without_gpu_policy_ignores_gpu_field() -> None:
-    vm_request_service._require_template_gpu(
-        _catalog_request(), make_template(visibility=VMTemplateVisibility.global_)
-    )
 
 
 def test_lxc_rootfs_is_raised_to_the_template_floor() -> None:

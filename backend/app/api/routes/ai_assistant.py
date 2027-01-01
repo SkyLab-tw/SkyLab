@@ -6,11 +6,14 @@ from collections.abc import AsyncIterable
 from fastapi import APIRouter, Depends
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
+from app.ai.assistant.knowledge import page_text_key
+from app.ai.assistant.localize import localized
 from app.ai.assistant.schemas import AssistantChatRequest, SurfacePublic
 from app.ai.assistant.service import chat_stream, teacher_takes_courses
 from app.ai.assistant.surfaces import get_surfaces_for_user
 from app.api.deps import CurrentUser, SessionDep
 from app.api.deps.rate_limit import rate_limit_by_user
+from app.core.i18n import get_current_language
 
 logger = logging.getLogger(__name__)
 
@@ -71,11 +74,13 @@ def list_surfaces(
     修課：老師在別人班上修課時也會列出來。
     """
     enrolled = teacher_takes_courses(session, current_user)
+    lang = get_current_language()
     return [
         SurfacePublic(
             id=surface.id,
             path=surface.path,
-            title=surface.title,
+            # 標題照請求語言顯示（前端面板直接用它當頁名）；沒有翻譯時沿用中文
+            title=localized(page_text_key(surface.id, "title"), lang, surface.title),
             purpose=surface.purpose,
             when_to_use=surface.when_to_use,
             has_fields=bool(surface.elements),

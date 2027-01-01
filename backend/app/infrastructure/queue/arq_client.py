@@ -7,6 +7,7 @@ worker 端由 arq CLI 依 WorkerSettings 自行建池。
 from __future__ import annotations
 
 import logging
+from urllib.parse import parse_qs, unquote, urlparse
 
 from arq import create_pool
 from arq.connections import ArqRedis, RedisSettings
@@ -22,7 +23,38 @@ _pool: ArqRedis | None = None
 
 
 def get_redis_settings() -> RedisSettings:
-    return RedisSettings.from_dsn(settings.REDIS_URL)
+    parsed = RedisSettings.from_dsn(settings.REDIS_URL)
+    # arq 的 from_dsn 直接使用 urlparse 的 username／password，不做百分號解碼；
+    # redis-py 的 from_url 會解碼，同一條 REDIS_URL 兩邊認證結果因此不一致。
+    # 密碼含 @、/、# 等字元時 URL 內必須寫成 %40 這類形式，arq 會拿未解碼
+    # 的字串去認證而 WRONGPASS。這裡補上解碼，讓兩邊用同一個實際密碼。
+    if parsed.username:
+        parsed.username = unquote(parsed.username)
+    if parsed.password:
+        parsed.password = unquote(parsed.password)
+    if parsed.unix_socket_path:
+        parsed.unix_socket_path = unquote(parsed.unix_socket_path)
+    # from_dsn 只讀 db 查詢參數，其餘（rediss 的 TLS 憑證等）全部丟掉；
+    # parse_qs 已對查詢值做百分號解碼，與 redis-py 的行為一致。
+    query = parse_qs(urlparse(settings.REDIS_URL).query)
+    for name in (
+        "ssl_ca_certs",
+        "ssl_certfile",
+        "ssl_keyfile",
+        "ssl_ca_data",
+        "ssl_cert_reqs",
+    ):
+        if query.get(name):
+            setattr(parsed, name, query[name][0])
+    if query.get("ssl_check_hostname"):
+        raw = query["ssl_check_hostname"][0].lower()
+        if raw in ("1", "true", "yes", "on"):
+            parsed.ssl_check_hostname = True
+        elif raw in ("0", "false", "no", "off"):
+            parsed.ssl_check_hostname = False
+        else:
+            raise ValueError(f"Invalid ssl_check_hostname value: {raw!r}")
+    return parsed
 
 
 async def init_arq_pool() -> None:

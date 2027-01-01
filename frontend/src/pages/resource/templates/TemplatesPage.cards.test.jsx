@@ -2,12 +2,12 @@
 /* 窄版（useTableFit）：表格區放得下就照表格收欄；手機收到底仍放不下改成一個範本一張卡片：
    名稱＋VMID、狀態徽章、⋮，類型、可見範圍、版本點卡片原地展開（範本沒有詳情頁） */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import TemplatesPage from "./TemplatesPage";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -40,15 +40,6 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 let tableWidth;
-let host;
-let root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -58,17 +49,14 @@ beforeEach(() => {
     configurable: true,
     get() { return this.parentElement?.getAttribute("data-guide") === "templates-table" ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   notifyManager.setScheduler((cb) => setTimeout(cb, 0));
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 const TEMPLATE = {
   id: 1,
@@ -140,6 +128,42 @@ test("手機（表格區約 325px）：一張卡片只有名稱＋VMID、狀態�
     "VM",
     "TemplatesPage.visibilityGlobal",
     "TemplatesPage.versionLabel:3",
+    "Ubuntu 24.04 基本映像",
+  ]);
+});
+
+test("表格模式：錯誤原因的 title 帶全文，滑鼠移上去看得到被截掉的部分", async () => {
+  const errorMessage = "轉換失敗：磁碟空間不足，詳細原因請看背景任務紀錄（這段很長，欄位放不下）";
+  tableWidth = 1000;
+  mocks.list.mockResolvedValue({ data: [{ ...TEMPLATE, status: "failed", error_message: errorMessage }] });
+  await act(async () => { root.render(withQueryClient(<TemplatesPage />)); });
+  await flush();
+  const errorEl = [...host.querySelectorAll("p")].find((p) => p.textContent === errorMessage);
+  expect(errorEl).not.toBeUndefined();
+  expect(errorEl.getAttribute("title")).toBe(errorMessage);
+});
+
+test("手機卡片展開：錯誤原因完整列出，不只顯示一行", async () => {
+  const errorMessage = "轉換失敗：磁碟空間不足，詳細原因請看背景任務紀錄（這段很長，欄位放不下）";
+  tableWidth = 325;
+  mocks.list.mockResolvedValue({ data: [{ ...TEMPLATE, status: "failed", error_message: errorMessage }] });
+  await act(async () => { root.render(withQueryClient(<TemplatesPage />)); });
+  await flush();
+  const name = cardCells()[0];
+  await act(async () => { name.click(); });
+  const details = host.querySelector("[data-card-part='details']");
+  expect([...details.querySelectorAll("dt")].map((dt) => dt.textContent)).toEqual([
+    "TemplatesPage.columnType",
+    "TemplatesPage.columnVisibility",
+    "TemplatesPage.columnVersion",
+    "TemplatesPage.cardError",
+    "TemplatesPage.cardDescription",
+  ]);
+  expect([...details.querySelectorAll("dd")].map((dd) => dd.textContent)).toEqual([
+    "VM",
+    "TemplatesPage.visibilityGlobal",
+    "TemplatesPage.versionLabel:3",
+    errorMessage,
     "Ubuntu 24.04 基本映像",
   ]);
 });

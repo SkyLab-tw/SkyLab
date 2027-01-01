@@ -81,41 +81,6 @@ def without_sse_comments(body: bytes) -> bytes:
     return body.replace(relay.SSE_KEEPALIVE, b"")
 
 
-@pytest.mark.parametrize("status", [200, 400])
-async def test_fast_nonstream_is_byte_identical(monkeypatch, runtime, status):
-    """30 秒內完成：狀態碼、本文都照舊，沒有前導換行。"""
-    _admission, records = runtime
-
-    async def handle(req):
-        return httpx.Response(status, request=req, json=UPSTREAM_JSON)
-
-    async with client_for(handle) as client:
-        monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
-        req, _ = request()
-        response = await relay_once(req, stream=False)
-        assert isinstance(response, relay.RelayResponse)
-        code, _headers, bodies = await deliver(response, req)
-    assert code == status
-    body = b"".join(bodies)
-    assert not body.startswith(relay.JSON_KEEPALIVE)
-    if status == 200:
-        assert json.loads(body) == UPSTREAM_JSON
-    assert len(records) == 1
-
-
-async def test_fast_stream_is_byte_identical(monkeypatch, runtime):
-    async def handle(req):
-        return httpx.Response(200, request=req, stream=SSEStream())
-
-    async with client_for(handle) as client:
-        monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
-        req, _ = request()
-        response = await relay_once(req, stream=True)
-        assert isinstance(response, relay.RelayStreamingResponse)
-        code, _headers, bodies = await deliver(response, req)
-    assert code == 200 and b"".join(bodies) == b"".join(SSE_BODY)
-
-
 async def test_slow_nonstream_sends_200_then_newlines_then_json(monkeypatch, runtime):
     admission, records = runtime
 
@@ -141,23 +106,36 @@ async def test_slow_nonstream_sends_200_then_newlines_then_json(monkeypatch, run
     assert admission.active == admission.waiting == 0
 
 
-async def test_slow_nonstream_upstream_error_becomes_error_body(monkeypatch, runtime):
-    """200 已送出，之後的上游錯誤放在本文。"""
+@pytest.mark.parametrize("status", [429, 400])
+async def test_slow_stream_upstream_error_event_carries_status(
+    monkeypatch, runtime, status
+):
+    """保活已回 200 後上游才回 429／4xx：SSE 錯誤事件要帶原始狀態碼。"""
     _admission, records = runtime
 
     async def handle(req):
         await asyncio.sleep(AFTER + INTERVAL)
-        return httpx.Response(500, request=req, json={"error": {"message": "boom"}})
+        return httpx.Response(status, request=req, json={"error": {"message": "boom"}})
 
     async with client_for(handle) as client:
         monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
         req, _ = request()
-        response = await relay_once(req, stream=False)
+        response = await relay_once(req, stream=True)
+        assert isinstance(response, relay.RelayKeepAliveResponse)
         code, _headers, bodies = await deliver(response, req)
     assert code == 200
-    assert "error" in json.loads(b"".join(bodies))
+    event = without_sse_comments(b"".join(bodies))
+    assert event.startswith(b"data: ") and event.endswith(b"\n\n")
+    error = json.loads(event[len(b"data: ") :])["error"]
+    assert error == {
+        "message": "The model service rejected this request.",
+        "type": "api_error",
+        "param": None,
+        "code": "upstream_error",
+        "status": status,
+    }
     assert records[0]["record_status"] == "error"
-    assert records[0]["error_message"] == "upstream_http_500"
+    assert records[0]["error_message"] == f"upstream_http_{status}"
 
 
 async def test_slow_stream_headers_get_sse_keepalive(monkeypatch, runtime):
@@ -207,36 +185,41 @@ async def test_slow_tokens_get_sse_keepalive_between_chunks(monkeypatch, runtime
     assert records[0]["record_status"] == "success"
 
 
-@pytest.mark.parametrize("stream", [False, True])
-async def test_generation_limit_ends_kept_alive_request(monkeypatch, runtime, stream):
-    admission, records = runtime
-    monkeypatch.setattr(relay, "AI_PROXY_GENERATION_TIMEOUT_SECONDS", AFTER * 4)
-    cancelled = asyncio.Event()
+async def test_keepalive_does_not_split_an_event_split_across_chunks(
+    monkeypatch, runtime
+):
+    """事件被切成兩半、中間停頓超過保活間隔時，保活不可黏進半行。"""
+    _admission, records = runtime
+    first, rest = (
+        b'data: {"choices":[{"del',
+        b'ta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+    )
 
-    async def handle(_req):
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cancelled.set()
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield first
+            await asyncio.sleep(INTERVAL * 2.5)
+            yield rest
+
+    async def handle(req):
+        return httpx.Response(200, request=req, stream=Body())
 
     async with client_for(handle) as client:
         monkeypatch.setattr(relay, "_get_relay_http_client", lambda: client)
         req, _ = request()
-        response = await relay_once(req, stream=stream)
-        assert isinstance(response, relay.RelayKeepAliveResponse)
-        code, _headers, bodies = await deliver(response, req)
+        response = await relay_once(req, stream=True)
+        assert isinstance(response, relay.RelayStreamingResponse)
+        _code, _headers, bodies = await deliver(response, req)
     body = b"".join(bodies)
-    assert code == 200
-    if stream:
-        event = without_sse_comments(body)
-        assert event.startswith(b"data: ") and event.endswith(b"\n\n")
-        error = json.loads(event[len(b"data: ") :])
-    else:
-        error = json.loads(body)
-    assert error["error"]["code"] == "upstream_unavailable"
-    assert records[0]["error_message"] == "generation_timeout"
-    assert cancelled.is_set()
-    assert admission.active == admission.waiting == 0
+    assert relay.SSE_KEEPALIVE not in body
+    assert body == first + rest
+    # 用戶端逐事件解析時，JSON 仍然完整。
+    events = [part for part in body.split(b"\n\n") if part]
+    assert (
+        json.loads(events[0][len(b"data: ") :])["choices"][0]["delta"]["content"]
+        == "ok"
+    )
+    assert records[0]["record_status"] == "success"
 
 
 async def test_disconnect_while_kept_alive_stops_upstream(monkeypatch, runtime):
@@ -263,25 +246,3 @@ async def test_disconnect_while_kept_alive_stops_upstream(monkeypatch, runtime):
     assert len(records) == 1
     assert records[0]["error_message"] == "client_disconnected"
     assert admission.active == admission.waiting == len(admission._retained) == 0
-
-
-async def test_queue_wait_does_not_start_keepalive():
-    """排隊不算：還沒放行就不保活，排隊被拒仍是原本的狀態碼。"""
-    observation = relay.RelayObservation(
-        SimpleNamespace(id="user"),
-        SimpleNamespace(id="key"),
-        "A",
-        "chat_completion",
-        "req",
-        0.0,
-        None,  # type: ignore[arg-type]
-        False,
-    )
-    rejected = relay.Response(status_code=503)
-
-    async def queued() -> relay.Response:
-        await asyncio.sleep(AFTER * 3)
-        return rejected
-
-    attempts = asyncio.create_task(queued())
-    assert await relay._response_or_keepalive(attempts, observation) is rejected

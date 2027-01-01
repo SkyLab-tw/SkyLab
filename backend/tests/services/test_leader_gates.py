@@ -13,14 +13,9 @@ from app.services.notification import web_push_service
 from app.services.scheduling import leader
 
 
-@pytest.fixture(scope="session")
-def _seed_first_superuser() -> None:
-    """純單元測試，不需要測試資料庫。"""
-
-
 def _fake_lock(acquired: bool, seen: list[int]):
     @contextmanager
-    def _lock(key: int = leader.SCHEDULER_LEADER_LOCK_KEY):
+    def _lock(key: int = leader.SCHEDULER_LEADER_LOCK_KEY, **_kwargs: Any):
         seen.append(key)
         yield acquired
 
@@ -62,6 +57,29 @@ async def test_run_push_notifier_passes_leader_gate(
 
     assert captured["leader_gate"] is web_push_service.push_notifier_leader_gate
     assert captured["interval_seconds"] == web_push_service.PUSH_POLL_SECONDS
+
+
+async def test_run_push_notifier_releases_lease_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released: list[int] = []
+
+    async def fake_scheduler(**_kwargs: Any) -> None:
+        return None
+
+    from app.domain.scheduling import runner
+
+    monkeypatch.setattr(web_push_service, "is_available", lambda: True)
+    monkeypatch.setattr(runner, "run_polling_scheduler", fake_scheduler)
+    monkeypatch.setattr(
+        leader,
+        "release_leader_lease",
+        lambda key: released.append(key),
+    )
+
+    await web_push_service.run_push_notifier(asyncio.Event())
+
+    assert released == [leader.PUSH_NOTIFIER_LEADER_LOCK_KEY]
 
 
 def test_wireguard_tick_skips_reconcile_when_not_leader(

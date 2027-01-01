@@ -51,6 +51,11 @@ def _bearer_api_key(authorization: str) -> str:
     api_key = authorization.removeprefix("Bearer ").strip()
     if not api_key:
         raise AIAPIKeyRejected("api_key_required")
+    # 平台核發的金鑰都是 token_urlsafe 的 ASCII 字元；標頭以 latin-1 解碼，
+    # 尾端夾了非 ASCII 字元的金鑰不可能對得上任何有效金鑰，先擋掉，
+    # 不要讓它走到 secrets.compare_digest 拋 TypeError 變成 500。
+    if not api_key.isascii():
+        raise AIAPIKeyRejected("invalid_or_revoked")
     return api_key
 
 
@@ -95,7 +100,8 @@ def get_current_user_by_ai_api_key(
                 "Failed to decrypt AI API credential %s", cand.id, exc_info=True
             )
             continue
-        if secrets.compare_digest(decrypted_key, api_key):
+        # 以 bytes 比較：str 版只接受 ASCII，非 ASCII 字元會拋 TypeError
+        if secrets.compare_digest(decrypted_key.encode(), api_key.encode()):
             credential = cand
             break
 

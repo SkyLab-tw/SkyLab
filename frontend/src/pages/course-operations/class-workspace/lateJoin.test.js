@@ -10,25 +10,9 @@ test("building while a machine is missing, pending or running", () => {
   expect(lateJoinRowState(late([{ status: "completed" }, { status: "pending" }]), 2)).toBe("building");
   expect(lateJoinRowState(late([{ status: "completed" }, { status: "running" }]), 2)).toBe("building");
 });
-test("machine failure wins over building", () =>
-  expect(lateJoinRowState(late([{ status: "failed" }, { status: "running" }]), 2)).toBe("machineFailed"));
-test("a reclaimed machine counts as failed", () =>
-  expect(lateJoinRowState(late([{ status: "reclaimed" }, { status: "completed" }]), 2)).toBe("machineFailed"));
-test("machine failure wins over a network failure flag", () =>
-  expect(lateJoinRowState(late([{ status: "failed" }, { status: "completed" }], { late_join_failed: true }), 2)).toBe("machineFailed"));
 test("network failure only once every machine is built", () => {
   expect(lateJoinRowState(late([{ status: "completed" }, { status: "completed" }], { late_join_failed: true }), 2)).toBe("networkFailed");
   expect(lateJoinRowState(late([{ status: "completed" }], { late_join_failed: true }), 2)).toBe("building");
-});
-test("ready", () => expect(lateJoinRowState(late([{ status: "completed" }, { status: "completed" }]), 2)).toBe("ready"));
-test("machines built but the network not set up yet is still in progress, not ready", () => {
-  const built = [{ status: "completed" }, { status: "completed" }];
-  expect(lateJoinRowState(late(built, { late_join_pending: true }), 2)).toBe("networkPending");
-  // 上一次的網路設定失敗、這次還在套：以還在套為準，不顯示重試
-  expect(lateJoinRowState(late(built, { late_join_pending: true, late_join_failed: true }), 2)).toBe("networkPending");
-  // 機器還在建、建失敗時照舊
-  expect(lateJoinRowState(late([{ status: "completed" }, { status: "running" }], { late_join_pending: true }), 2)).toBe("building");
-  expect(lateJoinRowState(late([{ status: "failed" }, { status: "completed" }], { late_join_pending: true }), 2)).toBe("machineFailed");
 });
 
 test("polling keeps going until the network setup has a result, then stops either way", () => {

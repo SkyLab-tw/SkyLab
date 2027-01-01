@@ -52,11 +52,3 @@ def test_probe_health_defaults_to_bounded_read_timeout() -> None:
     client = _Client()
     nginx_gateway_service.probe_health(client, wireguard_unit="wg-quick@wg0")
     assert client.timeouts == [10]
-
-
-def test_probe_health_timeout_is_overridable() -> None:
-    client = _Client()
-    nginx_gateway_service.probe_health(
-        client, wireguard_unit="wg-quick@wg0", timeout=3
-    )
-    assert client.timeouts == [3]

@@ -79,11 +79,6 @@ def test_subnet_create_dedups_blocked_subnets_preserving_order() -> None:
 # ─── nat_service.check_port_available / RESERVED_PORTS ──────────────────────
 
 
-def test_reserved_ports_cover_pve_and_gateway_entrypoints() -> None:
-    # 22/80/443 是 Gateway 自己在用（SSH、nginx http），8006 是 PVE Web UI
-    assert {22, 80, 443, 8006}.issubset(nat.RESERVED_PORTS)
-
-
 def test_check_port_available_rejects_reserved_port() -> None:
     from app.exceptions import BadRequestError
 

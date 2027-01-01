@@ -48,6 +48,8 @@ export default function ConsoleHeader({
   const [menuOpen, setMenuOpen] = useState(false);
   const collapsedRef = useRef(false);
   const menuOpenRef = useRef(false);
+  /* 選單開著期間被略過的量測（寬度或文字變過）：關閉時才補量一次 */
+  const remeasureOnCloseRef = useRef(false);
   collapsedRef.current = collapsed;
   menuOpenRef.current = menuOpen;
 
@@ -60,6 +62,39 @@ export default function ConsoleHeader({
     const el = titleRef.current;
     return Boolean(el) && el.scrollWidth > el.clientWidth + 1;
   };
+
+  /* 影響放不下判斷的文字：名稱、狀態文字與各動作的圖示、標籤、是否帶字與可否收進 ⋮ */
+  const fitSignature = JSON.stringify([
+    title,
+    statusLabel,
+    actions.map((action) => [action.key, action.icon, action.label, action.showLabel, action.collapsible]),
+  ]);
+
+  // ⋮ 不見時（例如斷線拿掉可收進的動作）選單不可能再開：把開著的狀態歸零，
+  // 否則重連時選單會自己彈出來，menuOpenRef 也會一直擋住重新量測
+  useEffect(() => {
+    if (!showMore) setMenuOpen(false);
+  }, [showMore]);
+
+  // 文字變短時標題列外框寬度不變，ResizeObserver 不會觸發：簽章變了就試著展開，
+  // layout effect 會在放不下時收回去。選單開著時先不動，關閉時下面的 effect 補量
+  useEffect(() => {
+    if (menuOpenRef.current) {
+      remeasureOnCloseRef.current = true;
+      return;
+    }
+    if (!collapsedRef.current) return;
+    setCollapsed(false);
+  }, [fitSignature]);
+
+  // 選單關著之後再量一次：開著選單期間寬度或文字變過的量測被略過，關閉時補上，
+  // 免得收合狀態一直留到下一次視窗寬度變化；沒變過就不動
+  useEffect(() => {
+    if (menuOpen || !remeasureOnCloseRef.current) return;
+    remeasureOnCloseRef.current = false;
+    if (collapsedRef.current) setCollapsed(false);
+    else if (cramped()) setCollapsed(true);
+  }, [menuOpen]);
 
   // 每次照常排出來之後量一次：放不下就收（在畫面更新前完成，不會先閃出被擠掉的名稱）
   useLayoutEffect(() => {
@@ -76,7 +111,11 @@ export default function ConsoleHeader({
       const width = Math.round(entries[0]?.contentRect?.width ?? header.clientWidth);
       if (width === lastWidth) return;
       lastWidth = width;
-      if (menuOpenRef.current) return;
+      // 選單開著時不量，但記下有變過：關閉時由上面的 effect 補量一次
+      if (menuOpenRef.current) {
+        remeasureOnCloseRef.current = true;
+        return;
+      }
       if (collapsedRef.current) setCollapsed(false);
       else if (cramped()) setCollapsed(true);
     });
@@ -90,7 +129,11 @@ export default function ConsoleHeader({
     if (!fonts?.addEventListener) return undefined;
     let alive = true;
     const remeasure = () => {
-      if (!alive || menuOpenRef.current) return;
+      if (!alive) return;
+      if (menuOpenRef.current) {
+        remeasureOnCloseRef.current = true;
+        return;
+      }
       if (collapsedRef.current) setCollapsed(false);
       else if (cramped()) setCollapsed(true);
     };
@@ -141,11 +184,16 @@ export default function ConsoleHeader({
         </button>
       ))}
 
-      {showMore && (
+      {/* ⋮ 一直渲染、展開時只藏起來：收合狀態來回切換時節點不換，
+          焦點與按下的那一下都不會因為按鈕被卸載重建而掉掉
+          （.iconBtn 的 display 會蓋過 hidden 的預設樣式，所以連 inline 樣式一起藏） */}
+      {collapsible.length > 0 && (
         <button
           ref={moreRef}
           type="button"
           className={styles.iconBtn}
+          hidden={!showMore}
+          style={showMore ? undefined : { display: "none" }}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           aria-controls={menuOpen ? menuId : undefined}

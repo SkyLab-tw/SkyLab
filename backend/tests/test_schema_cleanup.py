@@ -3,19 +3,12 @@
 import pytest
 from pydantic import ValidationError
 
-from app.schemas import firewall as firewall_schemas
 from app.schemas.firewall import (
     PortSpec,
     PublishedServiceCreate,
     PublishedServiceRef,
 )
 from app.schemas.resource import LXCCreateResponse, VMCreateResponse
-from app.schemas.reverse_proxy import ReverseProxyRulePublic
-
-
-def test_reverse_proxy_rule_public_lives_in_reverse_proxy_schema() -> None:
-    assert not hasattr(firewall_schemas, "ReverseProxyRulePublic")
-    assert ReverseProxyRulePublic.__module__ == "app.schemas.reverse_proxy"
 
 
 @pytest.mark.parametrize("model", [PortSpec, PublishedServiceRef, PublishedServiceCreate])

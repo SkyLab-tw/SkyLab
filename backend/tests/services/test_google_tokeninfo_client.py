@@ -9,11 +9,20 @@ from app.infrastructure.google import tokeninfo
 
 
 class _FakeResponse:
-    def __init__(self, status_code: int, data: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        data: Any = None,
+        *,
+        json_error: Exception | None = None,
+    ) -> None:
         self.status_code = status_code
         self._data = data
+        self._json_error = json_error
 
-    def json(self) -> dict[str, Any]:
+    def json(self) -> Any:
+        if self._json_error is not None:
+            raise self._json_error
         return self._data
 
 
@@ -70,6 +79,65 @@ async def test_fetch_raises_network_error_on_request_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_client(monkeypatch, httpx.ConnectError("boom"))
+
+    with pytest.raises(tokeninfo.GoogleTokenInfoNetworkError):
+        await tokeninfo.fetch_id_token_info("tok")
+
+
+async def test_fetch_raises_rejected_on_invalid_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 查詢字串超過 65536 字元時 httpx 在送出前丟 InvalidURL（不是
+    # RequestError 的子類別）；過長的 token 應當成無效 token，而不是 500。
+    _patch_client(
+        monkeypatch, httpx.InvalidURL("URL component query too long")
+    )
+
+    with pytest.raises(tokeninfo.GoogleTokenInfoRejected) as exc_info:
+        await tokeninfo.fetch_id_token_info("x" * 70000)
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize("status_code", [429, 500, 502, 503])
+async def test_fetch_raises_network_error_on_rate_limit_or_5xx(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    # Google 限流或暫時故障不是 token 無效，必須跟 Rejected 分開。
+    _patch_client(monkeypatch, _FakeResponse(status_code, {"error": "boom"}))
+
+    with pytest.raises(tokeninfo.GoogleTokenInfoNetworkError):
+        await tokeninfo.fetch_id_token_info("tok")
+
+
+@pytest.mark.parametrize("status_code", [403, 404])
+async def test_fetch_raises_rejected_on_other_non_200(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    _patch_client(monkeypatch, _FakeResponse(status_code, {"error": "bad"}))
+
+    with pytest.raises(tokeninfo.GoogleTokenInfoRejected) as exc_info:
+        await tokeninfo.fetch_id_token_info("bad")
+
+    assert exc_info.value.status_code == status_code
+
+
+async def test_fetch_raises_network_error_on_non_json_200(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_client(
+        monkeypatch,
+        _FakeResponse(200, json_error=ValueError("Expecting value")),
+    )
+
+    with pytest.raises(tokeninfo.GoogleTokenInfoNetworkError):
+        await tokeninfo.fetch_id_token_info("tok")
+
+
+async def test_fetch_raises_network_error_on_non_object_json_200(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_client(monkeypatch, _FakeResponse(200, ["not", "an", "object"]))
 
     with pytest.raises(tokeninfo.GoogleTokenInfoNetworkError):
         await tokeninfo.fetch_id_token_info("tok")

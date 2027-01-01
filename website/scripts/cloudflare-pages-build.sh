@@ -6,6 +6,7 @@
 #   Build command: bash website/scripts/cloudflare-pages-build.sh
 #   Build output directory: website/.vitepress/dist
 #   Environment variables: BUN_VERSION=1.4.4, SKIP_DEPENDENCY_INSTALL=1
+# The Node.js version comes from .node-version in the repository root.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -18,13 +19,13 @@ fi
 # The REST API page renders the backend's OpenAPI schema, exported with the backend's locked
 # dependencies. The build image has no uv; install a pinned one.
 if ! command -v uv >/dev/null 2>&1; then
-  curl -LsSf https://astral.sh/uv/0.9.28/install.sh | UV_NO_MODIFY_PATH=1 sh
+  curl -LsSf https://astral.sh/uv/0.13.5/install.sh | UV_NO_MODIFY_PATH=1 sh
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
 (
   cd backend
-  uv sync --frozen --python 3.11
+  uv sync --frozen --python 3.15
   # The app is imported, not started; these values only satisfy the settings loader
   # (see backend/scripts/export_openapi.py).
   SECRET_KEY=docs-build-secret-key-not-for-production-32 \

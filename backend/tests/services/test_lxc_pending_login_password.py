@@ -12,8 +12,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
-from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session
 
 from app.core.security import decrypt_value, encrypt_value
 from app.repositories import resource as resource_repo
@@ -22,16 +21,12 @@ from app.services.resource import resource_service
 from app.services.template import clone_service
 from app.utils.login_password import hash_login_password
 from tests.utils.login_password import hash_matches
+from tests.utils.sqlite import sqlite_engine
 
 
 @pytest.fixture()
 def db() -> Iterator[Session]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    SQLModel.metadata.create_all(engine)
+    engine = sqlite_engine()
     with Session(engine) as session:
         yield session
     engine.dispose()

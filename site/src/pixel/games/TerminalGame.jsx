@@ -6,34 +6,23 @@ import { useEmit } from "./useEmit";
 const HOST = "ct-2481";
 const PROMPT = `root@${HOST}:~#`;
 const HINTS = ["whoami", "ls", "uname -a", "hostname"];
-const WIN_AFTER = 3;
 
 /**
  * 第 6 關：打開就是真的機器。照實際系統：LXC 容器在瀏覽器開「終端機」（登入帳號是 root），
  * VM 則是「控制台」（VNC 桌面）。這裡是假的容器終端機，可以打幾個指令（或點提示）；
- * 成功跑過三種指令就過關。只在前端回應，不連任何機器。
- * preview：示意畫面，已經打過 whoami 與 ls。
+ * 只在前端回應，不連任何機器。
  */
-export default function TerminalGame({ onWin, onEvent, preview = false }) {
+export default function TerminalGame({ onEvent }) {
   const emit = useEmit(onEvent);
   const { t } = useTranslation("pixel");
   const [lines, setLines] = useState(() => [
     { kind: "out", text: `Debian GNU/Linux 13 ${HOST} tty1` },
     { kind: "out", text: t("terminal.welcome") },
-    ...(preview
-      ? [
-          { kind: "cmd", text: "whoami" },
-          { kind: "out", text: "root" },
-          { kind: "cmd", text: "ls" },
-          { kind: "out", text: "homework/  lab-03.py  notes.md  README.txt" },
-        ]
-      : []),
   ]);
   const [input, setInput] = useState("");
   const [used, setUsed] = useState(() => new Set());
   const bodyRef = useRef(null);
   const inputRef = useRef(null);
-  const won = useRef(false);
 
   useEffect(() => {
     const body = bodyRef.current;
@@ -81,14 +70,7 @@ export default function TerminalGame({ onWin, onEvent, preview = false }) {
     );
     if (out) emit("cmd", cmd);
     if (out && cmd !== "help") {
-      setUsed((prev) => {
-        const next = new Set(prev).add(cmd);
-        if (next.size >= WIN_AFTER && !won.current) {
-          won.current = true;
-          onWin?.();
-        }
-        return next;
-      });
+      setUsed((prev) => new Set(prev).add(cmd));
     }
   };
 

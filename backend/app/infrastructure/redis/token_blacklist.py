@@ -5,10 +5,12 @@ expiry, so revoked tokens are forgotten automatically once they would
 have expired anyway.
 
 Redis 不可用時的行為依環境而定：local 維持 fail-open（本機沒有 Redis 也
-要能開發），非 local 則視為「無法確認這張 token 有沒有被撤銷」，一律當成
-已撤銷處理（呼叫端會回 401）。撤銷名單只存在 Redis 裡，fail-open 等於登出
-與 refresh 輪替在正式環境形同虛設。``token_version`` 只能整批作廢某使用者
-的所有 token，補不上單張 jti 的撤銷。
+要能開發），非 local 則視為「無法確認這張 token 有沒有被撤銷」，丟
+``RevocationUnavailableError``（HTTP 503），不可當成已撤銷回 401——
+「無法確認」和「確定失效」若共用 401，前端會把暫時性的 Redis 中斷誤判成
+憑證失效、清掉 token 強制登出。撤銷名單只存在 Redis 裡，fail-open 等於
+登出與 refresh 輪替在正式環境形同虛設。``token_version`` 只能整批作廢某
+使用者的所有 token，補不上單張 jti 的撤銷。
 """
 
 from __future__ import annotations
@@ -22,9 +24,24 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     Redis = Any  # type: ignore[assignment]
 
+from app.core.i18n import t
+from app.exceptions import AppError, AuthenticationError
 from app.infrastructure.redis.client import redis_failures_are_fatal
 
 logger = logging.getLogger(__name__)
+
+
+class RevocationUnavailableError(AuthenticationError):
+    """撤銷狀態查不到：這不是憑證失效，而是暫時無法確認。
+
+    HTTP 503（由全域 ``AppError`` handler 依 ``status_code`` 回應），前端
+    會保留 token 稍後重試，不會清掉 session。繼承 ``AuthenticationError``
+    只是讓 WebSocket 認證路徑沿用既有的 1008 關閉處理（那條路徑沒有
+    HTTP 狀態可回），並不表示這張 token 已失效。
+    """
+
+    def __init__(self, message: str) -> None:
+        AppError.__init__(self, message, 503)
 
 _KEY_PREFIX = "revoked_jti:"
 _REVOKED_VALUE = "1"
@@ -65,24 +82,25 @@ async def revoke_jti(redis: Redis | None, jti: str, exp_unix: int) -> bool:
 async def is_jti_revoked(redis: Redis | None, jti: str) -> bool:
     """Check whether a JWT ID has been revoked.
 
-    非 local 環境查不到名單就回 True（呼叫端回 401）：撤銷狀態無法確認時，
-    放行等於把已登出的 token 當成有效。local 維持 fail-open。
+    非 local 環境查不到名單就丟 ``RevocationUnavailableError``（503）：
+    撤銷狀態無法確認時，放行等於把已登出的 token 當成有效，但回 401 又會
+    把暫時性的 Redis 中斷誤報成憑證失效。local 維持 fail-open。
     """
     if redis is None:
         if redis_failures_are_fatal():
             logger.error(
-                "Redis unavailable — treating jti=%s as revoked (fail-closed)", jti
+                "Redis unavailable — revocation status unknown for jti=%s", jti
             )
-            return True
+            raise RevocationUnavailableError(t("auth.revocationUnavailable"))
         return False
     try:
         return bool(await redis.exists(f"{_KEY_PREFIX}{jti}"))
     except Exception as exc:
         if redis_failures_are_fatal():
             logger.error(
-                "Failed to check revocation for jti=%s (rejecting): %s", jti, exc
+                "Failed to check revocation for jti=%s (status unknown): %s", jti, exc
             )
-            return True
+            raise RevocationUnavailableError(t("auth.revocationUnavailable")) from exc
         logger.error(
             "Failed to check revocation for jti=%s (allowing): %s", jti, exc
         )
@@ -108,14 +126,15 @@ async def mark_refresh_token_used(
     timestamp under ``refresh_used:<jti>``; later exchanges of the same
     token are only tolerated within ``grace_seconds`` (concurrent tabs),
     otherwise the token is treated as revoked。非 local 沒有 Redis 就無從判斷
-    是否重用，一律拒絕；local 維持 fail-open。
+    是否重用，丟 ``RevocationUnavailableError``（503）而非當成已撤銷回 401；
+    local 維持 fail-open。
     """
     if redis is None:
         if redis_failures_are_fatal():
             logger.error(
-                "Redis unavailable — refusing refresh rotation for jti=%s", jti
+                "Redis unavailable — refresh rotation status unknown for jti=%s", jti
             )
-            return False
+            raise RevocationUnavailableError(t("auth.revocationUnavailable"))
         return True
 
     now = int(time.time())
@@ -136,11 +155,11 @@ async def mark_refresh_token_used(
     except Exception as exc:
         if redis_failures_are_fatal():
             logger.error(
-                "Failed to record refresh-token use for jti=%s (rejecting): %s",
+                "Failed to record refresh-token use for jti=%s (status unknown): %s",
                 jti,
                 exc,
             )
-            return False
+            raise RevocationUnavailableError(t("auth.revocationUnavailable")) from exc
         logger.error(
             "Failed to record refresh-token use for jti=%s (allowing): %s",
             jti,
@@ -149,4 +168,9 @@ async def mark_refresh_token_used(
         return True
 
 
-__all__ = ["revoke_jti", "is_jti_revoked", "mark_refresh_token_used"]
+__all__ = [
+    "RevocationUnavailableError",
+    "revoke_jti",
+    "is_jti_revoked",
+    "mark_refresh_token_used",
+]

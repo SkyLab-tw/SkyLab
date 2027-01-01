@@ -109,7 +109,7 @@ def test_recent_jobs_are_shared_briefly_and_returned_as_copies(monkeypatch) -> N
 
     builds: list[int] = []
 
-    def fake_build(*, session, user, limit, own_only):
+    def fake_build(*, session, user, limit, own_only, lang=None):
         builds.append(limit)
         return JobsListResponse(items=[], total=0, active_count=0)
 
@@ -127,3 +127,38 @@ def test_recent_jobs_are_shared_briefly_and_returned_as_copies(monkeypatch) -> N
     monkeypatch.setattr(jobs_service, "_RECENT_CACHE_TTL_SECONDS", 0.0)
     jobs_service.list_recent_for_user(session=None, user=user, limit=20)
     assert builds == [20, 5, 20]
+
+
+def test_recent_cache_does_not_overwrite_newer_snapshot_written_during_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """重建期間已有較新的快照寫入時，慢查詢的舊快照不覆蓋它。"""
+    from types import SimpleNamespace
+
+    from app.schemas.jobs import JobsListResponse
+
+    monkeypatch.setattr(
+        jobs_service,
+        "time",
+        SimpleNamespace(monotonic=lambda: 100.0),
+    )
+
+    def fake_build(*, session, user, limit, own_only, lang=None):
+        jobs_service._recent_cache[("u1", 20, False, "zh-TW")] = (
+            101.0,
+            JobsListResponse(items=[], total=99, active_count=0),
+        )
+        return JobsListResponse(items=[], total=0, active_count=0)
+
+    monkeypatch.setattr(jobs_service, "_build_recent_for_user", fake_build)
+    user = SimpleNamespace(id="u1")
+
+    result = jobs_service.list_recent_for_user(
+        session=None,
+        user=user,
+        limit=20,
+        lang="zh-TW",  # type: ignore[arg-type]
+    )
+
+    assert jobs_service._recent_cache[("u1", 20, False, "zh-TW")][1].total == 99
+    assert result.total == 0

@@ -6,6 +6,10 @@
   gap: $spacing-24;
   padding: $spacing-8 $spacing-16;
   flex: 1;
+  /* 工作台雙欄看內容區實際寬度，不看視窗（開著 AI 助手時視窗還是 1440、內容只剩約 567px）。
+     容器放在 .page（.workbench 的祖先），不在 .workbench 自己身上——
+     容器查詢只找祖先，掛在被查詢的元素上永遠不會成立 */
+  container: domain-workbench / inline-size;
 
   @media (min-width: $breakpoint-sidebar) {
     padding: 0;
@@ -25,15 +29,12 @@
   flex-shrink: 0;
 }
 
-.content {
-  flex: 1;
-  @include flex-column;
-}
-
 /* ── List ── */
 .list {
   @include flex-column;
   gap: $spacing-8;
+  /* 列的窄版排法看清單本身的寬度，不看視窗（見下方 @container domain-records） */
+  container: domain-records / inline-size;
 
   @include respond-to(lg) {
     flex: 1;
@@ -107,6 +108,29 @@
   flex-shrink: 0;
 }
 
+/* 清單窄於 640px 時（手機、或 1440 寬開著 AI 助手時紀錄面板只剩兩三百 px）：
+   徽章與操作鈕換到第二行，名稱與內容佔滿第一行整寬。
+   依清單本身的寬度判斷，不看視窗（開著助手時視窗還是 1440）；
+   列是 flex、只有 .rowMain 會縮，不換行時它會被固定部分壓成 0。
+   門檻要涵蓋 567px 內容寬單欄時約 531px 的清單：英文徽章「This system · VM 101」
+   加上「DNS only」時名稱欄只剩約 116px，519px 的門檻會漏掉這種情況 */
+@container domain-records (max-width: 639px) {
+  .row {
+    flex-wrap: wrap;
+    row-gap: $spacing-8;
+  }
+
+  .rowMain {
+    /* 第一行只放圖示與名稱：基礎寬佔滿圖示（40px）與間距（16px）以外的整行，
+       徽章與操作鈕就被迫換到第二行，不會再把名稱壓成 0 */
+    flex: 1 1 calc(100% - 56px);
+  }
+
+  .rowActions {
+    margin-left: auto;
+  }
+}
+
 .headerActions {
   display: flex;
   flex-wrap: wrap;
@@ -160,9 +184,16 @@
   flex: 1;
 
   @include respond-to(lg) {
+    min-height: 0;
+    /* 單欄時 zone 欄在上（依內容高），紀錄面板填滿剩餘高度並在內部捲動 */
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  /* 雙欄看內容區實際寬度：開著 AI 助手時視窗還是 1440，內容只剩約 567px，
+     固定 280px 的 zone 欄會把紀錄面板壓到兩百多 px。容器 ≥680px 時紀錄面板至少 384px */
+  @container domain-workbench (min-width: 680px) {
     grid-template-columns: 280px minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
-    min-height: 0;
   }
 }
 
@@ -200,6 +231,14 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    /* 單欄時 zone 欄在上、紀錄面板在下：zone 清單依內容長高會把紀錄面板
+       擠出鎖定高度的 .page（最多 50 個 zone）。上限約 4 列，超過在清單內捲動 */
+    max-height: 180px;
+  }
+
+  /* 雙欄時 zone 欄與紀錄面板同高，解除上限讓清單填滿面板、紀錄面板有可見高度 */
+  @container domain-workbench (min-width: 680px) {
+    max-height: none;
   }
 }
 

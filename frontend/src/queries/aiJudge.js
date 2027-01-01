@@ -87,10 +87,25 @@ function throwIfAborted(signal) {
   if (signal?.aborted) throw signal.reason ?? new Error("aborted");
 }
 
+/* 進度回傳的學生識別碼：優先用 student_id（名單列 id，與批次裡的
+   student_id 同源），沒有時才退回 user_id。任一筆沒有識別碼、或進度讀不到
+   （null）時回 null：不知道還缺誰，一律補到批次上限，不可只比人數就停。 */
+function progressStudentIds(progress) {
+  if (!Array.isArray(progress?.students)) return null;
+  const ids = [];
+  for (const student of progress.students) {
+    const id = student?.student_id ?? student?.user_id;
+    if (id == null || id === "") return null;
+    ids.push(String(id));
+  }
+  return ids;
+}
+
 /**
  * 導師核查要的整份資料（原 TeacherReviewTab 的 loadReview）：
  * 腳本集＋全班自評回報（讀不到當成 null）→ 生效腳本集的執行紀錄與最近 10 批 →
- * 有批次時讀最新一批（還在跑的優先），只檢查了部分學生就往前補較舊的批次（最多 5 批）；
+ * 有批次時讀最新一批（還在跑的優先），目前名單上還沒檢查到的學生有結果在較舊的批次
+ * 就往前補（最多 5 批；進度讀不到、或識別碼對不上時補到上限，不只比人數）；
  * 沒有批次的舊資料改讀最近一次（優先已完成的）單次執行。
  * 被較新的重抓或取消蓋過時，在原本的檢查點停下，不再多打後面的請求。
  */
@@ -117,17 +132,26 @@ export async function fetchAiJudgeReview(classId, sessionId, signal) {
     throwIfAborted(signal);
     // 離開再回來時整批還在跑：呼叫端接回進度輪詢，「一次執行」維持停用
     if (batch?.run_batch_id && !isTerminalRunStatus(batch.status)) runningBatch = batch;
-    // 最新一批只檢查了部分學生時，往前補較舊的批次，其他人的結果才不會消失
+    // 最新一批只檢查了部分學生時，往前補較舊的批次，其他人的結果才不會消失。
+    // 停下只看「目前名單上的每位學生都在已載入的批次裡」，不能只比人數：
+    // 批次含後來移出班級的學生時，人數會提早湊滿；進度讀不到或識別碼對不上時
+    // （進度沒有 student_id、只剩 user_id，與批次的 student_id 對不上）一律補到 5 批上限。
     const batches = [batch];
-    const totalStudents = progress?.students?.length ?? 0;
-    const covered = new Set((batch?.students ?? []).map((student) => String(student?.student_id)));
+    const expectedStudentIds = progressStudentIds(progress);
+    const covered = new Set();
+    for (const student of batch?.students ?? []) {
+      if (student?.student_id != null && student.student_id !== "") covered.add(String(student.student_id));
+    }
     for (const summary of Array.isArray(batchSummaries) ? batchSummaries : []) {
-      if (batches.length >= 5 || covered.size >= totalStudents) break;
+      if (batches.length >= 5) break;
+      if (expectedStudentIds && expectedStudentIds.every((id) => covered.has(id))) break;
       if (!summary?.run_batch_id || summary.run_batch_id === batch?.run_batch_id) continue;
       const older = await AiJudgeService.getSessionRunBatch(classId, sessionId, summary.run_batch_id);
       throwIfAborted(signal);
       batches.push(older);
-      for (const student of older?.students ?? []) covered.add(String(student?.student_id));
+      for (const student of older?.students ?? []) {
+        if (student?.student_id != null && student.student_id !== "") covered.add(String(student.student_id));
+      }
     }
     review = { mode: "batch", batches };
   } else {
@@ -172,7 +196,7 @@ export function useAiJudgeFilesQuery(classId, { enabled = true, refetchInterval 
 }
 
 /**
- * 一個檢查的對話紀錄（最新一頁；面板沒有往前載入，所以不是 infinite query）。
+ * 一個檢查的對話紀錄（整段對話，由 service 逐頁讀完，所以不是 infinite query）。
  * 快取就是畫面上的對話：送出中的訊息、AI 回覆、忽略提案都由呼叫端用 setSessionMessages 寫進來。
  * - gcTime 0：關掉這個檢查就丟掉，重開一定向伺服器讀（跟原本每次進來先清空再讀一樣）
  * - 只在最後一則仍在伺服器處理時背景重抓；paused（傳送中）時完全不重抓，免得蓋掉剛送出的訊息
@@ -234,21 +258,36 @@ export function useAiJudgeRunBatchQuery(classId, sessionId, runBatchId, {
 export function useAiJudgeCacheUpdater() {
   const queryClient = useQueryClient();
   /* 回傳的物件要穩定：自動儲存只在掛載時建立一次，會一直拿著它 */
-  return useMemo(() => ({
+  return useMemo(() => {
+    /* 會話清單寫入前先取消還在路上的重抓：清單沒有版本比對，晚到的舊回應會整份
+       蓋掉剛寫好的改動。cancelQueries 要等它完成再寫（取消會把 query 還原成
+       fetch 開始前的狀態）。還沒有資料（首次載入中）時不取消首載，先寫入再標記
+       過期，讓後面那一輪重抓看到這次改動。 */
+    const patchSessions = async (classId, mapper) => {
+      const queryKey = aiJudgeKeys.sessions(classId);
+      if (queryClient.getQueryData(queryKey) === undefined) {
+        queryClient.setQueryData(queryKey, mapper);
+        await queryClient.invalidateQueries({ queryKey, exact: true });
+        return;
+      }
+      await queryClient.cancelQueries({ queryKey, exact: true });
+      queryClient.setQueryData(queryKey, mapper);
+    };
+    return {
     /** 建立或複製週次檢查後放到清單最前面（讀取失敗、清單是空的時候也照樣放進去） */
-    upsertSession(classId, session) {
-      queryClient.setQueryData(aiJudgeKeys.sessions(classId), (prev) => (
+    async upsertSession(classId, session) {
+      await patchSessions(classId, (prev) => (
         [session, ...(prev ?? []).filter((entry) => entry.id !== session.id)]
       ));
     },
     /** 改名、移週次、清空對話後就地換掉那一筆 */
-    updateSession(classId, session) {
-      queryClient.setQueryData(aiJudgeKeys.sessions(classId), (prev) => (
+    async updateSession(classId, session) {
+      await patchSessions(classId, (prev) => (
         prev?.map((entry) => (entry.id === session.id ? session : entry))
       ));
     },
-    removeSession(classId, sessionId) {
-      queryClient.setQueryData(aiJudgeKeys.sessions(classId), (prev) => (
+    async removeSession(classId, sessionId) {
+      await patchSessions(classId, (prev) => (
         prev?.filter((entry) => entry.id !== sessionId)
       ));
     },
@@ -282,5 +321,6 @@ export function useAiJudgeCacheUpdater() {
       if (queryClient.getQueryData(queryKey) === undefined) return Promise.resolve();
       return queryClient.cancelQueries({ queryKey, exact: true });
     },
-  }), [queryClient]);
+    };
+  }, [queryClient]);
 }

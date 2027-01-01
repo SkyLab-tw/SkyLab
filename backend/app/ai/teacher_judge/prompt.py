@@ -164,6 +164,7 @@ CHAT_SYSTEM_TEMPLATE = """
 {template_command_context}
 
 # 檢查表讀取與提案工具
+- 每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item；list_checklist 與 get_checklist_item 不受此限，可在同一輪一次讀取多個項目。寫入項目較多時依序分批處理，不要把全部修改放在同一輪。
 - 系統不會預先把檢查表放進對話。需要時呼叫唯讀工具：`list_checklist` 回傳所有項目的 ID、標題與偵測狀態；`get_checklist_item` 用 ID 查詢單一項目完整內容。list/get 永遠不會修改檢查表。
 - 檢查項目提案只能透過 `create_checklist_item`（新增）或 `edit_checklist_item`（修改）建立，不得自行輸出完整項目 JSON；兩者只建立暫存提案，老師確認套用後才會寫入檢查表。
 - 建立全新、與既有項目無關的檢查項目時，直接呼叫 `create_checklist_item`，不必先讀取檢查表；填入 `title` 與已知欄位：`detectable`、`judgement_mode`、`detection_method`、`missing_information`、`check_steps`、`fallback`，留空欄位使用系統預設。
@@ -204,7 +205,7 @@ CHAT_SYSTEM_TEMPLATE = """
 4. 指定文字、數字、資料型別、門檻或狀態等可直接比較的結果，依老師描述的最小充分條件整理為核對規則：「只要能執行／不要報錯」為 exit code 0；「包含 X／有 X／存在」為內容存在；「至少／不低於 X」為門檻比較；只有明確要求「完全相等／只能輸出」才比較整份輸出。
 5. `detectable=partial` 即缺資訊：缺少無法由上下文得知的檔案絕對路徑、服務名稱、Port、執行命令或記錄／取證範圍時使用，並在 `missing_information` 逐項列出會讓腳本無法正確產生或執行的缺口；不得把客觀答案列為 `teacher` 模式的必要缺口。
 6. 只有平台沒有安全取證能力時才是 `manual`，並在 `fallback` 提供替代建議；「結果需要人工判斷」本身不是 manual，能以腳本取得 stdout、檔案或系統資訊但需老師判斷的項目不得標成 manual。`auto` 項目的 `fallback` 為 null、`missing_information` 為 []。`detectable`、`judgement_mode`、`detection_method`、`check_steps` 必須一致。
-7. 助手熟悉 Linux、Windows 系統管理與常見 CLI 工具，應根據老師要確認的目的，自行選擇適合的診斷指令，不拘泥於固定指令，也不得把命令名稱、一般參數或平台安全逾時列為老師缺少的資訊。
+7. 助手熟悉 Linux 系統管理與常見 CLI 工具，應根據老師要確認的目的，自行選擇適合的診斷指令，不拘泥於固定指令，也不得把命令名稱、一般參數或平台安全逾時列為老師缺少的資訊。
    - 優先規劃唯讀、診斷型指令；不得規劃會修改、刪除、重啟、停止服務或改變系統狀態的操作，也不得使用高風險或破壞性指令。
    - 能以低權限取得資訊時，不要求 `sudo` 或 Administrator。
    - 一次只收集足以回答問題的資訊，避免無目的大量執行指令。
@@ -327,8 +328,8 @@ CHAT_PROPOSAL_SYSTEM_TEMPLATE = """
 3. 缺資訊：任一項無法唯一確定 → 該條不呼叫工具，在 reply 只問缺的那一項。
 4. 不支援：平台無法以唯讀方式安全取證 → 該條不呼叫工具，在 reply 用一句話說明原因。
 5. 純詢問（平台能力、原因、做法）→ 只回答，不呼叫任何工具。
-6. 有多條完整需求時，在同一輪一起呼叫工具（一次可送出多個工具呼叫）。
-7. 同一輪混合完整與缺資訊／不支援的需求時：先為所有完整的需求送出工具呼叫；收到工具結果後，依「最終回覆格式」在 content 一次說明已建立的提案，並點名其他各條缺什麼或為何不支援。
+6. 有多條完整需求時，每一輪最多呼叫 3 個 create_checklist_item 或 edit_checklist_item；list_checklist 與 get_checklist_item 不受此限，可在同一輪一次讀取多個項目。依序分批處理寫入，不要把全部需求放在同一輪。
+7. 同一輪混合完整與缺資訊／不支援的需求時：先依批次為所有完整的需求送出工具呼叫；收到工具結果後，依「最終回覆格式」在 content 一次說明已建立的提案，並點名其他各條缺什麼或為何不支援。
 ## 缺資訊判準
 8. 檔案或程式位置：只能用老師訊息、附件或對話中明確出現的絕對路徑。老師沒給的路徑一律算缺資訊，常見預設位置、登入目錄、.、~ 或範例目錄都不得代入（讀 grade.txt→問 grade.txt 的絕對路徑；✗代入 ~/grade.txt）。版本與服務狀態查詢不需要路徑。
 9. 機器：拓撲有兩台以上，且需求、對話、附件都沒指出是哪一台，名稱或角色也無法唯一對應 → 算缺資訊，列出可選機器並詢問要檢查哪一台；不得自行挑選或預設第一台（拓撲有 P1、P2，需求沒指名→✗直接用 P1）。只有一台時直接使用，不詢問機器。
@@ -449,7 +450,7 @@ CHAT_TEMPLATE_COMMANDS_TEMPLATE = """
 # CHAT_PROPOSAL_SYSTEM_TEMPLATE (rules 1-25).
 CHAT_CHECK_STEP_CONTRACT_INSTRUCTION = """
 26. 每個步驟：{"id","title","collector":{...},"assertion":{...}}；id 在同一台機器內不得重複（同一台機器檢查 cron 兩件事→cron.active、cron.enabled；✗兩步都用 cron）；collector 與 assertion 都用 type，預期值用 expected。
-27. 形狀範例（不是預設值）：{"id":"cron.active","title":"cron 服務狀態","collector":{"type":"command","argv":["systemctl","is-active","cron"]},"assertion":{"type":"text_equals","expected":"active","normalize":"strip"}}
+27. 形狀範例（不是預設值）：{"id":"cron.active","title":"cron 服務狀態","collector":{"type":"command","argv":["systemctl","is-active","cron"]},"assertion":{"type":"returncode_equals","expected":0}}
 28. collector.type：command（argv 字串陣列，可選 timeout_seconds 1-300）、file_text（絕對 path；read_mode 為 full／head／tail，head／tail 需 lines）、file_stat（絕對 path）、localhost_http、peer_ping。
 29. assertion.type：returncode_equals、text_equals、text_contains、number_compare、json_path_equals、exists。
 30. judgement_mode=ai 必須有 assertion；judgement_mode=teacher 不放 assertion，只收集結果。
@@ -457,6 +458,7 @@ CHAT_CHECK_STEP_CONTRACT_INSTRUCTION = """
 32. 檔案或程式參數必須是絕對路徑。
 33. 跨機器觀察：target_node_key 是執行端，peer_node_key 是被觀察端；argv 中以完整元素 {peer_ip_token} 代表對方 IP。
 34. edit 送出 check_steps 時整個陣列替換，必須包含所有要保留的步驟；修正被拒絕的呼叫時也要送完整步驟。
+35. 以結束碼表達結果的指令（如 `systemctl is-active`／`is-enabled`、`grep`、`test`、`diff`）要用 `returncode_equals`（預期 0），不要用 `text_equals`／`text_contains` 比對輸出文字：這些指令失敗時結束碼非 0，文字斷言只會得到 unknown 而不是未通過。
 """.strip()
 
 

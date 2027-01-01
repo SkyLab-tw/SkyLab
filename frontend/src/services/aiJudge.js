@@ -15,12 +15,12 @@ const SCRIPT_GENERATION_TIMEOUT_MS = 7 * 60 * 1000;
 // 單次模型呼叫仍由 system-ai.json 的 vllm.timeout（120 秒）限制。
 export const TEACHER_JUDGE_REQUEST_TIMEOUT_MS = 600 * 1000;
 
-/** 評分環境模板選項 */
+/** 評分環境模板選項；需要翻譯的名稱只存 key，呼叫時才翻譯，切換語言後才會跟著更新 */
 export const TEMPLATE_OPTIONS = [
   { key: "n8n", label: "n8n" },
   { key: "python", label: "Python" },
   { key: "postgresql", label: "PostgreSQL" },
-  { key: "linux", label: i18n.t("aiJudge.linuxTemplateLabel", { ns: "services" }) },
+  { key: "linux", labelKey: "aiJudge.linuxTemplateLabel" },
 ];
 
 const EXECUTION_LOCATION_INSTRUCTION =
@@ -37,10 +37,11 @@ export const RUBRIC_REASSESS_PROMPT =
   "請在不改變原始評分目標的前提下重新評估各項目的自動檢測支援狀態，更新檢測分類、檢測方式、缺少資訊、替代建議與評分計劃書。只有平台能安全取得證據且執行資訊完整時才能標為能自動檢測；若缺少服務名稱、必要的檔案或專案絕對路徑、執行命令、Port 或資料範圍，請只詢問真正缺少的內容，不要猜測或改變檢查目標。將目前評分環境視為主要情境，個別項目仍可使用其他已啟用的受控能力。";
 
 export function getTemplateLabel(templateKey) {
-  return (
-    TEMPLATE_OPTIONS.find((option) => option.key === templateKey)?.label ??
-    i18n.t("aiJudge.linuxTemplateLabel", { ns: "services" })
-  );
+  const option = TEMPLATE_OPTIONS.find((entry) => entry.key === templateKey);
+  if (!option) return i18n.t("aiJudge.linuxTemplateLabel", { ns: "services" });
+  return option.labelKey
+    ? i18n.t(option.labelKey, { ns: "services" })
+    : option.label;
 }
 
 /** refine action 的內部指令仍保留在 session 歷史，但不在教師聊天室呈現。 */
@@ -56,25 +57,6 @@ export const AiJudgeService = {
 
   listSessions(classId) {
     return apiGet(`/api/v1/teaching-classes/${classId}/judge/sessions/`);
-  },
-
-  createSession(classId, {
-    title,
-    teachingClassWeekId = null,
-    selectedFileId = null,
-    creationMode,
-    rubricName,
-    environmentKeys,
-  }) {
-    const payload = {
-      title,
-      selected_file_id: selectedFileId,
-    };
-    if (teachingClassWeekId) payload.teaching_class_week_id = teachingClassWeekId;
-    if (creationMode) payload.creation_mode = creationMode;
-    if (rubricName !== undefined) payload.rubric_name = rubricName;
-    if (environmentKeys !== undefined) payload.environment_keys = environmentKeys;
-    return apiPost(`/api/v1/teaching-classes/${classId}/judge/sessions/`, payload);
   },
 
   updateSession(classId, sessionId, changes) {
@@ -105,11 +87,26 @@ export const AiJudgeService = {
     );
   },
 
-  listSessionMessages(classId, sessionId, before = null) {
-    const query = before ? `?before=${encodeURIComponent(before)}` : "";
-    return apiGet(
-      `/api/v1/teaching-classes/${classId}/judge/sessions/${sessionId}/messages${query}`,
-    );
+  /* 後端一次最多回 50 則、從最新往前取；不帶 before 時依游標往前讀到
+     不足一頁為止，整週的對話才不會只剩最新 50 則。帶 before 時只回那一頁較舊的訊息。 */
+  async listSessionMessages(classId, sessionId, before = null) {
+    const path = `/api/v1/teaching-classes/${classId}/judge/sessions/${sessionId}/messages`;
+    if (before) {
+      return apiGet(`${path}?before=${encodeURIComponent(before)}&limit=50`);
+    }
+    const all = [];
+    let cursor = null;
+    while (true) {
+      const page = await apiGet(
+        cursor ? `${path}?before=${encodeURIComponent(cursor)}&limit=50` : `${path}?limit=50`,
+      );
+      if (!Array.isArray(page)) return page;
+      all.unshift(...page);
+      if (page.length < 50) return all;
+      const earliest = page[0]?.id;
+      if (earliest == null) return all;
+      cursor = earliest;
+    }
   },
 
   clearSessionMessages(classId, sessionId) {
@@ -162,6 +159,13 @@ export const AiJudgeService = {
   deleteSessionAttachment(classId, sessionId, attachmentId) {
     return apiDelete(
       `/api/v1/teaching-classes/${classId}/judge/sessions/${sessionId}/attachments/${attachmentId}`,
+    );
+  },
+
+  /** 列出這個檢查尚未送出的附件，進頁時向伺服器還原 */
+  listPendingAttachments(classId, sessionId) {
+    return apiGet(
+      `/api/v1/teaching-classes/${classId}/judge/sessions/${sessionId}/attachments`,
     );
   },
 
@@ -277,30 +281,5 @@ export const AiJudgeService = {
   /** 下載檢查表原始檔 */
   downloadFile(classId, fileId) {
     return apiGetBlob(`/api/v1/teaching-classes/${classId}/judge/files/${fileId}/download`);
-  },
-
-  /* ── 收集腳本 ── */
-
-  /** 列出班級收集腳本 */
-  listScripts(classId, sessionId = null) {
-    const query = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
-    return apiGet(`/api/v1/teaching-classes/${classId}/judge/scripts/${query}`);
-  },
-
-  /** 相容舊版待老師核准腳本；新流程通過靜態與 AI導師檢查後會直接 approved。 */
-  approveScript(classId, scriptId) {
-    return apiPost(`/api/v1/teaching-classes/${classId}/judge/scripts/${scriptId}/approve`, {});
-  },
-
-  /** 刪除腳本 */
-  deleteScript(classId, scriptId) {
-    return apiDelete(`/api/v1/teaching-classes/${classId}/judge/scripts/${scriptId}`);
-  },
-
-  /** 重新命名腳本 */
-  renameScript(classId, scriptId, name) {
-    return apiPatch(`/api/v1/teaching-classes/${classId}/judge/scripts/${scriptId}`, {
-      name,
-    });
   },
 };

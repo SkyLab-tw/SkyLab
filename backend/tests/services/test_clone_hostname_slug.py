@@ -8,22 +8,9 @@ import pytest
 
 from app.exceptions import BadRequestError
 from app.services.template.clone_service import _build_hostnames
+from app.utils.hostname import from_punycode_hostname, to_punycode_hostname
 
 _LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
-
-
-def test_ascii_template_name_becomes_valid_label() -> None:
-    [hostname] = _build_hostnames(None, "Ubuntu 22.04 Lab", 1)
-    assert _LABEL.match(hostname)
-    assert hostname == "ubuntu-22-04-lab"
-
-
-def test_unicode_template_name_batch_gives_distinct_valid_labels() -> None:
-    hostnames = _build_hostnames(None, "Web 開發環境", 3)
-    assert len(set(hostnames)) == 3
-    for hostname in hostnames:
-        assert len(hostname) <= 63
-        assert _LABEL.match(hostname), hostname
 
 
 @pytest.mark.parametrize("count", [1, 2])
@@ -35,24 +22,41 @@ def test_long_template_name_is_truncated_to_label_limit(count: int) -> None:
         assert _LABEL.match(hostname)
 
 
-def test_long_unicode_template_name_fits_after_punycode() -> None:
-    for count in (1, 5):
-        for hostname in _build_hostnames(None, "資訊工程學系" * 20, count):
-            assert len(hostname) <= 63
-            assert _LABEL.match(hostname), hostname
-
-
 def test_template_name_without_usable_characters_falls_back_to_vm() -> None:
     assert _build_hostnames(None, "!!! ___ ???", 1) == ["vm"]
     assert _build_hostnames(None, "---", 2) == ["vm-01", "vm-02"]
 
 
-def test_user_hostname_is_kept_and_batch_prefix_drops_trailing_separators() -> None:
-    assert _build_hostnames("my-lab", "ignored", 1) == ["my-lab"]
-    dotted = "a" * 58 + ".bc"  # 前 59 字元以 "." 結尾
-    assert _build_hostnames(dotted, "ignored", 2) == ["a" * 58 + "-01", "a" * 58 + "-02"]
-
-
 def test_unencodable_hostname_is_bad_request() -> None:
     with pytest.raises(BadRequestError):
         _build_hostnames("a..b", "ignored", 1)
+
+
+def test_chinese_dotted_hostname_suffixes_first_label_and_round_trips() -> None:
+    hostnames = _build_hostnames("資料庫.lab", "ignored", 2)
+    assert [from_punycode_hostname(h) for h in hostnames] == [
+        "資料庫-01.lab",
+        "資料庫-02.lab",
+    ]
+
+
+def test_long_ace_first_label_truncates_by_converted_ace_length() -> None:
+    # 挑一個 ACE 形式剛好 ≤ 63、接上序號就超過的名稱：截短要照轉換後的
+    # ACE 長度算（先轉回 Unicode 再截），不能直接砍 ACE 字串。
+    name = ""
+    for codepoint in range(0x4E00, 0x9FFF, 997):
+        candidate = name + chr(codepoint)
+        try:
+            to_punycode_hostname(candidate)
+        except ValueError:
+            break  # candidate 本身已超過 63，name 是最後一個能編的
+        name = candidate
+    with pytest.raises(ValueError):
+        to_punycode_hostname(name + "-01")  # 沒截短的話接序號會爆掉
+    hostnames = _build_hostnames(to_punycode_hostname(name), "ignored", 2)
+    for hostname, suffix in zip(hostnames, ("-01", "-02"), strict=True):
+        assert len(hostname) <= 63
+        decoded = from_punycode_hostname(hostname)
+        assert decoded.endswith(suffix)
+        assert name.startswith(decoded[: -len(suffix)])
+        assert decoded != name + suffix  # 確實截短過

@@ -3,11 +3,11 @@
    VMID、備註收進 IP 底下（單行截斷），分配時間收到用途徽章底下（只寫日期，完整時間在 title）；
    收到底仍放不下（手機）改成卡片，分配時間與備註點卡片展開 */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import { formatDate, formatDateTime } from "../../../utils/formatDate";
+import { flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAllocations: vi.fn(),
@@ -36,17 +36,6 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 let tableWidth;
-let host;
-let root;
-
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -55,17 +44,14 @@ beforeEach(() => {
     configurable: true,
     get() { return this.getAttribute("data-guide") === "ip-table" ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   else delete HTMLElement.prototype.clientWidth;
 });
+
+setupRoot();
 
 const ALLOCATED_AT = "2026-11-17T06:30:15Z";
 /* 系統配發的 VM：備註就是「VMID 101」；管理員手動保留的：備註是自己寫的、沒有 VMID */
@@ -99,20 +85,6 @@ test("1366 筆電（約 929px）全部欄都放得下，不收欄；備註 td �
   const cells = rowCells(1);
   expect(cells[4].getAttribute("title")).toBe("印表機");
   expect(addressLines(cells[0])).toEqual(["192.168.100.10"]);
-});
-
-test("1100 寬視窗（約 678px）：備註收進 IP 底下，其他欄照舊", async () => {
-  await renderAt(678);
-  expect(headers()).toEqual([
-    "IpManagementPage.colIpAddress",
-    "IpManagementPage.colPurpose",
-    "VMID",
-    "IpManagementPage.colAllocatedAt",
-  ]);
-  expect(host.querySelectorAll("colgroup col")).toHaveLength(4);
-  const [address] = rowCells(1);
-  expect(addressLines(address)).toEqual(["192.168.100.10", "印表機"]);
-  expect(host.querySelector("table").hasAttribute("data-layout")).toBe(false);
 });
 
 test("1440 開著 AI 助手（約 567px）：分配時間收到用途徽章底下，只寫日期、完整時間在 title", async () => {

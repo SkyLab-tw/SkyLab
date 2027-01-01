@@ -8,6 +8,9 @@ import { LayoutContext } from "../../layout/layoutContext";
 import { FOCUSABLE } from "../../hooks/useDialogKeyboard";
 import { AiAssistantService, MAX_ASSISTANT_QUESTION_CHARS } from "../../services/aiAssistant";
 import { AiTemplateRecommendationApi } from "../../services/aiTemplateRecommendation";
+import { CourseEnvironmentsService } from "../../services/courseEnvironments";
+import { TeachingClassesService } from "../../services/teachingClasses";
+import { withQueryClient } from "../../queries/testing";
 import { executeGuideCommand, listGuideSteps, requestGuideOnArrival } from "../UserGuide/guideCommands";
 import { getRouteGuide, USER_GUIDE_START_EVENT } from "../UserGuide/routeGuides";
 import translations from "../../locales/zh-TW/components.json";
@@ -15,8 +18,12 @@ import enTranslations from "../../locales/en/components.json";
 import jaTranslations from "../../locales/ja/components.json";
 
 const i18n = vi.hoisted(() => ({ language: "zh-TW" }));
+const confirmLeave = vi.fn();
 
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { id: "student" } }) }));
+vi.mock("../../contexts/UnsavedChangesContext", () => ({ useUnsavedChanges: () => ({ confirmLeave }) }));
+vi.mock("../../services/courseEnvironments", () => ({ CourseEnvironmentsService: { get: vi.fn() } }));
+vi.mock("../../services/teachingClasses", () => ({ TeachingClassesService: { get: vi.fn() } }));
 vi.mock("react-i18next", async (importOriginal) => ({ ...(await importOriginal()), useTranslation: () => ({ t: translate, i18n }) }));
 vi.mock("../../services/aiAssistant", async (importOriginal) => ({
   ...(await importOriginal()),
@@ -65,10 +72,14 @@ function Harness({ onOpenChange }) {
   return <LayoutContext.Provider value={{ requestForm: form, surface, requestSubmission }}>
     <span data-testid="path">{location.pathname}{location.search}</span>
     <span data-testid="state">{JSON.stringify(location.state ?? null)}</span>
+    <span data-testid="key">{location.key}</span>
     <button onClick={() => navigate("/class-setup?classId=42&step=3")}>模擬班級第3步</button>
+    <button onClick={() => navigate("/class-setup?classId=42&step=3", { state: { returning: true } })}>模擬返回班級精靈</button>
     <button onClick={() => navigate("/templates")}>模擬切換到範本</button>
     <button onClick={() => navigate("/my-requests", { state: { create: true } })}>模擬打開申請表單</button>
     <button onClick={() => navigate("/course-template-management/env-42?tab=basic&returnTo=%2Fclass-setup%3FclassId%3D9%26step%3D3")}>模擬既有環境草稿</button>
+    <button onClick={() => navigate("/course-template-management/new?returnTo=%2Fclass-setup%3FclassId%3D5%26step%3D3")}>模擬新環境帶回班級5</button>
+    <button onClick={() => navigate("/course-template-management/env-published?tab=basic")}>模擬已發布環境</button>
     <button onClick={() => reportRequestSubmission({ id: "request-1" })}>模擬申請送出成功</button>
     <AiFloatingChat open onOpenChange={onOpenChange} />
   </LayoutContext.Provider>;
@@ -78,7 +89,7 @@ const onOpenChange = vi.fn();
 
 async function mount(entry = "/my-resources") {
   root = createRoot(host);
-  await act(async () => root.render(<MemoryRouter initialEntries={[entry]}><Harness onOpenChange={onOpenChange} /></MemoryRouter>));
+  await act(async () => root.render(withQueryClient(<MemoryRouter initialEntries={[entry]}><Harness onOpenChange={onOpenChange} /></MemoryRouter>)));
 }
 
 beforeEach(async () => {
@@ -91,6 +102,9 @@ beforeEach(async () => {
   AiAssistantService.surfaces.mockResolvedValue(SURFACES);
   AiAssistantService.chat.mockResolvedValue({ reply: "收到。", pages: [], flow: null, plan: null, spotlight: null, choices: [], degraded: false });
   AiTemplateRecommendationApi.recommend.mockResolvedValue({ final_plan: { summary: "已準備 Node.js 配置", form_prefill: prefill } });
+  confirmLeave.mockResolvedValue(true);
+  CourseEnvironmentsService.get.mockResolvedValue({ status: "draft" });
+  TeachingClassesService.get.mockResolvedValue({ status: "planning" });
   listGuideSteps.mockReturnValue([]);
   host = document.createElement("div");
   document.body.append(host);
@@ -104,6 +118,7 @@ afterEach(async () => {
 
 const path = () => host.querySelector('[data-testid="path"]').textContent;
 const routeState = () => JSON.parse(host.querySelector('[data-testid="state"]').textContent);
+const routeKey = () => host.querySelector('[data-testid="key"]').textContent;
 const lastRequest = () => AiAssistantService.chat.mock.calls.at(-1)[0];
 
 /* 一輪對話有好幾段 await（回覆、接著規劃），多讓出一個 tick 讓它們都跑完 */
@@ -366,6 +381,83 @@ describe("回覆下方的卡片", () => {
     expect(path()).toBe("/class-setup?classId=42&step=3");
   });
 
+  test("已送出建機的班級不再沿用記住的精靈網址，改開新的班級精靈", async () => {
+    await click("模擬班級第3步");
+    AiAssistantService.chat.mockResolvedValueOnce({
+      reply: "繼續建立班級。",
+      flow: { flow_id: "open_class", title: "建立班級", steps: [{ index: 0, title: "班級與課表", detail: "填班級名稱", path: "/class-setup" }] },
+    });
+    await send("我要建立新班級");
+    await click("模擬切換到範本");
+    TeachingClassesService.get.mockResolvedValueOnce({ status: "provisioning" });
+    await act(async () => host.querySelector("ol button").click());
+    await settle();
+    expect(TeachingClassesService.get).toHaveBeenCalledWith("42");
+    expect(path()).toBe("/class-setup");
+  });
+
+  test("已發布的環境不再沿用記住的編輯頁，改開新環境；仍是草稿的照常回到那個環境", async () => {
+    const step = (index, title, tab) => ({
+      index, title, detail: "", path: "/course-template-management/new", state: { environmentTab: tab }, action: null,
+    });
+    const flow = { flow_id: "prepare_environment", title: "建立教學環境", steps: [step(0, "填寫基本資料", "basic")] };
+    await click("模擬已發布環境");
+    await click("模擬切換到範本");
+    CourseEnvironmentsService.get.mockResolvedValueOnce({ status: "published" });
+    AiAssistantService.chat.mockResolvedValueOnce({ reply: "建立教學環境。", flow });
+    await send("我要建立教學環境");
+    await act(async () => host.querySelector("ol button").click());
+    await settle();
+    expect(CourseEnvironmentsService.get).toHaveBeenCalledWith("env-published");
+    expect(path()).toBe("/course-template-management/new?tab=basic");
+
+    await click("模擬既有環境草稿");
+    await click("模擬切換到範本");
+    AiAssistantService.chat.mockResolvedValueOnce({ reply: "建立教學環境。", flow });
+    await send("繼續建立教學環境");
+    await act(async () => host.querySelector("ol button").click());
+    await settle();
+    expect(path().split("?")[0]).toBe("/course-template-management/env-42");
+  });
+
+  test("從建立班級出發時，流程步驟帶回目前班級，不沿用先前環境的 returnTo", async () => {
+    const step = (index, title, tab) => ({
+      index, title, detail: "", path: "/course-template-management/new", state: { environmentTab: tab }, action: null,
+    });
+    /* 先前去過的編輯頁 returnTo 指向班級 9，現在在班級 42 的精靈第 3 步 */
+    await click("模擬既有環境草稿");
+    await click("模擬班級第3步");
+    AiAssistantService.chat.mockResolvedValueOnce({
+      reply: "建立教學環境。",
+      flow: { flow_id: "prepare_environment", title: "建立教學環境", steps: [step(0, "填寫基本資料", "basic")] },
+    });
+    await send("我要建立教學環境");
+    await act(async () => host.querySelector("ol button").click());
+    await settle();
+    expect(path().split("?")[0]).toBe("/course-template-management/new");
+    expect(new URLSearchParams(path().split("?")[1]).get("returnTo")).toBe("/class-setup?classId=42&step=3");
+  });
+
+  test("申請表單開著時按「等待審核」會回到列表並亮出列表錨點", async () => {
+    await click("模擬打開申請表單");
+    AiAssistantService.chat.mockResolvedValueOnce({
+      reply: "照這個流程做。",
+      flow: {
+        flow_id: "request_machine", title: "申請一台機器",
+        steps: [{ index: 2, title: "等待審核", detail: "看審核進度", path: "/my-requests", state: null, action: null }],
+      },
+    });
+    await send("我要申請機器");
+    await act(async () => host.querySelector("ol button").click());
+    await settle();
+    expect(path()).toBe("/my-requests");
+    expect(routeState()).toBeNull();
+    expect(requestGuideOnArrival).not.toHaveBeenCalled();
+    expect(executeGuideCommand).toHaveBeenLastCalledWith({
+      type: "spot", selector: '[data-guide="request-list"]', title: "等待審核", text: "看審核進度",
+    });
+  });
+
   test("教學環境的步驟只換編輯頁的分頁，留在正在編輯的那個環境", async () => {
     const step = (index, title, tab) => ({
       index, title, detail: "", path: "/course-template-management/new", state: { environmentTab: tab }, action: null,
@@ -464,6 +556,136 @@ describe("回覆下方的卡片", () => {
   });
 });
 
+describe("記住的網址失效時不沿用", () => {
+  const envFlow = () => ({
+    flow_id: "prepare_environment", title: "建立教學環境",
+    steps: [{ index: 0, title: "填寫基本資料", detail: "", path: "/course-template-management/new", state: { environmentTab: "basic" }, action: null }],
+  });
+  const classFlow = () => ({
+    flow_id: "open_class", title: "建立班級",
+    steps: [{ index: 0, title: "班級與課表", detail: "填班級名稱", path: "/class-setup", state: null, action: null }],
+  });
+  async function askFlow(flow, question) {
+    AiAssistantService.chat.mockResolvedValueOnce({ reply: "照流程做。", flow });
+    await send(question);
+    await act(async () => host.querySelector("ol button").click());
+    await settle();
+  }
+
+  test("記住的新環境帶回已送出的班級時，去掉 returnTo 再開新環境", async () => {
+    await click("模擬新環境帶回班級5");
+    await click("模擬切換到範本");
+    TeachingClassesService.get.mockResolvedValueOnce({ status: "provisioning" });
+    await askFlow(envFlow(), "我要建立教學環境");
+    expect(TeachingClassesService.get).toHaveBeenCalledWith("5");
+    expect(path()).toBe("/course-template-management/new?tab=basic");
+  });
+
+  test("記住的新環境帶回仍在準備中的班級時，保留 returnTo", async () => {
+    await click("模擬新環境帶回班級5");
+    await click("模擬切換到範本");
+    await askFlow(envFlow(), "我要建立教學環境");
+    expect(TeachingClassesService.get).toHaveBeenCalledWith("5");
+    expect(path().split("?")[0]).toBe("/course-template-management/new");
+    expect(new URLSearchParams(path().split("?")[1]).get("returnTo")).toBe("/class-setup?classId=5&step=3");
+  });
+
+  test("既有草稿的 returnTo 指向已送出的班級時，留在那個草稿但去掉 returnTo", async () => {
+    await click("模擬既有環境草稿");
+    await click("模擬切換到範本");
+    TeachingClassesService.get.mockResolvedValueOnce({ status: "provisioning" });
+    await askFlow(envFlow(), "繼續建立教學環境");
+    expect(path().split("?")[0]).toBe("/course-template-management/env-42");
+    expect(new URLSearchParams(path().split("?")[1]).get("returnTo")).toBeNull();
+  });
+
+  test("草稿環境查詢暫時失敗時仍回到那個環境，不另開空白環境", async () => {
+    await click("模擬既有環境草稿");
+    await click("模擬切換到範本");
+    CourseEnvironmentsService.get.mockRejectedValueOnce({ status: 502 });
+    await askFlow(envFlow(), "繼續建立教學環境");
+    expect(path().split("?")[0]).toBe("/course-template-management/env-42");
+  });
+
+  test("草稿環境查詢回 404 時開新環境", async () => {
+    await click("模擬既有環境草稿");
+    await click("模擬切換到範本");
+    CourseEnvironmentsService.get.mockRejectedValueOnce({ status: 404 });
+    await askFlow(envFlow(), "繼續建立教學環境");
+    expect(path()).toBe("/course-template-management/new?tab=basic");
+  });
+
+  test("班級查詢暫時失敗時仍回到記住的精靈網址", async () => {
+    await click("模擬班級第3步");
+    await click("模擬切換到範本");
+    TeachingClassesService.get.mockRejectedValueOnce({ status: 502 });
+    await askFlow(classFlow(), "我要繼續建立班級");
+    expect(path()).toBe("/class-setup?classId=42&step=3");
+  });
+
+  test("班級查詢回 404 時開新的班級精靈", async () => {
+    await click("模擬班級第3步");
+    await click("模擬切換到範本");
+    TeachingClassesService.get.mockRejectedValueOnce({ status: 404 });
+    await askFlow(classFlow(), "我要建立新班級");
+    expect(path()).toBe("/class-setup");
+  });
+});
+
+describe("同網址的指給我看與流程步驟不重複導覽", () => {
+  test("申請表單開著時按「在畫面上指給我看」不導覽、不問確認，直接亮出來", async () => {
+    await click("模擬打開申請表單");
+    AiAssistantService.chat.mockResolvedValueOnce({ reply: "名稱填在這裡。", spotlight: { target_id: "3" } });
+    await send("名稱填哪裡");
+    const keyBefore = routeKey();
+    confirmLeave.mockClear();
+    executeGuideCommand.mockClear();
+    await click(translate("AiFloatingChat.pointAtButton"));
+    expect(routeKey()).toBe(keyBefore);
+    expect(confirmLeave).not.toHaveBeenCalled();
+    expect(requestGuideOnArrival).not.toHaveBeenCalled();
+    expect(executeGuideCommand).toHaveBeenCalledWith({ type: "spot", stepId: "3" });
+    expect(path()).toBe("/my-requests");
+  });
+
+  test("覆蓋模式下申請表單開著時按「在畫面上指給我看」先收面板、不導覽再亮出來", async () => {
+    await act(async () => root.unmount());
+    overlay = true;
+    await mount();
+    await settle();
+    await click("模擬打開申請表單");
+    AiAssistantService.chat.mockResolvedValueOnce({ reply: "名稱填在這裡。", spotlight: { target_id: "3" } });
+    await send("名稱填哪裡");
+    const keyBefore = routeKey();
+    confirmLeave.mockClear();
+    onOpenChange.mockClear();
+    executeGuideCommand.mockClear();
+    await click(translate("AiFloatingChat.pointAtButton"));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(routeKey()).toBe(keyBefore);
+    expect(confirmLeave).not.toHaveBeenCalled();
+    expect(executeGuideCommand).toHaveBeenCalledWith({ type: "spot", stepId: "3" });
+  });
+
+  test("帶著 returning 狀態回到班級精靈時，按同一頁的流程步驟不問確認", async () => {
+    await click("模擬返回班級精靈");
+    expect(routeState()).toEqual({ returning: true });
+    AiAssistantService.chat.mockResolvedValueOnce({
+      reply: "照流程做。",
+      flow: {
+        flow_id: "open_class", title: "建立班級",
+        steps: [{ index: 0, title: "班級與課表", detail: "填班級名稱", path: "/class-setup", state: null, action: null }],
+      },
+    });
+    await send("我要建立班級");
+    confirmLeave.mockClear();
+    await act(async () => host.querySelector("ol button").click());
+    await settle();
+    expect(confirmLeave).not.toHaveBeenCalled();
+    expect(path()).toBe("/class-setup?classId=42&step=3");
+  });
+});
+
 describe("正在查看哪一頁", () => {
   const viewingPrefix = () => translate("AiFloatingChat.contextViewingPage", { page: "" }).split("「")[0];
 
@@ -516,12 +738,6 @@ describe("覆蓋模式像對話框", () => {
     onOpenChange.mockClear();
     await act(async () => { press(document.body, "Escape"); });
     expect(onOpenChange).toHaveBeenCalledWith(false);
-  });
-
-  test("注音選字中的 Esc 只取消選字，不關助手", async () => {
-    await remountOverlay();
-    await act(async () => { press(host.querySelector("textarea"), "Escape", { isComposing: true }); });
-    expect(onOpenChange).not.toHaveBeenCalled();
   });
 
   test("並排停靠時頁面還能用，不是對話框：Esc 不關", async () => {
@@ -577,6 +793,20 @@ describe("配置規劃", () => {
     expect(host.textContent).toContain("已準備 Node.js 配置");
     expect(host.textContent).toContain("規格：2 核心 · 2.0 GB RAM · 20 GB 硬碟");
     expect(host.textContent).toContain(translate("AiFloatingChat.planGoToFormTitle"));
+  });
+
+  test("規劃完成時未存內容選擇留下：不換頁，只留配置卡，之後按卡片再帶過去", async () => {
+    AiAssistantService.chat.mockResolvedValueOnce(ready);
+    confirmLeave.mockResolvedValueOnce(false);
+    await send("幫我規劃 Node.js 網站的機器");
+    expect(confirmLeave).toHaveBeenCalledTimes(1);
+    expect(path()).toBe("/my-resources");
+    expect(host.textContent).toContain(translate("AiFloatingChat.planGoToFormTitle"));
+    const cardButton = [...host.querySelectorAll("button")].find((button) => button.textContent.includes(translate("AiFloatingChat.planGoToFormTitle")));
+    await act(async () => cardButton.click());
+    await settle();
+    expect(path()).toBe("/my-requests");
+    expect(routeState()).toEqual({ create: true, prefill });
   });
 
   test("申請表單開著：直接填進表單，不再給卡片；下一輪的歷史帶著配置摘要", async () => {

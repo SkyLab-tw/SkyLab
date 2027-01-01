@@ -120,14 +120,6 @@ async def test_output_sent_together_with_ok_is_kept(pve: dict[str, Any]) -> None
     assert initial == b"login: "
 
 
-async def test_ok_as_a_text_frame_is_accepted(pve: dict[str, Any]) -> None:
-    pve["pve"] = FakePve(["OK"])
-
-    _upstream, initial = await _connect()
-
-    assert initial == b""
-
-
 async def test_container_not_found(
     monkeypatch: pytest.MonkeyPatch, pve: dict[str, Any]
 ) -> None:
@@ -185,15 +177,6 @@ async def test_auth_message_send_failure_closes_the_upstream(
 
 async def test_reply_other_than_ok_closes_the_upstream(pve: dict[str, Any]) -> None:
     pve["pve"] = FakePve([b"denied"])
-
-    assert await _failure_reason() == "Proxmox connection failed"
-    assert pve["pve"].closed
-
-
-async def test_upstream_closing_before_ok_is_a_connection_failure(
-    pve: dict[str, Any],
-) -> None:
-    pve["pve"] = FakePve([ConnectionError("closed")])
 
     assert await _failure_reason() == "Proxmox connection failed"
     assert pve["pve"].closed

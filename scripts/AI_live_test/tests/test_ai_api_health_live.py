@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 
 import httpx
 import pytest
@@ -272,6 +274,13 @@ def test_queue_limit_is_floor_of_1_65_c():
     assert [queue_limit(c) for c in (10, 60, 24)] == [16, 99, 39]
 
 
+def test_build_options_parses_unlimited_model_flag():
+    args = health_cli.build_parser().parse_args(["--unlimited-model", "free-model"])
+    assert health_cli.build_options(args, {}).unlimited_model == "free-model"
+    args = health_cli.build_parser().parse_args([])
+    assert health_cli.build_options(args, {}).unlimited_model is None
+
+
 # ── pre 檢查 ────────────────────────────────────────────────
 async def test_pre_checks_pass_on_a_healthy_proxy():
     ctx = make_ctx(make_proxy(3))
@@ -341,7 +350,19 @@ def _env_file(tmp_path, proxy, extra=""):
     return path
 
 
+def _clear_process_credentials(monkeypatch):
+    """主流程只讀暫存 env 檔：測試內設的行程環境金鑰也不能蓋過它。"""
+    for name in list(os.environ):
+        if name.startswith("CCAI_API_KEY_") or name in {
+            "AI_API_PUBLIC_BASE_URL",
+            "AI_API_CAPACITY",
+            "AI_API_SEATS",
+        }:
+            monkeypatch.delenv(name, raising=False)
+
+
 def _run_main(monkeypatch, tmp_path, proxy, argv, extra_env=""):
+    _clear_process_credentials(monkeypatch)
     original = httpx.AsyncClient
     monkeypatch.setattr(
         health_cli.httpx,
@@ -365,12 +386,12 @@ def test_main_runs_pre_checks_and_writes_report(monkeypatch, tmp_path, capsys):
     proxy = make_proxy(3)
     code, report = _run_main(monkeypatch, tmp_path, proxy, ["--only", "pre.models"])
     assert code == 0
-    data = json.loads(report.read_text())
+    data = json.loads(report.read_text(encoding="utf-8"))
     assert [r["id"] for r in data["results"]][:2] == ["pre.models", "pre.status"]
     out = capsys.readouterr().out
     assert "[PASS] pre.models" in out
     assert "未由腳本驗證的手動項目" in out
-    assert "ccai_key" not in report.read_text() + out
+    assert "ccai_key" not in report.read_text(encoding="utf-8") + out
 
 
 def test_main_dry_run_sends_no_generation_request(monkeypatch, tmp_path):
@@ -381,6 +402,64 @@ def test_main_dry_run_sends_no_generation_request(monkeypatch, tmp_path):
     assert code == 0
     assert proxy.generated == 0
     assert not any(path.endswith("/chat/completions") for _, path in proxy.requests)
+
+
+def _run_main_default_report(monkeypatch, tmp_path, proxy, argv):
+    """不給 --report-file 的主流程：報告路徑取 health_cli.DEFAULT_REPORT_FILE。"""
+    _clear_process_credentials(monkeypatch)
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        health_cli.httpx,
+        "AsyncClient",
+        lambda **kwargs: original(transport=proxy.transport(), **kwargs),
+    )
+    return health_cli.main(["--env-file", str(_env_file(tmp_path, proxy)), *argv])
+
+
+def test_main_dry_run_without_report_file_keeps_existing_default(monkeypatch, tmp_path):
+    proxy = make_proxy(3)
+    default_report = tmp_path / "latest.json"
+    default_report.write_text('{"previous": true}\n')
+    monkeypatch.setattr(health_cli, "DEFAULT_REPORT_FILE", default_report)
+    code = _run_main_default_report(
+        monkeypatch, tmp_path, proxy, ["--dry-run", "--profile", "full"]
+    )
+    assert code == 0
+    assert proxy.generated == 0
+    assert default_report.read_text(encoding="utf-8") == '{"previous": true}\n'
+
+
+def test_main_dry_run_with_explicit_report_file_writes_report(monkeypatch, tmp_path):
+    proxy = make_proxy(3)
+    code, report = _run_main(
+        monkeypatch, tmp_path, proxy, ["--dry-run", "--profile", "full"]
+    )
+    assert code == 0
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["results"]
+    assert all(
+        r["status"] == PASS or r["skip_reason"] == "dry-run" for r in data["results"]
+    )
+
+
+def test_main_interrupted_keeps_completed_results(monkeypatch, tmp_path, capsys):
+    async def cancel(_ctx):
+        raise asyncio.CancelledError
+
+    checks = [
+        _check("pre.models"),
+        Check("points.a", "points", cancel, "d"),
+        _check("points.b"),
+    ]
+    monkeypatch.setattr(health_cli, "all_checks", lambda: checks)
+    proxy = make_proxy(3)
+    code, report = _run_main(monkeypatch, tmp_path, proxy, [])
+    assert code == 130
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["interrupted"] is True
+    assert [r["id"] for r in data["results"]] == ["pre.models"]
+    assert data["summary"] == {"PASS": 1, "FAIL": 0, "SKIP": 0}
+    assert "interrupted; partial results saved" in capsys.readouterr().err
 
 
 def test_main_reports_configuration_errors_with_exit_2(monkeypatch, tmp_path, capsys):
@@ -413,7 +492,7 @@ def test_main_pre_failure_gives_exit_1_and_no_further_checks(monkeypatch, tmp_pa
     proxy.keys["ccai_key1"].in_progress = 2
     code, report = _run_main(monkeypatch, tmp_path, proxy, [])
     assert code == 1
-    data = json.loads(report.read_text())
+    data = json.loads(report.read_text(encoding="utf-8"))
     assert data["summary"]["FAIL"] == 1
 
 
@@ -423,13 +502,24 @@ def test_main_credentials_missing_is_exit_2(monkeypatch, tmp_path):
     assert code == 2
 
 
+def test_main_ignores_polluted_process_environment(monkeypatch, tmp_path):
+    # 開發者匯出過的真金鑰與位址會覆蓋 env 檔的值；離線測試只能用
+    # 暫存 env 檔裡的假金鑰，否則假代理回 401、主流程應回 0 卻失敗。
+    proxy = make_proxy(3)
+    monkeypatch.setenv("CCAI_API_KEY_01", "ccai_polluted01")
+    monkeypatch.setenv("CCAI_API_KEY_02", "ccai_polluted02")
+    monkeypatch.setenv("AI_API_PUBLIC_BASE_URL", "https://polluted.example/api/v1")
+    code, _ = _run_main(monkeypatch, tmp_path, proxy, ["--only", "pre.models"])
+    assert code == 0
+
+
 def test_main_keys_flag_limits_credentials(monkeypatch, tmp_path):
     proxy = make_proxy(5)
     code, report = _run_main(
         monkeypatch, tmp_path, proxy, ["--only", "pre.models", "--keys", "2"]
     )
     assert code == 0
-    first = json.loads(report.read_text())["results"][0]
+    first = json.loads(report.read_text(encoding="utf-8"))["results"][0]
     assert first["id"] == "pre.models" and "2 把金鑰" in first["evidence"]
 
 
@@ -448,3 +538,115 @@ def test_example_env_file_parses_with_the_new_settings():
     values = parse_dotenv(example)
     assert parse_model_numbers(values[CAPACITY_ENV], label=CAPACITY_ENV)
     assert parse_model_numbers(values[SEATS_ENV], label=SEATS_ENV)
+
+
+# ── emit／報告寫檔的編碼 ─────────────────────────────────────
+def test_emit_reconfigures_stdout_to_utf8_before_writing(monkeypatch):
+    import sys
+
+    class FakeStdout:
+        def __init__(self):
+            self.lines: list[str] = []
+            self.reconfigured = None
+            self.flushed = False
+
+        def reconfigure(self, *, encoding=None, errors=None):
+            self.reconfigured = (encoding, errors)
+
+        def write(self, text):
+            self.lines.append(text)
+
+        def flush(self):
+            self.flushed = True
+
+    fake = FakeStdout()
+    monkeypatch.setattr(sys, "stdout", fake)
+    checks_mod.emit("≤ ≥ −")
+    assert fake.reconfigured == ("utf-8", "replace")
+    assert fake.lines == ["≤ ≥ −\n"]
+    assert fake.flushed
+
+
+def test_emit_works_when_stdout_has_no_reconfigure(monkeypatch):
+    import io
+    import sys
+
+    buffer = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buffer)
+    checks_mod.emit("ok")
+    assert buffer.getvalue() == "ok\n"
+
+
+def test_write_report_writes_utf8_with_lf(tmp_path):
+    from ai_api_live.checks import write_report
+
+    report = build_report(
+        [CheckResult("points.status-math", PASS, "remaining 一致：≤ 20、≥ 1、− 0")],
+        proxy_url="https://campus.example/api/v1/ai-proxy",
+        options=HealthOptions(),
+        selected=["points.status-math"],
+        started_at=utc_now(),
+        completed_at=utc_now(),
+    )
+    path = tmp_path / "nested" / "latest.json"
+    write_report(path, report)
+    raw = path.read_bytes()
+    data = json.loads(raw.decode("utf-8"))
+    assert data["results"][0]["evidence"] == "remaining 一致：≤ 20、≥ 1、− 0"
+    assert b"\r\n" not in raw
+    assert not (tmp_path / "nested" / "latest.json.tmp").exists()
+
+
+# ── default_model 過濾已下線模型 ──────────────────────────────
+def _ctx_with_offline_model():
+    from ai_api_live.probe import AccountStatus, ModelStatus
+
+    ctx = make_ctx(make_proxy(1))
+    ctx.models = ("Model-A", "model-b")
+    ctx.statuses = {
+        1: AccountStatus(
+            source="role_default",
+            limit_per_minute=20,
+            current_usage=0,
+            remaining=20,
+            max_in_progress=3,
+            in_progress=0,
+            disabled=False,
+            error=None,
+            models={
+                "old-model": ModelStatus("old-model", 5, 0, 20),
+                "model-a": ModelStatus("model-a", 20, 0, 20),
+                "model-b": ModelStatus("model-b", 10, 0, 20),
+            },
+        )
+    }
+    return ctx
+
+
+def test_default_model_skips_model_missing_from_models_catalogue():
+    ctx = _ctx_with_offline_model()
+    assert ctx.default_model() == "model-b"
+    assert any("old-model" in warning for warning in ctx.model_warnings)
+    ctx.default_model()
+    assert sum("old-model" in warning for warning in ctx.model_warnings) == 1
+
+
+def test_default_model_without_catalogue_keeps_smallest_limited_model():
+    ctx = _ctx_with_offline_model()
+    ctx.models = ()
+    assert ctx.default_model() == "old-model"
+
+
+async def test_run_checks_surfaces_offline_model_warning():
+    async def pick_model(ctx):
+        ctx.default_model()
+        return passed("ok")
+
+    ctx = _ctx_with_offline_model()
+    lines: list[str] = []
+    results = await run_checks(
+        [Check("points.a", "points", pick_model, "d")], ctx, out=lines.append
+    )
+    assert any("old-model" in warning for warning in results[0].warnings)
+    assert any("old-model" in line for line in lines)
+    assert ctx.model_warnings == []

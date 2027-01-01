@@ -85,24 +85,37 @@ def test_apply_reverse_proxy_rule_creates_cloudflare_dns_record(
     session = cast(Session, SimpleNamespace(get=lambda *_args, **_kwargs: SimpleNamespace(vmid=101)))
     created: list = []
     updated: list = []
+    events: list = []
 
     _patch_apply_dependencies(monkeypatch)
-    monkeypatch.setattr(
-        cloudflare_service,
-        "upsert_reverse_proxy_dns_record",
-        lambda *, session, zone_id, domain, vmid: SimpleNamespace(
+
+    def create_rule(_session, rule):
+        # 佔位寫入當下還不該有 record id：DNS 還沒建
+        events.append(("create", rule.cloudflare_record_id))
+        created.append(rule)
+        return rule
+
+    def upsert(*, session, zone_id, domain, vmid):
+        events.append("upsert")
+        return SimpleNamespace(
             id="dns_123",
             type="CNAME",
             zone_id=zone_id,
             name=domain,
-        ),
-    )
+        )
+
+    def update_rule(_session, rule):
+        events.append("update")
+        updated.append(rule)
+        return rule
+
     monkeypatch.setattr(
-        rp_repo, "create_rule", lambda _session, rule: created.append(rule) or rule
+        cloudflare_service,
+        "upsert_reverse_proxy_dns_record",
+        upsert,
     )
-    monkeypatch.setattr(
-        rp_repo, "update_rule", lambda _session, rule: updated.append(rule) or rule
-    )
+    monkeypatch.setattr(rp_repo, "create_rule", create_rule)
+    monkeypatch.setattr(rp_repo, "update_rule", update_rule)
 
     reverse_proxy_service.apply_reverse_proxy_rule(
         session=session,
@@ -116,6 +129,7 @@ def test_apply_reverse_proxy_rule_creates_cloudflare_dns_record(
 
     rule = created[0]
     # 先寫 DB 佔住網域（此時還沒有 record id），DNS 建好才補回去
+    assert events == [("create", None), "upsert", "update"]
     assert updated == [rule]
     assert rule.domain == "app.example.com"
     assert rule.zone_id == _ZONE_ID
@@ -130,21 +144,28 @@ def test_apply_reverse_proxy_rule_rolls_back_db_row_when_dns_fails(
     session = cast(Session, SimpleNamespace(get=lambda *_args, **_kwargs: SimpleNamespace(vmid=101)))
     created: list = []
     deleted: list = []
+    events: list[str] = []
 
     _patch_apply_dependencies(monkeypatch)
 
     def failing_upsert(**_kwargs):
+        events.append("upsert")
         raise RuntimeError("cloudflare down")
+
+    def create_rule(_session, rule):
+        events.append("create")
+        created.append(rule)
+        return rule
+
+    def delete_rule(_session, rule):
+        events.append("delete")
+        deleted.append(rule)
 
     monkeypatch.setattr(
         cloudflare_service, "upsert_reverse_proxy_dns_record", failing_upsert
     )
-    monkeypatch.setattr(
-        rp_repo, "create_rule", lambda _session, rule: created.append(rule) or rule
-    )
-    monkeypatch.setattr(
-        rp_repo, "delete_rule", lambda _session, rule: deleted.append(rule)
-    )
+    monkeypatch.setattr(rp_repo, "create_rule", create_rule)
+    monkeypatch.setattr(rp_repo, "delete_rule", delete_rule)
 
     with pytest.raises(RuntimeError):
         reverse_proxy_service.apply_reverse_proxy_rule(
@@ -157,6 +178,10 @@ def test_apply_reverse_proxy_rule_rolls_back_db_row_when_dns_fails(
             enable_https=True,
         )
 
+    # DB 佔位在 DNS 之前，DNS 失敗才收回剛建的那一列（不是空清單相等）
+    assert events == ["create", "upsert", "delete"]
+    assert len(created) == 1
+    assert len(deleted) == 1
     assert deleted == created
 
 

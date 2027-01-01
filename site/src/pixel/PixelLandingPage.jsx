@@ -387,17 +387,35 @@ const ARROW = ["o....", "oo...", "ooo..", "oooo.", "ooooo", "oooo.", "ooo..", "o
 /*
  * 地圖下方的內容區：兩側箭頭一棟一棟切（也可以按鍵盤左右鍵），地圖上亮著的那棟跟著換；右上的點點是第幾棟。
  */
-function CampusSlides({ index, dir, onStep, lang, onTry, onWatch }) {
+function CampusSlides({ index, dir, onStep, lang, onTry, onWatch, overlayOpen }) {
   const { t } = useTranslation("pixel");
   const stop = CAMPUS_SLIDES[index];
   const place = t(`route.stops.${stop.id}.place`);
+  const slidesRef = useRef(null);
+  const firstIndex = useRef(true);
+  /* slideBody 以 key={index} 重掛，焦點在房間內容裡時換頁會把那個元素卸載、焦點落到 body，
+     之後的鍵盤事件不再經過校園區。焦點遺失時把它移到穩定的容器，左右鍵才能繼續切換。
+     初次掛載不搶焦點。 */
+  useEffect(() => {
+    if (firstIndex.current) {
+      firstIndex.current = false;
+      return;
+    }
+    const active = document.activeElement;
+    if (!active || active === document.body || !active.isConnected) {
+      slidesRef.current?.focus({ preventScroll: true });
+    }
+  }, [index]);
   return (
-    <div className={styles.slides} data-room-area>
+    <div ref={slidesRef} tabIndex={-1} className={styles.slides} data-room-area>
       <button
         type="button"
         className={`${styles.slideArrow} ${styles.slidePrev}`}
-        onClick={() => onStep(-1)}
-        disabled={index === 0}
+        onClick={() => {
+          if (index === 0) return;
+          onStep(-1);
+        }}
+        aria-disabled={index === 0}
         aria-label={t("campus.prev")}
       >
         <PixelSprite rows={ARROW} palette={{ o: "currentColor" }} cell={3} />
@@ -414,14 +432,17 @@ function CampusSlides({ index, dir, onStep, lang, onTry, onWatch }) {
           {place}：{t(`route.stops.${stop.id}.who`)}
         </h3>
         <div key={index} className={styles.slideBody} data-dir={dir}>
-          <RoomScene roomId={stop.room} roles={stop.roles} stations={stop.stations} onTry={onTry} onWatch={onWatch} />
+          <RoomScene roomId={stop.room} roles={stop.roles} stations={stop.stations} onTry={onTry} onWatch={onWatch} overlayOpen={overlayOpen} />
         </div>
       </section>
       <button
         type="button"
         className={`${styles.slideArrow} ${styles.slideNext}`}
-        onClick={() => onStep(1)}
-        disabled={index === CAMPUS_SLIDES.length - 1}
+        onClick={() => {
+          if (index === CAMPUS_SLIDES.length - 1) return;
+          onStep(1);
+        }}
+        aria-disabled={index === CAMPUS_SLIDES.length - 1}
         aria-label={t("campus.next")}
       >
         <PixelSprite rows={ARROW} palette={{ o: "currentColor" }} cell={3} />
@@ -446,6 +467,9 @@ function ShotDialog({ station, lang, onClose }) {
       onClose={onClose}
       aria-label={t(`route.stations.${station.id}.title`)}
       onClick={(e) => {
+        // 只有點在遮罩本身（target 就是 dialog）才關；子元素冒泡上來的 click 一律不關。
+        // 鍵盤觸發的 click 座標通常是 (0,0)，只比座標會把影片控制列的按鍵誤判成點在視窗外。
+        if (e.target !== e.currentTarget) return;
         // 點在視窗外（灰色遮罩上）就關：遮罩的點擊也會算在 dialog 身上，用座標判斷
         const r = e.currentTarget.getBoundingClientRect();
         const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
@@ -479,9 +503,14 @@ export default function PixelLandingPage({ lang }) {
   const typedRef = useRef(null);
   const caretRef = useRef(null);
   useTypeIn(typedRef, caretRef);
-  /* 開著的導覽：{ set: "general"｜"student", start: 從哪一章開始 }；null＝關著 */
+  /* 開著的導覽：{ set: "general"｜"student", start: 從哪一章開始, seq: 第幾次打開 }；null＝關著 */
   const [tour, setTour] = useState(null);
-  const openTour = (start, set = "general") => setTour({ set, start });
+  const tourSeqRef = useRef(0);
+  /* 每次打開都遞增 seq，Tour 用它當 key：同一套導覽換起點時也要重掛，否則 startAt 只在初次掛載讀一次 */
+  const openTour = (start, set = "general") => {
+    tourSeqRef.current += 1;
+    setTour({ set, start, seq: tourSeqRef.current });
+  };
   const closeTour = useCallback(() => setTour(null), []);
   /* 導覽開著時按頂列的錨點（字標、校園地圖）：先關導覽，關完再捲過去（關的時候焦點會回到原本的按鈕） */
   const leaveTourTo = (e) => {
@@ -597,6 +626,8 @@ export default function PixelLandingPage({ lang }) {
           data-fit-screen
           ref={campusRef}
           onKeyDown={(e) => {
+            // 彈窗開著時不換背景頁：焦點在「關閉」按鈕上時左右鍵也會冒泡到這裡
+            if (watch) return;
             // 影片自己用左右鍵快轉，不搶
             if (e.target.tagName === "VIDEO") return;
             if (e.key === "ArrowLeft") stepSlide(-1);
@@ -612,6 +643,7 @@ export default function PixelLandingPage({ lang }) {
             lang={lang}
             onTry={openTour}
             onWatch={setWatch}
+            overlayOpen={watch !== null || tour !== null}
           />
           {watch && <ShotDialog station={watch} lang={lang} onClose={() => setWatch(null)} />}
         </section>
@@ -660,7 +692,7 @@ export default function PixelLandingPage({ lang }) {
 
       {tour && (
         <Tour
-          key={tour.set}
+          key={`${tour.set}-${tour.seq}`}
           chapters={tour.set === "student" ? STUDENT_CHAPTERS : undefined}
           copy={tour.set === "student" ? "studentTour" : "tour"}
           // 全部功能導覽在頂列已經反白，不用再寫一次名稱；學生篇頂列沒有對應的項目，要寫

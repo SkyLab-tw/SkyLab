@@ -138,7 +138,9 @@ def node_balance_score(node: NodeCapacity, *, tuning: PlacementTuning) -> float:
     weight_sum = w_cpu + w_mem + w_disk
     average_share = sum(weighted_shares) / max(weight_sum, 0.01)
     cpu_contention = cpu_contention_penalty(cpu_share, tuning=tuning)
-    memory_overflow = tuning.memory_overflow_weight if memory_share > 1.0 + 1e-9 else 0.0
+    # allocatable_memory_bytes 受 ge=0 夾住，memory_share 最高 1.0，無法由
+    # 這份已扣量快照分辨「剛好放滿」與「放不下」；超量懲罰在
+    # placement_sort_key 以「已用 + 本次需求」計算，不在此重複。
     return (
         dominant_share
         + (average_share * 0.2)
@@ -148,6 +150,5 @@ def node_balance_score(node: NodeCapacity, *, tuning: PlacementTuning) -> float:
             tuning=tuning,
         )
         + (cpu_contention * tuning.cpu_contention_weight)
-        + memory_overflow
         + (loadavg_penalty(reference_loadavg_per_core(node), tuning=tuning) * tuning.loadavg_penalty_weight)
     )

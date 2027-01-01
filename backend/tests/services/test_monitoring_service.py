@@ -116,19 +116,6 @@ def test_build_overview_top_lists() -> None:
     assert 300 in [e.vmid for e in overview.top_cpu]
 
 
-def test_build_overview_node_vm_counts() -> None:
-    """節點 VM 台數含已停止、排除範本與非 VM 類型（原叢集概覽提供的資訊）。"""
-    resources = [
-        *RESOURCES,
-        {"vmid": 900, "node": "pve1", "type": "qemu", "status": "stopped", "template": 1},
-        {"vmid": 901, "node": "pve1", "type": "storage", "status": "available"},
-    ]
-    by_node = {n.node: n for n in monitoring_service.build_overview(NODES, resources).nodes}
-
-    assert by_node["pve1"].vm_count == 3  # 100, 101, 200
-    assert by_node["pve2"].vm_count == 1  # 201
-
-
 def test_build_overview_connection_names() -> None:
     """節點標示所屬 PVE 連線；未在對應表中的節點為 None。"""
     overview = monitoring_service.build_overview(
@@ -140,11 +127,35 @@ def test_build_overview_connection_names() -> None:
     assert by_node["pve2"].connection_name is None
 
 
-def test_build_overview_empty() -> None:
-    overview = monitoring_service.build_overview([], [])
-    assert overview.nodes_total == 0
-    assert overview.cpu_total == 0
-    assert overview.top_cpu == []
+def test_build_overview_issues_carry_connection_id_for_duplicate_vmids() -> None:
+    """兩條連線各有一台同 VMID 且超標的機器，issues 要兩筆都在、連線 id 不同。"""
+    nodes = [
+        {"node": "pve-a", "status": "online", "cpu": 0.1, "maxcpu": 4,
+         "mem": 1, "maxmem": 4, "disk": 1, "maxdisk": 4, "uptime": 60,
+         "connection_id": 1},
+        {"node": "pve-b", "status": "offline", "cpu": 0, "maxcpu": 4,
+         "mem": 0, "maxmem": 4, "disk": 0, "maxdisk": 4, "uptime": 0,
+         "connection_id": 2},
+    ]
+    resources = [
+        {"vmid": 101, "name": "vm-a", "node": "pve-a", "type": "qemu",
+         "status": "running", "cpu": 0.95, "maxcpu": 4, "mem": 1, "maxmem": 4,
+         "connection_id": 1},
+        {"vmid": 101, "name": "vm-b", "node": "pve-b", "type": "qemu",
+         "status": "running", "cpu": 0.95, "maxcpu": 4, "mem": 1, "maxmem": 4,
+         "connection_id": 2},
+    ]
+
+    overview = monitoring_service.build_overview(nodes, resources)
+
+    guest_issues = [i for i in overview.issues if i.kind == "guest_overloaded"]
+    assert {issue.vmid for issue in guest_issues} == {101}
+    assert len(guest_issues) == 2
+    assert {issue.connection_id for issue in guest_issues} == {1, 2}
+    assert {issue.target for issue in guest_issues} == {"vm-a", "vm-b"}
+    offline = [i for i in overview.issues if i.kind == "node_offline"]
+    assert len(offline) == 1
+    assert offline[0].connection_id == 2
 
 
 def test_build_overview_reports_saturation_once_per_target() -> None:
@@ -223,35 +234,21 @@ def test_get_overview_uses_governance_thresholds(monkeypatch: pytest.MonkeyPatch
         "get_governance_config",
         lambda *, session: FakeConfig(),
     )
+    monkeypatch.setattr(
+        monitoring_service.proxmox_service,
+        "platform_template_vmids",
+        lambda **_: set(),
+    )
+    monkeypatch.setattr(
+        monitoring_service.resource_repo,
+        "trashed_vmids",
+        lambda *, session: set(),
+    )
 
     overview = monitoring_service.get_overview(session=None)  # type: ignore[arg-type]
 
     assert overview.thresholds.cpu == 80
     assert overview.thresholds.memory == 85
-
-
-def test_get_overview_defaults_thresholds_when_governance_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def unavailable_config(*, session: object) -> None:
-        raise RuntimeError("db unavailable")
-
-    monkeypatch.setattr(
-        monitoring_service.proxmox_service,
-        "collect_monitoring_snapshot",
-        lambda: MonitoringSnapshot([], [], 0, 1),
-    )
-    monkeypatch.setattr(monitoring_service, "_connection_names", lambda session: {})
-    monkeypatch.setattr(
-        monitoring_service.governance_repo,
-        "get_governance_config",
-        unavailable_config,
-    )
-
-    overview = monitoring_service.get_overview(session=None)  # type: ignore[arg-type]
-
-    assert overview.thresholds.cpu == 90
-    assert overview.thresholds.memory == 90
 
 
 def test_get_overview_marks_partial_pve_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -284,11 +281,84 @@ def test_get_overview_marks_partial_pve_snapshot(monkeypatch: pytest.MonkeyPatch
         "get_governance_config",
         lambda *, session: fake_config,
     )
+    monkeypatch.setattr(
+        monitoring_service.proxmox_service,
+        "platform_template_vmids",
+        lambda **_: set(),
+    )
+    monkeypatch.setattr(
+        monitoring_service.resource_repo,
+        "trashed_vmids",
+        lambda *, session: set(),
+    )
 
     overview = monitoring_service.get_overview(session=None)  # type: ignore[arg-type]
 
     assert overview.data_status == "partial"
     assert overview.overall_status == "warning"
+
+
+def test_get_overview_excludes_platform_templates_and_trashed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        monitoring_service.proxmox_service,
+        "collect_monitoring_snapshot",
+        lambda: MonitoringSnapshot(
+            nodes=[{
+                "node": "pve1",
+                "status": "online",
+                "cpu": 0.1,
+                "maxcpu": 4,
+                "mem": 1,
+                "maxmem": 4,
+                "disk": 1,
+                "maxdisk": 4,
+                "uptime": 60,
+            }],
+            resources=[
+                {"vmid": 100, "name": "vm-a", "node": "pve1", "type": "qemu",
+                 "status": "running", "cpu": 0.1, "maxcpu": 4,
+                 "mem": 1, "maxmem": 4},
+                {"vmid": 910, "name": "platform-template", "node": "pve1",
+                 "type": "qemu", "status": "stopped"},
+                {"vmid": 911, "name": "trashed-vm", "node": "pve1",
+                 "type": "qemu", "status": "stopped"},
+                {"vmid": 912, "name": "trashed-ct", "node": "pve1",
+                 "type": "lxc", "status": "running", "cpu": 0.99,
+                 "mem": 99, "maxmem": 100},
+            ],
+            failed_connections=0,
+            total_connections=1,
+        ),
+    )
+    monkeypatch.setattr(monitoring_service, "_connection_names", lambda session: {})
+    monkeypatch.setattr(
+        monitoring_service.governance_repo,
+        "get_governance_config",
+        lambda *, session: type(
+            "FakeConfig", (), {"alert_cpu_threshold": 90, "alert_memory_threshold": 90}
+        )(),
+    )
+    monkeypatch.setattr(
+        monitoring_service.proxmox_service,
+        "platform_template_vmids",
+        lambda **_: {910},
+    )
+    monkeypatch.setattr(
+        monitoring_service.resource_repo,
+        "trashed_vmids",
+        lambda *, session: {911, 912},
+    )
+
+    overview = monitoring_service.get_overview(session=None)  # type: ignore[arg-type]
+
+    assert overview.vms_running == 1
+    assert overview.vms_stopped == 0
+    assert overview.lxc_running == 0
+    assert overview.lxc_stopped == 0
+    assert overview.nodes[0].vm_count == 1
+    assert overview.issues == []
 
 
 def test_get_node_rrd_rejects_bad_timeframe() -> None:

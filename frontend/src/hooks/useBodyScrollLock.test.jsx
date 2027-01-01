@@ -1,13 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, expect, test } from "vitest";
 import useBodyScrollLock, { useModalScrollLock } from "./useBodyScrollLock";
+import { root, setupRoot } from "../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
 const html = document.documentElement;
 
 function Watcher() {
@@ -38,19 +36,14 @@ async function addModal() {
   return dialog;
 }
 
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
-});
-
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
   delete html.clientWidth;
   html.style.overflow = "";
   html.style.scrollbarGutter = "";
 });
+
+setupRoot();
 
 test("locks page scroll while a modal dialog is on screen and keeps the scrollbar gutter", async () => {
   setScrollbarWidth(15);

@@ -7,6 +7,7 @@ SkyLab 伺服器上要備份什麼、怎麼備、怎麼還原。機器本身在 
 | 項目 | 位置 | 原因 |
 | --- | --- | --- |
 | PostgreSQL 資料庫 `app`（`POSTGRES_DB`） | Docker volume `<project>_app-db-data`（checkout 在 `/opt/skylab/app` 時是 `app_app-db-data`），服務 `db` | 使用者、申請單、機器、班級、課程、防火牆規則、設定、稽核日誌、加密的憑證。沒有它 SkyLab 對你的機器一無所知。 |
+| 使用者上傳的檔案 | Docker volume `<project>_app-upload-data` 與 `<project>_app-course-file-data`，掛在 `backend`、`worker`、`prestart` 的 `/app/data` 與 `/app/backend/data` | 範本附件、頭像、AI 導師檢查的評分表與附件、班級的週次教材、教學環境的文件。資料庫只有檔名與大小，光靠資料庫匯出檔救不回來。 |
 | `.env` | repo 根目錄 | `SECRET_KEY` 用來解密資料庫裡的憑證。用不同的 key 還原備份等於沒用。 |
 | LiteLLM 資料庫 `litellm` 與 `vllm-service/litellm/.env` | 同一個 PostgreSQL；檔案在 compose include 旁 | AI API 金鑰與模型路由，有用 AI stack 時才需要。 |
 | `vllm-service/models.json` | repo | `prepare-ai-stack.sh` 的模型路由輸入。 |
@@ -39,6 +40,22 @@ docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" -Fc litellm' > "lit
 docker run --rm -v app_app-db-data:/data -v "$PWD":/out alpine tar czf /out/app-db-data.tgz -C /data .
 ```
 
+## 備份上傳的檔案
+
+stack 運行中就能透過 `backend` 容器把兩個上傳目錄打包。匯出資料庫之後接著做，這樣匯出檔裡提到的檔案都會在打包檔裡：
+
+```bash
+docker compose exec -T backend tar czf - -C /app data backend/data > "skylab-files-$(date +%F).tgz"
+```
+
+`tar` 警告檔案在讀取途中有變動，代表當時剛好有人在上傳，打包檔的其他內容沒有問題。打包檔要和同一天的資料庫匯出檔放在一起。每日備份再加第二條 cron，排在第一條之後：
+
+```cron
+45 3 * * * cd /opt/skylab/app && docker compose exec -T backend tar czf - -C /app data backend/data > /var/backups/skylab/skylab-files-$(date +\%F).tgz
+```
+
+你的 `docker-compose.yml` 如果還沒有掛這兩個 volume，這些檔案會在下次升級時消失，見[保留上傳的檔案](/zh-TW/operations/upgrade#保留上傳的檔案)。
+
 ## 還原資料庫
 
 1. 還原 `.env`（同一把 `SECRET_KEY`）與 repo checkout，版本要等於或新於匯出時的 commit。
@@ -63,14 +80,21 @@ docker run --rm -v app_app-db-data:/data -v "$PWD":/out alpine tar czf /out/app-
    docker compose exec -T db sh -c 'pg_restore -U "$POSTGRES_USER" -d litellm' < litellm-2026-10-18.dump
    ```
 
-5. 啟動其餘服務（有 AI stack 時改跑 `bash scripts/prepare-ai-stack.sh --start`，取代第一行指令）。`prestart` 會套用比匯出檔更新的 migration，然後後端才起來：
+5. 把上傳的檔案放回 volume。這個一次性的容器以應用程式的使用者執行，所以檔案的擁有者是對的；volume 裡原本就有、打包檔裡沒有的檔案會原樣留著：
+
+   ```bash
+   docker compose build backend
+   docker compose run --rm -T --no-deps backend tar xzf - -C /app < skylab-files-2026-10-18.tgz
+   ```
+
+6. 啟動其餘服務（有 AI stack 時改跑 `bash scripts/prepare-ai-stack.sh --start`，取代第一行指令）。`prestart` 會套用比匯出檔更新的 migration，然後後端才起來：
 
    ```bash
    docker compose up -d --scale litellm=0
    docker compose logs -f prestart
    ```
 
-6. 登入後開「PVE 管理」，對每條連線按**測試**。PVE 明明連得到、測試卻全部失敗時，到 `docker compose logs backend` 找密碼解密錯誤：那代表 `.env` 的 `SECRET_KEY` 不是匯出時加密用的那把。
+7. 登入後開「PVE 管理」，對每條連線按**測試**。PVE 明明連得到、測試卻全部失敗時，到 `docker compose logs backend` 找密碼解密錯誤：那代表 `.env` 的 `SECRET_KEY` 不是匯出時加密用的那把。
 
 ## 還原之後
 
@@ -86,7 +110,7 @@ docker run --rm -v app_app-db-data:/data -v "$PWD":/out alpine tar czf /out/app-
 
 1. 新伺服器裝好 Docker，主機名稱相同或更新 `FRONTEND_HOST`。
 2. clone repo，還原 `.env` 與 LiteLLM 檔案。
-3. 還原資料庫（見上）、啟動 stack、檢查 `GET /api/v1/utils/health-check/ready`。
+3. 還原資料庫與上傳的檔案（見上）、啟動 stack、檢查 `GET /api/v1/utils/health-check/ready`。
 4. 測試每條 PVE 連線並同步。
 5. 把規則同步到閘道，確認平台入口的 HTTPS 正常。
 6. 有用模型的話重跑 AI stack 輔助腳本。

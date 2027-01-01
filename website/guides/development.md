@@ -6,7 +6,8 @@ This guide covers running SkyLab locally. For production see the [Deployment Gui
 
 - Docker Engine with Compose ≥ 2.20 (the root compose file uses `include`)
 - [uv](https://docs.astral.sh/uv/) for Python, [Bun](https://bun.sh/) for the frontend
-- Python **3.11 or newer** for the backend (`requires-python = ">=3.11"`; the code uses `datetime.UTC`, which 3.10 lacks). CI tests on 3.11 and the production image runs 3.15; `uv sync` downloads a suitable interpreter if the system one is too old
+- Python **3.15 or newer** for the backend (`requires-python = ">=3.15"`), the same version CI and the production image use. `uv sync` downloads it if the system one is older; this needs uv 0.13 or newer (`uv self update`). If an early test version of 3.15 is already installed, run `uv python install 3.15` first, otherwise uv keeps using that one
+- Node.js **26** (LTS) for the frontend, introduction site and documentation site: Bun installs the packages and runs the scripts, and Vite and Vitest themselves run on Node.js. `.node-version` in the repository root holds the exact version; CI and Cloudflare Pages read it, and so do version managers such as fnm
 - A reachable Proxmox VE node or cluster if you want to provision anything; the UI, auth, docs and most tests work without one
 
 ## Docker Compose
@@ -42,14 +43,14 @@ Useful commands:
 docker compose logs -f backend
 docker compose exec backend bash
 docker compose --profile monitoring up -d       # add the monitoring stack
-docker compose down -v --remove-orphans         # wipe volumes (database included)
+docker compose down -v --remove-orphans         # wipe volumes (database and uploaded files included)
 ```
 
 The first start takes a while: `prestart` waits for PostgreSQL and applies 200+ migrations. When the stack is up, open http://localhost:8082. On a fresh database the setup wizard (`/setup`) runs first; it creates (or takes over) the administrator, tests the Proxmox connection and configures the IP subnet. The gateway and platform-entry steps can be skipped in development.
 
 ### MailCatcher
 
-With Compose the backend is pointed at MailCatcher (`SMTP_HOST=mailcatcher`, port 1025) unless you set `SMTP_HOST` in `.env`. Every email the backend sends (password reset, new accounts, alerts, governance notices) shows up at http://localhost:1080. Note that `SMTP_PORT=587` / `SMTP_TLS=True` from a copied production `.env` will make MailCatcher miss the mail.
+Compose does not point the backend at MailCatcher by default. To use it, set all four values in `.env`: `SMTP_HOST=mailcatcher`, `SMTP_PORT=1025`, `SMTP_TLS=False` and `EMAILS_FROM_EMAIL`. Every email the backend sends (password reset, new accounts, alerts, governance notices) then shows up at http://localhost:1080. Note that `SMTP_PORT=587` / `SMTP_TLS=True` from a copied production `.env` will make MailCatcher miss the mail.
 
 ## Running services on the host
 
@@ -89,7 +90,7 @@ Frontend conventions:
 - Failure toasts depend on the message string from `useLoadFailureMessage(query, fallback)`, never on the error object (every failure is a new object). It reports a run of failures once and again only after a success.
 - The client refetches on window focus. A query the page used to load only on entry and after its own writes (settings forms, SSH-backed Gateway status, per-machine lists) sets `refetchOnWindowFocus: false`. A form initialised once from a query waits for the entry refetch (`isFetchedAfterMount`) so it never starts from stale cached values.
 - Data split into several queries does not stay in step on its own: if one query's polling depends on another query's data, refetch the dependent one when the state changes. Patch the cache with `setQueryData` only after `await cancelQueries(...)`, or an in-flight background refetch overwrites the write. Lists whose actions address items by position (firewall rules) disable those actions while the list is refetching and re-check the item after a confirmation dialog.
-- Page tests wrap the component with `withQueryClient` from `src/queries/testing.jsx`. Query results are access-tracked, so read the fields you assert on during render, and let one timer tick pass before asserting because TanStack Query notifies on a macrotask.
+- Page tests wrap the component with `withQueryClient` from `src/queries/testing.jsx`. Query results are access-tracked, so read the fields you assert on during render, and let one timer tick pass before asserting because TanStack Query notifies on a macrotask. Shared helpers for mounting, waiting, fake timers and filling inputs live in `src/testUtils.js` (`setupRoot()` creates and unmounts `host`/`root` around every test); do not rewrite them in each file.
 - The React Compiler runs at build time (`@rolldown/plugin-babel` with `reactCompilerPreset` in `vite.config.js`), so new components do not need hand-written `useMemo`/`useCallback`. Components that break the rules of hooks are skipped silently, not broken. Code that reads a mutable instance in render (TanStack Virtual, for example) must opt out with `"use no memo"`. Keep `@babel/core` on 7: with Babel 8 the compiler skips components whose destructured parameters have defaults. A hook parameter default written as an expression or arrow function (`{ enabled = id != null }`) also makes the compiler skip the whole hook; assign the default in the body instead (`enabled: enabled ?? (id != null)`).
 - Every `<table>` is built with TanStack Table v9 through `src/components/DataTable` (`DataTable`, `DataTableHead`, `DataTableCells`, and the `baseFeatures`/`sortableFeatures` sets in `features.js`). Define columns at module level: v9's `FlexRender` mounts any function `cell` as a component, so columns created during render remount every cell on every render. Cells are components and may call hooks; page-level handlers reach them through `useTable({ meta })`. A row with its own interactive state keeps its row component, renders its `<tr>` itself and passes that state to the cells with `<DataTableCells row={row} rowState={…} />`. The markup is the same as a hand-written table, so the table mixins in the style guide still apply.
 - Long tables use `useVirtualRows` (`src/hooks/useVirtualRows.js`, TanStack Virtual with the window as the scroll container). Below 60 rows it renders every row; above that only the rows near the viewport exist in the DOM.
@@ -168,4 +169,5 @@ uv run prek run --all-files   # on demand
 - **Docker subnets vs. PVE networks:** the default `docker0` 172.17/16 and Compose pools can overlap with campus PVE networks; set `bip` and `default-address-pools` in `daemon.json` if containers cannot reach a PVE host.
 - **Scheduler errors without Proxmox:** until a PVE connection exists, scheduler tasks log errors every cycle. That is expected on an empty database.
 - **Logging format:** use `%s`, not `%d`, for vmids, which are often strings by the time they reach the logger.
+- **New upload endpoints:** requests are limited to 2 MiB unless their path has a limit of its own. Add one in both `backend/app/core/request_body_limit.py` and `nginx/default.conf.template`, otherwise larger files are refused with 413; `backend/tests/test_request_body_limit.py` checks that the two files agree.
 - **No silent fallbacks:** catch an exception only to re-raise or log at ERROR; never swallow it and continue with a default (this once turned a static IP into DHCP without any trace).

@@ -76,6 +76,10 @@ for (const lang of langs) {
       const file = await debugShot(s, `clip-${lang}-${name}`);
       failures.push(`${label}: ${e.message.split("\n")[0]}  (see ${path.relative(WEBSITE, file)})`);
       console.log(`${label}: FAILED`);
+    } finally {
+      // clip.run 丟例外或編碼失敗時也要刪掉暫存影格目錄；成功路徑 encode()
+      // 已清過，dispose() 可重複呼叫。
+      rec.dispose();
     }
     await context.close();
   }

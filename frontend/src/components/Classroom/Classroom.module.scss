@@ -31,19 +31,6 @@
   display: flex;
 }
 
-.vncLoading {
-  position: absolute;
-  inset: 0;
-  z-index: 20;
-  @include flex-column;
-  align-items: center;
-  justify-content: center;
-  gap: $spacing-8;
-  background: var(--color-code-bg);
-  color: var(--color-code-muted);
-  font-size: $font-size-14;
-}
-
 /* ── 直播橫幅（掛在版面最上方） ── */
 .liveBanner {
   display: flex;
@@ -95,7 +82,7 @@
   font-size: $font-size-12;
   font-weight: $font-weight-500;
   background: var(--color-danger);
-  color: var(--color-text-on-primary);
+  color: var(--color-text-on-danger);
   cursor: pointer;
   transition: opacity $transition-base;
 

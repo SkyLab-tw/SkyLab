@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { withQueryClient } from "../../../queries/testing";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 /**
  * 建立中佔位列：立即模式送出時後端把 start_at 設成送出當下，排進 worker 之前
@@ -37,17 +37,6 @@ vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ defaul
 
 const NOW = new Date("2026-10-29T03:00:00Z");
 
-let root;
-let host;
-
-async function flush() {
-  await act(async () => {
-    /* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 function approvedRequest(overrides) {
   return {
     id: "req-1",
@@ -77,19 +66,15 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.list.mockResolvedValue([]);
   mocks.listMySessions.mockResolvedValue([]);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 describe("ResourcesPage creating row", () => {
   test("an immediate request that was just submitted is not shown as overdue", async () => {
@@ -139,6 +124,33 @@ describe("ResourcesPage creating row", () => {
     expect(rowOf("prov-vm").textContent).toContain("CreatingRow.statusProvisioning");
     expect(rowOf("prov-vm").textContent).toContain("CreatingRow.creating");
   });
+  test("沒有 vmid 的開通失敗申請走機器列，不畫只能取消申請的建立中列", async () => {
+    mocks.list.mockResolvedValue([{
+      vmid: null,
+      name: "failed-vm",
+      type: "qemu",
+      status: "failed",
+      is_placeholder: true,
+      request_id: "req-1",
+      can_control: true,
+      can_delete: true,
+      machine_kind: "personal",
+    }]);
+    mocks.listRequests.mockResolvedValue({
+      data: [approvedRequest({ hostname: "failed-vm", provisioning_status: "failed" })],
+    });
+
+    await act(async () => { root.render(withQueryClient(<ResourcesPage />)); });
+    await flush();
+
+    const rows = [...host.querySelectorAll("tr")].filter((tr) => tr.textContent.includes("failed-vm"));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].textContent).toContain("ResourcesPage.statusFailed");
+    expect(rows[0].textContent).not.toContain("CreatingRow.statusProvisionFailed");
+    expect(rows[0].textContent).not.toContain("CreatingRow.cancelRequest");
+    expect(rows[0].querySelector('button[aria-label="ResourceRow.moreActions"]')).toBeTruthy();
+  });
+
   test("快速練習群組回收中：底下還沒建好的機器跟著顯示回收中，不寫開通中", async () => {
     mocks.list.mockResolvedValue([]);
     mocks.listRequests.mockResolvedValue({ data: [] });

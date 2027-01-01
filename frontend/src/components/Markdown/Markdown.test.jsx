@@ -37,6 +37,26 @@ describe("AI 回覆的輸出防護", () => {
     expect(isInternalHref("/jobs")).toBe(true);
     expect(isInternalHref("https://skylab.example/jobs")).toBe(false);
   });
+
+  it("GFM 註腳的頁內連結不附原始錨點", () => {
+    const html = render("內容[^1]\n\n[^1]: 出處");
+    expect(html).not.toContain("(#");
+    expect(html).toContain("出處");
+  });
+
+  it("自動連結的信箱與 www 網址不重複顯示", () => {
+    const html = render("請寄信到 admin@school.edu.tw 詢問，或看 www.example.com");
+    expect(html).not.toContain("(mailto:admin@school.edu.tw)");
+    expect(html).not.toContain("(http://www.example.com)");
+    expect(html).toContain("admin@school.edu.tw");
+    expect(html).toContain("www.example.com");
+  });
+
+  it("含中文的網址不重複顯示百分比編碼版本", () => {
+    const html = render("看 https://a.tw/說明");
+    expect(html).not.toContain("%E8%AA%AA");
+    expect(html).toContain("https://a.tw/說明");
+  });
 });
 
 describe("共用 Markdown 的排版與 trusted", () => {
@@ -57,6 +77,38 @@ describe("共用 Markdown 的排版與 trusted", () => {
     const html = render('[點我](javascript:alert(1)) <script>alert(1)</script>', { trusted: true });
     expect(html).not.toContain("javascript:");
     expect(html).not.toContain("<script");
+  });
+
+  it("trusted 的註腳用同頁錨點且不開新分頁，目標 id 與錨點對得上", () => {
+    const html = render("內容[^1]\n\n[^1]: 出處", { trusted: true });
+    const targets = [...html.matchAll(/href="#([^"]+)"/g)].map((match) => match[1]);
+    expect(targets.length).toBeGreaterThan(0);
+    for (const target of targets) {
+      expect(html).toContain(`id="${target}"`);
+    }
+    expect(html).not.toContain('target="_blank"');
+    expect(html).not.toContain("user-content-user-content");
+  });
+
+  it("同一頁多則 trusted 回覆的註腳 id 不重複，錨點都有目標", () => {
+    const markdown = "內容[^1]\n\n[^1]: 出處";
+    const html = renderToStaticMarkup(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(Markdown, { trusted: true }, markdown),
+        React.createElement(Markdown, { trusted: true }, markdown),
+      ),
+    );
+    const ids = [...html.matchAll(/id="([^"]+)"/g)].map((match) => match[1]);
+    expect(ids.length).toBeGreaterThan(0);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const target of [...html.matchAll(/href="#([^"]+)"/g)].map((match) => match[1])) {
+      expect(ids).toContain(target);
+    }
+    for (const describedby of [...html.matchAll(/aria-describedby="([^"]+)"/g)].map((match) => match[1])) {
+      expect(ids).toContain(describedby);
+    }
   });
 
   it("額外的元素渲染會套上，連結防護仍在", () => {

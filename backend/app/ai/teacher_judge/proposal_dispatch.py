@@ -53,6 +53,17 @@ class ToolTurnState:
     finalizer: bool = False
 
 
+def first_nonblank_title(*candidates: Any) -> str:
+    """First candidate that is non-blank after stripping, or ``""``."""
+    for candidate in candidates:
+        if not candidate:
+            continue
+        stripped = str(candidate).strip()
+        if stripped:
+            return stripped
+    return ""
+
+
 def execute_checklist_tool(
     name: str,
     arguments: dict[str, Any],
@@ -79,12 +90,13 @@ def execute_checklist_tool(
             ),
             {},
         )
-        title = str(
-            arguments.get("title")
-            or current.get("title")
-            or recorded.get("title")
-            or ""
-        ).strip()
+        # 先去空白再取第一個非空白的標題：只有空白的 title 是 truthy，
+        # 不能擋住目前項目的標題，讓老師看到空白的錯誤紀錄。
+        title = first_nonblank_title(
+            arguments.get("title"),
+            current.get("title"),
+            recorded.get("title"),
+        )
         error = str(result["error"])
         if title and title not in error:
             result["error"] = f"「{title}」：{error}"
@@ -95,13 +107,7 @@ def execute_checklist_tool(
             "tool": name,
             "status": "error",
             "item_id": item_id or None,
-            "title": str(
-                arguments.get("title")
-                or current.get("title")
-                or recorded.get("title")
-                or item_id
-                or "未命名項目"
-            ),
+            "title": title or item_id or "未命名項目",
             "reason": str(result["error"]),
             "reason_code": result["reason_code"],
             "issues": result.get("issues", []),
@@ -229,6 +235,64 @@ def _handle_get(
     }
 
 
+def _machine_node_keys(
+    machine_entries: list[dict[str, Any]] | None,
+) -> list[str]:
+    keys: list[str] = []
+    for entry in machine_entries or []:
+        if not isinstance(entry, dict):
+            continue
+        key = str(entry.get("node_key") or "").strip()
+        if key and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def _fill_unique_target_node(
+    raw_item: dict[str, Any],
+    machine_entries: list[dict[str, Any]] | None,
+) -> None:
+    """單機班級沒有選擇：auto 項目漏填 target_node_key 時直接補上唯一節點。"""
+    if str(raw_item.get("detectable") or "").strip().lower() != "auto":
+        return
+    if str(raw_item.get("target_node_key") or "").strip():
+        return
+    keys = _machine_node_keys(machine_entries)
+    if len(keys) == 1:
+        raw_item["target_node_key"] = keys[0]
+
+
+def _missing_target_node_error(
+    candidate: TeacherJudgeRubricItem,
+    turn: ToolTurnState,
+    *,
+    item_id: str,
+) -> dict[str, Any] | None:
+    """auto 候選缺執行節點時，在工具階段就擋下，不要等整輪驗證才丟棄。
+
+    單機班級已由 ``_fill_unique_target_node`` 補上；多機班級缺節點是
+    老師要決定的事項，不可猜測，標記為需要老師補充。
+    """
+    if not turn.machine_entries:
+        return None
+    if candidate.detectable.strip().lower() != "auto":
+        return None
+    if str(candidate.target_node_key or "").strip():
+        return None
+    keys = _machine_node_keys(turn.machine_entries)
+    return {
+        "error": (
+            f"「{candidate.title}」缺少 target_node_key："
+            f"班級有多台機器（{ '、'.join(keys) }），"
+            "請指定要檢查哪一台機器，不要猜測。"
+        ),
+        "reason_code": "target_node_required",
+        "teacher_input_required": True,
+        "retryable": False,
+        "item_id": item_id,
+    }
+
+
 def _handle_create(
     name: str, arguments: dict[str, Any], turn: ToolTurnState
 ) -> dict[str, Any]:
@@ -273,6 +337,7 @@ def _handle_create(
         )
     except ValueError as exc:
         return {"error": str(exc)}
+    _fill_unique_target_node(raw_item, turn.machine_entries)
     if "check_steps" in raw_item:
         issues = typed_step_issues(raw_item["check_steps"], item_id=item_id)
         if issues:
@@ -291,6 +356,9 @@ def _handle_create(
     )
     if contract_error:
         return contract_error
+    missing_target = _missing_target_node_error(candidate, turn, item_id=item_id)
+    if missing_target is not None:
+        return missing_target
     rejection = proposal_candidate_rejection(
         candidate,
         raw_item,
@@ -332,6 +400,20 @@ def _handle_create(
     }
 
 
+def _supersede_staged_tool_calls(
+    tool_calls: list[dict[str, Any]], item_id: str
+) -> None:
+    """Mark earlier staged outcomes for an item superseded by a later outcome.
+
+    The frontend counts every unresolved ``staged`` entry, so leaving the
+    previous one when a later edit reverts to the saved contract (or replaces
+    it) would keep claiming a proposal that no longer exists.
+    """
+    for outcome in tool_calls:
+        if outcome.get("status") == "staged" and outcome.get("item_id") == item_id:
+            outcome["resolved"] = True
+
+
 def _handle_edit(
     name: str, arguments: dict[str, Any], turn: ToolTurnState
 ) -> dict[str, Any]:
@@ -360,6 +442,12 @@ def _handle_edit(
             "teacher_input_required": False,
             "retryable": True,
         }
+    if "title" in arguments and (
+        not isinstance(arguments["title"], str) or not arguments["title"].strip()
+    ):
+        # An explicit null/blank title must not fall through to normalization,
+        # which would silently rename the item to 「未命名項目」.
+        return {"error": "title 不可空白；請重新呼叫 edit_checklist_item。"}
     patch = {
         key: arguments[key]
         for key in arguments
@@ -381,6 +469,7 @@ def _handle_edit(
         )
     except ValueError as exc:
         return {"error": str(exc)}
+    _fill_unique_target_node(raw_candidate, turn.machine_entries)
     if "check_steps" in arguments:
         issues = typed_step_issues(raw_candidate.get("check_steps"), item_id=item_id)
         if issues:
@@ -420,6 +509,7 @@ def _handle_edit(
         # Returning to the saved contract also supersedes an earlier
         # staged edit for this item; otherwise an old downgrade survives.
         staged_ops[:] = [entry for entry in staged_ops if entry["item"].id != item_id]
+        _supersede_staged_tool_calls(tool_calls, item_id)
         tool_calls.append(
             {
                 "tool": name,
@@ -434,6 +524,9 @@ def _handle_edit(
             "unchanged": True,
             "note": "內容與目前檢查表相同，未建立修改提案。",
         }
+    missing_target = _missing_target_node_error(candidate, turn, item_id=item_id)
+    if missing_target is not None:
+        return missing_target
     rejection = proposal_candidate_rejection(
         candidate,
         raw_candidate,
@@ -455,6 +548,7 @@ def _handle_edit(
         return _rejection_result(candidate, rejection)
     operation = "update" if item_id in current_raw_by_id else "add"
     staged_ops[:] = [entry for entry in staged_ops if entry["item"].id != item_id]
+    _supersede_staged_tool_calls(tool_calls, item_id)
     staged_ops.append(
         {
             "item": candidate,

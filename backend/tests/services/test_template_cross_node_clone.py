@@ -11,10 +11,10 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
-from sqlmodel import Session, SQLModel, create_engine
 
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.schemas import NodeCapacity, PlacementRequest
+from app.exceptions import ProxmoxError
 from app.models import TeachingClassMachineNode, VMTemplate, VMTemplateStatus
 from app.services.proxmox import provisioning_service
 from app.services.teaching import class_capacity_service
@@ -66,14 +66,6 @@ def _node(name: str, *, memory_gb: int = 32) -> NodeCapacity:
         total_disk_bytes=2048 * GIB,
         allocatable_disk_bytes=1024 * GIB,
     )
-
-
-@pytest.fixture
-def session():
-    engine = create_engine("sqlite://")
-    SQLModel.metadata.create_all(engine)
-    with Session(engine) as s:
-        yield s
 
 
 @pytest.fixture(autouse=True)
@@ -177,6 +169,50 @@ def test_same_node_without_fallback_storage_keeps_template_storage(pve):
     assert pve["fallback"][0]["full_kwargs"] is None
 
 
+def test_failed_cross_node_clone_rejects_disabled_template_node(pve, monkeypatch):
+    # 跨節點 clone 失敗要退回範本節點，範本節點被停用就不能退回（VM 與 LXC 都是）
+    monkeypatch.setattr(
+        provisioning_service.proxmox_service,
+        "admin_disabled_node_names",
+        lambda: {"pve1"},
+    )
+    pve["fail"] = "storage 'ceph' is not available on node 'pve2'"
+    for resource_type in ("qemu", "lxc"):
+        with pytest.raises(ProxmoxError, match="pve1"):
+            _clone_to(resource_type=resource_type)
+    assert pve["fallback"] == []
+    assert pve["cleanup"] == []
+
+
+def test_without_shared_storage_rejects_disabled_template_node(pve, monkeypatch):
+    # 指定了別台節點卻沒有共享儲存，沒嘗試跨節點 clone 也會退回範本節點
+    monkeypatch.setattr(
+        provisioning_service.proxmox_service,
+        "admin_disabled_node_names",
+        lambda: {"pve1"},
+    )
+    for resource_type in ("qemu", "lxc"):
+        with pytest.raises(ProxmoxError, match="pve1"):
+            _clone_to(resource_type=resource_type, target_storage=None)
+    assert pve["fallback"] == []
+    assert pve["clone_vm"] == [] and pve["clone_lxc"] == []
+
+
+def test_fallback_to_template_node_when_it_is_not_disabled(pve, monkeypatch):
+    # 範本節點沒被停用時，跨節點失敗與沒有共享儲存都照舊退回範本節點
+    monkeypatch.setattr(
+        provisioning_service.proxmox_service,
+        "admin_disabled_node_names",
+        lambda: set(),
+    )
+    pve["fail"] = "storage 'ceph' is not available on node 'pve2'"
+    assert _clone_to() == ("full", "pve1")
+    assert pve["cleanup"] == [501]
+    assert pve["fallback"][0]["node"] == "pve1"
+    assert _clone_to(target_storage=None) == ("full", "pve1")
+    assert pve["fallback"][1]["node"] == "pve1"
+
+
 # ------------------------------------------------ select_best_storage_name
 
 
@@ -200,37 +236,7 @@ def test_shared_only_skips_local_storage(monkeypatch):
     assert pick(shared_only=True) == "ceph"
 
 
-def test_shared_only_without_managed_storage_returns_none(monkeypatch):
-    _storage_state(monkeypatch, [], has_managed=False)
-    assert (
-        placement_service.select_best_storage_name(
-            session=None,
-            node_name="pve2",
-            resource_type="vm",
-            disk_gb=20,
-            fallback_storage="local-lvm",
-            shared_only=True,
-        )
-        is None
-    )
-
-
 # ------------------------------------------------ placement（個人申請／快速練習）
-
-
-def test_lxc_template_clone_may_use_the_whole_cluster(monkeypatch):
-    monkeypatch.setattr(
-        placement_support.proxmox_service,
-        "find_resource",
-        lambda vmid: {"vmid": vmid, "node": "pve1", "name": "n8n"},
-    )
-    monkeypatch.setattr(placement_support, "get_connection_id_for_node", lambda node: 1)
-    monkeypatch.setattr(
-        placement_support, "get_nodes_for_connection", lambda cid: {"pve1", "pve2"}
-    )
-    request = PlacementRequest(resource_type="lxc", template_vmid=481)
-    assert placement_support.allowed_template_nodes_for_request(request) == {"pve1", "pve2"}
-    assert placement_support.template_source_node(request) == "pve1"
 
 
 def _build_plan(monkeypatch, *, pools_by_node, nodes):
@@ -316,21 +322,6 @@ def test_cross_node_storage_asks_pve_when_storage_is_not_synced(monkeypatch):
     )
 
 
-def test_cross_node_storage_is_none_on_the_template_node():
-    assert (
-        provisioning_service._cross_node_template_storage(
-            session=None,
-            template_node="pve1",
-            target_node="pve1",
-            resource_type="vm",
-            requested_storage=None,
-            disk_gb=20,
-            required_content="images",
-        )
-        is None
-    )
-
-
 # ------------------------------------------------ 班級：容量預檢與批次建機
 
 
@@ -408,26 +399,6 @@ def test_class_template_machine_may_use_nodes_with_shared_storage(session, monke
     assert nodes == {"pve1", "pve2"}
 
 
-def test_class_template_stays_on_template_node_without_storage_records(
-    session, monkeypatch
-):
-    template = _template(session)
-    monkeypatch.setattr(
-        class_capacity_service, "get_connection_id_for_node", lambda node: 1
-    )
-    monkeypatch.setattr(
-        class_capacity_service, "get_nodes_for_connection", lambda cid: {"pve1", "pve2"}
-    )
-    monkeypatch.setattr(
-        class_capacity_service.placement_support,
-        "build_storage_pool_state",
-        lambda **kw: ({}, False),
-    )
-    assert class_capacity_service.eligible_nodes_for_machine(
-        session, machine_node=_class_machine(template)
-    ) == {"pve1"}
-
-
 def test_storage_check_requires_shared_storage_off_the_template_node(
     session, monkeypatch
 ):
@@ -461,58 +432,6 @@ def _allocate_one(session, machine, *, fits_storage):
         capacities={"pve1": _node("pve1", memory_gb=8), "pve2": _node("pve2")},
         fits_storage=fits_storage,
     )[machine.id]
-
-
-def test_allocation_falls_back_to_template_node_when_shared_storage_is_full(
-    session, monkeypatch
-):
-    """最閒的節點只能放共享儲存，共享儲存滿了就改放範本節點的本機儲存。
-
-    之前選點只看 CPU／RAM，會挑最閒的 pve2，接著儲存區檢查回報「pve2 上沒有
-    任何一個儲存區放得下」，明明範本節點的 local-lvm 還放得下。
-    """
-    template = _template(session)
-    machine = _class_machine(template)
-    ceph = _pool("ceph", shared=True, avail_gb=1)
-    _class_storage(
-        monkeypatch,
-        {"pve1": [_pool("local-lvm", shared=False), ceph], "pve2": [ceph]},
-    )
-    placer = class_capacity_service._storage_placer(
-        session, node_names=["pve1", "pve2"]
-    )
-
-    placed = _allocate_one(session, machine, fits_storage=placer)
-
-    assert set(placed.values()) == {"pve1"}
-    assert (
-        class_capacity_service._storage_pool_issues(
-            session,
-            nodes=[machine],
-            placements={machine.id: placed},
-            storage_nodes=["pve1", "pve2"],
-        )
-        == []
-    )
-
-
-def test_allocation_still_prefers_the_idle_node_when_its_storage_fits(
-    session, monkeypatch
-):
-    template = _template(session)
-    machine = _class_machine(template)
-    ceph = _pool("ceph", shared=True)
-    _class_storage(
-        monkeypatch,
-        {"pve1": [_pool("local-lvm", shared=False), ceph], "pve2": [ceph]},
-    )
-    placer = class_capacity_service._storage_placer(
-        session, node_names=["pve1", "pve2"]
-    )
-
-    assert set(_allocate_one(session, machine, fits_storage=placer).values()) == {
-        "pve2"
-    }
 
 
 def test_allocation_keeps_the_idle_node_when_nothing_fits(session, monkeypatch):

@@ -7,7 +7,7 @@ title: LDAP
 access: admin
 order: 360
 purpose: LDAP / Active Directory 登入的連線、服務帳號與角色對映。
-when_to_use: 要讓師生用學校的 LDAP / Active Directory 帳號登入，或調整誰登入後成為教師、管理員。
+when_to_use: 要讓師生用學校的網域帳號（LDAP 或 Active Directory，也就是 AD）登入，或調整誰登入後成為教師、管理員。
 sections:
   - LDAP / Active Directory 登入
   - 服務帳號與使用者搜尋

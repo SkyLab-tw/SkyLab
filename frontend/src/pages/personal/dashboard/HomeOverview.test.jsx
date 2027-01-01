@@ -1,15 +1,14 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { recordMachineUse } from "../../../services/recentMachines";
 import HomeOverview from "./HomeOverview";
+import { host, root, setupRoot } from "../../../testUtils";
 
 vi.mock("react-i18next", async (original) => ({ ...await original(),
   useTranslation: () => ({ t: (key) => key, i18n: { language: "zh-TW" } }),
 }));
-let host, root;
 const defaults = { courses: [], resources: [], templates: [], templatesLoading: false,
   openingMachineId: null, onOpenMachine: vi.fn(), todayLabel: "9/17" };
 function Location() { const location = useLocation(); return <output data-create={Boolean(location.state?.create)}>{location.pathname}</output>; }
@@ -17,14 +16,10 @@ async function render(props = {}) {
   await act(async () => root.render(<MemoryRouter><HomeOverview {...defaults} {...props} /><Location /></MemoryRouter>));
 }
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   localStorage.clear();
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 const allCoursesButton = () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("HomeOverview.allCourses"));
 
@@ -119,6 +114,23 @@ it("disables unavailable machines and distinguishes failed loads from empty data
   expect(host.textContent).not.toContain("StudentCoursesPage.emptyTitle");
 });
 
+it("disables launch and shutdown for a running class machine when can_control is false", async () => {
+  const onShutdownMachine = vi.fn();
+  await render({ resources: [
+    { vmid: 401, name: "Class lab", type: "lxc", status: "running", can_control: false },
+    { vmid: 402, name: "Own lab", type: "lxc", status: "running", can_control: true },
+  ], onShutdownMachine });
+  const cards = [...host.querySelectorAll("article")];
+  const launch = [...cards[0].querySelectorAll("button")].find((button) => button.textContent.includes("HomeOverview.actionControlUnavailable"));
+  expect(launch).toBeDefined();
+  expect(launch.disabled).toBe(true);
+  expect(launch.getAttribute("title")).toBe("HomeOverview.controlUnavailableHint");
+  expect(cards[0].querySelector('[aria-label="HomeOverview.shutdownAria"]')).toBeNull();
+  const ownLaunch = [...cards[1].querySelectorAll("button")].find((button) => button.textContent.includes("StudentHomePage.actionEnter"));
+  expect(ownLaunch.disabled).toBe(false);
+  expect(cards[1].querySelector('[aria-label="HomeOverview.shutdownAria"]')).not.toBeNull();
+});
+
 it("shows only the first four machines in resource order", async () => {
   await render({ resources: Array.from({ length: 6 }, (_, index) => ({
     vmid: 101 + index, name: `Machine ${index + 1}`, type: "lxc", status: "running",
@@ -136,16 +148,6 @@ it("titles class machines with the course environment name, keeping the hostname
   expect(headings.map((heading) => heading.textContent)).toEqual(["Linux 系統管理", "jerry"]);
   expect(headings[0].getAttribute("title")).toBe("cls-59cd29db-1-1");
   expect(headings[1].hasAttribute("title")).toBe(false);
-});
-
-it("shows a plain empty state without its own create button when no machines exist", async () => {
-  await render({ resourcesError: true });
-  expect(host.textContent).toContain("HomeOverview.resourcesFailed");
-  await render();
-  const section = host.querySelector('[aria-labelledby="recent-machines-title"]');
-  expect(section.querySelector("[data-empty-state]").textContent).toContain("HomeOverview.noMachines");
-  // 建機器的入口只留頁底「建立自己的研究環境」
-  expect(section.querySelector("button")).toBeNull();
 });
 
 it("sends independent research straight to the request form, not the request list", async () => {

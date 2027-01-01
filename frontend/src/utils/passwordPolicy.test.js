@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
   PASSWORD_MAX_LENGTH,
+  PASSWORD_MIN_LENGTH,
   PASSWORD_RULES,
   isPasswordStrong,
   passwordIssues,
@@ -31,6 +32,22 @@ describe("passwordIssues", () => {
   test("超過長度上限視為長度不符", () => {
     const tooLong = `Aa1!${"x".repeat(PASSWORD_MAX_LENGTH)}`;
     expect(passwordIssues(tooLong)).toEqual(["length"]);
+  });
+
+  test("長度規則超過上限時改提示上限，否則提示下限", () => {
+    const lengthRule = PASSWORD_RULES.find((rule) => rule.key === "length");
+    expect(lengthRule.describe(`Aa1!${"x".repeat(PASSWORD_MAX_LENGTH - 4)}`)).toEqual({
+      key: "length",
+      params: { min: PASSWORD_MIN_LENGTH },
+    });
+    expect(lengthRule.describe(`Aa1!${"x".repeat(PASSWORD_MAX_LENGTH - 3)}`)).toEqual({
+      key: "lengthMax",
+      params: { max: PASSWORD_MAX_LENGTH },
+    });
+    expect(lengthRule.describe("Ab1!")).toEqual({
+      key: "length",
+      params: { min: PASSWORD_MIN_LENGTH },
+    });
   });
 
   test("null／undefined 當成空字串", () => {

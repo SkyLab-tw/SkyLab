@@ -62,6 +62,9 @@ class ShareGPTDataset:
         
         conversations = []
         for idx, item in enumerate(data):
+            if not isinstance(item, dict):
+                print(f"[Warning] 跳過無效對話 conv_{idx}: 項目不是物件: {type(item).__name__}")
+                continue
             conv_id = item.get("id", f"conv_{idx}")
             try:
                 conv = ShareGPTConversation.from_dict(item, conv_id)

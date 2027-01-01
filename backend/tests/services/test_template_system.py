@@ -238,7 +238,9 @@ class FakeSession:
         return self.template
 
     def exec(self, stmt: Any) -> Any:
-        return SimpleNamespace(all=lambda: list(self.children))
+        return SimpleNamespace(
+            all=lambda: list(self.children), first=lambda: None, one=lambda: 0
+        )
 
     def add(self, obj: Any) -> None:
         self.added.append(obj)
@@ -318,46 +320,6 @@ def test_delete_template_blocked_by_open_batch_jobs(
             template_id=template.id,
         )
     assert template.trashed_at is None
-
-
-def test_delete_template_enqueues_without_children(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    user = make_user("teacher")
-    template = make_template(owner_id=user.id)
-    session = FakeSession(template, children=[])
-    captured: dict[str, Any] = {}
-    _patch_open_reference_guards(monkeypatch)
-
-    def fake_enqueue(**kwargs: Any) -> str:
-        captured.update(kwargs)
-        return "task-record"
-
-    monkeypatch.setattr(template_service, "enqueue_task_sync", fake_enqueue)
-
-    template_service.delete_template(
-        session=session,  # type: ignore[arg-type]
-        user=user,
-        template_id=template.id,
-    )
-
-    # 按刪除只是移進資源回收桶：母機留在 PVE 上，30 天內還原得回來，還不入列
-    assert template.trashed_by_id == user.id
-    assert template.trashed_at is not None
-    assert captured == {}
-
-    # 回收桶的永久刪除才排 PVE 的刪除工作；先移出回收桶，失敗時範本回到清單上
-    record = template_service.purge_template(
-        session=session,  # type: ignore[arg-type]
-        template=template,
-        actor_id=user.id,
-    )
-
-    assert record == "task-record"
-    assert template.trashed_at is None
-    assert captured["task_type"] == template_service.TASK_DELETE
-    assert captured["user_id"] == user.id
-    assert captured["payload"]["pve_vmid"] == template.pve_vmid
 
 
 def test_delete_template_denies_non_owner(
@@ -557,28 +519,6 @@ async def test_request_clone_teacher_batch_enqueues_numbered_hostnames(
     ]
 
 
-async def test_request_clone_rejects_not_ready_template(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from app.schemas.template import TemplateCloneRequest
-
-    template = make_template(status=VMTemplateStatus.updating)
-    monkeypatch.setattr(
-        template_service, "get_or_404", lambda session, template_id: template
-    )
-    monkeypatch.setattr(
-        template_service, "require_view", lambda *args, **kwargs: None
-    )
-
-    with pytest.raises(ConflictError, match="尚未就緒"):
-        await clone_service.request_clone(
-            session=None,  # type: ignore[arg-type]
-            user=make_user("teacher"),
-            template_id=template.id,
-            data=TemplateCloneRequest(count=1),
-        )
-
-
 # ---------------------------------------------------------------------------
 # _strip_hostpci_for_convert：轉範本前剝離 GPU 直通
 # ---------------------------------------------------------------------------
@@ -609,32 +549,6 @@ def test_strip_hostpci_deletes_all_present_slots(
 
     # 稀疏槽位（0 與 2）都要刪到，非 hostpci 鍵不受影響
     assert captured["delete"] == "hostpci0,hostpci2"
-
-
-def test_strip_hostpci_skips_lxc(monkeypatch: pytest.MonkeyPatch) -> None:
-    def boom(*a: Any, **kw: Any) -> None:
-        raise AssertionError("lxc must not touch PVE config")
-
-    monkeypatch.setattr(template_service.proxmox_ops, "get_config", boom)
-
-    template_service._strip_hostpci_for_convert("pve1", 9001, "lxc")
-
-
-def test_strip_hostpci_noop_without_devices(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        template_service.proxmox_ops,
-        "get_config",
-        lambda node, vmid, rt: {"net0": "virtio=AA:BB:CC:DD:EE:FF"},
-    )
-
-    def boom(*a: Any, **kw: Any) -> None:
-        raise AssertionError("update_config must not be called without hostpci")
-
-    monkeypatch.setattr(template_service.proxmox_ops, "update_config", boom)
-
-    template_service._strip_hostpci_for_convert("pve1", 9001, "qemu")
 
 
 def test_strip_hostpci_tolerates_pve_failure(

@@ -26,6 +26,7 @@ import asyncio
 import functools
 import json
 import logging
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -49,9 +50,14 @@ from app.ai.pve_log.collector import (
 )
 from app.ai.pve_log.config import settings
 from app.ai.pve_log.history import (
+    _MAX_HISTORY_CHARS,
+    _MAX_HISTORY_MESSAGES,
     PveHistoryValidationError,
+    _is_truncated_tool_result,
+    _truncated_tool_result,
     compact_tool_result,
     merge_pve_messages,
+    shrink_history_to_char_limit,
 )
 from app.ai.pve_log.schemas import ChatResponse, SSHExecRequest, ToolCallRecord
 from app.ai.role_contracts import (
@@ -65,10 +71,21 @@ from app.ai.utils import apply_thinking_control, strip_think_tags
 from app.core.i18n import t
 from app.infrastructure.ai import VLLMRequestProfile
 from app.infrastructure.ai.pve_log import client as vllm_client
+from app.infrastructure.ai.vllm_client import VLLMEmptyContentError, VLLMProfileError
 
 logger = logging.getLogger(__name__)
 _MAX_TOOL_ROUNDS = 6
+# 一輪最多執行幾個工具呼叫；超過的留給下一輪再呼叫，避免一輪產生過多
+# tool 訊息讓整段 history 超過上限、之後每一則訊息都被 422 拒絕。
+_MAX_TOOL_CALLS_PER_ROUND = 6
+# history（不含伺服器補上的 system）上限取自 history 模組，
+# 與 ChatRequest.messages 的 max_length 同步；回傳時留一格給下一則
+# user 訊息，確保待確認與一般回覆都送得回來。
+_MAX_RETURNED_TRANSCRIPT_MESSAGES = _MAX_HISTORY_MESSAGES - 1
 _MAX_REQUEST_COMPLETION_TOKENS = 12_288
+# 整個 chat() 請求的總期限（秒），必須比前端與 nginx 的整體逾時短；
+# 單次模型呼叫、遵循檢查與工具都只給剩餘時間，避免一輪跑完才被前端切斷。
+_CHAT_DEADLINE_SECONDS = 110.0
 PVE_FREE_TEXT_CONTRACT = RoleContract(
     role_id="pve_log",
     output_mode=OutputMode.MODEL_FREE_TEXT,
@@ -118,7 +135,7 @@ _SYSTEM_PROMPT = """\
 11. 工具收集失敗或資料缺漏時，應說明無法完整判斷；不得把收集錯誤算成特定 VM/LXC 的異常，也不得把缺少資料解讀為正常（工具結果含 error→寫「部分資料未取得，無法完整判斷」；✗寫成該 VM 異常或全部正常）。
 12. 工具結果 truncated=true 表示只取得部分內容；必須說明資料被截斷，不得據此宣稱完整清單或全部資源正常（✗把截斷的清單寫成「全部 VM 都正常」）。分頁表格還有下一頁（next_offset 不是 null）不算截斷，但沒取回的列不能當成已確認：get_resources 的整體狀況以統計為準；要對 get_storage 的全部項目下結論時，用 sort_by 把要找的排到最前面，或續查到最後一頁。
 13. 沒有實際資料時不得寫「正常」「已確認」或給出特定數值（✗沒有記憶體資料仍寫「記憶體 4 GB」）。PVE 的 disk 數值不等於 Guest 內檔案系統使用率，沒有 df 結果時不得宣稱 VM 內檔案系統空間正常。
-14. get_guest_diagnostic_summary 的整體狀態依下列判定，只用於單一 VM/LXC 的 Guest 診斷整體狀態標記，不改變規則 9 的異常盤點：VM stopped → 直接寫「關機」，不加狀態標記，也不因 Guest 的 section 未取得而改寫成資料不足；有 failed service 或明確錯誤證據 → ❌ 異常；沒有故障但資源偏高或出現 warning → ⚠️ 注意；沒有異常證據但回答所需的 section 未取得 → ❓ 資料不足；回答所需的 section 皆取得且沒有上述證據 → ✅ 未發現明顯異常。
+14. get_guest_diagnostic_summary 的整體狀態依下列判定，只用於單一 VM/LXC 的 Guest 診斷整體狀態標記，不改變規則 9 的異常盤點：VM stopped → 直接寫「關機」，不加狀態標記，也不因 Guest 的 section 未取得而改寫成資料不足；VM 暫停（qmp_status=paused，status 仍為 running）→ 直接寫「暫停」，Guest 診斷不會執行 Guest 探測；有 failed service 或明確錯誤證據 → ❌ 異常；沒有故障但資源偏高或出現 warning → ⚠️ 注意；沒有異常證據但回答所需的 section 未取得 → ❓ 資料不足；回答所需的 section 皆取得且沒有上述證據 → ✅ 未發現明顯異常。
 15. 異常判定規則是內部回答準則，不得在一般結果中解釋或附註（✗「stopped 視為正常，故未列入異常」）；只有管理員明確詢問判定標準時才說明。
 
 ## 證據與結論
@@ -165,8 +182,9 @@ _SYSTEM_PROMPT = """\
     <not_when>同一 vmid 已有 get_guest_diagnostic_summary 結果。</not_when>
     <params>
       <param name="vmid">管理員指定的 VMID。</param>
+      <param name="node">同一 vmid 有多台機器時，用來指定要查哪個節點上的那台。</param>
     </params>
-    <returns>成功回傳該資源的摘要、狀態與設定；失敗回傳含 error 的物件（例：VMID 不存在），助手依 error 回覆，不得補造該資源的節點、狀態或數值。</returns>
+    <returns>成功回傳該資源的摘要、狀態與設定；失敗回傳含 error 的物件（例：VMID 不存在），助手依 error 回覆，不得補造該資源的節點、狀態或數值。狀態的 qmp_status=paused 表示 VM 被暫停（status 仍為 running）；lock 非 null 表示設定被鎖住（備份、搬移、快照等），回答時要提及。</returns>
     <example>
       <source>VM 100 有沒有設開機自動啟動？</source>
       <call>{"vmid": 100}</call>
@@ -180,7 +198,7 @@ _SYSTEM_PROMPT = """\
       <param name="vmid">目標 VM/LXC 的 VMID。</param>
       <param name="command">要在遠端執行的指令，應寫成單行指令；Python 片段寫成 python3 -c '...'。範例：ps aux | grep python、df -h、free -m、systemctl status nginx、journalctl -n 50 --no-pager、python3 -c 'import sys; print(sys.version)'。</param>
       <param name="reason">每次呼叫都必須填寫執行目的，會顯示在管理員的確認對話中，讓管理員做出知情決策（例：查詢 VM 內的 Python 程序列表）。</param>
-      <param name="ssh_user">SSH 登入帳號；不填時為 root。</param>
+      <param name="ssh_user">SSH 登入帳號；不填時使用伺服器預設帳號。</param>
       <param name="ssh_port">SSH 埠號；不填時為 22。</param>
     </params>
     <returns>pending=true 表示等待管理員確認，確認前沒有執行結果；deferred=true 表示前一筆指令仍在等待確認，這筆延後；blocked=true 表示被安全黑名單攔截（例：rm -rf），指令沒有執行；管理員拒絕時 error 說明已拒絕，指令沒有執行；執行後回傳 exit_code、stdout、stderr，stdout_truncated 或 stderr_truncated 為 true 表示輸出被截斷。助手只依實際執行結果說明（規則 18）。</returns>
@@ -215,7 +233,7 @@ _SYSTEM_PROMPT = """\
       <param name="limit">管理員要求筆數時填；只需要數量或狀態統計時填 0；不填為 20。</param>
       <param name="offset">續查時填上一次結果的 next_offset。</param>
     </params>
-    <returns>回傳分頁表格與 by_status、by_type、by_node；by_status、by_type、by_node 是全部符合條件資源的統計，不受分頁影響。判斷整體有沒有異常狀態或回答數量時以統計為準，不必取回每一列；by_status 出現 running、stopped 以外的狀態時，用 status 查出那些資源再判斷。by_node_truncated=true 表示 by_node 因節點過多而省略，不是完整統計；要查特定節點時改用 node 參數，或續查 get_nodes。</returns>
+    <returns>回傳分頁表格與 by_status、by_type、by_node；by_status、by_type、by_node 是全部符合條件資源的統計，不受分頁影響。判斷整體有沒有異常狀態或回答數量時以統計為準，不必取回每一列；by_status 出現 running、stopped 以外的狀態時，用 status 查出那些資源再判斷。by_node_truncated=true 表示 by_node 因節點過多而省略，不是完整統計；要查特定節點時改用 node 參數，或續查 get_nodes。VM（qemu）的 disk_used_bytes 與 disk_used_pct 為 null，表示 PVE 未提供 VM 的磁碟已用量，不可視為 0，也不可用來排名；磁碟使用率排名只適用 LXC。</returns>
     <example>
       <source>pve-demo 節點上有哪些虛擬機？</source>
       <call>{"node": "pve-demo", "resource_type": "qemu"}</call>
@@ -338,6 +356,7 @@ _TOOLS: list[dict[str, Any]] = [
                         sort_hint=(
                             "預設 vmid。排名或找最高、最低時使用，"
                             "例如 cpu_usage、mem_used_bytes、disk_used_pct。"
+                            "disk_used_pct 只對 LXC 有值，VM 為 null。"
                         ),
                         limit_hint="預設 20；只需要數量或狀態統計時傳 0。",
                     ),
@@ -410,6 +429,13 @@ _TOOLS: list[dict[str, Any]] = [
                         "type": "integer",
                         "description": "VM 或 LXC 的 ID",
                     },
+                    "node": {
+                        "type": "string",
+                        "description": (
+                            "節點名稱（可選）。同一 vmid 有多台機器時，"
+                            "用來指定要查哪個節點上的那台"
+                        ),
+                    },
                 },
                 "required": ["vmid"],
             },
@@ -458,7 +484,7 @@ _TOOLS: list[dict[str, Any]] = [
                     },
                     "ssh_user": {
                         "type": "string",
-                        "description": "SSH 登入帳號（預設 root）",
+                        "description": "SSH 登入帳號（可選，不填時使用伺服器預設帳號）",
                     },
                     "ssh_port": {
                         "type": "integer",
@@ -502,6 +528,121 @@ _SCOPE_PROMPT = (
 # ---------------------------------------------------------------------------
 
 
+def _deadline_remaining(deadline: float) -> float:
+    return deadline - time.monotonic()
+
+
+def _request_timeout_response(
+    messages: list[dict[str, Any]], tools_called: list[ToolCallRecord]
+) -> ChatResponse:
+    return ChatResponse(
+        reply="",
+        tools_called=tools_called,
+        messages=messages,
+        error=t("pveLog.requestTimeout"),
+    )
+
+
+def _ssh_default_user() -> str:
+    # 測試與某些呼叫端會以不含 ssh_default_user 的 settings 替身取代；
+    # 預設值仍比照 config.Settings 的 root。
+    default = getattr(settings, "ssh_default_user", "root")
+    return str(default) if default else "root"
+
+
+def _ssh_user_from_args(args: dict[str, Any]) -> str:
+    """模型把選填的 ssh_user 送成 null 或空字串時，用伺服器預設帳號。"""
+    raw = args.get("ssh_user")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return _ssh_default_user()
+    return str(raw)
+
+
+def _ssh_port_from_args(args: dict[str, Any]) -> int:
+    """模型把選填的 ssh_port 送成 null 或空字串時，用 22。"""
+    raw = args.get("ssh_port")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return 22
+    if isinstance(raw, bool):
+        raise TypeError("ssh_port 不能是布林值")
+    return int(raw)
+
+
+def _ssh_reason_from_args(args: dict[str, Any]) -> str:
+    raw = args.get("reason")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return t("pveLog.reasonNotProvided")
+    return str(raw)
+
+
+# collector._record_error 寫進 errors 的標籤格式（label + 全形冒號 + 例外）。
+_DETAIL_ERROR_LABEL = re.compile(r"^(qemu|lxc) (\d+) (status|config|interfaces)$")
+
+
+def _collection_error_count(context: Any) -> int:
+    errors = getattr(context, "errors", None)
+    if not errors:
+        return 0
+    try:
+        return len(errors)
+    except TypeError:
+        return 0
+
+
+def _collection_error_is_relevant(error: Any, name: str, args: dict[str, Any]) -> bool:
+    """既存的收集錯誤是否屬於這次工具實際用到的資料來源。
+
+    context.errors 只增不減；若不分來源，某台機器的單一欄位失敗會讓
+    後面每個完整成功的查詢都帶警示。標籤對應 collector 的載入單位：
+    連線失敗影響全部，叢集／節點／資源摘要各自只影響相依的工具，
+    詳情欄位錯誤只影響同一個 vmid 的 get_resource_detail。
+    """
+    label = str(error).split("：", 1)[0].strip()
+    if label.startswith("PVE 連線 "):
+        return True
+    if label == "叢集資訊" or label.endswith(" 叢集資訊"):
+        return name == "get_cluster"
+    if label == "節點清單" or label.endswith(" 節點清單"):
+        return name in {"get_nodes", "get_storage"}
+    if label.startswith("節點 ") and label.endswith(" 儲存空間"):
+        if name != "get_storage":
+            return False
+        requested = args.get("node") if isinstance(args, dict) else None
+        if not requested:
+            return True
+        node_name = label[len("節點 ") : -len(" 儲存空間")].strip()
+        return node_name == str(requested)
+    if label == "cluster.resources" or label.endswith(" cluster.resources"):
+        return name in {"get_resources", "get_resource_detail"}
+    match = _DETAIL_ERROR_LABEL.match(label)
+    if match:
+        if name != "get_resource_detail":
+            return False
+        try:
+            return int(args.get("vmid")) == int(match.group(2))
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def _should_warn_collection_error(
+    context: Any, name: str, args: dict[str, Any], errors_before: int
+) -> bool:
+    errors = getattr(context, "errors", None)
+    if not errors:
+        return False
+    try:
+        current = list(errors)
+    except TypeError:
+        return False
+    # 這次呼叫新產生的錯誤，來源一定是這次實際載入的資料。
+    if len(current) > errors_before:
+        return True
+    # 重用快取時沒有新載入：只對既存錯誤裡屬於本次資料來源的加警告，
+    # 其他工具留下的錯誤不沿用。
+    return any(_collection_error_is_relevant(error, name, args) for error in current)
+
+
 def _execute_tool_sync(
     context: PveToolContext,
     name: str,
@@ -510,8 +651,9 @@ def _execute_tool_sync(
     allowed_vmids: set[int] | None = None,
 ) -> Any:
     """執行 PVE 查詢工具，同步版本（供 asyncio.to_thread 包裝）。"""
+    errors_before = _collection_error_count(context)
     result = context.execute(name, args, allowed_vmids=allowed_vmids)
-    if context.errors:
+    if _should_warn_collection_error(context, name, args, errors_before):
         # Preserve successful fields, but never let empty/partial data look like
         # evidence that the cluster is healthy or a resource is absent.
         # Raw collection errors may mention resources outside the caller's scope.
@@ -548,18 +690,23 @@ async def _execute_ssh_tool(
         return {
             "vmid": vmid,
             "host": "",
-            "ssh_user": str(args.get("ssh_user", "root")),
+            "ssh_user": _ssh_user_from_args(args),
             "command": command,
             "blocked": True,
             "block_reason": t("pveLog.scopeRestricted"),
             "pending": False,
         }
 
+    try:
+        ssh_user = _ssh_user_from_args(args)
+        ssh_port = _ssh_port_from_args(args)
+    except (TypeError, ValueError) as e:
+        return {"error": t("pveLog.missingRequiredParams", error=e), "pending": False}
     req = SSHExecRequest(
         vmid=vmid,
         command=command,
-        ssh_user=str(args.get("ssh_user", "root")),
-        ssh_port=int(args.get("ssh_port", 22)),
+        ssh_user=ssh_user,
+        ssh_port=ssh_port,
         require_confirm=True,
     )
     result = await _ssh_exec(
@@ -572,8 +719,22 @@ async def _execute_ssh_tool(
     )
     data = result.model_dump(mode="json")
     # 補充 reason 給前端顯示（AI 提供的說明）
-    data["reason"] = str(args.get("reason", t("pveLog.reasonNotProvided")))
+    data["reason"] = _ssh_reason_from_args(args)
     return data
+
+
+def _ambiguous_vmid_candidates(detail: dict[str, Any]) -> list[dict[str, Any]]:
+    """collector 回傳的同號候選清單正規化成含 node 的 dict 清單。"""
+    raw = detail.get("candidates")
+    if not isinstance(raw, list):
+        return []
+    candidates: list[dict[str, Any]] = []
+    for item in raw:
+        if isinstance(item, dict) and item.get("node"):
+            candidates.append(dict(item))
+        elif isinstance(item, str) and item.strip():
+            candidates.append({"node": item.strip()})
+    return candidates
 
 
 async def _execute_guest_diagnostics_tool(
@@ -582,6 +743,7 @@ async def _execute_guest_diagnostics_tool(
     context: PveToolContext | None,
     session: Session | None = None,
     allowed_vmids: set[int] | None = None,
+    requester_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """執行 get_guest_diagnostic_summary 工具（async）。
 
@@ -602,6 +764,7 @@ async def _execute_guest_diagnostics_tool(
         build_resource_section,
         empty_guest_section,
         parse_guest_probe_results,
+        resource_detail_says_paused,
         resource_detail_says_stopped,
     )
     from app.ai.pve_log.ssh_exec import run_guest_probe_batch
@@ -649,12 +812,15 @@ async def _execute_guest_diagnostics_tool(
     # ── PVE resource detail（重用 request-local context）─────────────────
     resource_detail: dict[str, Any] | None = None
     vm_stopped = False
+    vm_paused = False
+    vm_ambiguous = False
     if context is None:
         resource_section = build_resource_section(
             None, status="error", error_code="contextUnavailable"
         )
         warnings.append(t("pveLog.guestDiagWarnPveDetailFailed"))
     else:
+        errors_before = _collection_error_count(context)
         try:
             detail = await asyncio.to_thread(
                 context.execute,
@@ -666,14 +832,50 @@ async def _execute_guest_diagnostics_tool(
             logger.error("Guest 診斷 PVE detail 失敗 vmid=%d：%s", vmid, exc)
             detail = {"error": "collectorFailed"}
         if isinstance(detail, dict) and detail.get("error"):
+            if detail.get("error_code") == "vmidAmbiguous":
+                # 同一 vmid 有多台機器：不可只報「詳情無法取得」，要把
+                # 同號與候選節點告訴管理員，且不可假定其中一台已停止。
+                vm_ambiguous = True
+                candidates = _ambiguous_vmid_candidates(detail)
+                resource_section = build_resource_section(
+                    None, status="error", error_code="vmidAmbiguous"
+                )
+                if candidates:
+                    resource_section["candidates"] = candidates
+                    warnings.append(
+                        t(
+                            "pveLog.guestDiagWarnVmidAmbiguous",
+                            vmid=vmid,
+                            candidates=", ".join(
+                                str(candidate["node"]) for candidate in candidates
+                            ),
+                        )
+                    )
+                else:
+                    warnings.append(t("pveLog.guestDiagWarnPveDetailFailed"))
+            else:
+                resource_section = build_resource_section(
+                    None, status="error", error_code="pveResourceUnavailable"
+                )
+                warnings.append(t("pveLog.guestDiagWarnPveDetailFailed"))
+        elif _should_warn_collection_error(
+            context, "get_resource_detail", {"vmid": vmid}, errors_before
+        ):
+            # 摘要讀得到、但 status／config／interfaces 這次載入有失敗，
+            # 或先前呼叫已把失敗欄位快取為 None：欄位是 None／空清單
+            # 卻不能標 ok，否則會把收集失敗當成功。
+            resource_detail = detail if isinstance(detail, dict) else None
             resource_section = build_resource_section(
-                None, status="error", error_code="pveResourceUnavailable"
+                resource_detail, status="partial", error_code="pveDetailPartial"
             )
             warnings.append(t("pveLog.guestDiagWarnPveDetailFailed"))
+            vm_stopped = resource_detail_says_stopped(resource_detail)
+            vm_paused = resource_detail_says_paused(resource_detail)
         else:
             resource_detail = detail if isinstance(detail, dict) else None
             resource_section = build_resource_section(resource_detail, status="ok")
             vm_stopped = resource_detail_says_stopped(resource_detail)
+            vm_paused = resource_detail_says_paused(resource_detail)
 
     # ── Guest probes（固定指令，模型不可控）──────────────────────────────
     sections: dict[str, dict[str, Any]]
@@ -683,14 +885,34 @@ async def _execute_guest_diagnostics_tool(
             for name in ("services", "processes", "recent_logs")
         }
         warnings.append(t("pveLog.guestDiagWarnVmStopped"))
+    elif vm_paused:
+        # 暫停中的 VM 仍回 status=running，但 Guest 不會回應 SSH；
+        # 跳過探測並說明被暫停，不可把逾時當成網路或 SSH 故障。
+        sections = {
+            name: empty_guest_section(name, "unavailable")
+            for name in ("services", "processes", "recent_logs")
+        }
+        warnings.append(t("pveLog.guestDiagWarnVmPaused"))
+    elif vm_ambiguous:
+        # 還分不出要診斷哪一台時，依 vmid 解析 SSH 只會連到其中一台，
+        # Guest 資料會被誤認為另一台的；分辨前不做 Guest 探測。
+        sections = {
+            name: empty_guest_section(
+                name, "unavailable", error_code="vmidAmbiguous"
+            )
+            for name in ("services", "processes", "recent_logs")
+        }
     else:
         probe_results = await run_guest_probe_batch(
             vmid,
             GUEST_DIAGNOSTIC_PROBES,
             session=session,
             allowed_vmids=allowed_vmids,
+            requester_id=requester_id,
         )
-        sections = parse_guest_probe_results(probe_results, warnings=warnings)
+        sections = await asyncio.to_thread(
+            parse_guest_probe_results, probe_results, warnings=warnings
+        )
         if all(
             result.error_code
             in {ERROR_CODE_RESOLVE_FAILED, ERROR_CODE_CONNECTION_FAILED}
@@ -766,6 +988,26 @@ def _normalize_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
     return {**assistant_msg, "content": strip_think_tags(raw_content) or None}
 
 
+def _reserved_tool_call_ids(messages: list[dict[str, Any]]) -> set[str]:
+    """歷史中已用過的 tool_call id（strip 後的非空字串），與 history 規則一致。"""
+    reserved: set[str] = set()
+    for item in messages:
+        if item.get("role") != "assistant":
+            continue
+        for tool_call in item.get("tool_calls") or []:
+            if not isinstance(tool_call, dict):
+                continue
+            call_id = tool_call.get("id")
+            if isinstance(call_id, str) and call_id.strip():
+                reserved.add(call_id.strip())
+    return reserved
+
+
+def _transcript_message_count(messages: list[dict[str, Any]]) -> int:
+    """不含伺服器補上的 system 訊息的筆數；這才是 history 上限算的範圍。"""
+    return sum(1 for item in messages if item.get("role") != "system")
+
+
 def _canonicalize_model_tool_calls(
     message: dict[str, Any],
     *,
@@ -777,7 +1019,9 @@ def _canonicalize_model_tool_calls(
     回傳給前端的 messages 下一輪會原樣送回並經 history._canonical_tool_calls
     驗證；這裡必須套用同一套規則，否則一次「可執行」的 tool call（未知工具名、
     寬鬆解析的非 JSON arguments、缺 function object）會讓之後每一輪都 422。
-    - 每個 call 給唯一 id、type 固定為 function
+    - 每個 call 給唯一 id、type 固定為 function；id 一律由伺服器重新產生，
+      不沿用模型給的：模型可能用 call_0 這類固定編號，不同對話會撞號，
+      而 SSH 確認紀錄是整個行程共用、只以 tool_call_id 查詢
     - 丟棄缺 function object 或工具名稱不被允許的 call（全部丟棄時移除 tool_calls）
     - arguments 以 _parse_tool_arguments 解析後重新序列化為嚴格 JSON
     """
@@ -811,10 +1055,9 @@ def _canonicalize_model_tool_calls(
             )
             continue
         call = dict(raw_call)
-        raw_id = call.get("id")
-        call_id = raw_id.strip() if isinstance(raw_id, str) else ""
-        while not call_id or call_id in used_ids:
-            call_id = f"call_{uuid.uuid4().hex[:8]}"
+        call_id = f"call_{uuid.uuid4().hex}"
+        while call_id in used_ids:
+            call_id = f"call_{uuid.uuid4().hex}"
         call["id"] = call_id
         call["type"] = "function"
         call["function"] = {
@@ -910,21 +1153,32 @@ def _validate_confirmation_history(
                 "PVE confirmation result 缺少對應的 ssh_exec tool-call"
             )
         call_args = call[1]
-        # 與 _execute_ssh_tool 建立 SSHExecRequest 時的轉型一致，否則模型給
-        # "vmid": "101" 之類字串參數時，已確認的結果會在接續時被誤判不符。
+        # 與 _execute_ssh_tool 共用同一套正規化：否則模型給 "vmid": "101"
+        # 之類字串參數，或選填的 ssh_user／ssh_port 為 null 時，已確認的
+        # 結果會在接續時被誤判不符。
         try:
             call_vmid = int(call_args["vmid"])
             call_command = str(call_args["command"])
-            call_ssh_user = str(call_args.get("ssh_user", "root"))
-            call_ssh_port = int(call_args.get("ssh_port", 22))
+            call_ssh_user = _ssh_user_from_args(call_args)
+            call_ssh_port = _ssh_port_from_args(call_args)
         except (KeyError, TypeError, ValueError) as exc:
             raise PveHistoryValidationError(
                 "PVE confirmation result 與原始 ssh_exec 參數不符"
             ) from exc
+        # 待確認時帳號已依機器類型解析，request.ssh_user 是解析後的
+        # 帳號；這裡仍要與原始呼叫比對，否則未指定帳號的呼叫會被
+        # 誤判不符。requested_ssh_user 記的是解析前的原始帳號，
+        # 缺這筆紀錄時才退回 request.ssh_user（舊待確認項目的行為）。
+        requested_ssh_user = record.get("requested_ssh_user")
+        expected_ssh_user = (
+            requested_ssh_user
+            if isinstance(requested_ssh_user, str) and requested_ssh_user
+            else getattr(request, "ssh_user", _ssh_default_user())
+        )
         if (
             call_vmid != request.vmid
             or call_command != request.command
-            or call_ssh_user != getattr(request, "ssh_user", "root")
+            or call_ssh_user != expected_ssh_user
             or call_ssh_port != getattr(request, "ssh_port", 22)
         ):
             raise PveHistoryValidationError(
@@ -934,6 +1188,21 @@ def _validate_confirmation_history(
         expected = record.get("result")
         if not isinstance(expected, dict):
             raise PveHistoryValidationError("PVE confirmation result server state 無效")
+        if (
+            not token_present
+            and record.get("consumed")
+            and _is_truncated_tool_result(content)
+        ):
+            # 前端為符合字元上限把已消耗的結果縮成截短形狀：不要採用
+            # 用戶端給的 preview，改用伺服器自己的結果重建同樣形狀。
+            # 帶 token 的那筆不適用這條，仍走下面的逐字比對。
+            serialized = json.dumps(
+                expected,
+                ensure_ascii=False,
+                default=str,
+                separators=(",", ":"),
+            )
+            return _truncated_tool_result(serialized)
         candidate = dict(content)
         candidate.pop("confirmation_token", None)
         candidate.pop("confirmation_decision", None)
@@ -951,6 +1220,15 @@ def _validate_confirmation_history(
             )
         return candidate
 
+    def _is_ssh_exec_call(tool_call_id: Any) -> bool:
+        # 沒帶 token 時只能以 tool_call_id 查共用、行程層級的確認紀錄；
+        # 只有對應的 assistant tool-call 確實是 ssh_exec 才查，否則不同
+        # 對話的相同 id（例如 get_nodes 的 call_0）會誤中別人的紀錄。
+        if not isinstance(tool_call_id, str):
+            return False
+        call = tool_calls.get(tool_call_id)
+        return call is not None and call[0] == "ssh_exec"
+
     for item in messages:
         if item.get("role") != "tool":
             continue
@@ -960,8 +1238,8 @@ def _validate_confirmation_history(
             continue
         tool_call_id = item.get("tool_call_id")
         if not isinstance(content, dict):
-            if isinstance(
-                tool_call_id, str
+            if _is_ssh_exec_call(
+                tool_call_id
             ) and find_completed_confirmation_by_tool_call(tool_call_id):
                 raise PveHistoryValidationError(
                     "PVE confirmation result 必須是 server 產生的 JSON object"
@@ -994,12 +1272,18 @@ def _validate_confirmation_history(
             tokens.append(str(token))
             continue
 
-        if not isinstance(tool_call_id, str):
+        if not _is_ssh_exec_call(tool_call_id):
             continue
         record = find_completed_confirmation_by_tool_call(tool_call_id)
         if record is None:
             continue
-        _validate_record(item, content, record, token_present=False)
+        validated = _validate_record(item, content, record, token_present=False)
+        if _is_truncated_tool_result(content):
+            item["content"] = json.dumps(
+                validated,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
         # 沒帶 token 的紀錄若未 consumed，_validate_record 已先拋錯；留作縱深防禦。
         if not record.get("consumed"):  # pragma: no cover
             token = record.get("token")
@@ -1012,6 +1296,11 @@ def _validate_confirmation_history(
     for token in tokens:
         if consume_completed_confirmation(token) is None:
             raise PveHistoryValidationError("PVE confirmation result 已被其他請求使用")
+
+    # 確認驗證完成（token 已消耗、內容已與伺服器紀錄比對）之後才縮：
+    # 這時帶 token 的內容已改寫成無 token 的形式，從最舊的結果開始
+    # 縮，最新一筆最後才縮。原地更新呼叫端持有的清單。
+    messages[:] = shrink_history_to_char_limit(messages)
 
 
 def _parse_tool_arguments(value: Any) -> dict[str, Any] | None:
@@ -1044,6 +1333,19 @@ def _completion_tokens_used(response: dict[str, Any], reserved: int) -> int:
 # ---------------------------------------------------------------------------
 # 主對話函式
 # ---------------------------------------------------------------------------
+
+
+def _exception_usage_payload(exc: BaseException) -> dict[str, Any]:
+    """例外帶用量時才回傳 ``{"usage": ...}``，否則回傳空 dict。
+
+    上游沒回報用量時（``exc.usage`` 為空 dict）若仍補上
+    ``"usage": {}``，``usage_metrics`` 會把 ``usage_reported`` 誤記成
+    True，監控顯示 0 tok/s 而不是未回報；因此非空才帶 usage 鍵。
+    """
+    usage = getattr(exc, "usage", None)
+    if isinstance(usage, dict) and usage:
+        return {"usage": usage}
+    return {}
 
 
 def _record_chat_usage(
@@ -1179,10 +1481,35 @@ async def _check_pve_candidate(
             "usage_reported": result.usage_reported,
             "response_model": result.response_model,
         },
-        status="success" if result.allowed else "error",
-        error_message=None if result.allowed else result.reason_code.value,
+        # 檢查器正常判定不通過是模型呼叫成功，不是平台錯誤；只有檢查
+        # 本身失敗（CHECK_FAILED）才記 error。阻擋原因由上面的日誌與
+        # 呼叫端的觀測 terminal_reason 記錄。
+        status=(
+            "error" if result.reason_code is AdherenceReason.CHECK_FAILED else "success"
+        ),
+        error_message=(
+            result.reason_code.value
+            if result.reason_code is AdherenceReason.CHECK_FAILED
+            else None
+        ),
     )
     return result
+
+
+def _record_adherence_timeout(
+    *, session: Session | None, requester_id: uuid.UUID | None, phase: str
+) -> None:
+    """遵循檢查被整體期限取消時，仍記一筆逾時用量並寫 ERROR 日誌。"""
+    record_ai_template_call(
+        session=session,
+        user_id=requester_id,
+        call_type="pve_chat_adherence",
+        model_name=settings.VLLM_MODEL_NAME,
+        metrics={},
+        status="error",
+        error_message="request_timeout",
+    )
+    logger.error("PVE 遵循檢查超過整體期限：phase=%s", phase)
 
 
 def build_chat_payload(
@@ -1231,6 +1558,7 @@ async def chat(
     （管理員 PVE Log 不限範圍），刻意保留為防禦性的 VM 範圍限制掛點。
     """
     with AIWorkflowObservation(route="/ai/pve-log/chat", model=settings.VLLM_MODEL_NAME) as observation:
+        deadline = time.monotonic() + _CHAT_DEADLINE_SECONDS
         messages = merge_pve_messages(
             message=message,
             history=history,
@@ -1246,6 +1574,21 @@ async def chat(
             scope_id=scope_id,
             allowed_vmids=allowed_vmids,
         )
+        # 字元上限的最後把關放在確認驗證之後：只剩最後一段仍超限時，
+        # 從最舊的 tool 結果開始縮（剛確認的那筆最後才縮），真的縮不
+        # 下去才拒絕。驗證之前不改帶 confirmation_token 的內容。
+        messages = shrink_history_to_char_limit(messages)
+        transcript_length = len(
+            json.dumps(
+                [item for item in messages if item.get("role") != "system"],
+                ensure_ascii=False,
+                default=str,
+            )
+        )
+        if transcript_length > _MAX_HISTORY_CHARS:
+            raise PveHistoryValidationError(
+                f"history 最多只能包含 {_MAX_HISTORY_CHARS} 個字元"
+            )
         if not settings.VLLM_BASE_URL or not settings.VLLM_MODEL_NAME:
             observation.outcome, observation.terminal_reason = "error", "not_configured"
             return ChatResponse(
@@ -1257,16 +1600,32 @@ async def chat(
         if resume_deferred_ssh:
             while deferred_call := _next_deferred_ssh_call(messages):
                 message_index, tool_call_id, func_args = deferred_call
+                remaining = _deadline_remaining(deadline)
+                if remaining <= 0:
+                    observation.outcome, observation.terminal_reason = (
+                        "error",
+                        "request_timeout",
+                    )
+                    return _request_timeout_response(messages, tools_called)
                 try:
                     with observation.phase("tool"):
-                        result = await _execute_ssh_tool(
-                            func_args,
-                            session=session,
-                            allowed_vmids=allowed_vmids,
-                            requester_id=requester_id,
-                            scope_type=scope_type,
-                            scope_id=scope_id,
+                        result = await asyncio.wait_for(
+                            _execute_ssh_tool(
+                                func_args,
+                                session=session,
+                                allowed_vmids=allowed_vmids,
+                                requester_id=requester_id,
+                                scope_type=scope_type,
+                                scope_id=scope_id,
+                            ),
+                            timeout=remaining,
                         )
+                except asyncio.TimeoutError:
+                    observation.outcome, observation.terminal_reason = (
+                        "error",
+                        "request_timeout",
+                    )
+                    return _request_timeout_response(messages, tools_called)
                 except Exception as exc:
                     logger.error("延後的 SSH 工具執行失敗：%s", exc)
                     result = {"error": str(exc)}
@@ -1313,6 +1672,13 @@ async def chat(
                     tools_called=tools_called,
                     messages=messages,
                 )
+            remaining = _deadline_remaining(deadline)
+            if remaining <= 0:
+                observation.outcome, observation.terminal_reason = (
+                    "error",
+                    "request_timeout",
+                )
+                return _request_timeout_response(messages, tools_called)
             max_tokens = min(settings.VLLM_CHAT_MAX_TOKENS, remaining_tokens)
             payload = build_chat_payload(messages, max_tokens=max_tokens)
             request_id = new_ai_request_id()
@@ -1326,12 +1692,23 @@ async def chat(
             )
             try:
                 with observation.phase("model", request_id=request_id):
-                    data = await vllm_client.create_chat_completion(
-                        payload,
-                        profile=VLLMRequestProfile.COMPLEX_AGENT,
-                        timeout=float(settings.VLLM_TIMEOUT),
-                        request_id=request_id,
+                    data = await asyncio.wait_for(
+                        vllm_client.create_chat_completion(
+                            payload,
+                            profile=VLLMRequestProfile.COMPLEX_AGENT,
+                            timeout=min(float(settings.VLLM_TIMEOUT), remaining),
+                            request_id=request_id,
+                        ),
+                        timeout=remaining,
                     )
+            except asyncio.TimeoutError:
+                observation.outcome, observation.terminal_reason = (
+                    "error",
+                    "request_timeout",
+                )
+                record_usage({}, status="error", error_message="request_timeout")
+                logger.error("vLLM 模型呼叫超過整體期限（%s 秒）", _CHAT_DEADLINE_SECONDS)
+                return _request_timeout_response(messages, tools_called)
             except httpx.HTTPStatusError as exc:
                 observation.terminal_reason = "upstream_http_error"
                 record_usage(
@@ -1348,52 +1725,117 @@ async def chat(
                     messages=messages,
                     error=t("pveLog.llmHttpError", status=exc.response.status_code),
                 )
-            except Exception as exc:
-                observation.terminal_reason = "model_timeout" if isinstance(exc, httpx.TimeoutException) else "model_error"
-                record_usage({}, status="error", error_message=str(exc))
-                logger.error("vLLM 連線失敗：%s", exc)
-                return ChatResponse(
-                    reply="",
-                    tools_called=tools_called,
-                    messages=messages,
-                    error=t("pveLog.llmConnectionFailed", error=exc),
+            except VLLMEmptyContentError as exc:
+                # 正式 client 會在 _validate_response 擋下空內容；例外帶回
+                # 已消耗的用量，不能丟掉，也不是連線失敗。
+                observation.outcome, observation.terminal_reason = "error", "empty_content"
+                record_usage(
+                    _exception_usage_payload(exc),
+                    status="error",
+                    error_message="empty_content",
                 )
-
-            choices = data.get("choices") or []
-            if not choices:
-                observation.outcome, observation.terminal_reason = "error", "empty_choices"
-                record_usage(data, status="error", error_message="empty_choices")
-                logger.error("vLLM agent step %d 回應 choices 為空：%s", tool_round, data)
+                logger.error("vLLM 回傳空內容：%s", exc)
                 return ChatResponse(
                     reply="",
                     tools_called=tools_called,
                     messages=messages,
                     error=t("pveLog.llmEmptyResponse"),
                 )
+            except VLLMProfileError as exc:
+                if "was truncated" in str(exc):
+                    observation.outcome, observation.terminal_reason = "blocked", "truncated"
+                    record_usage(
+                        _exception_usage_payload(exc),
+                        status="error",
+                        error_message="truncated",
+                    )
+                    logger.error("vLLM 回應被截斷：%s", exc)
+                    return ChatResponse(
+                        reply="",
+                        tools_called=tools_called,
+                        messages=messages,
+                        error=t("pveLog.llmTruncatedResponse"),
+                    )
+                observation.outcome, observation.terminal_reason = "error", "invalid_response"
+                record_usage(
+                    _exception_usage_payload(exc),
+                    status="error",
+                    error_message="invalid_response",
+                )
+                logger.error("vLLM 回應格式無效：%s", exc)
+                return ChatResponse(
+                    reply="",
+                    tools_called=tools_called,
+                    messages=messages,
+                    error=t("pveLog.llmInvalidResponse"),
+                )
+            except httpx.TimeoutException as exc:
+                # httpx 逾時例外的 str() 可能是空字串，不能直接當訊息。
+                observation.outcome, observation.terminal_reason = "error", "model_timeout"
+                record_usage({}, status="error", error_message="model_timeout")
+                logger.error("vLLM 請求逾時：%s", str(exc) or type(exc).__name__)
+                return ChatResponse(
+                    reply="",
+                    tools_called=tools_called,
+                    messages=messages,
+                    error=t("pveLog.llmTimeout"),
+                )
+            except Exception as exc:
+                detail = str(exc) or type(exc).__name__
+                observation.outcome, observation.terminal_reason = "error", "model_error"
+                record_usage({}, status="error", error_message=detail)
+                logger.error("vLLM 連線失敗：%s", detail)
+                return ChatResponse(
+                    reply="",
+                    tools_called=tools_called,
+                    messages=messages,
+                    error=t("pveLog.llmConnectionFailed", error=detail),
+                )
 
+            # create_chat_completion 會先驗證恰好一筆 choice；驗證不過
+            # 已在上面的例外分支處理，不再檢查 choices／finish_reason。
+            choices = data.get("choices") or []
             record_usage(data)
             completion_tokens_used += _completion_tokens_used(data, max_tokens)
 
-            if choices[0].get("finish_reason") == "length":
-                observation.outcome, observation.terminal_reason = "blocked", "truncated"
-                return ChatResponse(
-                    reply=PVE_ADHERENCE_FALLBACK,
-                    tools_called=tools_called,
-                    messages=messages,
-                )
             assistant_msg = _normalize_assistant_message(choices[0].get("message") or {})
-            reserved_tool_call_ids = {
-                str(item.get("id"))
-                for item in messages
-                if item.get("role") == "assistant"
-                for tool_call in item.get("tool_calls") or []
-                if isinstance(tool_call, dict) and tool_call.get("id")
-            }
+            reserved_tool_call_ids = _reserved_tool_call_ids(messages)
             assistant_msg = _canonicalize_model_tool_calls(
                 assistant_msg,
                 reserved_ids=reserved_tool_call_ids,
             )
             tool_calls = assistant_msg.get("tool_calls") or []
+            if tool_calls:
+                # 執行前先留住回傳 history 的上限：這輪的 assistant 訊息
+                # 加上每個 tool 結果都佔一格，超過就只執行放得下的部分，
+                # 放不下就停在上一輪的完整狀態，不把未完成的 tool-call
+                # 放進回傳的 history。
+                fit = (
+                    _MAX_RETURNED_TRANSCRIPT_MESSAGES
+                    - _transcript_message_count(messages)
+                    - 1
+                )
+                if fit <= 0:
+                    observation.outcome, observation.terminal_reason = (
+                        "blocked",
+                        "history_limit",
+                    )
+                    return ChatResponse(
+                        reply="",
+                        tools_called=tools_called,
+                        messages=messages,
+                        error=t("pveLog.historyLimit"),
+                    )
+                limit = min(_MAX_TOOL_CALLS_PER_ROUND, fit)
+                if len(tool_calls) > limit:
+                    logger.warning(
+                        "模型一輪提出 %d 個工具呼叫，超過上限 %d，只執行前 %d 個",
+                        len(tool_calls),
+                        limit,
+                        limit,
+                    )
+                    assistant_msg = {**assistant_msg, "tool_calls": tool_calls[:limit]}
+                    tool_calls = assistant_msg["tool_calls"]
             if not tool_calls:
                 reply = str(assistant_msg.get("content") or "")
                 if (
@@ -1406,19 +1848,39 @@ async def chat(
                         tools_called=tools_called,
                         messages=messages,
                     )
-                adherence = await _check_pve_candidate(
-                    contract=PVE_FREE_TEXT_CONTRACT,
-                    messages=messages,
-                    candidate=reply,
-                    allowed_vmids=allowed_vmids,
-                    scope_type=scope_type,
-                    scope_id=scope_id,
-                    phase="respond",
-                    facts=_pve_tool_evidence(messages),
-                    session=session,
-                    requester_id=requester_id,
-                    observation=observation,
-                )
+                remaining = _deadline_remaining(deadline)
+                if remaining <= 0:
+                    observation.outcome, observation.terminal_reason = (
+                        "error",
+                        "request_timeout",
+                    )
+                    return _request_timeout_response(messages, tools_called)
+                try:
+                    adherence = await asyncio.wait_for(
+                        _check_pve_candidate(
+                            contract=PVE_FREE_TEXT_CONTRACT,
+                            messages=messages,
+                            candidate=reply,
+                            allowed_vmids=allowed_vmids,
+                            scope_type=scope_type,
+                            scope_id=scope_id,
+                            phase="respond",
+                            facts=_pve_tool_evidence(messages),
+                            session=session,
+                            requester_id=requester_id,
+                            observation=observation,
+                        ),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError:
+                    observation.outcome, observation.terminal_reason = (
+                        "error",
+                        "request_timeout",
+                    )
+                    _record_adherence_timeout(
+                        session=session, requester_id=requester_id, phase="respond"
+                    )
+                    return _request_timeout_response(messages, tools_called)
                 completion_tokens_used += adherence.completion_tokens
                 if not adherence.allowed:
                     if adherence.reason_code == AdherenceReason.CHECK_FAILED:
@@ -1430,7 +1892,10 @@ async def chat(
                         tools_called=tools_called,
                         messages=messages,
                     )
-                messages.append(assistant_msg)
+                # history 已滿時不把最終回覆追加進去，避免回傳的
+                # transcript 超過上限；回覆文字仍照常給呼叫端。
+                if _transcript_message_count(messages) < _MAX_RETURNED_TRANSCRIPT_MESSAGES:
+                    messages.append(assistant_msg)
                 return ChatResponse(
                     reply=reply,
                     tools_called=tools_called,
@@ -1474,26 +1939,46 @@ async def chat(
                     tools_called=tools_called,
                     messages=messages,
                 )
-            adherence = await _check_pve_candidate(
-                contract=PVE_ACTION_CONTRACT,
-                messages=messages,
-                candidate=[
-                    {"tool": func_name, "arguments": func_args}
-                    for _tc, func_name, func_args in parsed_calls
-                ],
-                allowed_vmids=allowed_vmids,
-                scope_type=scope_type,
-                scope_id=scope_id,
-                phase="act",
-                facts={
-                    "completed_tools": [
-                        item["name"] for item in _pve_tool_evidence(messages)
-                    ]
-                },
-                session=session,
-                requester_id=requester_id,
-                observation=observation,
-            )
+            remaining = _deadline_remaining(deadline)
+            if remaining <= 0:
+                observation.outcome, observation.terminal_reason = (
+                    "error",
+                    "request_timeout",
+                )
+                return _request_timeout_response(messages, tools_called)
+            try:
+                adherence = await asyncio.wait_for(
+                    _check_pve_candidate(
+                        contract=PVE_ACTION_CONTRACT,
+                        messages=messages,
+                        candidate=[
+                            {"tool": func_name, "arguments": func_args}
+                            for _tc, func_name, func_args in parsed_calls
+                        ],
+                        allowed_vmids=allowed_vmids,
+                        scope_type=scope_type,
+                        scope_id=scope_id,
+                        phase="act",
+                        facts={
+                            "completed_tools": [
+                                item["name"] for item in _pve_tool_evidence(messages)
+                            ]
+                        },
+                        session=session,
+                        requester_id=requester_id,
+                        observation=observation,
+                    ),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                observation.outcome, observation.terminal_reason = (
+                    "error",
+                    "request_timeout",
+                )
+                _record_adherence_timeout(
+                    session=session, requester_id=requester_id, phase="act"
+                )
+                return _request_timeout_response(messages, tools_called)
             completion_tokens_used += adherence.completion_tokens
             if not adherence.allowed:
                 if adherence.reason_code == AdherenceReason.CHECK_FAILED:
@@ -1509,6 +1994,8 @@ async def chat(
                 # Context 只在通過語意檢查後建立；真正的 network I/O 在
                 # _execute_tool_sync 的 worker thread 內執行。
                 _tool_context = PveToolContext()
+            round_start_index = len(messages)
+            tools_called_start = len(tools_called)
             messages.append(assistant_msg)
 
             # 同一輪只讓第一個 ssh_exec 進入 pending，之後的 ssh_exec 寫成
@@ -1522,35 +2009,56 @@ async def chat(
                     func_args,
                 )
 
+                remaining = _deadline_remaining(deadline)
+                if remaining <= 0:
+                    # 停在上一輪完整的 messages：這輪的 assistant
+                    # tool_calls 尚未全部有結果，不可放進回傳的 history。
+                    del messages[round_start_index:]
+                    del tools_called[tools_called_start:]
+                    observation.outcome, observation.terminal_reason = (
+                        "error",
+                        "request_timeout",
+                    )
+                    return _request_timeout_response(messages, tools_called)
                 try:
                     with observation.phase("tool"):
                         if func_name == "ssh_exec" and needs_confirmation:
                             result = _deferred_ssh_result(func_args)
                         elif func_name == "ssh_exec":
-                            result = await _execute_ssh_tool(
-                                func_args,
-                                session=session,
-                                allowed_vmids=allowed_vmids,
-                                requester_id=requester_id,
-                                scope_type=scope_type,
-                                scope_id=scope_id,
+                            result = await asyncio.wait_for(
+                                _execute_ssh_tool(
+                                    func_args,
+                                    session=session,
+                                    allowed_vmids=allowed_vmids,
+                                    requester_id=requester_id,
+                                    scope_type=scope_type,
+                                    scope_id=scope_id,
+                                ),
+                                timeout=remaining,
                             )
                         elif func_name == "get_guest_diagnostic_summary":
-                            result = await _execute_guest_diagnostics_tool(
-                                func_args,
-                                context=_tool_context,
-                                session=session,
-                                allowed_vmids=allowed_vmids,
+                            result = await asyncio.wait_for(
+                                _execute_guest_diagnostics_tool(
+                                    func_args,
+                                    context=_tool_context,
+                                    session=session,
+                                    allowed_vmids=allowed_vmids,
+                                    requester_id=requester_id,
+                                ),
+                                timeout=remaining,
                             )
                         else:
                             if _tool_context is None:
                                 raise RuntimeError("PVE tool context 尚未建立")
-                            result = await asyncio.to_thread(
-                                _execute_tool_sync,
-                                _tool_context,
-                                func_name,
-                                func_args,
-                                allowed_vmids=allowed_vmids,
+                            result = await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    _execute_tool_sync,
+                                    _tool_context,
+                                    func_name,
+                                    func_args,
+                                    allowed_vmids=allowed_vmids,
+                                ),
+                                timeout=remaining,
                             )
                         if func_name != "ssh_exec":
                             result = compact_tool_result(result)
@@ -1561,7 +2069,9 @@ async def chat(
                             if isinstance(result, list)
                             else {}
                         )
-                        if result_dict.get("error"):
+                        # deferred 是設計好的延後流程（前一筆 ssh_exec 仍在
+                        # 等待確認），帶 error 只是說明文字，不算工具錯誤。
+                        if result_dict.get("error") and not result_dict.get("deferred"):
                             observation.outcome, observation.terminal_reason = "error", "tool_error"
                         needs_confirmation = needs_confirmation or bool(
                             result_dict.get("pending")
@@ -1583,6 +2093,14 @@ async def chat(
                                 tool_call_id=tool_call_id,
                             )
                         )
+                except asyncio.TimeoutError:
+                    del messages[round_start_index:]
+                    del tools_called[tools_called_start:]
+                    observation.outcome, observation.terminal_reason = (
+                        "error",
+                        "request_timeout",
+                    )
+                    return _request_timeout_response(messages, tools_called)
                 except Exception as exc:
                     logger.error("工具 %s 執行失敗：%s", func_name, exc)
                     tool_content = json.dumps({"error": str(exc)}, ensure_ascii=False)

@@ -1,30 +1,35 @@
 import { Fragment } from "react";
 import { useTranslation } from "react-i18next";
 import MIcon from "../../../components/MIcon";
-import { formatTime } from "../../../utils/formatDate";
-import { taipeiDateKey } from "./taipeiDate";
+import { taipeiClock, taipeiDateKey } from "./taipeiDate";
 import { ticketBarcode } from "./ticketBarcode";
 import styles from "./CourseTicket.module.scss";
 
 /* unscheduled：課程頁上沒有排課的課程（首頁的資料全來自課表，不會出現） */
-const STATES = new Set(["now", "later", "available", "ended", "unscheduled"]);
+const STATES = new Set(["now", "later", "available", "ended", "finished", "unscheduled"]);
 const DAY = 86_400_000;
 
 /* 票根右半的條碼固定畫這麼多條：它只是票券的花紋，條寬與間距由課程 id 決定，每門課不一樣 */
 const BARS = 24;
 
-/* 課表的 session_date 是課程時區（預設台北）的日曆日，今天也用同一個時區取 */
-function taipeiToday(now) {
-  const [year, month, day] = taipeiDateKey(now).split("-").map(Number);
+/* 課表的 session_date 是班級時區（預設台北）的日曆日，今天也用同一個時區取 */
+function taipeiToday(now, timeZone = "Asia/Taipei") {
+  const [year, month, day] = taipeiDateKey(now, timeZone).split("-").map(Number);
   return Date.UTC(year, month - 1, day);
 }
 
+/* 時間也用班級時區取，與日期格的 session_date 同一個日曆日，不依瀏覽器時區 */
+function taipeiTime(value, timeZone = "Asia/Taipei") {
+  const date = new Date(value);
+  return value && !Number.isNaN(date.getTime()) ? taipeiClock(date, timeZone) : "";
+}
+
 /* 今天／明天／後天交給 Intl（不必另開翻譯字串），更遠的寫月日與星期 */
-export function sessionDayLabel(sessionDate, now, lang) {
+export function sessionDayLabel(sessionDate, now, lang, timeZone = "Asia/Taipei") {
   const [year, month, day] = String(sessionDate ?? "").split("-").map(Number);
   if (!year || !month || !day) return "";
   const target = Date.UTC(year, month - 1, day);
-  const days = Math.round((target - taipeiToday(now)) / DAY);
+  const days = Math.round((target - taipeiToday(now, timeZone)) / DAY);
   if (days >= 0 && days <= 2) {
     const text = new Intl.RelativeTimeFormat(lang, { numeric: "auto" }).format(days, "day");
     return text.charAt(0).toLocaleUpperCase(lang) + text.slice(1);
@@ -49,9 +54,10 @@ export default function CourseTicket({ course, onOpen, now = Date.now(), demo = 
   const state = STATES.has(course.state) ? course.state : null;
   const statusText = demo ? t("StudentCoursesPage.guideDemoBadge")
     : state ? t(`CourseTicket.status.${state}`) : null;
-  const day = sessionDayLabel(course.session_date, now, i18n.language);
-  const start = formatTime(course.start_at, "");
-  const end = formatTime(course.end_at, "");
+  const timeZone = course.timezone || "Asia/Taipei";
+  const day = sessionDayLabel(course.session_date, now, i18n.language, timeZone);
+  const start = taipeiTime(course.start_at, timeZone);
+  const end = taipeiTime(course.end_at, timeZone);
   /* 老師沒有填姓名時後端回 email，這時不加稱謂 */
   const teacher = !course.teacher ? ""
     : course.teacher.includes("@") ? course.teacher

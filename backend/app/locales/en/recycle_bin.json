@@ -2,5 +2,10 @@
   "recycleBin.itemNotFound": "This item isn't in the Recycle Bin. It may already have been restored or permanently deleted.",
   "recycleBin.restoreConflict": "This item can't be restored: its original name or place is now used by another item",
   "recycleBin.restored": "Restored",
+  "recycleBin.restoredExpired": "Restored, but this machine expired on {expiry_date} and may be permanently deleted in as little as {days} day(s). To keep using it, request an extension soon.",
+  "recycleBin.restoredExpiringSoon": "Restored. This machine expires on {expiry_date}. Unless it is extended, it may be permanently deleted in as little as {days} day(s) from now. To keep using it, request an extension soon.",
+  "recycleBin.restoredExpiredEmailSubject": "Restored resource VMID {vmid} has expired: request an extension",
+  "recycleBin.restoredExpiredEmailIntro": "Your resource (VMID {vmid}) was restored from the Recycle Bin, but it expired on {expiry_date}.",
+  "recycleBin.restoredExpiredEmailDeadline": "The platform may permanently delete it from {deletion_at} onwards, and it can't be recovered after that. To keep using it, request an extension before then.",
   "recycleBin.purged": "Permanently deleted"
 }

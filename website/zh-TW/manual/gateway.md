@@ -46,10 +46,10 @@
 2. 檢查狀態卡：狀態徽章、「nginx」、「WireGuard」、「UFW」哪些已安裝、WireGuard 介面與網段、「作業系統」，以及上次安裝的開始與結束時間。
 3. 檢查「安裝參數」，欄位已帶入在 Gateway 上偵測到的值；按「套用偵測值」可恢復成偵測值。
 4. 按「一鍵安裝」（服務已存在時為「重新安裝」），再按「開始安裝」確認。
-5. 安裝會在 Gateway 背景執行，約需數分鐘，可以離開此頁。安裝期間「安裝日誌」每 3 秒更新一次。
-6. 完成後會自動把網域與 Port 轉發規則同步回 Gateway。之後需要重新推送時，按「同步規則到 Gateway」。
+5. 安裝會在 Gateway 背景執行，約需數分鐘。請留在這個頁面，直到看到安裝完成。安裝期間「安裝日誌」每 3 秒更新一次。
+6. 完成後平台會把網域與 Port 轉發規則重新同步到 Gateway。如果中途離開了頁面，安裝完成後回到「安裝服務」分頁再按「同步規則到 Gateway」；之後需要重新推送時也按同一顆按鈕。
 
-安裝會安裝 nginx、WireGuard 與監控 exporter，重寫 `nginx.conf` 並啟用 UFW（先放行 SSH）。原有設定會先備份到 `/root/skylab-backups`；nginx 重啟期間，既有的轉發連線會中斷。
+安裝會安裝 nginx、WireGuard 與監控 exporter，並啟用 UFW（先放行 SSH）。初次安裝會寫入 `nginx.conf`；重新安裝時保留現有的 SkyLab `nginx.conf`，只會檢查 `http.conf`、`stream.conf` 與 `status.conf` 的 include 是否缺少，缺少時警告，不會改動你編輯過的主設定檔。原有設定會先備份到 `/root/skylab-backups`；nginx 重啟期間，既有的轉發連線會中斷。
 
 ![安裝 Gateway 服務（圖中編號對應上方步驟）](/manual-shots/zh-TW/gateway/s03.webp)
 
@@ -115,14 +115,14 @@ SkyLab 自動產生的轉發規則放在另外的檔案，不在這裡編輯。�
 | 對外網卡（WireGuard 入口） | 面向網際網路的網卡 | 不能與 VM 內網網卡相同 |
 | VM 內網網卡 | 接在實驗室子網的網卡 | 選定後會自動帶入 SNAT 位址 |
 | SNAT 位址 | VM 內網網卡上的 IP | 必須是 IPv4 位址 |
-| WireGuard 監聽 Port（UDP） | VPN 監聽的 Port | 預設 51821；不能落在 Port 轉發範圍內 |
+| WireGuard 監聽 Port（UDP） | VPN 監聽的 Port | 取自後端的 `WIREGUARD_ENDPOINT_PORT`，此處無法修改；要更換 Port，請修改後端 `.env` 的 `WIREGUARD_ENDPOINT_PORT` 後重啟後端，再重新安裝 |
 | Port 轉發起始／結束 | 轉發給機器的對外 Port 範圍 | 預設 30000–39999；起始不能大於結束 |
 | 監控放行來源 | 允許讀取 exporter 的 Prometheus 主機 IP 或 CIDR | 以逗號分隔 |
 | 憑證路徑／私鑰路徑 | 檔案在 Gateway 上的完整路徑 | 兩個一起填或一起清空；以 `/` 開頭，不可含空白、分號或引號 |
 | 主系統網域 | 使用者要開啟的網域 | 啟用時必填 |
 | 主系統位址／主系統 Port | Gateway 轉送主系統流量的目標 | 啟用時位址必填；Port 1–65535，預設 8082 |
 | 啟用 HTTPS | 平台入口以 HTTPS 提供 | 預設勾選；需要先設定憑證 |
-| 經由 Cloudflare Proxy（橘色雲） | 使用者先連到 Cloudflare，Gateway 的 IP 不公開 | 有開 HTTPS 時，Cloudflare 的 SSL/TLS 模式請設為 Full (strict)；網域在 zone 底下兩層以上時免費憑證涵蓋不到，表單會提醒 |
+| 經由 Cloudflare Proxy（橘色雲） | 使用者先連到 Cloudflare，Gateway 的 IP 不公開 | 有開 HTTPS 時，Cloudflare 的 SSL/TLS 模式請設為 Full (strict)；Cloudflare 免費方案單次上傳上限為 100 MB；網域在 zone 底下兩層以上時免費憑證涵蓋不到，表單會提醒 |
 
 ## 限制與注意事項
 

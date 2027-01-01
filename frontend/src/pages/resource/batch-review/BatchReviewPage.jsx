@@ -80,8 +80,10 @@ function specLabel(spec, resourceType, t) {
 
 function osLabel(spec, t) {
   if (!spec) return t("BatchReviewPage.notSet");
+  /* os_info 是老師取的機器名（給學生清單顯示用），不是作業系統或範本來源；
+     來源只能從範本名稱、ostemplate、template_id 或 vm_template_id 看 */
   return (
-    spec.os_info ||
+    spec.template_name ||
     spec.ostemplate ||
     (spec.template_id ? `Template #${spec.template_id}` : null) ||
     spec.vm_template_id ||
@@ -98,7 +100,9 @@ function toRow(jobs, t) {
   const resourceTypes = [...new Set(jobs.map((job) => job.resource_type).filter(Boolean))];
 
   return {
-    id: `class-${first.teaching_class_id}-${first.status}`,
+    /* 同一批次一起審核，reviewed_at 與 reviewer_id 相同；不同送審輪次不同，
+       列 id 也要帶上，否則不同輪次的歷史紀錄會共用同一個 key */
+    id: `class-${first.teaching_class_id}-${first.status}-${first.reviewed_at ?? "unreviewed"}-${first.reviewer_id ?? "none"}`,
     jobs,
     classId: first.teaching_class_id,
     className: first.teaching_class_name ?? null,
@@ -119,6 +123,8 @@ function toRow(jobs, t) {
     /* 班級批次的每個機器節點規格可能不同，逐一列出才不會只看到第一台 */
     specText: uniqueJoin(jobs.map((job) => specLabel(job.spec, job.resource_type, t))),
     osText: uniqueJoin(jobs.map((job) => osLabel(job.spec, t))),
+    /* 老師取的機器名（spec.os_info）另外一列顯示，不混進作業系統／範本 */
+    machineNameText: uniqueJoin(jobs.map((job) => job.spec?.os_info)),
     total: jobs.reduce((sum, job) => sum + (job.total ?? 0), 0),
     done: jobs.reduce((sum, job) => sum + (job.done ?? 0), 0),
     failed: jobs.reduce((sum, job) => sum + (job.failed_count ?? 0), 0),
@@ -136,12 +142,15 @@ function toRow(jobs, t) {
 }
 
 /** 批次一定屬於某個班級（後端的 teaching_class_id 必填）；
-    同一個班級、同一個狀態的機器節點併成一列審核（本來就是一起核准的） */
+    同一批次一起審核的機器節點併成一列（本來就是一起核准的）。
+    同一批次的 job 審核時寫同一個 reviewed_at 與 reviewer_id；被駁回重送的
+    新一輪會有不同的審核時間與審核人，只用班級＋狀態分組會把不同輪次併成
+    一列、台數加倍、舊的審核備註看不到。待審核的還沒審核時間，維持合併 */
 function buildRows(jobs, t) {
   const classGroups = new Map();
 
   for (const job of jobs) {
-    const key = `${job.teaching_class_id}::${job.status}`;
+    const key = `${job.teaching_class_id}::${job.status}::${job.reviewed_at ?? ""}::${job.reviewer_id ?? ""}`;
     const group = classGroups.get(key) ?? [];
     group.push(job);
     classGroups.set(key, group);
@@ -219,9 +228,23 @@ export default function BatchReviewPage() {
   const [activeTab, setActiveTab] = useState("pending");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState(null);
+  /* 審核送出期間使用者可能改點別列，送出完成時要以當下的選取為準，
+     不能用送出時的閉包值判斷 */
+  const selectedIdRef = useRef(selectedId);
+  useEffect(() => { selectedIdRef.current = selectedId; }, [selectedId]);
   /* 切換列時詳情欄捲回頂端，避免殘留上一筆的捲動位置 */
   const detailScrollRef = useRef(null);
-  useEffect(() => { detailScrollRef.current?.scrollTo({ top: 0 }); }, [selectedId]);
+  const detailPaneRef = useRef(null);
+  /* 視窗小於 992px 時版面是單欄，詳情排在整份清單後面、也不會自己捲動，
+     選取後要把詳情捲進畫面，否則只有列的底色變了、核准鈕還在清單最底下 */
+  const scrollDetailIntoView = () => {
+    if (!window.matchMedia?.("(max-width: 991.98px)")?.matches) return;
+    detailPaneRef.current?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  };
+  useEffect(() => {
+    detailScrollRef.current?.scrollTo({ top: 0 });
+    if (selectedId) scrollDetailIntoView();
+  }, [selectedId]);
   const [comment, setComment] = useState("");
   const [reviewing, setReviewing] = useState(false);
   /* 開合與資料分開存：收合時保留已抓的時段（在 query 快取裡），收合動畫才有內容可收、再展開也不用重抓 */
@@ -238,14 +261,20 @@ export default function BatchReviewPage() {
   const pendingJobs = pendingQuery.data;
   /* 首載失敗看各自的 useLoadError：沒資料時 v5 每次重抓都把 status 改回 pending、清掉 error，
      看 isError／isFetching 的錯誤畫面會在每次背景重試時閃回載入中 */
-  const recentLoadError = useLoadError(recentQuery).error;
-  const pendingLoadError = useLoadError(pendingQuery).error;
-  const listFailure = recentLoadError ?? pendingLoadError;
+  const recentLoad = useLoadError(recentQuery);
+  const pendingLoad = useLoadError(pendingQuery);
+  const listFailure = recentLoad.error ?? pendingLoad.error;
   /* 只有「還沒有任何資料」時才顯示載入／錯誤；背景刷新失敗沿用上一筆資料 */
   const noData = recentJobs === undefined || pendingJobs === undefined;
   const failed = noData && Boolean(listFailure);
   const loading = noData && !failed;
   const error = failed ? (listFailure?.message ?? t("Error.generic", { ns: "common" })) : "";
+  /* 手動重試要呼叫兩個 useLoadError 的 retry()：它會重設基準，畫面才回到載入中；
+     只 invalidate 的話錯誤會一直保留在畫面上，看不出有在重試 */
+  const retryList = () => {
+    recentLoad.retry();
+    pendingLoad.retry();
+  };
 
   const batches = useMemo(() => {
     if (noData) return NO_JOBS;
@@ -342,20 +371,30 @@ export default function BatchReviewPage() {
     });
     if (!ok) return;
 
+    const reviewedId = selected.id;
     setReviewing(true);
     try {
-      const body = { decision, review_comment: comment.trim() || null };
+      /* 帶上畫面看到的 job 清單：後端比對目前待審的 job，不一致就拒絕，
+         避免審核者在確認視窗開著時被換掉一輪、卻核准了沒看過的內容 */
+      const body = {
+        decision,
+        review_comment: comment.trim() || null,
+        job_ids: selected.jobs.map((job) => job.id),
+      };
       /* 審核以班級為單位：同一個班級目前待審的機器節點一起處理 */
       await BatchProvisionService.reviewClass(selected.classId, body);
       toast.success(
         approved ? t("BatchReviewPage.approvedToast") : t("BatchReviewPage.rejectedToast"),
       );
-      setComment("");
-      setSelectedId(null);
+      /* 送出期間若已改點別列，保留新的選取；備註也只在仍是同一列時才清空 */
+      setSelectedId((current) => (current === reviewedId ? null : current));
+      if (selectedIdRef.current === reviewedId) setComment("");
       /* 背景重抓（畫面沿用現有資料不閃載入）；重抓完才解除 reviewing，剛審過的那筆更新前不能再按一次 */
       await batchCache.invalidate();
     } catch (e) {
       toast.error(e?.message ?? t("BatchReviewPage.actionFailed"));
+      /* 409：畫面上的 job 已被換掉，重新抓清單讓審核者看到目前的內容 */
+      if (e?.status === 409) await batchCache.invalidate();
     } finally {
       setReviewing(false);
     }
@@ -411,7 +450,12 @@ export default function BatchReviewPage() {
             ) : error ? (
               <div className={styles.stateBox}>
                 <span>{error}</span>
-                <button type="button" className={styles.btnSecondary} onClick={() => batchCache.invalidate()}>
+                <button
+                  type="button"
+                  className={styles.btnSecondary}
+                  disabled={recentQuery.isFetching || pendingQuery.isFetching}
+                  onClick={retryList}
+                >
                   {t("BatchReviewPage.retry")}
                 </button>
               </div>
@@ -425,7 +469,16 @@ export default function BatchReviewPage() {
                     type="button"
                     className={`${styles.row} ${selected?.id === row.id ? styles.rowActive : ""}`}
                     data-guide="batch-review-row"
-                    onClick={() => { setSelectedId(row.id); setComment(""); }}
+                    onClick={() => {
+                      /* 再點目前這一列選取沒變：備註不能被清空，effect 也不會再跑，
+                         窄版要直接捲回詳情，否則看完捲回清單後再點也不會捲過去 */
+                      if (row.id === selectedId) {
+                        scrollDetailIntoView();
+                        return;
+                      }
+                      setSelectedId(row.id);
+                      setComment("");
+                    }}
                   >
                     <div className={styles.rowIcon}>
                       <MIcon name="school" size={20} />
@@ -449,7 +502,7 @@ export default function BatchReviewPage() {
             )}
           </section>
 
-          <section className={styles.detailPane} data-guide="batch-review-detail">
+          <section className={styles.detailPane} data-guide="batch-review-detail" ref={detailPaneRef}>
             {!selected ? (
               <div className={styles.stateBox}>{t("BatchReviewPage.selectABatch")}</div>
             ) : (
@@ -476,6 +529,7 @@ export default function BatchReviewPage() {
                     />
                     <InfoRow label={t("BatchReviewPage.infoLabelSpec")} value={selected.specText} />
                     <InfoRow label={t("BatchReviewPage.infoLabelOs")} value={selected.osText} />
+                    <InfoRow label={t("BatchReviewPage.infoLabelMachineName")} value={selected.machineNameText} />
                     <InfoRow
                       label={t("BatchReviewPage.infoLabelSubmittedAt")}
                       value={shortTime(selected.createdAt, t)}

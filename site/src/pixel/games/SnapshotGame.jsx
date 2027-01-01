@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import styles from "./Games.module.scss";
 import s from "./Student.module.scss";
@@ -17,10 +17,18 @@ export default function SnapshotGame({ onEvent }) {
   const emit = useEmit(onEvent);
   const [snaps, setSnaps] = useState([]);
   const [broken, setBroken] = useState(false);
+  const bodyRef = useRef(null);
   const [lines, setLines] = useState([
     { kind: "cmd", text: "ls homework/" },
     { kind: "out", text: FILES },
   ]);
+
+  // 終端機高度固定，訊息折行後最新的輸出會掉到可視區外：比照 TerminalGame，
+  // lines 變動時捲到底，讓剛出現的那一行看得到。
+  useEffect(() => {
+    const body = bodyRef.current;
+    if (body) body.scrollTop = body.scrollHeight;
+  }, [lines]);
 
   const take = () => {
     const name = `snap-${String(snaps.length + 1).padStart(2, "0")}`;
@@ -57,7 +65,7 @@ export default function SnapshotGame({ onEvent }) {
     <div className={styles.game}>
       <div className={s.snapCols}>
         <div className={`${styles.term} ${s.snapTerm}`} data-broken={broken || undefined}>
-          <div className={styles.termBody}>
+          <div className={styles.termBody} ref={bodyRef}>
             {lines.map((line, i) =>
               line.kind === "cmd" ? (
                 <p key={i}>

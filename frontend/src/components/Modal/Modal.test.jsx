@@ -1,26 +1,18 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import Modal from "./Modal";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
-});
-
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 async function render(element) {
   await act(async () => root.render(element));
@@ -113,6 +105,24 @@ test("moves focus in, keeps autoFocus, and restores focus when closed", async ()
   expect(document.activeElement.textContent).toBe("確定");
 });
 
+test("Escape during IME composition cancels the composition instead of closing", async () => {
+  const onClose = vi.fn();
+  await render(<Modal title="A" onClose={onClose}><input /></Modal>);
+
+  const composing = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  Object.defineProperty(composing, "isComposing", { value: true });
+  await act(async () => { document.activeElement.dispatchEvent(composing); });
+  expect(onClose).not.toHaveBeenCalled();
+
+  const legacy = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  Object.defineProperty(legacy, "keyCode", { value: 229 });
+  await act(async () => { document.activeElement.dispatchEvent(legacy); });
+  expect(onClose).not.toHaveBeenCalled();
+
+  await act(async () => press("Escape"));
+  expect(onClose).toHaveBeenCalledOnce();
+});
+
 test("Tab wraps around inside the dialog", async () => {
   await render(
     <Modal title="A" onClose={() => {}}>
@@ -128,6 +138,26 @@ test("Tab wraps around inside the dialog", async () => {
   expect(press("Tab").defaultPrevented).toBe(true);
   expect(document.activeElement).toBe(first);
 
+  expect(press("Tab", { shiftKey: true }).defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(last);
+});
+
+test("Tab pulls focus back into the dialog when focus has dropped to the body", async () => {
+  await render(
+    <Modal title="A" onClose={() => {}}>
+      <button type="button">第一</button>
+      <button type="button">最後</button>
+    </Modal>,
+  );
+  const [first, last] = dialog().querySelectorAll("button");
+  for (const el of [first, last]) el.getClientRects = () => [{}];
+
+  document.activeElement.blur();
+  expect(document.activeElement).toBe(document.body);
+  expect(press("Tab").defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(first);
+
+  document.activeElement.blur();
   expect(press("Tab", { shiftKey: true }).defaultPrevented).toBe(true);
   expect(document.activeElement).toBe(last);
 });

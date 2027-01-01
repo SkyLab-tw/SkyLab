@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   overview: null,
@@ -54,12 +54,9 @@ const OVERVIEW = {
   top_mem: [{ vmid: 202, name: "db-01", node: "pve1", type: "lxc", cpu: 0.1, mem: 8 * GB }],
 };
 
-let host;
-let root;
 let originalClientWidth;
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.overview = OVERVIEW;
   /* 節點用量卡預設收起：測試要看表格，先記成展開 */
   window.localStorage.setItem("skylab.monitoringNodesOpen", "1");
@@ -69,25 +66,15 @@ beforeEach(() => {
     configurable: true,
     get() { return this.firstElementChild?.tagName === "TABLE" ? 325 : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   window.localStorage.removeItem("skylab.monitoringNodesOpen");
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   else delete HTMLElement.prototype.clientWidth;
 });
 
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
+setupRoot();
 
 async function renderPage() {
   await act(async () => root.render(withQueryClient(<MonitoringPage />)));
@@ -137,8 +124,9 @@ test("手機（約 325px）節點用量：名稱＋狀態、一行 CPU／記憶�
   /* 展開箭頭、VM／LXC 數、運行時間不擠在卡片上 */
   expect(name.textContent).not.toContain("chevron_right");
   expect(status.textContent).toBe("MonitoringPage.online");
-  /* 離線節點沒有用量可看 */
+  /* 離線節點沒有用量可看，狀態徽章用翻譯的離線文字，不是 PVE 的原始狀態 */
   expect(cardCells(offlineCard)[0].textContent).toBe("pve2");
+  expect(cardCells(offlineCard)[1].textContent).toBe("MonitoringPage.offline");
 
   const { labels, values } = await expand(onlineCard);
   expect(labels).toEqual([
@@ -153,4 +141,24 @@ test("手機（約 325px）節點用量：名稱＋狀態、一行 CPU／記憶�
   expect(values[3]).toBe("12");
   /* 趨勢圖在展開區最後（點開才抓），卡片模式沒有表格那種展開列 */
   expect(table.querySelectorAll("tbody tr")).toHaveLength(2);
+});
+
+test("手機 Top 5：同號 VMID 在不同節點的兩列，展開其中一列不會連帶展開另一列", async () => {
+  mocks.overview = {
+    ...OVERVIEW,
+    top_cpu: [
+      { vmid: 100, name: "web-a", node: "pve1", type: "qemu", cpu: 0.6, mem: 2 * GB },
+      { vmid: 100, name: "web-b", node: "pve2", type: "qemu", cpu: 0.5, mem: 2 * GB },
+    ],
+  };
+  await renderPage();
+
+  const cpuTable = host.querySelectorAll("[data-guide='monitoring-top'] table")[0];
+  const rows = [...cpuTable.querySelectorAll("tbody tr")];
+  expect(rows).toHaveLength(2);
+
+  const expanded = await expand(rows[0]);
+  expect(expanded.values).toContain("pve1");
+  /* 另一列的展開區仍是收合的空狀態，沒有明細內容 */
+  expect(rows[1].querySelectorAll("[data-card-part='details'] dt")).toHaveLength(0);
 });

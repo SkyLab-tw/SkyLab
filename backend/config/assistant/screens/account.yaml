@@ -144,7 +144,7 @@ dialogs:
     opened_by: 刪除帳號
     purpose: 刪除自己的帳號；刪除後無法自行復原，帳號會在資源回收桶保留 30 天，期間只有管理員能還原。
     fields:
-      - label: 確認文字
+      - label: 輸入「刪除」以確認
         help: 照提示輸入「刪除」才能按「確定刪除」。
         required: true
     notes:

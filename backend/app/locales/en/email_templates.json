@@ -1,0 +1,17 @@
+{
+  "user.resetPasswordMailSubject": "{project_name} - Password recovery for user {email}",
+  "user.newAccountMailSubject": "{project_name} - New account for user {username}",
+  "user.resetPasswordMailTitle": "{project_name} - Password Recovery",
+  "user.resetPasswordMailGreeting": "Hello {username}",
+  "user.resetPasswordMailIntro": "We've received a request to reset your password. You can do it by clicking the button below:",
+  "user.resetPasswordMailButton": "Reset password",
+  "user.resetPasswordMailCopyHint": "Or copy and paste the following link into your browser:",
+  "user.resetPasswordMailExpiry": "This link will expire in {valid_hours} hours.",
+  "user.resetPasswordMailIgnore": "If you didn't request a password recovery you can disregard this email.",
+  "user.newAccountMailTitle": "{project_name} - New Account",
+  "user.newAccountMailWelcome": "Welcome to your new account!",
+  "user.newAccountMailDetailsIntro": "Here are your account details:",
+  "user.newAccountMailUsernameLabel": "Username",
+  "user.newAccountMailPasswordLabel": "Password",
+  "user.newAccountMailButton": "Go to Dashboard"
+}

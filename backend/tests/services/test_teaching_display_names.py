@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from app.exceptions import ProxmoxError
 from app.models import (
     BatchProvisionJob,
     TeachingClassMachineNode,
@@ -67,20 +68,6 @@ def _node(class_id, name, *, job_id=None, node_key="n1", template_id=None):
         name=name,
         source_template_id=template_id,
     )
-
-
-def test_direct_batch_job_join_returns_teacher_node_name():
-    class_id = uuid.uuid4()
-    job_id = uuid.uuid4()
-
-    display = resource_service._teaching_display_names(
-        session=_Session(
-            nodes=[_node(class_id, "n8n", job_id=job_id, node_key="node-a")],
-        ),
-        db_resources=[_resource(701, class_id, job_id=job_id)],
-    )
-
-    assert display == {701: "n8n"}
 
 
 def test_retry_job_falls_back_to_node_key_from_job_params():
@@ -161,21 +148,20 @@ def test_new_machine_with_os_info_is_untouched():
     assert display == {}
 
 
-def test_unresolvable_machine_stays_empty():
-    class_id = uuid.uuid4()
-
-    display = resource_service._teaching_display_names(
-        session=_Session(),
-        db_resources=[_resource(706, class_id)],
-    )
-
-    assert display == {}
-
-
 def test_personal_machine_without_class_is_ignored():
+    """沒有班級的個人機器即使 job 與範本都對得上，也不補班級顯示名。"""
+    job_id = uuid.uuid4()
+
     display = resource_service._teaching_display_names(
-        session=_Session(),
-        db_resources=[_resource(707, None, job_id=uuid.uuid4())],
+        session=_Session(
+            nodes=[_node(uuid.uuid4(), "n8n", job_id=job_id, node_key="n1")],
+            templates=[
+                SimpleNamespace(
+                    id=uuid.uuid4(), name="Ubuntu 24.04 範本", pve_vmid=999
+                )
+            ],
+        ),
+        db_resources=[_resource(707, None, job_id=job_id, template_id=999)],
     )
 
     assert display == {}
@@ -276,7 +262,7 @@ def test_list_by_user_offline_fallback_keeps_display_name(
     _patch_list_by_user_common(monkeypatch, vmid=vmid)
 
     def raise_proxmox() -> list[dict]:
-        raise RuntimeError("proxmox down")
+        raise ProxmoxError("proxmox down")
 
     monkeypatch.setattr(
         resource_service.proxmox_service, "list_all_resources", raise_proxmox

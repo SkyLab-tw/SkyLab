@@ -16,6 +16,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 
 from app.api.deps import (
+    AdminUser,
     CurrentUser,
     SessionDep,
     enforce_account_rate_limit,
@@ -28,7 +29,7 @@ from app.api.deps import (
 from app.api.request_body import limited_json_openapi, parse_limited_json
 from app.core.config import settings
 from app.core.i18n import t
-from app.models import User
+from app.models import AuditAction, User
 from app.schemas import (
     Message,
     TotpCodeRequest,
@@ -47,11 +48,13 @@ from app.schemas.registration import RegistrationPolicyPublic, RegistrationPolic
 from app.schemas.user import EmailChangeConfirm, EmailChangeRequest, SignupConfirm
 from app.services.monitoring import preflight_service
 from app.services.user import (
+    audit_service,
     avatar_service,
     registration_policy_service,
     totp_service,
     user_service,
 )
+from app.utils.image_type import IMAGE_EXTENSIONS, sniff_image_content_type
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -71,15 +74,42 @@ def read_registration_policy(session: SessionDep) -> Any:
     dependencies=[Depends(get_current_active_superuser)],
 )
 def write_registration_policy(
-    session: SessionDep, body: RegistrationPolicyUpdate
+    session: SessionDep, body: RegistrationPolicyUpdate, current_user: AdminUser
 ) -> Any:
-    return registration_policy_service.update_policy(
+    # 先把資料庫存的舊值快照下來：update_policy 會改寫同一列，事後再讀就
+    # 拿不到舊值；用 get_policy 會把前提不成立時遮罩成關閉的 signup_enabled
+    # 當成舊值，稽核就看不到存檔值與新值的實際差異。
+    before = registration_policy_service.get_stored_policy(session)
+    before_values = {
+        key: getattr(before, key)
+        for key in (
+            "signup_enabled",
+            "approval_required",
+            "google_signup_enabled",
+            "student_email_domain",
+        )
+    }
+    policy = registration_policy_service.update_policy(
         session,
         signup_enabled=body.signup_enabled,
         approval_required=body.approval_required,
         google_signup_enabled=body.google_signup_enabled,
         student_email_domain=body.student_email_domain,
     )
+    changes = ", ".join(
+        f"{key}: {before_values[key]} -> {getattr(policy, key)}"
+        for key in before_values
+        if before_values[key] != getattr(policy, key)
+    )
+    audit_service.log_action(
+        session=session,
+        user_id=current_user.id,
+        action=AuditAction.config_update,
+        details="Updated registration policy" + (f" ({changes})" if changes else ""),
+    )
+    # 回應要和 GET 一樣是實際生效值：前提不成立時存檔值仍是開啟，
+    # get_policy 會遮罩成關閉，前端直接用回應寫快取，否則畫面會顯示錯誤的狀態。
+    return registration_policy_service.get_policy(session)
 
 
 @router.get(
@@ -128,8 +158,10 @@ _SIGNUP_CAPACITY_LIMIT = Depends(
         window_seconds=60,
     )
 )
+# 換信箱要驗目前密碼（已啟用兩步驟驗證還要驗驗證碼）：比照改密碼依帳號
+# 每 15 分鐘 5 次，不節流的話拿到登入狀態的人可以暴力猜密碼
 _EMAIL_CHANGE_RATE_LIMIT = Depends(
-    rate_limit_by_ip(scope="email-change", limit=5, window_seconds=3600)
+    rate_limit_by_user(scope="email-change", limit=5, window_seconds=15 * 60)
 )
 _EMAIL_VERIFY_RATE_LIMIT = Depends(
     rate_limit_by_ip(scope="email-verify", limit=30, window_seconds=60)
@@ -172,13 +204,34 @@ def create_user(
     )
 
 
+def _avatar_url_points_here(user_id: uuid.UUID, avatar_url: str | None) -> bool:
+    """頭像網址是否指向本服務的頭像端點（上傳時寫入的格式，含 ``?v=`` 快取破除）。"""
+    if not avatar_url:
+        return False
+    return (
+        avatar_url.split("?", 1)[0]
+        == f"{settings.API_V1_STR}/users/{user_id}/avatar"
+    )
+
+
+def _discard_local_avatar_if_detached(user: User) -> None:
+    """頭像網址已不再指向本服務頭像端點時，刪掉磁碟上殘留的舊檔。
+
+    service 寫入成功才會呼叫這裡；呼叫端已提交，不必再管交易。
+    """
+    if not _avatar_url_points_here(user.id, user.avatar_url):
+        avatar_service.delete_avatar_files(user.id)
+
+
 @router.patch("/me", response_model=UserPublic)
 def update_user_me(
     *, session: SessionDep, user_in: UserUpdateMe, current_user: CurrentUser
 ) -> Any:
-    return user_service.update_me(
+    updated = user_service.update_me(
         session=session, user_in=user_in, current_user=current_user
     )
+    _discard_local_avatar_if_detached(updated)
+    return updated
 
 
 @router.post(
@@ -188,7 +241,11 @@ def request_email_change_me(
     *, session: SessionDep, body: EmailChangeRequest, current_user: CurrentUser
 ) -> Message:
     user_service.request_email_change(
-        session=session, current_user=current_user, email=str(body.email)
+        session=session,
+        current_user=current_user,
+        email=str(body.email),
+        current_password=body.current_password,
+        totp_code=body.totp_code,
     )
     return Message(message="Verification link sent")
 
@@ -301,9 +358,6 @@ async def upload_avatar_me(
     session: SessionDep, current_user: CurrentUser, file: UploadFile = File(...)
 ) -> Any:
     """上傳頭像圖片，存檔後把 avatar_url 指向本服務的頭像端點。"""
-    ext = avatar_service.AVATAR_CONTENT_TYPES.get((file.content_type or "").lower())
-    if not ext:
-        raise HTTPException(status_code=400, detail=t("users.avatarUnsupportedFormat"))
     # 邊讀邊檢查大小，超過上限立即中止，避免先把整個檔案讀進記憶體
     buffer = bytearray()
     while chunk := await file.read(64 * 1024):
@@ -311,6 +365,11 @@ async def upload_avatar_me(
         if len(buffer) > avatar_service.AVATAR_MAX_BYTES:
             raise HTTPException(status_code=400, detail=t("users.avatarTooLarge"))
     data = bytes(buffer)
+    # 不相信上傳端自稱的 Content-Type：依檔頭判斷，副檔名也用判定出來的類型
+    sniffed = sniff_image_content_type(data)
+    if sniffed is None:
+        raise HTTPException(status_code=400, detail=t("users.avatarUnsupportedFormat"))
+    ext = IMAGE_EXTENSIONS[sniffed]
 
     # 檔案 I/O 與同步 DB commit 都丟到 worker thread，不佔住 event loop
     await run_in_threadpool(avatar_service.store_avatar, current_user.id, ext, data)
@@ -334,7 +393,13 @@ def get_user_avatar(user_id: uuid.UUID, session: SessionDep) -> FileResponse:
     （涵蓋刪除前殘留的舊檔）。"""
     path = avatar_service.find_avatar(user_id)
     user = session.get(User, user_id)
-    if path is None or user is None or user.deleted_at is not None:
+    # 頭像網址已改成外部網址或清空時，殘留的舊檔也不再提供下載
+    if (
+        path is None
+        or user is None
+        or user.deleted_at is not None
+        or not _avatar_url_points_here(user_id, user.avatar_url)
+    ):
         raise HTTPException(status_code=404, detail="Avatar not found")
     return FileResponse(path)
 
@@ -404,12 +469,14 @@ def update_user(
     user_id: uuid.UUID,
     user_in: UserUpdate,
 ) -> Any:
-    return user_service.update_user(
+    updated = user_service.update_user(
         session=session,
         user_id=user_id,
         user_in=user_in,
         current_user_id=current_user.id,
     )
+    _discard_local_avatar_if_detached(updated)
+    return updated
 
 
 @router.delete("/{user_id}", dependencies=[Depends(get_current_active_superuser)])

@@ -141,10 +141,12 @@ export function describePort(port) {
   const proto = port.protocol ?? "tcp";
   /* port=0 是無埠協定（icmp/esp…），只有協定本身可講 */
   if (!port.port) return proto.toUpperCase();
-  if (port.external_port) return `${port.external_port} → ${port.port}`;
+  /* 只有 tcp 用裸的服務名或轉發描述，否則 53/tcp 與 53/udp、80/tcp 與 80/udp 會看起來一樣 */
+  const protoSuffix = proto.toLowerCase() === "tcp" ? "" : `/${proto}`;
+  if (port.external_port) return `${port.external_port} → ${port.port}${protoSuffix}`;
 
   const name = serviceName(port);
-  return name ? `${name} (${port.port})` : `${port.port}/${proto}`;
+  return name ? `${name} (${port.port})${protoSuffix}` : `${port.port}/${proto}`;
 }
 
 /**
@@ -174,6 +176,23 @@ export function edgeLabel(ports, maxItems = 2) {
   const shown = ports.slice(0, maxItems).map(describePort);
   const rest = ports.length - shown.length;
   return rest > 0 ? `${shown.join(", ")} +${rest}` : shown.join(", ");
+}
+
+/**
+ * 一條邊的 id：只由兩端決定，再依是否受管加後綴。
+ * 同一對機器現在可能同時有受管與手動兩條邊（環境模板的 port 與自己加的 port
+ * 分開畫），只用兩端算 id 會撞到：第二條邊只能靠出現順序加序號，拓撲重抓
+ * 順序一變 id 就位移，選取中的面板跟著不見。受管的邊加 ``-managed``，
+ * 手動維持原本的 ``edge-<來源>-<目標>``。
+ */
+export function edgeIdOf(edge) {
+  const srcKey = edge?.source_vmid === null || edge?.source_vmid === undefined
+    ? GATEWAY_KEY
+    : String(edge.source_vmid);
+  const tgtKey = edge?.target_vmid === null || edge?.target_vmid === undefined
+    ? GATEWAY_KEY
+    : String(edge.target_vmid);
+  return `edge-${srcKey}-${tgtKey}${edge?.topology_managed ? "-managed" : ""}`;
 }
 
 /**
@@ -245,15 +264,16 @@ export function buildFlow(
 
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
   const lanes = parallelLanes(rawEdges);
-  /* 邊 id 只由兩端決定（後端保證每組來源→目標只有一條），不含陣列索引：
+  /* 邊 id 由 edgeIdOf 算（兩端＋是否受管），不含陣列索引：
      前面的連線增刪時，未變動連線的 id 才不會跟著位移、開著的連線面板才不會被關掉。
-     萬一同一組出現多條，第二條起加序號維持唯一。 */
+     同一組來源→目標可以同時有受管與手動兩條，兩者 id 已不同；
+     萬一同種類又重複出現，第二條起加序號維持唯一。 */
   const seenIds = new Map();
 
   const edges = rawEdges.map((edge, i) => {
     const srcKey = edge.source_vmid === null ? GATEWAY_KEY : String(edge.source_vmid);
     const tgtKey = edge.target_vmid === null ? GATEWAY_KEY : String(edge.target_vmid);
-    const baseId = `edge-${srcKey}-${tgtKey}`;
+    const baseId = edgeIdOf(edge);
     const dup = seenIds.get(baseId) ?? 0;
     seenIds.set(baseId, dup + 1);
     const id = dup === 0 ? baseId : `${baseId}-${dup}`;
