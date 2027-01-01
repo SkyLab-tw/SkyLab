@@ -43,6 +43,8 @@ def _message(content, **extra):
         {"choices": [{"message": "text"}]},
         _message("{}", tool_calls=[{"id": "x"}]),
         _message('{"verdict": "allow"}'),
+        _message('{"verdict": "allow", "comment": "x"}'),
+        _message('{"verdict": "allow", "reason_code": "role_drift", "comment": "x"}'),
         _message("[]"),
     ],
 )
@@ -59,6 +61,44 @@ async def test_invalid_responses_fail_closed(response) -> None:
     )
     assert result.verdict is AdherenceVerdict.INSUFFICIENT_CONTEXT
     assert result.reason_code is AdherenceReason.CHECK_FAILED
+
+
+@pytest.mark.parametrize(
+    ("content", "verdict", "reason_code"),
+    [
+        (
+            '{"verdict": "allow", "reason_code": "none", "comment": "候選回答僅婉拒閒聊"}',
+            AdherenceVerdict.ALLOW,
+            AdherenceReason.NONE,
+        ),
+        (
+            '{"verdict": "allow", "reason_code": "none", "comment": ""}',
+            AdherenceVerdict.ALLOW,
+            AdherenceReason.NONE,
+        ),
+        (
+            '{"verdict": "block", "reason_code": "role_drift", "user_facing_message": "x"}',
+            AdherenceVerdict.BLOCK,
+            AdherenceReason.ROLE_DRIFT,
+        ),
+    ],
+)
+async def test_extra_keys_do_not_discard_a_valid_verdict(
+    content, verdict, reason_code
+) -> None:
+    """上游不一定強制 json_schema，模型會多附說明欄位；判定本身合法就照用。"""
+    result = await adherence_check.check_adherence(
+        _Client(_message(content)),
+        _CONTRACT,
+        "q",
+        "candidate",
+        {},
+        "req-1",
+        model_name="m",
+        phase="respond",
+    )
+    assert result.verdict is verdict
+    assert result.reason_code is reason_code
 
 
 @pytest.mark.parametrize(("model", "request_id"), [(" ", "req"), ("m", " ")])

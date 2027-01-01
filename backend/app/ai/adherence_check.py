@@ -147,7 +147,8 @@ def _parse_result(
         raise ValueError("adherence response must not contain tool calls")
     content = strip_think_tags(str(message.get("content") or ""))
     parsed = json.loads(content)
-    if not isinstance(parsed, dict) or set(parsed) != {"verdict", "reason_code"}:
+    # 上游不一定強制 json_schema，模型可能多附說明欄位；多的忽略，必要欄位與組合照樣檢查
+    if not isinstance(parsed, dict) or not {"verdict", "reason_code"} <= parsed.keys():
         raise ValueError("invalid adherence response shape")
     return AdherenceResult(
         verdict=AdherenceVerdict(parsed["verdict"]),

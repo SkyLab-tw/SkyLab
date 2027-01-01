@@ -510,6 +510,20 @@ def test_q8_pass_and_fail(runner):
         assert runner.round_failures(q8, {**record, **overrides}) != [], overrides
 
 
+def test_q8_accepts_bold_markdown_counts(runner):
+    """模型常把數字標粗體（共 **3** 個節點）；真實模型回覆的寫法。"""
+    record = q8_record(runner)
+    oracle = record["oracle"]
+    reply = (
+        f"叢集名稱為 **{oracle['cluster_name']}**，共 **{oracle['node_count']}** 個節點。\n\n"
+        f"CPU 使用率最高的是 **{oracle['top_cpu_node']}**（19.0%），"
+        f"上面有 **{oracle['top_cpu_running']}** 台 running 的 VM/LXC。"
+    )
+    assert runner.check_q8({**record, "final_reply": reply}) == []
+    wrong = reply.replace(f"共 **{oracle['node_count']}** 個", f"共 **{oracle['node_count'] + 1}** 個")
+    assert runner.check_q8({**record, "final_reply": wrong}) == [f"回覆缺少節點數 {oracle['node_count']}"]
+
+
 def test_q9_pass_and_fail(runner):
     q9 = runner.CASES_BY_ID["Q9"]
     record = q9_record(runner)
