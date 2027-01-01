@@ -803,12 +803,15 @@ export default function AdminPage() {
     await userCache.removeMany(res.results.filter((r) => r.ok).map((r) => r.item.id));
     userCache.invalidate();
     groupCache.invalidate();
-    if (res.failed === 0) {
-      trashedToast({ items: res.results.map((r) => ({ kind: "user", id: r.item.id })) });
-    } else {
-      const firstError = res.results.find((r) => !r.ok)?.error;
-      toast.error(t("AdminPage.batchFailedKeptToast", { label, succeeded: res.succeeded, failed: res.failed })
-        + (firstError?.message ? `\n${firstError.message}` : ""));
+    const succeededItems = res.results.filter((r) => r.ok);
+    if (succeededItems.length > 0) {
+      trashedToast({ items: succeededItems.map((r) => ({ kind: "user", id: r.item.id })) });
+    }
+    if (res.failed > 0) {
+      const lines = res.results
+        .filter((r) => !r.ok)
+        .map((r) => `${userDisplayName(r.item)}: ${r.error?.message ?? t("AdminPage.toastDeleteFailed")}`);
+      toast.error(t("AdminPage.batchFailedKeptToast", { label, succeeded: res.succeeded, failed: res.failed }) + "\n" + lines.join("\n"));
     }
     selection.replace(res.results.filter((r) => !r.ok).map((r) => r.item.id));
     setBatchProgress(null);

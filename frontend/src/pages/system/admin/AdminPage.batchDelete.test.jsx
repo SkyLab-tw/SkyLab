@@ -40,8 +40,8 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => null }));
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 
-const user = (id) => ({
-  id, email: `${id}@example.edu`, full_name: `user-${id}`, role: "student", is_active: true, created_at: "2026-09-01T00:00:00Z",
+const user = (id, role = "student") => ({
+  id, email: `${id}@example.edu`, full_name: `user-${id}`, role, is_active: true, created_at: "2026-09-01T00:00:00Z",
 });
 
 /* 該使用者那一列的勾選框（列由 data-guide 標記） */
@@ -67,6 +67,15 @@ async function renderWith(list) {
 function deleteOnServer(failIds = []) {
   mocks.deleteUser.mockImplementation(async (id) => {
     if (failIds.includes(id)) throw new Error("still owns resources");
+    serverUsers = serverUsers.filter((item) => item.id !== id);
+    return {};
+  });
+}
+
+/* 依 id 給不同的失敗訊息；沒列到的 id 刪除成功並從伺服器清單拿掉 */
+function deleteWithErrors(errorsById) {
+  mocks.deleteUser.mockImplementation(async (id) => {
+    if (errorsById[id]) throw new Error(errorsById[id]);
     serverUsers = serverUsers.filter((item) => item.id !== id);
     return {};
   });
@@ -137,5 +146,48 @@ describe("AdminPage batch delete", () => {
     expect(host.textContent).toContain("AdminPage.selectedCount:1");
     expect(mocks.toast.error).toHaveBeenCalledTimes(1);
     expect(mocks.toast.error.mock.calls[0][0]).toContain("still owns resources");
+  });
+
+  test("全數失敗（兩位教師皆有班級紀錄）：兩人都保留勾選、清單不變，錯誤 toast 帶兩筆原因", async () => {
+    await renderWith([user("me"), user("t1", "teacher"), user("t2", "teacher")]);
+    await act(async () => { checkboxOf("user-t1").click(); });
+    await act(async () => { checkboxOf("user-t2").click(); });
+    await flush();
+
+    mocks.confirm.mockResolvedValue(true);
+    deleteWithErrors({
+      t1: "teacher t1 has class records",
+      t2: "teacher t2 has class records",
+    });
+    await act(async () => { buttonByText("AdminPage.delete").click(); });
+    await flush();
+
+    expect(host.textContent).toContain("user-t1");
+    expect(host.textContent).toContain("user-t2");
+    expect(host.textContent).toContain("AdminPage.selectedCount:2");
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+    const errorText = mocks.toast.error.mock.calls[0][0];
+    expect(errorText).toContain("user-t1: teacher t1 has class records");
+    expect(errorText).toContain("user-t2: teacher t2 has class records");
+  });
+
+  test("部分成功（教師有班級紀錄失敗）：成功者仍有回收桶提示、失敗者保留勾選且錯誤進 toast", async () => {
+    await renderWith([user("me"), user("a"), user("t1", "teacher")]);
+    await act(async () => { checkboxOf("user-a").click(); });
+    await act(async () => { checkboxOf("user-t1").click(); });
+    await flush();
+
+    mocks.confirm.mockResolvedValue(true);
+    deleteWithErrors({ t1: "teacher t1 has class records" });
+    await act(async () => { buttonByText("AdminPage.delete").click(); });
+    await flush();
+
+    expect(host.textContent).not.toContain("user-a");
+    expect(host.textContent).toContain("user-t1");
+    expect(host.textContent).toContain("AdminPage.selectedCount:1");
+    expect(mocks.toast.success).toHaveBeenCalledWith("TrashToast.movedCount:1", expect.objectContaining({ action: expect.objectContaining({ label: "TrashToast.undo" }) }));
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+    expect(mocks.toast.error.mock.calls[0][0]).toContain("user-t1: teacher t1 has class records");
   });
 });
