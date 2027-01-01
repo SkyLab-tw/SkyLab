@@ -426,3 +426,9 @@ def test_send_messages_picks_text_by_subscription_language(
         "デスクトップ通知を有効にしました",
         push_policy.test_message("zh-TW").title,
     ]
+
+
+def test_later_keeps_first_value_when_second_is_missing() -> None:
+    moment = datetime(2026, 1, 1, tzinfo=UTC)
+    assert push_policy._later(moment, None) == moment
+    assert push_policy._later(None, moment) == moment

@@ -23,7 +23,7 @@ from app.models import SpecChangeRequest, SpecChangeRequestStatus, SpecChangeTyp
 from app.schemas import SpecChangeRequestReview
 from app.services.vm import pending_capacity, placement_support
 from app.services.vm import spec_change_service as svc
-from tests.services.test_spec_change_service_coverage import (
+from tests.services.test_spec_change_service import (
     REASON,
     _reload,
     _resource,

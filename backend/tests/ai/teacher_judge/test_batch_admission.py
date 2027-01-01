@@ -28,7 +28,7 @@ from app.models.teacher_judge_script_run import (
     TeacherJudgeScriptRunStatus,
 )
 from tests.ai.teacher_judge.helpers import make_script_workspace, make_session
-from tests.ai.teacher_judge.test_script_artifact_service_coverage import _add_node
+from tests.ai.teacher_judge.test_script_artifact_service import _add_node
 
 
 @pytest.fixture

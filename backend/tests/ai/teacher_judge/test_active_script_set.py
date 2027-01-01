@@ -26,7 +26,7 @@ from tests.ai.teacher_judge.helpers import (
     make_session,
     make_teacher_judge_file,
 )
-from tests.ai.teacher_judge.test_script_artifact_service_coverage import (
+from tests.ai.teacher_judge.test_script_artifact_service import (
     _add_node,
     _item,
 )

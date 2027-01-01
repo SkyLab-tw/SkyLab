@@ -19,7 +19,7 @@ from app.schemas.firewall import PublishedService
 from app.services import quick_practice
 from app.services.network import nat_service
 from app.services.teaching import class_network_service, course_publication_service
-from tests.services.test_quick_practice_coverage import _session_graph
+from tests.services.test_quick_practice import _session_graph
 from tests.utils.sqlite import sqlite_engine
 
 
