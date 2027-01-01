@@ -107,6 +107,8 @@ def end_of_day(day: date, tz: str | None = None) -> datetime:
     管理員直接調整與延期核准選的是他當地的那一天，跟申請表單選日期時存瀏覽器本地
     當天的最後一刻同一個意思；台灣選 12/20 就用到台灣 12/20 23:59:59，畫面依本地
     時區顯示也是 12/20。``tz`` 不帶時以 UTC 計。
+    這是核准使用時段的迄點；``expiry_date``（TTL）的界線是當天 00:00 UTC，見
+    ``lifecycle_policy.expiry_datetime``，兩者都有時以較早的為準。
     """
     local_end = datetime.combine(day, dt_time(23, 59, 59), tzinfo=_zone(tz))
     return local_end.astimezone(timezone.utc)

@@ -121,7 +121,25 @@ class ExpiringKV:
     ) -> None:
         ttl = max(1, int(ttl_seconds if ttl_seconds is not None else self._ttl))
         client = self._redis()
-        if client is not None:
+        if client is not None and self._pending_entry(key) is not None:
+            # 有待寫回的備援時，先等進行中的寫回結束再寫入：否則新值先寫
+            # 進 Redis 後又被寫回的舊值蓋掉，且清備援會讓新值無處可找。
+            with self._write_back_lock:
+                try:
+                    client.set(self._key(key), json.dumps(value), ex=ttl)
+                except Exception:
+                    logger.warning(
+                        "Redis KV set failed (namespace=%s); using in-memory fallback",
+                        self._namespace, exc_info=True,
+                    )
+                else:
+                    # 寫進 Redis 後它就是權威來源，清掉舊的記憶體備援與待寫回標記，
+                    # 否則 Redis 之後讀不到時會回傳過期的備援值。
+                    with self._lock:
+                        self._memory.pop(key, None)
+                        self._pending.discard(key)
+                    return
+        elif client is not None:
             try:
                 client.set(self._key(key), json.dumps(value), ex=ttl)
                 # 寫進 Redis 後它就是權威來源，清掉舊的記憶體備援與待寫回標記，
@@ -145,6 +163,12 @@ class ExpiringKV:
         刪除失敗時記憶體備援仍會清掉，但呼叫端要靠回傳值判斷 Redis 端的
         key 是否還在（例如一次性裝置登入碼不可在刪不掉時交付 token）。
         """
+        # 先在寫回鎖內清掉記憶體備援與待寫回標記，再刪 Redis：否則寫回
+        # 進行中刪除時，舊值會在刪完之後又被寫回寫進 Redis。
+        with self._write_back_lock:
+            with self._lock:
+                self._memory.pop(key, None)
+                self._pending.discard(key)
         success = True
         client = self._redis()
         if client is not None:
@@ -155,16 +179,16 @@ class ExpiringKV:
                     "Redis KV delete failed (namespace=%s)", self._namespace, exc_info=True
                 )
                 success = False
-        with self._lock:
-            self._memory.pop(key, None)
-            self._pending.discard(key)
         return success
 
     def pop(self, key: str) -> dict[str, Any] | None:
         """取出並刪除（一次性用途）：Redis 用 GETDEL 原子取走，記憶體備援
         同步清掉。Redis 寫入失敗時只落到記憶體的較新值優先；Redis 端取不
         到時回 None，不回傳任何值。"""
-        value = self._memory_take(key)
+        # 在寫回鎖內取走記憶體備援，放開後才從 Redis 取走：否則寫回
+        # 進行中取走時，Redis 還沒有值，寫回會把剛取走的舊值寫回來。
+        with self._write_back_lock:
+            value = self._memory_take(key)
         client = self._redis()
         if client is not None:
             try:
@@ -206,9 +230,13 @@ class ExpiringKV:
         時拋 ``SyncKVUnavailableError``，不可把寫入失敗當成比對失敗。
         """
         ttl = max(1, int(ttl_seconds if ttl_seconds is not None else self._ttl))
-        # 最新寫入只落到記憶體時，記憶體備援是權威來源，在鎖內比對
+        # 最新寫入只落到記憶體時，記憶體備援是權威來源，在鎖內比對；
+        # 寫回進行中要先等它結束再重新確認一次：仍待寫回就走記憶體，
+        # 已經寫回完成就改走 Redis 那條路，不要用寫回前的判斷覆蓋 Redis。
         if self._pending_entry(key) is not None:
-            return self._memory_compare_and_set(key, expected, value, ttl)
+            with self._write_back_lock:
+                if self._pending_entry(key) is not None:
+                    return self._memory_compare_and_set(key, expected, value, ttl)
         client = self._redis()
         if client is not None:
             try:
@@ -239,8 +267,13 @@ class ExpiringKV:
         就不會把已用過的 code 寫回來。Redis 暫時失敗時拋
         ``SyncKVUnavailableError``，不可把取走失敗當成紀錄不存在。
         """
+        # 寫回進行中要先等它結束再重新確認一次：仍待寫回就走記憶體，
+        # 已經寫回完成就改走 Redis 那條路，否則取走記憶體備援後寫回
+        # 會把已核准的紀錄又寫回來。
         if self._pending_entry(key) is not None:
-            return self._memory_pop_approved(key)
+            with self._write_back_lock:
+                if self._pending_entry(key) is not None:
+                    return self._memory_pop_approved(key)
         client = self._redis()
         if client is not None:
             try:

@@ -1785,7 +1785,36 @@ def _summary_history(
                 if kept_rows[-1].role == TeacherJudgeMessageRole.assistant:
                     covered = kept_rows[-1]
             if covered is None:
-                return None
+                # 前綴停在第一則助理回覆之前（例如第一則老師訊息就用
+                # 完字元上限），沒有可用的助理界線。改取從頭到第一則
+                # 助理回覆（含），每則平均分 HISTORY_CHARACTER_LIMIT，
+                # 以那則助理回覆當界線：rows 的最後一則是已驗證的
+                # 助理界線，所以一定找得到，摘要才不會永遠推進不了。
+                first_assistant_index = next(
+                    (
+                        index
+                        for index, row in enumerate(rows)
+                        if row.role == TeacherJudgeMessageRole.assistant
+                    ),
+                    None,
+                )
+                if first_assistant_index is None:
+                    return None
+                segment_rows = rows[: first_assistant_index + 1]
+                per_message = max(
+                    1, HISTORY_CHARACTER_LIMIT // len(segment_rows)
+                )
+                return (
+                    tuple(
+                        TeacherJudgeRubricChatMessage(
+                            role=row.role.value,
+                            content=contents[index][:per_message],
+                        )
+                        for index, row in enumerate(segment_rows)
+                    ),
+                    segment_rows[-1].id,
+                    _assistant_count_through(db, session_id, segment_rows[-1]),
+                )
             messages = tuple(
                 TeacherJudgeRubricChatMessage(
                     role=row.role.value, content=content

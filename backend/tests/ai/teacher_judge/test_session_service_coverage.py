@@ -694,6 +694,55 @@ def test_summary_history_prefix_branch_uses_truncated_first_assistant_as_boundar
     assert len(messages[-1].content) == 221
 
 
+def test_summary_history_prefix_branch_advances_past_first_assistant_when_early_teacher_message_exceeds_limit() -> None:
+    # 第一則老師訊息就超過 HISTORY_CHARACTER_LIMIT，超過 120 則的未摘要
+    # 訊息讓每則配額低於 200 字，前綴只截到第一則老師訊息就停了，
+    # 前綴裡沒有任何助理回覆。不可回 None 卡住摘要：改取從頭到第一
+    # 則助理回覆（含），每則平均截到 HISTORY_CHARACTER_LIMIT 除以則數。
+    db = make_session()
+    item = _add_session(db)
+    rows = [
+        TeacherJudgeSessionMessage(
+            session_id=item.id,
+            role=(
+                TeacherJudgeMessageRole.assistant
+                if index in {5, 129}
+                else TeacherJudgeMessageRole.user
+            ),
+            content=(
+                "x" * (session_service.HISTORY_CHARACTER_LIMIT + 1000)
+                if index == 0
+                else f"{index:03d}" + "x" * 298
+            ),
+            created_at=_T0 + timedelta(seconds=index),
+        )
+        for index in range(130)
+    ]
+    db.add_all(rows)
+    db.commit()
+    for row in rows:
+        db.refresh(row)
+
+    collected = session_service._summary_history(
+        db,
+        item.id,
+        boundary_message_id=rows[-1].id,
+        previous_through_message_id=None,
+    )
+
+    assert collected is not None
+    messages, boundary_id, assistant_count = collected
+    assert boundary_id == rows[5].id
+    assert assistant_count == 1
+    assert len(messages) == 6
+    # 每則最多截到 HISTORY_CHARACTER_LIMIT // 6；短訊息不需補齊，
+    # 第一則原本超過上限的老師訊息被截到配額。
+    assert [len(message.content) for message in messages] == [4000, 301, 301, 301, 301, 301]
+    assert sum(len(message.content) for message in messages) <= (
+        session_service.HISTORY_CHARACTER_LIMIT
+    )
+
+
 def test_prepare_summary_job_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     db = make_session()
     class_id = uuid.uuid4()
