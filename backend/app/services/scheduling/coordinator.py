@@ -1656,6 +1656,10 @@ async def run_scheduler(stop_event: asyncio.Event) -> None:
                 handler=process_orphan_ip_allocations_task,
             ),
             ScheduledTask(
+                name="enforce_removed_uplinks",
+                handler=enforce_removed_uplinks_task,
+            ),
+            ScheduledTask(
                 name="purge_expired_recycle_bin",
                 handler=purge_expired_recycle_bin_task,
             ),
@@ -1847,6 +1851,13 @@ def reap_stale_script_runs_task() -> int:
     except Exception:
         logger.exception("reap_stale_script_runs_task failed")
         return 0
+
+
+def enforce_removed_uplinks_task() -> int:
+    """Scheduler tick：上網線已刪掉、卻還連得到外網的機器改成擋下。"""
+    from app.services.network import removed_uplink
+
+    return removed_uplink.enforce_removed_uplinks()
 
 
 def purge_expired_recycle_bin_task() -> int:

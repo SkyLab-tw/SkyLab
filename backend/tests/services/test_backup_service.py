@@ -2125,13 +2125,18 @@ def test_restore_published_service_rules_creates_missing_gateway_rules(
 def test_refresh_restored_firewall_combines_all_warnings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.services.network import firewall_service, peer_rule_cleanup
+    from app.services.network import (
+        firewall_service,
+        peer_rule_cleanup,
+        removed_uplink,
+    )
 
     monkeypatch.setattr(
         backup_service,
         "_refresh_restored_firewall",
         _REAL_REFRESH_RESTORED_FIREWALL,
     )
+    monkeypatch.setattr(removed_uplink, "ensure_restored_machine", lambda *_args: True)
     monkeypatch.setattr(peer_rule_cleanup, "clean_restored_machine", lambda *_args: None)
     monkeypatch.setattr(firewall_service, "ensure_firewall_enabled", lambda *_args: True)
     monkeypatch.setattr(

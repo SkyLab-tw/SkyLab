@@ -994,7 +994,11 @@ def _refresh_restored_firewall(
     （沒有是 None），還原照樣算成功。
     """
     # peer_rule_cleanup 會匯入本模組，只能在這裡延後匯入
-    from app.services.network import firewall_service, peer_rule_cleanup
+    from app.services.network import (
+        firewall_service,
+        peer_rule_cleanup,
+        removed_uplink,
+    )
 
     warnings: list[str | None] = []
     if pre_restore_warning:
@@ -1004,7 +1008,9 @@ def _refresh_restored_firewall(
             _restore_firewall_snapshot(node, vmid, rtype, pre_restore_rules)
         )
     warnings.append(peer_rule_cleanup.clean_restored_machine(node, vmid, rtype))
-    if not firewall_service.ensure_firewall_enabled(node, vmid, rtype):
+    protected = firewall_service.ensure_firewall_enabled(node, vmid, rtype)
+    # 出站預設也換回備份當時的值了：之後才刪掉上網線的機器要重新擋下
+    if not removed_uplink.ensure_restored_machine(node, vmid, rtype) or not protected:
         warnings.append(t("firewall.restoredProtectionNotConfirmed"))
     warnings.append(_sync_restored_subnet_rules(node, vmid, rtype))
     warnings.append(_restore_published_service_rules(node, vmid, rtype))
@@ -1195,7 +1201,7 @@ def _restore_recorded_credentials(
         if resource is None:
             return None
         if rtype == "lxc":
-            return _queue_lxc_recorded_password(session, resource, vmid)
+            return _queue_lxc_recorded_login(session, resource, vmid)
         return _restore_qemu_recorded_credentials(node, vmid, resource)
 
     try:
@@ -1213,7 +1219,7 @@ def _restore_recorded_credentials(
         return t("backup.credentials_not_restored")
 
 
-def _queue_lxc_recorded_password(session: Session, resource: Any, vmid: int) -> str | None:
+def _queue_lxc_recorded_login(session: Session, resource: Any, vmid: int) -> str | None:
     """關機中的 LXC 還原後：把已記錄的密碼複製到待套用欄位，下次開機補寫。"""
     if (
         getattr(resource, "login_password_pending_encrypted", None)

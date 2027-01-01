@@ -1111,6 +1111,26 @@ def _set_firewall_options(
         raise ProxmoxError(t("firewall.setOptionsFailed")) from e
 
 
+def block_outbound_without_uplink(
+    node: str, vmid: int, resource_type: ResourceType
+) -> bool:
+    """沒有往網關的放行、出站預設卻是允許時改成 DROP；有改才回 True。
+
+    只看得到 PVE 的現況，分不出是誰刪的還是從來沒有：要不要擋由呼叫端決定
+    （見 ``removed_uplink``）。規則或選項讀不到就拋例外，不當成沒有。
+    """
+    for rule in list_vm_firewall_rules_strict(node, vmid, resource_type):
+        parsed = _parse_connection_comment(rule.get("comment") or "")
+        if parsed and parsed["type"] in ("gateway_default", "gateway_connection"):
+            return False
+    options = _read_firewall_options(node, vmid, resource_type)
+    # 沒有值代表沿用 PVE 的預設（允許）
+    if str(options.get("policy_out") or "ACCEPT").upper() != "ACCEPT":
+        return False
+    _set_firewall_options(node, vmid, resource_type, policy_out="DROP")
+    return True
+
+
 # ─── 防火牆強制啟用 ────────────────────────────────────────────────────────────
 
 

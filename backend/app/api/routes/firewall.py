@@ -37,7 +37,11 @@ from app.schemas.firewall import (
     PublishedServiceUpdate,
     TopologyResponse,
 )
-from app.services.network import firewall_service, reverse_proxy_service
+from app.services.network import (
+    firewall_service,
+    removed_uplink,
+    reverse_proxy_service,
+)
 from app.services.network.block_rule_policy import (
     is_admin_allow_comment,
     same_rule,
@@ -179,8 +183,11 @@ def create_connection(
         vmid=conn.source_vmid or conn.target_vmid,
         action=AuditAction.firewall_connection_create,
         details=(
-            f"Firewall connection: src={conn.source_vmid} → "
-            f"dst={conn.target_vmid} ports={conn.ports} dir={conn.direction}"
+            removed_uplink.CREATED_PREFIX
+            + removed_uplink.describe_connection(
+                conn.source_vmid, conn.target_vmid, conn.ports
+            )
+            + f" dir={conn.direction}"
         ),
     )
     return Message(message=t("firewall.connection_created"))
@@ -207,8 +214,10 @@ def delete_connection(
         vmid=conn.source_vmid or conn.target_vmid,
         action=AuditAction.firewall_connection_delete,
         details=(
-            f"Deleted firewall connection: src={conn.source_vmid} → "
-            f"dst={conn.target_vmid} ports={conn.ports}"
+            removed_uplink.DELETED_PREFIX
+            + removed_uplink.describe_connection(
+                conn.source_vmid, conn.target_vmid, conn.ports
+            )
         ),
     )
     return Message(message=t("firewall.connection_deleted"))

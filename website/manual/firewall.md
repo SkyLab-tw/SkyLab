@@ -125,7 +125,7 @@ On a class machine, a student sees "This is a class machine. Rules are view-only
 1. Click the line to open **Connection details**.
 2. Click **Delete connection** and confirm with **Delete**. Every port the connection opened is removed. When deleting a connection between two machines, the reverse-direction connection is deleted too, and the confirmation dialog lists its ports (connections managed by an environment template are not affected).
 
-Deleting the line from a machine to the **Internet** stops the machine from initiating outbound connections; only explicitly created machine-to-machine connections (and outbound allow rules you wrote yourself) remain usable. Creating **Let a machine reach the internet** again restores access.
+Deleting the line from a machine to the **Internet** stops the machine from initiating outbound connections; only explicitly created machine-to-machine connections (and outbound allow rules you wrote yourself) remain usable. Creating **Let a machine reach the internet** again restores access. Restoring a backup taken while the line still existed does not bring the access back either.
 
 Connections marked **Managed by environment template** belong to a teaching environment and cannot be deleted here.
 

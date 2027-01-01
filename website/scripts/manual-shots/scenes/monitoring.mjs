@@ -7,7 +7,7 @@ const unix = (ms) => (NOW - ms) / 1000;
 
 const TASKS = [
   "process_due_request_starts", "process_due_request_stops", "process_expired_requests", "process_expired_unprovisioned_requests",
-  "process_pending_deletions", "process_pending_backup_purges", "process_orphan_ip_allocations", "purge_expired_recycle_bin", "keep_trashed_machines_stopped",
+  "process_pending_deletions", "process_pending_backup_purges", "process_orphan_ip_allocations", "enforce_removed_uplinks", "purge_expired_recycle_bin", "keep_trashed_machines_stopped",
   "reap_stale_script_runs", "reap_stale_task_records", "process_recurrence_windows", "process_scheduled_boot", "process_auto_stops",
   "process_quick_practice_lifecycle", "process_resource_alerts", "process_ttl_lifecycle", "process_idle_detection",
   "process_mining_detection", "process_snapshot_cleanup", "reap_stale_batch_jobs", "requeue_stalled_batch_jobs",

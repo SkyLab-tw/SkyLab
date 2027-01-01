@@ -2380,11 +2380,12 @@ def test_run_scheduler_registers_all_tasks(monkeypatch) -> None:
     at = names.index("process_pending_deletions")
     assert names[at + 1] == "process_pending_backup_purges"
     assert names[at + 2] == "process_orphan_ip_allocations"
-    assert names[at + 3 : at + 5] == [
+    assert names[at + 3 : at + 6] == [
+        "enforce_removed_uplinks",
         "purge_expired_recycle_bin",
         "keep_trashed_machines_stopped",
     ]
-    assert len(names) == 23
+    assert len(names) == 24
 
 
 @pytest.mark.parametrize(
