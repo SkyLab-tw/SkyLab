@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   configureSubnet: vi.fn(),
@@ -18,24 +17,14 @@ vi.mock("../../services/setup", () => ({
 vi.mock("../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 
 import { SubnetStep } from "./SetupPage";
-import { typeInto } from "../../testUtils";
-
-let container;
-let root;
+import { host as container, root, setupRoot, typeInto } from "../../testUtils";
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.configureSubnet.mockReset();
   mocks.configureSubnet.mockResolvedValue({ total_ips: 253 });
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  container.remove();
-});
+setupRoot();
 
 function inputByPlaceholder(key) {
   return container.querySelector(`input[placeholder="${key}"]`);

@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
@@ -12,7 +11,7 @@ import {
   useAiTemplateCallsQuery,
   useAiUsersUsageQuery,
 } from "./aiMonitoring";
-import { deferred, flush } from "../testUtils";
+import { deferred, flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   overview: vi.fn(),
@@ -23,8 +22,6 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../services/aiMonitoring", () => ({ AiMonitoringService: mocks }));
 
-let host;
-let root;
 let client;
 let seen;
 
@@ -53,22 +50,18 @@ function Probe({ preset }) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
   mocks.runtime.mockResolvedValue({ gateway: { status: "available" } });
   mocks.listProxyCalls.mockResolvedValue({ data: [], count: 0 });
   mocks.listTemplateCalls.mockResolvedValue({ data: [], count: 0 });
   mocks.listUsersUsage.mockResolvedValue({ data: [], count: 0 });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 describe("AI monitoring queries", () => {
   test("keys carry the preset while every fetch computes a fresh window", async () => {

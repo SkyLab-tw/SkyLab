@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import AdminPage from "./AdminPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { userKeys } from "../../../queries/users";
-import { deferred, flush } from "../../../testUtils";
+import { deferred, flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -42,8 +41,6 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => null }));
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 
-let root;
-let host;
 let client;
 
 /* 背景刷新的一次 tick（原本是 useAutoRefresh 的計時器）：直接叫 QueryClient 重抓使用者清單 */
@@ -66,18 +63,14 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: true, approval_required: false, google_signup_enabled: true });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [] });
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 describe("AdminPage user list refresh", () => {
   test("an older list response arriving after a newer one is ignored", async () => {

@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   overview: null,
@@ -55,12 +54,9 @@ const OVERVIEW = {
   top_mem: [{ vmid: 202, name: "db-01", node: "pve1", type: "lxc", cpu: 0.1, mem: 8 * GB }],
 };
 
-let host;
-let root;
 let originalClientWidth;
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.overview = OVERVIEW;
   /* 節點用量卡預設收起：測試要看表格，先記成展開 */
   window.localStorage.setItem("skylab.monitoringNodesOpen", "1");
@@ -70,18 +66,15 @@ beforeEach(() => {
     configurable: true,
     get() { return this.firstElementChild?.tagName === "TABLE" ? 325 : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   window.localStorage.removeItem("skylab.monitoringNodesOpen");
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   else delete HTMLElement.prototype.clientWidth;
 });
+
+setupRoot();
 
 async function renderPage() {
   await act(async () => root.render(withQueryClient(<MonitoringPage />)));

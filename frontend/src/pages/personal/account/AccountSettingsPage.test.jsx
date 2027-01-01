@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import React, { act, useState } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { setNativeValue as typeInto } from "../../../testUtils";
+import { beforeEach, expect, it, vi } from "vitest";
+import { host, root, setNativeValue as typeInto, setupRoot } from "../../../testUtils";
 
 const disableTotp = vi.fn();
 const deleteAccount = vi.fn();
@@ -50,20 +49,12 @@ vi.mock("./AppearanceTab", () => ({ default: () => null }));
 
 const { default: AccountSettingsPage } = await import("./AccountSettingsPage");
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   updateProfile.mockResolvedValue(defaultUser);
   requestEmailChange.mockResolvedValue({});
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 /* 以 context 提供使用者，Harness.setUser 模擬 AuthContext 重抓後的更新，
    子元件會跟著 context value 重繪，本地狀態不重掛載。 */

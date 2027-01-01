@@ -1,19 +1,16 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { quickPracticeKeys, useQuickPracticeTemplateQuery, useQuickPracticeTemplatesQuery } from "./quickPractice";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ listTemplates: vi.fn(), getTemplate: vi.fn() }));
 vi.mock("../services/quickPractice", () => ({
   QuickPracticeService: { listTemplates: mocks.listTemplates, getTemplate: mocks.getTemplate },
 }));
 
-let host;
-let root;
 let seen;
 
 /* 結果物件是存取追蹤的：欄位要在 render 期間讀過才會重繪 */
@@ -29,16 +26,9 @@ function Probe({ templateId }) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("quickPractice queries", () => {
   test("keys are stable and the template key is per environment", () => {

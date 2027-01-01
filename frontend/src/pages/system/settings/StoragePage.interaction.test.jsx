@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { flushLong as flush } from "../../../testUtils";
+import { flushLong as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getStorages: vi.fn(),
@@ -44,23 +43,13 @@ const STORAGE = {
   user_priority: 5,
 };
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.getStorages.mockResolvedValue([STORAGE]);
   mocks.updateStorage.mockImplementation(async (id, payload) => ({ ...STORAGE, ...payload }));
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderPage(client) {
   await act(async () => root.render(withQueryClient(<StoragePage />, client)));

@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import AdminPage from "./AdminPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { userGroupKeys } from "../../../queries/userGroups";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -45,9 +44,6 @@ vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => mocks.confirm }));
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: ({ children }) => <div>{children}</div> }));
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
-
-let root;
-let host;
 
 const user = (id) => ({
   id, email: `${id}@example.edu`, full_name: `user-${id}`, role: "student", is_active: true, created_at: "2026-09-01T00:00:00Z",
@@ -91,11 +87,7 @@ async function render() {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
   mocks.listAll.mockResolvedValue({ data: [user("a"), user("b"), user("c")], count: 3, truncated: false });
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: false, approval_required: false, google_signup_enabled: false });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [], count: 0 });
@@ -105,11 +97,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   document.body.innerHTML = "";
   client?.clear();
 });
+
+setupRoot();
 
 describe("AdminPage user groups", () => {
   test("choosing a group lists only its members, and All groups lists everyone again", async () => {

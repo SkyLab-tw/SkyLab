@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
@@ -29,27 +28,23 @@ vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { role: "
 
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import RulesPanel from "./RulesPanel";
-import { deferred, flush } from "../../testUtils";
+import { deferred, flush, host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
   Object.values(fw).forEach((fn) => fn.mockReset());
   client = createTestQueryClient();
   dialogProps.current = null;
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 const renderPanel = (node, props = {}) =>
   act(async () =>

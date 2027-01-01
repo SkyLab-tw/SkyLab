@@ -7,13 +7,12 @@
  * 不能把讀取失敗說成沒有事件，也不能閃回載入中。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { miningIncidentKeys } from "../../../queries/miningIncidents";
-import { flushChain as flush } from "../../../testUtils";
+import { flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -41,25 +40,19 @@ vi.mock("react-i18next", async (importOriginal) => ({
 
 const { default: MiningIncidentsPanel } = await import("./MiningIncidentsPanel");
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.listExemptions.mockResolvedValue([]);
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 test("a background retry after the first load failed keeps the error state instead of flashing back to loading", async () => {
   let rejectRetry;

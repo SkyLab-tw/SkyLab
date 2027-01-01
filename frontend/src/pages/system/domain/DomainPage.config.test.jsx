@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { deferred, flushChain as flush } from "../../../testUtils";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import { deferred, flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -37,27 +36,17 @@ vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () =>
 const { default: DomainPage } = await import("./DomainPage");
 const { withQueryClient } = await import("../../../queries/testing");
 
-let root;
-let host;
-
 function buttonByText(text) {
   return [...document.body.querySelectorAll("button")].find((b) => b.textContent.includes(text));
 }
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.listZones.mockResolvedValue({ items: [{ id: "z1", name: "a.example.edu", status: "active" }] });
   mocks.listDnsRecords.mockResolvedValue({ items: [] });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("DomainPage 連線設定", () => {
   test("opening connection settings refetches config, so only changing the token does not overwrite the current default target", async () => {

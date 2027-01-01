@@ -1,13 +1,12 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { aiApiKeys } from "../../../queries/aiApi";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import AiApiPage from "./AiApiPage";
-import { deferred, flush } from "../../../testUtils";
+import { deferred, flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMyCredentials: vi.fn(),
@@ -72,8 +71,6 @@ function usage(total) {
   return { total_requests: total, total_input_tokens: 0, total_output_tokens: 0, by_model: {}, daily: [] };
 }
 
-let root;
-let host;
 let client;
 
 async function renderPage() {
@@ -88,20 +85,16 @@ function refetch(queryKey) {
 beforeEach(() => {
   vi.resetAllMocks();
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.listMyCredentials.mockResolvedValue({ data: [] });
   mocks.listMyRequests.mockResolvedValue({ data: [] });
   mocks.getMyUsageRecords.mockResolvedValue({ data: [], count: 0 });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   focusManager.setFocused(undefined);
 });
+
+setupRoot();
 
 describe("AiApiPage my usage", () => {
   test("a slow response for the previous range does not overwrite the new range", async () => {

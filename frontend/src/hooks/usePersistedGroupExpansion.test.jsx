@@ -1,14 +1,12 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import usePersistedGroupExpansion, { loadCollapsedGroups, saveGroupCollapsed } from "./usePersistedGroupExpansion";
+import { root, setupRoot } from "../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const KEY = "skylab:collapsed-groups:test";
-let host;
-let root;
 let latest;
 
 function Probe({ scope = "test", groupId, options }) {
@@ -18,16 +16,14 @@ function Probe({ scope = "test", groupId, options }) {
 
 beforeEach(() => {
   window.localStorage.clear();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
   window.localStorage.clear();
 });
+
+setupRoot();
 
 test("收起後寫進本機，再展開就從清單移除", async () => {
   await act(async () => root.render(<Probe groupId="course-a" />));

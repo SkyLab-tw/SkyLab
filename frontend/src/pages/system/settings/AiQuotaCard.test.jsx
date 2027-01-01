@@ -4,12 +4,11 @@
  * 存 AI 額度只送 AI 欄位，另一張卡沒存的輸入不會被送出、也不會被洗掉。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import AiQuotaCard from "./AiQuotaCard";
 import QuotasSection from "./QuotasSection";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { flushLong as flush, typeIntoAsync as typeInto } from "../../../testUtils";
+import { flushLong as flush, host, root, setupRoot, typeIntoAsync as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -41,26 +40,16 @@ const GLOBAL = {
   ai_max_in_progress: 3,
 };
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.list.mockResolvedValue([]);
   /* 每次重抓都回新物件，跟真實 API 一樣 */
   mocks.getGlobal.mockImplementation(async () => ({ ...GLOBAL }));
   mocks.updateGlobal.mockImplementation(async (body) => ({ ...GLOBAL, ...body }));
   mocks.listAll.mockResolvedValue({ data: [], count: 0, truncated: false });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const aiCard = () => host.querySelector('[data-guide="governance-ai-quota"]');
 const saveButton = (card) => [...card.querySelectorAll("button")].find((b) => b.textContent === "QuotasTab.save");

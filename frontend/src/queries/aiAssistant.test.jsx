@@ -1,19 +1,17 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createQueryClient } from "./queryClient";
 import { withQueryClient } from "./testing";
 import { assistantSurfaceKeys, useAssistantSurfacesQuery } from "./aiAssistant";
 import { AiAssistantService } from "../services/aiAssistant";
+import { root, setupRoot } from "../testUtils";
 
 vi.mock("../services/aiAssistant", async (importOriginal) => ({
   ...(await importOriginal()),
   AiAssistantService: { surfaces: vi.fn(), resetSurfaces: vi.fn() },
 }));
 
-let host;
-let root;
 let client;
 let seen;
 
@@ -25,18 +23,14 @@ function Probe({ userId, language }) {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createQueryClient({ queries: { retry: false, gcTime: 0, refetchInterval: false, refetchOnWindowFocus: false } });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 async function flush() {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });

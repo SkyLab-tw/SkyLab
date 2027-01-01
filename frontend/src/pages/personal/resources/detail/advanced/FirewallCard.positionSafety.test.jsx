@@ -5,7 +5,6 @@
  * 背景刷新期間不停用開關，不然每 30 秒閃一次停用樣式。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const fw = vi.hoisted(() => ({
@@ -29,7 +28,7 @@ vi.mock("../../../../../components/ConfirmDialog/ConfirmProvider", () => ({ useC
 import { firewallKeys } from "../../../../../queries/firewall";
 import { createTestQueryClient, withQueryClient } from "../../../../../queries/testing";
 import FirewallCard from "./FirewallCard";
-import { deferred, flush } from "../../../../../testUtils";
+import { deferred, flush, host, root, setupRoot } from "../../../../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -38,8 +37,6 @@ const WEB = { pos: 1, type: "in", action: "ACCEPT", proto: "tcp", dport: "80", c
 const MANAGED = { pos: 0, type: "in", action: "ACCEPT", source: "10.20.0.12", comment: "SkyLab:conn", is_managed: true, enable: 1 };
 const SHIFTED = [MANAGED, { ...SSH, pos: 1 }, { ...WEB, pos: 2 }];
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
@@ -48,17 +45,15 @@ beforeEach(() => {
   toast.success.mockReset();
   confirmState.next = Promise.resolve(true);
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
   fw.getVmOptions.mockResolvedValue({ enable: 1, policy_in: "DROP", policy_out: "ACCEPT" });
   fw.getVmTopology.mockResolvedValue({ nodes: [{ vmid: 101, name: "web-01" }], edges: [] });
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 const renderCard = () => act(async () => root.render(withQueryClient(<FirewallCard vmid={101} canManage />, client)));
 const deleteButtons = () => [...host.querySelectorAll('button[title="FirewallCard.deleteRule"]')];

@@ -4,28 +4,16 @@
  * 不能把已經打好的搜尋字一起清掉；只有不在組字期間的 Esc 才清除。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 vi.mock("react-i18next", async (importOriginal) => ({ ...await importOriginal(), useTranslation: () => ({ t: (key) => key }) }));
 
 import ToolbarSearch from "./ToolbarSearch";
+import { host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const pressEscape = (input, { isComposing = false, keyCode } = {}) => {
   const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, ...(keyCode === undefined ? {} : { keyCode }) });

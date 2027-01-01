@@ -15,13 +15,12 @@
  */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import GpuMgmtPage from "./GpuMgmtPage";
-import { advance, deferred } from "../../../testUtils";
+import { advance, deferred, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMappings: vi.fn(),
@@ -51,25 +50,18 @@ vi.mock("../../../components/ErrorState/ErrorState", () => ({
 }));
 vi.mock("../../../components/EmptyState/EmptyState", () => ({ default: () => <div data-testid="empty" /> }));
 
-let root;
-let host;
-
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
   notifyManager.setScheduler((cb) => cb());
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   notifyManager.setScheduler((cb) => setTimeout(cb, 0));
   vi.useRealTimers();
 });
+
+setupRoot();
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<GpuMgmtPage />)); });

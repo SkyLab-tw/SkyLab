@@ -8,9 +8,8 @@
  * 反向的 VM 預填也不能留下舊的 ostemplate，否則下一次沒帶映像的 LXC 預填會誤用它。
  */
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { flush } from "../../../testUtils";
+import { beforeEach, expect, it, vi } from "vitest";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   vmRequests: { advise: vi.fn(), create: vi.fn() },
@@ -55,9 +54,7 @@ function typeInto(element, value) {
 
 const LXC_IMAGE = "local:vztmpl/ubuntu-24.04-standard_24.04-1_amd64.tar.zst";
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.vmRequests.advise.mockResolvedValue({ resource_type: "lxc" });
   mocks.vmRequests.create.mockResolvedValue({ id: "req-1" });
@@ -79,11 +76,8 @@ beforeEach(() => {
       password_settable: false,
     }],
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 async function renderForm() {
   await act(async () => root.render(withQueryClient(

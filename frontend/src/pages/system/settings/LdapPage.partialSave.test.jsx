@@ -4,11 +4,10 @@
  * 逾時清空、啟用時過濾範本或 Email 屬性為空時，儲存與測試連線都要先擋下。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
-import { flushLong as flush, typeIntoAsync as typeInto } from "../../../testUtils";
+import { flushLong as flush, host, root, setupRoot, typeIntoAsync as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -47,24 +46,14 @@ const CONFIG = {
   connect_timeout_seconds: 5,
 };
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.get.mockResolvedValue({ ...CONFIG });
   mocks.update.mockImplementation(async (payload) => ({ ...CONFIG, ...payload }));
   mocks.test.mockResolvedValue({ ok: true, message: "" });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderPage() {
   await act(async () => root.render(withQueryClient(<LdapPage />)));

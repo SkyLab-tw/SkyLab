@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { BrowserRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import App from "../../App";
 import { AuthSessionStatus } from "../../services/authSession";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
+import { host, root, setupRoot } from "../../testUtils";
 
 const auth = vi.hoisted(() => ({ value: null }));
 
@@ -53,25 +53,19 @@ function setAuthenticated() {
   };
 }
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   setAnonymous();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
   client = createTestQueryClient();
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   client.clear();
   window.history.replaceState(null, "", "/");
 });
+
+setupRoot();
 
 async function renderApp() {
   await act(async () => {

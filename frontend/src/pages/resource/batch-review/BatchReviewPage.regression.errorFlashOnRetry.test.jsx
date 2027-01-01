@@ -12,13 +12,12 @@
  */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import BatchReviewPage from "./BatchReviewPage";
 import { withQueryClient } from "../../../queries/testing";
-import { advance } from "../../../testUtils";
+import { advance, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -46,25 +45,18 @@ vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => nul
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 vi.mock("../../../components/SegmentedControl/SegmentedControl", () => ({ default: () => null }));
 
-let root;
-let host;
-
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
   notifyManager.setScheduler((cb) => cb());
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   notifyManager.setScheduler((cb) => setTimeout(cb, 0));
   vi.useRealTimers();
 });
+
+setupRoot();
 
 describe("BatchReviewPage：清單首載失敗後的背景重試", () => {
   test("重試進行中錯誤畫面維持，不閃回載入畫面", async () => {

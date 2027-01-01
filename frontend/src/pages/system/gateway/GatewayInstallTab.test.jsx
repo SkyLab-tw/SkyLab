@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import GatewayInstallTab from "./GatewayInstallTab";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { gatewayKeys, INSTALL_POLL_INTERVAL } from "../../../queries/gateway";
-import { advance, deferred } from "../../../testUtils";
+import { advance, deferred, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getInstallStatus: vi.fn(),
@@ -32,9 +31,6 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 vi.mock("../../../utils/formatDate", () => ({
   formatDateTime: (value) => (value ? `formatted:${value}` : "—"),
 }));
-
-let root;
-let host;
 
 function flush() {
   return advance(0);
@@ -74,18 +70,14 @@ function listenPortInput() {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.syncRules.mockResolvedValue({ message: "synced" });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 describe("GatewayInstallTab", () => {
   test("a Refresh result that lands after Start install is ignored; sync runs once when it really finishes", async () => {

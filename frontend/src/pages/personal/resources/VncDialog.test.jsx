@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act, forwardRef, useEffect, useImperativeHandle, useRef } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const { service, i18n, vnc, toast, classroom } = vi.hoisted(() => ({
@@ -34,10 +33,9 @@ vi.mock("../../../components/Modal/Modal", () => ({ default: ({ children }) => <
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => toast }));
 
 import VncDialog from "./VncDialog";
+import { host, root, setupRoot } from "../../../testUtils";
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   vnc.focus.mockReset();
   vnc.props = null;
@@ -46,15 +44,12 @@ beforeEach(() => {
   i18n.i18n.language = "zh-TW";
   vnc.rfb = { _rfbConnectionState: "connected", sendKey: vi.fn() };
   Object.values(toast).forEach((fn) => fn.mockReset());
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 async function renderConnected(consoleInfo = { ticket: "PVEVNC:abc", port: "5900" }) {
   service.getConsole.mockResolvedValue(consoleInfo);

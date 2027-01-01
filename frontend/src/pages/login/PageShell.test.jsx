@@ -1,12 +1,12 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 import { useOctoMood, useOctoScene } from "./octoMood";
 import PageShell from "./PageShell";
 import zhTW from "../../locales/zh-TW/login.json";
 import en from "../../locales/en/login.json";
 import ja from "../../locales/ja/login.json";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 vi.mock("../../components/OctoPet/OctoPet", () => ({
@@ -14,19 +14,8 @@ vi.mock("../../components/OctoPet/OctoPet", () => ({
 }));
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-let host;
-let root;
 
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
-});
-
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const bubble = () => host.querySelector('p[aria-hidden="true"]').textContent;
 const octo = () => host.querySelector('[data-testid="octo"]').dataset.activity;

@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import AiApiPage from "./AiApiPage";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMyCredentials: vi.fn(),
@@ -33,8 +32,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
 /* 頁首只留 children：「申請金鑰」在頁首右側 */
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: ({ children }) => <div>{children}</div> }));
 
-let root;
-let host;
 let client;
 
 async function renderPage() {
@@ -54,21 +51,14 @@ const modelNames = () => [...host.querySelectorAll('[data-guide="ai-models-conte
 beforeEach(() => {
   vi.resetAllMocks();
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   /* 還沒有金鑰、也沒申請過的學生：這個分頁就是要讓他在申請前看得到模型 */
   mocks.listMyCredentials.mockResolvedValue({ data: [] });
   mocks.listMyRequests.mockResolvedValue({ data: [] });
   mocks.copy.mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: mocks.copy } });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("AI API 可用模型分頁", () => {
   test("沒有金鑰的學生也看得到模型清單，而且進分頁才查", async () => {

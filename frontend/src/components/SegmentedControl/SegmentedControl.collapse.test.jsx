@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import SegmentedControl from "./SegmentedControl";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("../MIcon", () => ({ default: ({ name }) => <i data-icon={name} /> }));
 
@@ -17,8 +17,6 @@ const OPTIONS = [
 ];
 const NATURAL_WIDTH = 650;
 
-let host;
-let root;
 let available;
 let resizeObservers;
 let buttonOverflows;
@@ -27,7 +25,6 @@ const originalResizeObserver = globalThis.ResizeObserver;
 const isExpandedGroup = (el) => el.getAttribute?.("role") === "group" && !/segmentCollapsed/.test(el.className);
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   available = 600;
   buttonOverflows = false;
   resizeObservers = [];
@@ -52,18 +49,15 @@ beforeEach(() => {
       return 0;
     },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   delete HTMLElement.prototype.scrollWidth;
   delete HTMLElement.prototype.clientWidth;
   globalThis.ResizeObserver = originalResizeObserver;
 });
+
+setupRoot();
 
 /** 觸發一次尺寸通知：每個觀察者只收到自己觀察的元素，全部回報同一個寬高 */
 const resize = (width, height = 40) => act(() => {

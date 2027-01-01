@@ -6,11 +6,10 @@
  * 新版 alerts = isError ? EMPTY : null，重抓期間 isError 變回 false → null → LoadingState。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { flushChain as flush } from "../../../testUtils";
+import { flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAlerts: vi.fn(),
@@ -34,24 +33,18 @@ vi.mock("react-i18next", async (importOriginal) => ({
 
 const { AlertsCard } = await import("./MonitoringPage");
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 test("a background retry after the first load failed keeps the error state instead of flashing back to loading", async () => {
   let rejectRetry;

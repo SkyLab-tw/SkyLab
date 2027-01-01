@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import JobsPage from "./JobsPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { jobKeys } from "../../../queries/jobs";
-import { deferred, flush } from "../../../testUtils";
+import { deferred, flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -43,8 +42,6 @@ function job(id, kind) {
   return { id, kind, title: `job-${id}`, status: "completed", progress: 100 };
 }
 
-let host;
-let root;
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 
 /* happy-dom 沒有版面：指定表格區（data-guide="jobs-table"）的寬度，useTableFit 才會收欄 */
@@ -57,18 +54,14 @@ function setTableWidth(width) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   else delete HTMLElement.prototype.clientWidth;
 });
+
+setupRoot();
 
 async function pickKind(kind) {
   await act(async () => host.querySelector(`[data-group="JobsPage.filterKind"] [data-value="${kind}"]`).click());

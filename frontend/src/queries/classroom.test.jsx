@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
@@ -11,29 +10,20 @@ import {
   useClassroomLiveQuery,
   useClassStudentsQuery,
 } from "./classroom";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listClassStudents: vi.fn(), listClassBroadcastSources: vi.fn(), listSessions: vi.fn(), getLive: vi.fn(),
 }));
 vi.mock("../services/classroom", () => ({ ClassroomService: mocks }));
 
-let host;
-let root;
 let seen;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const countStudents = (students) => students.length;
 

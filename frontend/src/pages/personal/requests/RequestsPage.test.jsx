@@ -1,9 +1,8 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { flush } from "../../../testUtils";
+import { beforeEach, expect, it, vi } from "vitest";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const listMock = vi.fn();
 const listMyMock = vi.fn();
@@ -29,16 +28,10 @@ vi.mock("./RequestFormPage", () => ({ default: () => null }));
 const { default: RequestsPage } = await import("./RequestsPage");
 const { withQueryClient } = await import("../../../queries/testing");
 
-let host, root;
-
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 it("clears the error state when retry succeeds after a failed first load", async () => {
   listMock

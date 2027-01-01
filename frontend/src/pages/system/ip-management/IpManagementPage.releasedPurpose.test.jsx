@@ -2,12 +2,12 @@
 /* 機器刪掉後 IP 會先扣住（purpose=released），等其他機器上指向它的防火牆規則清完才重新配發：
    用途徽章要說得出這件事，不能顯示後端的英文代碼 */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import i18n from "../../../i18n";
 import { withQueryClient } from "../../../queries/testing";
+import { host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAllocations: vi.fn(),
@@ -26,13 +26,7 @@ const { default: IpManagementPage } = await import("./IpManagementPage");
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
 beforeEach(() => {
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
   mocks.listAllocations.mockResolvedValue({
     allocations: [
       { ip_address: "10.0.0.5", purpose: "released", vmid: null, allocated_at: "2026-12-30T06:30:15Z", description: "VMID 101" },
@@ -44,10 +38,10 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  act(() => root.unmount());
-  host.remove();
   await i18n.changeLanguage("zh-TW");
 });
+
+setupRoot();
 
 test.each([
   ["zh-TW", "已釋放，清除規則中", "清完才會重新配發"],

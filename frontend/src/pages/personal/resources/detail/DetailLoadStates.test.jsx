@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { service, toastApi, i18n } = vi.hoisted(() => ({
   /* t 要是穩定的參考：卡片的 load 以 t 為依賴，每次換新函式會一直重抓 */
@@ -38,9 +37,8 @@ import MonitoringTab from "./MonitoringTab";
 import BootOptionsCard from "./advanced/BootOptionsCard";
 import CredentialsCard from "./advanced/CredentialsCard";
 import { withQueryClient } from "../../../../queries/testing";
-import { flush } from "../../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../../testUtils";
 
-let host, root;
 /* 詳情 → 憑證這類相依的讀取要等兩輪 */
 async function render(element) {
   await act(async () => root.render(withQueryClient(element)));
@@ -54,15 +52,11 @@ async function clickRetry() {
 const retryButton = () => [...host.querySelectorAll("button")].find((b) => b.textContent.includes("Error.retry"));
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   service.getTemplateManual.mockResolvedValue({ count: 0, items: [] });
   service.getStats.mockResolvedValue({ data: [] });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 describe("shared viewers", () => {
   const shared = {

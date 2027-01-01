@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import { Suspense, act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 import { AuthSessionStatus } from "./services/authSession";
 
 const auth = vi.hoisted(() => ({ value: null }));
@@ -19,25 +18,13 @@ vi.mock("./pages/personal/courses/StudentCoursesPage", () => ({ default: () => <
 vi.mock("./pages/personal/dashboard/teacher/TeacherDashboardPage", () => ({ default: () => <p data-testid="teacher-home">home</p> }));
 
 import App from "./App";
+import { host, root, setupRoot } from "./testUtils";
 
 function CurrentPath() {
   return <output data-testid="path">{useLocation().pathname}</output>;
 }
 
-let host;
-let root;
-
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function openAs(role, path) {
   auth.value = {

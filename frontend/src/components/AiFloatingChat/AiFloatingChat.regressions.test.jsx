@@ -1,13 +1,13 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import AiFloatingChat from "./AiFloatingChat";
 import { LayoutContext } from "../../layout/layoutContext";
 import { AiAssistantService } from "../../services/aiAssistant";
 import { withQueryClient } from "../../queries/testing";
 import translations from "../../locales/zh-TW/components.json";
+import { host, root, setupRoot } from "../../testUtils";
 
 const confirmLeave = vi.fn();
 const onOpenChange = vi.fn();
@@ -25,8 +25,6 @@ vi.mock("../OctoPet/OctoPet", () => ({ default: () => <span /> }));
 function translate(key, vars) {
   return Object.entries(vars ?? {}).reduce((text, [name, value]) => text.replaceAll(`{{${name}}}`, value), translations[key] ?? key);
 }
-
-let host, root;
 
 function Harness() {
   const location = useLocation();
@@ -68,20 +66,13 @@ const path = () => host.querySelector('[data-testid="path"]').textContent;
 beforeEach(() => {
   vi.clearAllMocks();
   sessionStorage.clear();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
   AiAssistantService.surfaces.mockResolvedValue([]);
   AiAssistantService.chat.mockResolvedValue({
     reply: "這裡可以設定", pages: [{ path: "/firewall", title: "防火牆設定", reason: "", state: null }],
   });
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("declining the unsaved-changes prompt keeps the current page", async () => {
   setOverlay(false);

@@ -3,13 +3,12 @@
    名稱、狀態、操作永遠在，整列點下去照樣開啟、操作鈕的導覽錨點還在；
    收到底仍放不下（手機）改成卡片：名稱＋版本、狀態、操作，點卡片進編輯頁 */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import CourseTemplateManagementPage from "./CourseTemplateManagementPage";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -30,8 +29,6 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 let tableWidth;
-let host;
-let root;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -40,17 +37,14 @@ beforeEach(() => {
     configurable: true,
     get() { return this.getAttribute("data-guide") === "course-tpl-table" ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   else delete HTMLElement.prototype.clientWidth;
 });
+
+setupRoot();
 
 /* 兩台機器（合計 6 CPU · 12 GB）、第 3 版、課程＋快速練習、2 個班級在用 */
 const ENVIRONMENT = {

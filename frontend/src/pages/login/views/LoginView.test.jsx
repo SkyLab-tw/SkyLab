@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import LoginView from "./LoginView";
+import { host, root, setupRoot } from "../../../testUtils";
 
 const captured = vi.hoisted(() => ({ props: null }));
 const auth = vi.hoisted(() => ({
@@ -22,21 +22,12 @@ vi.mock("./GoogleSignIn", () => ({
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.clearAllMocks();
   captured.props = null;
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function submitGoogleCredential() {
   await act(async () => root.render(

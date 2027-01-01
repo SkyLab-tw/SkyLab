@@ -3,10 +3,9 @@
    擁有者看得到「管理員直接調整」、可以重新套用但不能撤銷（誰能撤銷只看 canCancelSpecRequest）；
    後端寫在 reason 的固定英文句子不出現在畫面上。顯卡申請按「套用」的確認訊息與規格分頁同一套 */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -58,8 +57,6 @@ const directRequest = (overrides = {}) =>
 
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 let tableWidth;
-let host;
-let root;
 
 async function renderPage({ specs, width = 1400 }) {
   tableWidth = width;
@@ -82,7 +79,6 @@ async function click(element) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.auth.user = { role: "student" };
   mocks.confirm.mockResolvedValue(false);
@@ -91,16 +87,13 @@ beforeEach(() => {
     configurable: true,
     get() { return this.firstElementChild?.tagName === "TABLE" ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 describe("管理員直接調整的申請", () => {
   test("direct 的列標明管理員直接調整，沒有撤銷鈕", async () => {

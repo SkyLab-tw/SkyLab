@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import SubnetConfigForm from "./SubnetConfigForm";
-import { typeInto } from "../../../testUtils";
+import { host as container, root, setupRoot, typeInto } from "../../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
@@ -34,20 +33,7 @@ const CONFIG = {
   forward_public_host: null,
 };
 
-let container;
-let root;
-
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
-});
-
-afterEach(() => {
-  act(() => root.unmount());
-  container.remove();
-});
+setupRoot();
 
 function render(props) {
   act(() => {

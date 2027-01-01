@@ -1,28 +1,16 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 import IntentPicker from "./IntentPicker";
 import { INTENT } from "./intents";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
   useTranslation: () => ({ t: (key) => key }),
 }));
 
-let root;
-let host;
-
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
-});
-
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("an unavailable intent is disabled and shows its reason instead of the description", async () => {
   const onChange = vi.fn();

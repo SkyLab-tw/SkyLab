@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import RrdChart from "./RrdChart";
+import { host, root, setupRoot } from "../../testUtils";
 
 const themeState = vi.hoisted(() => ({ theme: "light" }));
 
@@ -72,8 +72,6 @@ const DATA = [
 ];
 const SERIES = [{ key: "cpu", label: "CPU %", color: "--color-info" }];
 
-let host, root;
-
 async function render(props) {
   await act(async () => {
     root.render(<RrdChart data={DATA} series={SERIES} unit="%" {...props} />);
@@ -81,17 +79,10 @@ async function render(props) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   themeState.theme = "light";
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("RrdChart 主題色", () => {
   test("顏色一律用 var() 傳給 recharts，render 不讀 getComputedStyle", async () => {

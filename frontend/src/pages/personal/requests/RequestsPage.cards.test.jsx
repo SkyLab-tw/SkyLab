@@ -3,10 +3,9 @@
    名稱＋一行說明、狀態徽章、一顆主要動作（其餘進 ⋮）；其他欄點卡片開申請詳情（跟點整列一樣）。
    放得下時的表格操作欄也是同一套：一顆主要動作＋⋮ */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -56,8 +55,6 @@ const SPEC_REQUEST = {
 
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 let tableWidth;
-let host;
-let root;
 
 async function renderPage({ requests = [VM_REQUEST], specs = [], width = 325 } = {}) {
   tableWidth = width;
@@ -85,7 +82,6 @@ async function click(element) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.auth.user = { role: "student" };
   mocks.canApply.mockReturnValue(false);
@@ -96,16 +92,13 @@ beforeEach(() => {
     configurable: true,
     get() { return this.firstElementChild?.tagName === "TABLE" ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 test("1440 開著 AI 助手（約 567px）：收到只剩資源、狀態、操作，照樣是表格", async () => {
   await renderPage({ width: 567 });

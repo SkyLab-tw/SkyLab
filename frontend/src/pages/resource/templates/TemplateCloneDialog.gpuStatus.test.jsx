@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import TemplateCloneDialog from "./TemplateCloneDialog";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { gpuKeys } from "../../../queries/gpu";
-import { flush } from "../../../testUtils";
+import { flush, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   clone: vi.fn(),
@@ -31,8 +30,6 @@ const TEMPLATE = Object.freeze({
   password_settable: false,
 });
 
-let host;
-let root;
 let client;
 
 async function open(gpu) {
@@ -78,17 +75,10 @@ const usableGpu = (mappingId) => ({
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.clone.mockResolvedValue({ tasks: [{}] });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("unknown mdev status with a non-empty catalog also disables clone", async () => {
   await open(usableGpu("gpu-unknown"));

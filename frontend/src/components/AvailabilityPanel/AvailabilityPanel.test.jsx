@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const preview = vi.hoisted(() => vi.fn());
@@ -11,6 +10,7 @@ vi.mock("../../services/vmRequestAvailability", () => ({
 }));
 
 import AvailabilityPanel from "./AvailabilityPanel";
+import { host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -20,21 +20,16 @@ function dateStr(offsetDays) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-let host;
-let root;
-
 beforeEach(() => {
   preview.mockReset();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
   vi.useRealTimers();
 });
+
+setupRoot();
 
 function dayButton(dayOfMonth) {
   return [...host.querySelectorAll("button")].find(

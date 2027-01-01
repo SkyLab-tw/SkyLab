@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
+import { host, root, setupRoot } from "../../../testUtils";
 
 const translation = { t: (key, opts) => (opts?.count !== undefined ? `${key}:${opts.count}` : key), i18n: { language: "zh-TW" } };
 vi.mock("react-i18next", async (original) => ({ ...await original(), useTranslation: () => translation }));
@@ -22,17 +22,7 @@ vi.stubGlobal("__SKYLAB_ABOUT__", {
 
 const { default: AboutTab, aboutInfo } = await import("./AboutTab");
 
-let host, root;
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 it("reads the build-time about info", () => {
   expect(aboutInfo.commit).toBe("abc1234");

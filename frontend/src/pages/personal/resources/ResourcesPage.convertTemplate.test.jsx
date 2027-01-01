@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -30,8 +30,6 @@ vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({
   default: ({ kind, plain }) => <span data-kind={kind} data-plain={plain ? "true" : "false"} />,
 }));
 
-let root;
-let host;
 let client;
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 
@@ -61,21 +59,17 @@ beforeEach(() => {
   vi.resetAllMocks();
   window.localStorage.clear();
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.t = (key) => key;
   mocks.listMySessions.mockResolvedValue([]);
   mocks.listRequests.mockResolvedValue({ data: [] });
   Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 320 });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 describe("ResourcesPage 轉成範本選單", () => {
   test("個人機器有「轉成範本」動作", async () => {

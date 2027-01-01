@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   user: null,
@@ -54,13 +53,9 @@ vi.mock("../../components/Turnstile/Turnstile", async () => {
 vi.mock("../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 
 import { AdminStep } from "./SetupPage";
-import { typeInto } from "../../testUtils";
-
-let container;
-let root;
+import { host as container, root, setupRoot, typeInto } from "../../testUtils";
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.resetAllMocks();
   mocks.user = null;
   mocks.getAccessToken.mockReturnValue(null);
@@ -73,15 +68,9 @@ beforeEach(() => {
   });
   mocks.apiPostForm.mockResolvedValue({ access_token: "access", refresh_token: "refresh" });
   mocks.loginTotp.mockResolvedValue({ access_token: "access", refresh_token: "refresh" });
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  container.remove();
-});
+setupRoot();
 
 async function renderStep(props) {
   await act(async () => {

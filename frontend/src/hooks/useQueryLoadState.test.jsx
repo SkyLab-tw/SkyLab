@@ -1,16 +1,13 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "../queries/queryClient";
 import { createTestQueryClient, withQueryClient } from "../queries/testing";
 import { useLoadFailureMessage, useQueryErrorEffect, useQueryView } from "./useQueryLoadState";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
-let host;
-let root;
 let client;
 let seen;
 const fetcher = vi.fn();
@@ -33,17 +30,10 @@ async function render(ui) {
 
 beforeEach(() => {
   fetcher.mockReset();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("useQueryView", () => {
   test("loading → data, refreshing only while a background fetch runs with data", async () => {

@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import TemplateFormDialog from "./TemplateFormDialog";
 import { withQueryClient } from "../../../queries/testing";
 import resource from "../../../locales/zh-TW/resource.json";
 import common from "../../../locales/zh-TW/common.json";
-import { deferred } from "../../../testUtils";
+import { deferred, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAttachments: vi.fn(),
@@ -52,24 +51,14 @@ function translate(key, vars = {}) {
 
 const TEMPLATE = { id: "tpl-1", name: "Ubuntu", visibility: "private", resource_type: "qemu" };
 
-let host;
-let root;
-
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.resetAllMocks();
   mocks.user = { role: "teacher" };
   mocks.listResources.mockResolvedValue([]);
   mocks.listAllResources.mockResolvedValue([]);
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 /* 等 macrotask，讓上傳迴圈裡一連串已 resolve 的 await 都跑完；
    附件清單在 TanStack Query 快取裡，快取更新以 macrotask 批次通知，再多等一輪才會重繪 */

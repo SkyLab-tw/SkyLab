@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import GatewayPlatformEntryTab from "./GatewayPlatformEntryTab";
 import { withQueryClient } from "../../../queries/testing";
-import { deferred, flushLong as flush, setNativeValue as setInputValue } from "../../../testUtils";
+import { deferred, flushLong as flush, host, root, setNativeValue as setInputValue, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getPlatformEntry: vi.fn(),
@@ -34,9 +33,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => mocks.confirm }));
 
-let root;
-let host;
-
 const config = {
   enabled: false,
   domain: "lab.example.edu",
@@ -64,16 +60,9 @@ function saveButton() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("GatewayPlatformEntryTab status check", () => {
   test("a refresh requested while a check is running is queued, so the post-save status shows", async () => {

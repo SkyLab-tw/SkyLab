@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import SessionWarningDialog from "./SessionWarningDialog";
 import { ResourcesService } from "../../services/resources";
 import { toast } from "sonner";
+import { root, setupRoot } from "../../testUtils";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -16,22 +16,17 @@ vi.mock("../../services/resources", () => ({ ResourcesService: { extendSession: 
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
 beforeEach(() => {
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
   ResourcesService.extendSession.mockReset();
   toast.success.mockClear();
   toast.error.mockClear();
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 const autoStop = { vmid: 101, warn_reason: "auto_stop", minutes_until_stop: 10, can_extend: true };
 const autoStopNext = { vmid: 102, warn_reason: "auto_stop", minutes_until_stop: 8, can_extend: true };

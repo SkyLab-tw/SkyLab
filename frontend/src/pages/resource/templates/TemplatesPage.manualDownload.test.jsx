@@ -4,13 +4,12 @@
    按下 A 後按 B，A 的按鈕仍維持「下載中」；A 先完成也不會把 B 的狀態清掉 */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import TemplatesPage from "./TemplatesPage";
-import { deferred, flush } from "../../../testUtils";
+import { deferred, flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -45,23 +44,16 @@ vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => nul
 vi.mock("./TemplateFormDialog", () => ({ default: () => null }));
 vi.mock("./TemplateCloneDialog", () => ({ default: () => null }));
 
-let root;
-let host;
-
 beforeEach(() => {
   vi.clearAllMocks();
   notifyManager.setScheduler((cb) => cb());
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   notifyManager.setScheduler((cb) => setTimeout(cb, 0));
 });
+
+setupRoot();
 
 const downloadButtons = () =>
   [...document.body.querySelectorAll("button")].filter(

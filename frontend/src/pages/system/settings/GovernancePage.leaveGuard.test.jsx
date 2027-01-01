@@ -5,11 +5,10 @@
  * 之前只算治理設定，改了配額或模型上限直接離開，輸入就默默不見。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { flushLong as flush, typeIntoAsync as typeInto } from "../../../testUtils";
+import { flushLong as flush, host, root, setupRoot, typeIntoAsync as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -87,26 +86,16 @@ const CONFIG = {
   class_late_join_limit: 5,
 };
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.guard.last = undefined;
   mocks.report.quotas = null;
   mocks.report.aiQuota = null;
   mocks.report.aiModelLimits = null;
   mocks.getConfig.mockResolvedValue({ ...CONFIG });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderPage() {
   await act(async () => root.render(withQueryClient(<GovernancePage />, createTestQueryClient())));

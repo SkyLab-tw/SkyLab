@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const account = vi.hoisted(() => ({ setupTotp: vi.fn(), confirmTotp: vi.fn() }));
@@ -12,12 +11,9 @@ vi.mock("../../hooks/useToast", () => ({ useToast: () => toastMock }));
 vi.mock("qrcode", () => ({ default: { toDataURL: vi.fn(async () => "data:image/png;base64,AA==") } }));
 
 import TotpEnrollment from "./TotpEnrollment";
-import { setNativeValue as typeInto } from "../../testUtils";
+import { root, setNativeValue as typeInto, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
-let host;
-let root;
 
 beforeEach(() => {
   account.setupTotp.mockReset();
@@ -33,15 +29,13 @@ beforeEach(() => {
     account: "a@b.c",
     issuer: "SkyLab",
   });
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 test("after a rejected code the cleared input gets focus back", async () => {
   account.confirmTotp.mockRejectedValue(new Error("invalid"));

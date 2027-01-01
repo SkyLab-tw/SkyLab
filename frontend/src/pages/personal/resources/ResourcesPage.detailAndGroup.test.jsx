@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 /**
  * 機器名稱要能用鍵盤點進詳情頁；整組開關機只送給狀態對得上的機器，
@@ -64,8 +63,6 @@ vi.mock("../../../components/PowerMenu/PowerMenu", () => ({
 vi.mock("./TerminalDialog", () => ({ default: () => null }));
 vi.mock("./VncDialog", () => ({ default: () => null }));
 
-let root;
-let host;
 let client;
 
 async function renderPage() {
@@ -109,22 +106,18 @@ beforeEach(() => {
   vi.resetAllMocks();
   window.localStorage.clear();
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.list.mockResolvedValue([]);
   mocks.listMySessions.mockResolvedValue([]);
   mocks.listRequests.mockResolvedValue({ data: [] });
   mocks.buildEnvironmentGroups.mockReturnValue([]);
   mocks.batchActionInChunks.mockResolvedValue({ succeeded: 1, failed: 0 });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   window.localStorage.clear();
 });
+
+setupRoot();
 
 describe("ResourcesPage detail navigation by keyboard", () => {
   test("a single machine name is a button that opens its detail page", async () => {

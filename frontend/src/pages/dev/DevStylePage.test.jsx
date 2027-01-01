@@ -5,9 +5,9 @@
  * 區塊換成只留 id 的假元件，捲動以 Element.prototype.scrollIntoView 的呼叫紀錄驗證。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import DevStylePage from "./DevStylePage";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
@@ -73,14 +73,11 @@ vi.mock("./sections/FlowSections", () => ({
   ConnectionLostSection: () => <section id="connectionlost">connectionlost</section>,
 }));
 
-let host;
-let root;
 let scrolledIds;
 let scrollPaddings;
 let originalScrollIntoView;
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   originalScrollIntoView = Element.prototype.scrollIntoView;
   scrolledIds = [];
@@ -90,19 +87,16 @@ beforeEach(() => {
     scrollPaddings.push(document.documentElement.style.scrollPaddingTop);
   });
   window.history.replaceState(null, "", "/dev/style");
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   if (originalScrollIntoView === undefined) delete Element.prototype.scrollIntoView;
   else Element.prototype.scrollIntoView = originalScrollIntoView;
   vi.unstubAllGlobals();
   window.history.replaceState(null, "", "/dev/style");
 });
+
+setupRoot();
 
 async function renderPage() {
   await act(async () => root.render(<DevStylePage />));

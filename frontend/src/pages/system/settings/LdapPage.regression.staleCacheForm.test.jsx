@@ -6,13 +6,12 @@
  * 舊版（ce7675b9^ LdapPage.jsx:71-91）每次進頁都 LdapConfigService.get() 後才填表。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "../../../queries/queryClient";
 import { withQueryClient } from "../../../queries/testing";
 import { ldapConfigKeys } from "../../../queries/ldapConfig";
-import { flushLong as flush } from "../../../testUtils";
+import { flushLong as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -33,8 +32,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
 
 const { default: LdapPage } = await import("./LdapPage");
 
-let host;
-let root;
 let client;
 
 const CONFIG = {
@@ -55,19 +52,15 @@ const CONFIG = {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   /* 與正式環境相同：離開頁面後快取留著（gcTime 預設 5 分鐘），回來時已過 staleTime 要重抓 */
   client = createQueryClient({ queries: { retry: false, staleTime: 0, refetchInterval: false } });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 function serverUriInput() {
   const label = [...host.querySelectorAll("label")]

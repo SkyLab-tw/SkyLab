@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "./testing";
 import {
@@ -11,7 +10,7 @@ import {
   usePveOverviewQuery,
   useSystemHealthQuery,
 } from "./monitoring";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getOverview: vi.fn(),
@@ -21,22 +20,13 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../services/monitoring", () => ({ MonitoringService: mocks }));
 
-let host;
-let root;
 const seen = {};
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("monitoringKeys", () => {
   test("alert filters and node/timeframe pairs get separate cache entries", () => {

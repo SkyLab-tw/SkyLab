@@ -6,12 +6,11 @@
  * 判斷依畫布寬度，不看視窗寬度。
  */
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import FirewallPage from "./FirewallPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getTopology: vi.fn(),
@@ -64,8 +63,6 @@ const vmNode = (vmid) => ({
   vmid, name: `vm-${vmid}`, node_type: "vm", position_x: 0, position_y: vmid, ip_address: `10.0.0.${vmid}`,
 });
 
-let host;
-let root;
 /* happy-dom 沒有版面：畫布（.flowWrap）的寬度與工具列（.toolbarStack）的高度由測試指定 */
 let canvasWidth;
 let toolbarHeight;
@@ -75,7 +72,6 @@ const originalRect = HTMLElement.prototype.getBoundingClientRect;
 
 beforeEach(() => {
   vi.clearAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.getTopology.mockResolvedValue({ nodes: [vmNode(101), vmNode(102)], edges: [] });
   canvasWidth = 0;
   toolbarHeight = 36;
@@ -95,18 +91,15 @@ beforeEach(() => {
     if (cls.includes("flowWrap")) return { left: 0, top: 0, right: canvasWidth, bottom: 580, width: canvasWidth, height: 580 };
     return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
   };
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   vi.unstubAllGlobals();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   HTMLElement.prototype.getBoundingClientRect = originalRect;
 });
+
+setupRoot();
 
 async function renderAt(width) {
   canvasWidth = width;

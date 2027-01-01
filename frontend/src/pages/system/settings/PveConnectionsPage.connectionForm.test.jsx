@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { deferred, flushChain as flush } from "../../../testUtils";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import { deferred, flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listConnections: vi.fn(),
@@ -79,9 +78,6 @@ const CONN_C = {
   has_ca_cert: true,
 };
 
-let host;
-let root;
-
 async function renderPage() {
   await act(async () => {
     root.render(withQueryClient(<PveConnectionsPage />));
@@ -132,7 +128,6 @@ async function submitForm() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.listConnections.mockResolvedValue([{ ...CONN_A }, { ...CONN_B }]);
   mocks.getNodes.mockResolvedValue([]);
   mocks.createConnection.mockResolvedValue({ ...CONN_B });
@@ -140,15 +135,9 @@ beforeEach(() => {
   mocks.testConnectionById.mockResolvedValue({ success: true });
   mocks.syncConnection.mockResolvedValue({ success: true, nodes: [], storage_count: 0 });
   mocks.confirm.mockResolvedValue(true);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("PVE 連線表單的 CA 憑證", () => {
   test("編輯時貼了 CA 後取消驗證，送出空字串清除已存的 CA", async () => {

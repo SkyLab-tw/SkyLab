@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 const { i18nState } = vi.hoisted(() => ({ i18nState: { language: "zh-TW" } }));
 
@@ -23,22 +22,11 @@ vi.mock("react-i18next", async (importOriginal) => ({
 
 import Sidebar from "./Sidebar";
 import { withQueryClient } from "../../queries/testing";
+import { host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderWith(language) {
   i18nState.language = language;

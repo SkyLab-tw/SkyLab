@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { onlineManager } from "@tanstack/react-query";
@@ -8,13 +7,11 @@ import { onlineManager } from "@tanstack/react-query";
 import { createQueryClient } from "./queryClient";
 import { preflightKeys, useLoginPreflightQuery } from "./preflight";
 import { createTestQueryClient, withQueryClient } from "./testing";
-import { advance } from "../testUtils";
+import { advance, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ preflight: vi.fn() }));
 vi.mock("../services/account", () => ({ AccountService: { preflight: mocks.preflight } }));
 
-let host;
-let root;
 let client;
 let seen;
 
@@ -27,20 +24,16 @@ function Probe(props) {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   onlineManager.setOnline(true);
   vi.useRealTimers();
 });
+
+setupRoot();
 
 async function render(props) {
   await act(async () => { root.render(withQueryClient(<Probe {...props} />, client)); });

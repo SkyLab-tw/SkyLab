@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import AdminPage from "./AdminPage";
 import { withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -45,9 +44,6 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => null }));
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 
-let root;
-let host;
-
 const ME = {
   id: "me", email: "me@example.edu", full_name: "user-me", role: "admin",
   is_active: true, totp_required: false, totp_enabled: false, created_at: "2026-09-01T00:00:00Z",
@@ -80,16 +76,9 @@ beforeEach(() => {
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: true, approval_required: false, google_signup_enabled: true });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [] });
   mocks.listAll.mockResolvedValue({ data: [ME, OTHER], count: 2, truncated: false });
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("AdminPage 編輯自己的帳號同步登入狀態", () => {
   test("勾選強制兩步驟驗證後儲存，登入狀態補上 totp_setup_required", async () => {

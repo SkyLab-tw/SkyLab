@@ -1,13 +1,12 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import SchedulerPage, { buildPayload, SCHEDULER_FIELD_LIMITS } from "./SchedulerPage";
 import { withQueryClient } from "../../../queries/testing";
 import en from "../../../locales/en/system.json";
 import ja from "../../../locales/ja/system.json";
 import zhTW from "../../../locales/zh-TW/system.json";
-import { flushLong as flush, typeIntoAsync as typeInto } from "../../../testUtils";
+import { flushLong as flush, host, root, setupRoot, typeIntoAsync as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -57,23 +56,13 @@ const CONFIG = {
   expiry_warning_hours: 24,
 };
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.getConfig.mockResolvedValue({ ...CONFIG });
   mocks.updateConfig.mockImplementation(async (payload) => ({ ...CONFIG, ...payload }));
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderPage() {
   await act(async () => root.render(withQueryClient(<SchedulerPage />)));

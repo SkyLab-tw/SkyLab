@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { deferred, flush } from "../../testUtils";
+import { deferred, flush, root, setupRoot } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({ getStatus: vi.fn() }));
 vi.mock("../../services/setup", () => ({ SetupService: { getStatus: mocks.getStatus } }));
@@ -14,8 +13,6 @@ const COMPLETED = { completed: true, steps: { admin: true, proxmox: true, subnet
 let mod;
 let queryClient;
 let withQueryClient;
-let host;
-let root;
 let seen;
 
 function Probe({ name }) {
@@ -35,17 +32,13 @@ beforeEach(async () => {
   ({ queryClient } = await import("../../queries/queryClient"));
   ({ withQueryClient } = await import("../../queries/testing"));
   seen = {};
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   queryClient.clear();
 });
+
+setupRoot();
 
 describe("useSetupStatus", () => {
   test("backend unreachable: not loading, no status, setup not required; refresh asks again", async () => {

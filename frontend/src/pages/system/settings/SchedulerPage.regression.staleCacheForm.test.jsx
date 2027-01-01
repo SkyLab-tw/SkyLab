@@ -5,13 +5,12 @@
  * 舊版（ce7675b9^ SchedulerPage.jsx:171-180）每次進頁都 getConfig() 後才填表。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "../../../queries/queryClient";
 import { withQueryClient } from "../../../queries/testing";
 import { proxmoxConfigKeys } from "../../../queries/proxmoxConfig";
-import { flushLong as flush } from "../../../testUtils";
+import { flushLong as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -31,25 +30,19 @@ vi.mock("react-i18next", async (importOriginal) => ({
 
 const { default: SchedulerPage } = await import("./SchedulerPage");
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   /* 與正式環境相同：離開頁面後快取留著（gcTime 預設 5 分鐘），回來時已過 staleTime 要重抓 */
   client = createQueryClient({ queries: { retry: false, staleTime: 0, refetchInterval: false } });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 /* 閾值欄位畫面只顯示短名，完整名稱在 aria-label */
 function warnInput() {

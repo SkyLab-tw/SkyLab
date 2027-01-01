@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { useRecycleBinCacheUpdater, useRecycleBinQuery } from "./recycleBin";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -16,8 +15,6 @@ vi.mock("../services/recycleBin", () => ({ RecycleBinService: mocks }));
 const page = (items, extra = {}) => ({ items, retention_days: 30, can_see_all: false, ...extra });
 const item = (kind, id) => ({ kind, id, name: `${kind}-${id}`, detail: null, trashed_at: "2026-12-08T14:20:00Z", expires_at: "2027-01-07T14:20:00Z" });
 
-let host;
-let root;
 let client;
 let seen;
 let otherFetch;
@@ -32,19 +29,15 @@ function Probe() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   otherFetch = vi.fn().mockResolvedValue(["t1"]);
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 describe("recycle bin queries", () => {
   test("invalidate refetches only the recycle bin; invalidateEverything refetches other pages too", async () => {

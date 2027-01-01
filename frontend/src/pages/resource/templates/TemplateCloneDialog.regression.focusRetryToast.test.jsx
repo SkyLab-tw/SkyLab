@@ -13,14 +13,13 @@
  */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import TemplateCloneDialog from "./TemplateCloneDialog";
 import { createQueryClient } from "../../../queries/queryClient";
 import { withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   clone: vi.fn(),
@@ -44,22 +43,15 @@ const GPU_TEMPLATE = Object.freeze({
   node: "pve-a",
 });
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   focusManager.setFocused(undefined);
 });
+
+setupRoot();
 
 describe("TemplateCloneDialog：GPU 選項載不到", () => {
   test("只在開啟時提示一次，切回視窗不會再跳", async () => {

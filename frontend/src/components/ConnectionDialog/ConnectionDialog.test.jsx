@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import ConnectionDialog from "./ConnectionDialog";
-import { flush, setNativeValue as setInputValue } from "../../testUtils";
+import { flush, root, setNativeValue as setInputValue, setupRoot } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getTopology: vi.fn(),
@@ -33,17 +32,11 @@ vi.mock("react-i18next", async (importOriginal) => ({
 const node = (vmid, name) => ({ key: String(vmid), vmid, name });
 const NODES = [node(101, "web-01"), node(102, "db-01"), node(201, "other-01")];
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   HTMLElement.prototype.scrollIntoView = () => {};
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
   client = createTestQueryClient();
   mocks.getTopology.mockResolvedValue({ nodes: [] });
   mocks.setupContext.mockResolvedValue({ enabled: false, zones: [] });
@@ -54,10 +47,10 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 async function mount(props) {
   await act(async () => {

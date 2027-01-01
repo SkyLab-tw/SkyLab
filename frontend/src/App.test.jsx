@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import { AuthSessionStatus } from "./services/authSession";
 
 const auth = vi.hoisted(() => ({ value: null }));
@@ -21,6 +20,7 @@ vi.mock("./pages/dev/DevStylePage", () => ({
 }));
 
 import App from "./App";
+import { host, root, setupRoot } from "./testUtils";
 
 function CurrentPath() {
   return <output data-testid="path">{useLocation().pathname}</output>;
@@ -75,11 +75,7 @@ function renderApp() {
   );
 }
 
-let host;
-let root;
-
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   auth.value = {
     user: null,
     loading: false,
@@ -90,15 +86,9 @@ beforeEach(() => {
     signedOut: false,
     expiredUserId: null,
   };
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 /* 介紹頁已搬到獨立官網（site/）：平台本身未登入時 / 跟其他路徑一樣直接進登入頁 */
 test.each(["/", "/my-resources"])("未登入開 %s 會導向登入頁", async (path) => {

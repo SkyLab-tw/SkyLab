@@ -4,8 +4,7 @@
  * 還沒儲存的開機順序草稿不能被清掉；反過來存順序也不該清掉選好的 ISO。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 const { service, toastApi, i18n } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -24,10 +23,7 @@ vi.mock("../../../../../components/ConfirmDialog/ConfirmProvider", () => ({ useC
 
 import BootOptionsCard from "./BootOptionsCard";
 import { withQueryClient } from "../../../../../queries/testing";
-import { flush } from "../../../../../testUtils";
-
-let host;
-let root;
+import { flush, host, root, setupRoot } from "../../../../../testUtils";
 
 const INITIAL = {
   vmid: 7,
@@ -73,13 +69,9 @@ async function chooseIso(volid) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 test("mounting an ISO keeps an unsaved boot order draft", async () => {
   await renderCard();

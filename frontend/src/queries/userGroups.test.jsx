@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { useUserGroupCacheUpdater, useUserGroupMembersQuery, useUserGroupsQuery } from "./userGroups";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -15,8 +14,6 @@ vi.mock("../services/userGroups", () => ({ UserGroupsService: mocks }));
 
 const group = (id, extra = {}) => ({ id, name: `Group ${id}`, member_count: 2, student_count: 1, ...extra });
 
-let host;
-let root;
 let client;
 let seen;
 
@@ -40,18 +37,14 @@ async function renderProbe() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 describe("user group queries", () => {
   test("members are fetched only once a group is chosen", async () => {

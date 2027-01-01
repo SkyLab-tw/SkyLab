@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import ResetView from "./ResetView";
 import { AccountService } from "../../../services/account";
-import { typeIntoAsync as setInput } from "../../../testUtils";
+import { host, root, setupRoot, typeIntoAsync as setInput } from "../../../testUtils";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 vi.mock("../../../services/account", () => ({
@@ -16,20 +15,11 @@ vi.mock("../../../services/account", () => ({
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function submitForm(form) {
   await act(async () => {

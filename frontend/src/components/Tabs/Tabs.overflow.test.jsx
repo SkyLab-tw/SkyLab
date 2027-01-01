@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import Tabs from "./Tabs";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("../MIcon", () => ({ default: ({ name }) => <i data-icon={name} /> }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => (key === "Tabs.more" ? "更多" : key) }) }));
@@ -21,8 +21,6 @@ const OPTIONS = [
   { value: "ai", label: "AI 導師檢查", icon: "auto_awesome" },
 ];
 
-let host;
-let root;
 let available;
 let resizeObservers;
 let changes;
@@ -35,7 +33,6 @@ const isRoot = (el) => el.firstElementChild?.getAttribute?.("role") === "tablist
 const rect = (width) => ({ width, height: 44, top: 0, left: 0, right: width, bottom: 44, x: 0, y: 0 });
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   available = 450;
   resizeObservers = [];
   changes = [];
@@ -70,19 +67,16 @@ beforeEach(() => {
     configurable: true,
     get() { return isRoot(this) ? available : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   delete HTMLElement.prototype.scrollWidth;
   delete HTMLElement.prototype.clientWidth;
   HTMLElement.prototype.getBoundingClientRect = originalRect;
   globalThis.ResizeObserver = originalResizeObserver;
 });
+
+setupRoot();
 
 function Harness({ initial, options = OPTIONS }) {
   const [value, setValue] = useState(initial);

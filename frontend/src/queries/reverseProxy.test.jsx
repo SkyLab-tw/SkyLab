@@ -1,17 +1,14 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "./testing";
 import { usableZones, useReverseProxySetupContextQuery } from "./reverseProxy";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ setupContext: vi.fn() }));
 vi.mock("../services/reverseProxy", () => ({ ReverseProxyService: { setupContext: mocks.setupContext } }));
 
-let host;
-let root;
 let seen;
 
 function Probe({ enabled }) {
@@ -22,16 +19,9 @@ function Probe({ enabled }) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("usableZones", () => {
   test("only an enabled context exposes its zones", () => {

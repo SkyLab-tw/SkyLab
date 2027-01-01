@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import PlatformEntryStep from "./PlatformEntryStep";
 import { setupKeys } from "../../queries/setup";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
-import { deferred, flush, typeInto } from "../../testUtils";
+import { deferred, flush, host, root, setupRoot, typeInto } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getPlatformEntry: vi.fn(),
@@ -43,27 +42,21 @@ const ENTRY = {
   gateway_host: "10.0.0.2",
 };
 
-let host;
-let root;
 let client;
 let onSaved;
 
 beforeEach(() => {
   vi.resetAllMocks();
   sessionStorage.clear();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
   onSaved = vi.fn();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 async function renderStep(gatewayReady) {
   await act(async () => {

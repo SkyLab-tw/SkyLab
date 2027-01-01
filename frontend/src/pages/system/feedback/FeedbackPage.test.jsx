@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import FeedbackPage from "./FeedbackPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { feedbackKeys } from "../../../queries/feedback";
-import { deferred } from "../../../testUtils";
+import { deferred, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -87,9 +86,6 @@ function feedbackItem(id, content) {
 
 const pageResponse = (items, count) => ({ data: items, count });
 
-let host;
-let root;
-
 async function settle() {
   for (let round = 0; round < 3; round += 1) {
     for (let i = 0; i < 8; i += 1) await Promise.resolve();
@@ -109,16 +105,9 @@ const contentEl = () => [...host.querySelectorAll("div")].find((div) => div.clas
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.confirm.mockResolvedValue(true);
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("首次載入失敗顯示錯誤畫面與重試，不顯示「沒有回饋」", async () => {
   mocks.listAll.mockRejectedValueOnce(new Error("boom"));

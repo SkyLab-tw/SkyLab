@@ -8,18 +8,15 @@
  * 中間的 pending 狀態來不及 render，所以測不出來；這裡讓第二次請求停在路上。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../queries/testing";
 import usePveOverview from "./usePveOverview";
-import { flushChain as flush } from "../testUtils";
+import { flushChain as flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getOverview: vi.fn() }));
 vi.mock("../services/monitoring", () => ({ MonitoringService: { getOverview: mocks.getOverview } }));
 
-let host;
-let root;
 let seen;
 
 function Probe() {
@@ -32,16 +29,9 @@ function Probe() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("a slow background retry after PVE was never reachable keeps error and does not go back to loading", async () => {
   let rejectRetry;

@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   setupTotp: vi.fn(),
@@ -43,24 +42,16 @@ vi.mock("../../components/TotpEnrollment/TotpEnrollment", () => ({
 }));
 
 import TotpEnrollPage from "./TotpEnrollPage";
+import { root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
-let host;
-let root;
 
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.capturedService = null;
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderPage() {
   await act(async () => root.render(<TotpEnrollPage />));

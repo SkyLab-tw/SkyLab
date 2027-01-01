@@ -1,6 +1,28 @@
 // 測試共用的小工具。頁面測試要包 QueryClient 時用 queries/testing.jsx 的 withQueryClient。
 import { act } from "react";
-import { vi } from "vitest";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, vi } from "vitest";
+
+/** 目前這支測試的掛載點，由 setupRoot 建立。 */
+export let host;
+export let root;
+
+/**
+ * 每支測試前建立 host 與 root，測試後卸載並移除。
+ * 放在檔案自己的 beforeEach／afterEach 之後：後置是倒著跑的，這樣會先卸載再還原其他替身。
+ */
+export function setupRoot() {
+  beforeEach(() => {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+  });
+}
 
 // 等一個 timer tick 再清 microtask：TanStack Query 以 macrotask 批次通知，只等 Promise 不夠。
 async function drain(microtasks) {

@@ -6,9 +6,8 @@
  * 兩個表單同時掛著時，後者不能把前者的 dirty 登記蓋掉。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { flushChain as flush, setNativeValue as typeInto } from "../../../testUtils";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import { flushChain as flush, host, root, setNativeValue as typeInto, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   setDirty: vi.fn(),
@@ -67,9 +66,6 @@ vi.mock("./AppearanceSettings", () => ({ AppearanceResetButton: () => null }));
 
 const { default: AccountSettingsPage } = await import("./AccountSettingsPage");
 
-let root;
-let host;
-
 const buttonByText = (scope, text) => [...scope.querySelectorAll("button")]
   .find((button) => button.textContent.includes(text));
 
@@ -77,19 +73,12 @@ const tabButton = (key) => host.querySelector(`[data-guide-tab="account-${key}"]
 
 beforeEach(() => {
   vi.clearAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.confirmLeave.mockResolvedValue(true);
   mocks.update.mockResolvedValue(user);
   mocks.updatePassword.mockResolvedValue({});
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("AccountSettingsPage leave guard", () => {
   test("editing the profile name reports dirty and blocks the tab switch when the user cancels", async () => {

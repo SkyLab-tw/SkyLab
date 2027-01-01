@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
@@ -10,15 +9,13 @@ import {
   useMiningIncidentCacheUpdater,
   useMiningIncidentsQuery,
 } from "./miningIncidents";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), listExemptions: vi.fn() }));
 vi.mock("../services/miningIncidents", () => ({
   MiningIncidentsService: { list: mocks.list, listExemptions: mocks.listExemptions },
 }));
 
-let host;
-let root;
 const seen = {};
 
 function Probe({ name, params }) {
@@ -36,16 +33,9 @@ function ExemptionProbe({ name }) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("miningIncidentKeys", () => {
   test("each status filter gets its own cache entry", () => {

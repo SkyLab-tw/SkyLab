@@ -1,9 +1,8 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { advance, flush } from "../../../testUtils";
+import { advance, flush, host, root, setupRoot } from "../../../testUtils";
 
 const listMock = vi.fn();
 const retryMock = vi.fn();
@@ -62,8 +61,6 @@ function NavProbe() {
   );
 }
 
-let host, root;
-
 async function renderPage(initialEntries) {
   await act(async () =>
     root.render(
@@ -111,18 +108,14 @@ const FAILED_REQUEST = {
 };
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   listMyMock.mockResolvedValue({ data: [] });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 it("shows re-provisioning and disables retry after a retry that still returns failed", async () => {
   listMock.mockResolvedValue({ data: [FAILED_REQUEST] });

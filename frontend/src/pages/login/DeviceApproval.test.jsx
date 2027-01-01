@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import LoginPage from "./LoginPage";
 import { AccountService } from "../../services/account";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: key => key, i18n: { language: "zh-TW" } }),
@@ -20,8 +20,6 @@ vi.mock("../../services/account", () => ({
 vi.mock("./PageShell", () => ({ default: ({ children }) => <div>{children}</div> }));
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-let root;
-let host;
 let redirect;
 let client;
 
@@ -31,17 +29,14 @@ beforeEach(() => {
   window.history.replaceState({}, "", "/login?device_code=test-device");
   redirect = vi.spyOn(window.location, "replace").mockImplementation(() => {});
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   client.clear();
   vi.restoreAllMocks();
 });
+
+setupRoot();
 
 const button = key => [...host.querySelectorAll("button")].find(node => node.textContent === key);
 const click = node => node.dispatchEvent(new MouseEvent("click", { bubbles: true }));

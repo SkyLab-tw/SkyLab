@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import RegistrationSettingsDialog from "./RegistrationSettingsDialog";
-import { flush } from "../../../testUtils";
+import { flush, root, setupRoot } from "../../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
@@ -13,9 +12,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({
   useConfirm: () => vi.fn().mockResolvedValue(true),
 }));
-
-let root;
-let host;
 
 async function render(policy, onSave) {
   await act(async () => {
@@ -39,18 +35,11 @@ function saveButton() {
   return dialog().querySelector("button[type='submit']");
 }
 
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 describe("RegistrationSettingsDialog", () => {
   test("only sends the toggled switch, not the untouched switches", async () => {

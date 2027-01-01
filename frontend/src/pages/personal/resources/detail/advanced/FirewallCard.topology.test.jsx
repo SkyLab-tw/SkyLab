@@ -6,7 +6,6 @@
  * 畫布本身（ReactFlow）換成一個把回呼露出來的替身，這裡只驗卡片的邏輯。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const fw = vi.hoisted(() => ({
@@ -42,7 +41,7 @@ vi.mock("./MiniTopology", () => ({
 
 import { createTestQueryClient, withQueryClient } from "../../../../../queries/testing";
 import FirewallCard from "./FirewallCard";
-import { flush } from "../../../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -62,9 +61,6 @@ const TOPOLOGY = {
 const EDGE_TO_OWN = "edge-101-201";
 const EDGE_FROM_OTHERS = "edge-202-101";
 
-let host;
-let root;
-
 beforeEach(() => {
   Object.values(fw).forEach((fn) => fn.mockReset());
   toast.error.mockReset();
@@ -73,9 +69,6 @@ beforeEach(() => {
   confirmState.calls = [];
   canvas.props = null;
   dialog.props = null;
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
   fw.getVmOptions.mockResolvedValue({ enable: 1, policy_in: "DROP", policy_out: "ACCEPT" });
   fw.getVmRules.mockResolvedValue([]);
   fw.getVmTopology.mockResolvedValue(TOPOLOGY);
@@ -83,9 +76,10 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 async function renderCard({ canManage = true, onChanged } = {}) {
   await act(async () => {

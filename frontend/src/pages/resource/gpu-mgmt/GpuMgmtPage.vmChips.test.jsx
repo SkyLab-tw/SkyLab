@@ -2,12 +2,11 @@
 /* 「使用中 VM」欄：同一台 VM 在同一個對應上掛了好幾張（後端 used_by 每張一筆）時合併成一個標籤、
    名稱後面寫張數；不同對應上的同一台 VM 各自一個標籤 */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import GpuMgmtPage from "./GpuMgmtPage";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMappings: vi.fn(),
@@ -25,8 +24,6 @@ vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => nul
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
-let host;
-let root;
 let consoleError;
 
 beforeEach(() => {
@@ -37,17 +34,14 @@ beforeEach(() => {
     configurable: true,
     get() { return this.getAttribute("data-guide") === "gpu-mgmt-table" ? 1400 : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   consoleError.mockRestore();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 /* 後端 GPUMappingDetail.used_by：一個 hostpci 一筆，同一台掛兩張就出現兩筆同 vmid */
 const mapping = (id, usedBy) => ({

@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { host, root, setupRoot } from "../../../testUtils";
 
 /**
  * 手機寬度（收到底仍放不下）：我的資源改成卡片，只留主要資訊——
@@ -52,8 +52,6 @@ const RESOURCES = [
     teaching_class_id: "class-1", teaching_class_name: "網路實務", os_info: "Ubuntu" },
 ];
 
-let root;
-let host;
 let client;
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 
@@ -75,23 +73,19 @@ beforeEach(() => {
   vi.resetAllMocks();
   window.localStorage.clear();
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.t = (key) => key;
   mocks.list.mockResolvedValue(RESOURCES);
   mocks.listMySessions.mockResolvedValue([]);
   mocks.listRequests.mockResolvedValue({ data: [] });
   /* happy-dom 沒有版面：表格區給手機的寬度（比收到底的 566px 窄） */
   Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 320 });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 describe("ResourcesPage 手機卡片", () => {
   test("單台機器：名稱＋狀態、一行環境與到期日、IP 在按鈕列；不畫類型、VMID 與個人申請徽章", async () => {

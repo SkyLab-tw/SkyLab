@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import RequestReviewPage from "./RequestReviewPage";
 import styles from "./RequestReviewPage.module.scss";
@@ -9,7 +8,7 @@ import i18n from "../../../i18n";
 import { vmRequestKeys } from "../../../queries/vmRequests";
 import { specChangeRequestKeys } from "../../../queries/specChangeRequests";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { deferred, flushLong as flush } from "../../../testUtils";
+import { deferred, flushLong as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   vmListAll: vi.fn(),
@@ -75,8 +74,6 @@ function vmRequest(id, status, createdAt = "2026-09-01T00:00:00Z") {
   };
 }
 
-let root;
-let host;
 /* 每個測試自己的 QueryClient；背景刷新在測試裡用 refreshLists() 觸發（原本是 useAutoRefresh 的回呼） */
 let client;
 
@@ -111,18 +108,11 @@ async function typeSearch(text) {
 beforeEach(() => {
   vi.resetAllMocks();
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.specListAll.mockResolvedValue({ data: [], count: 0 });
   mocks.getReviewContext.mockResolvedValue({ feasible: true });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("RequestReviewPage", () => {
   test("pending tab asks the server for pending requests instead of filtering the newest 100", async () => {

@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import UserGuide from "./UserGuide";
+import { host, root, setupRoot } from "../../testUtils";
 
 const state = vi.hoisted(() => ({ user: null, updateUser: vi.fn(), markSeen: vi.fn() }));
 const route = vi.hoisted(() => ({ pathname: "/dashboard" }));
@@ -14,8 +14,6 @@ vi.mock("react-router-dom", () => ({
 }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 
-let root;
-let host;
 let back;
 
 function mountRequestsPage() {
@@ -38,7 +36,6 @@ function mountRequestsPage() {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   localStorage.clear();
   sessionStorage.clear();
@@ -47,16 +44,14 @@ beforeEach(() => {
   state.markSeen.mockReset().mockResolvedValue({ seen_user_guides: ["student-home"] });
   state.updateUser.mockReset();
   document.body.innerHTML = '<h1>Home</h1><span data-user-guide-slot></span><div data-guide="home-schedule"></div>';
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   vi.useRealTimers();
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 const buttonByText = (text) => [...document.querySelectorAll("button")].find((button) => button.textContent === text);
 const formOpen = () => Boolean(document.querySelector('[data-guide="request-resource-settings"]'));

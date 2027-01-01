@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const socket = vi.hoisted(() => ({ handler: null, connected: false }));
@@ -32,6 +31,7 @@ vi.mock("./ClassroomWatchDialog", () => ({
 
 import ClassroomStudentLayer, { useClassroomTakeover } from "./ClassroomStudentLayer";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
+import { root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -39,8 +39,6 @@ function Probe() {
   return <span data-testid="takeover">{String(useClassroomTakeover(101))}</span>;
 }
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
@@ -48,17 +46,15 @@ beforeEach(() => {
   socket.connected = false;
   getLive.mockReset();
   getLive.mockResolvedValue({ session: null });
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
   /* 每個測試一個 QueryClient；同一個測試裡重畫要沿用同一個，否則等於重新掛載 */
   client = createTestQueryClient();
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 const render = () =>
   act(async () =>

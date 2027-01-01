@@ -1,30 +1,17 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import FileDropzone from "./FileDropzone";
 import FileDropOverlay from "./FileDropOverlay";
 import translations from "../../locales/zh-TW/common.json";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...(await importOriginal()),
   useTranslation: () => ({ t: (key) => translations[key] ?? key }),
 }));
 
-let host;
-let root;
-
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
-});
-
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 function render(ui) {
   act(() => root.render(ui));

@@ -1,28 +1,21 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import KpiCard from "./KpiCard";
 import styles from "./KpiCard.module.scss";
+import { host, root, setupRoot } from "../../../../testUtils";
 
 vi.mock("react-i18next", async (original) => ({ ...await original(),
   useTranslation: () => ({ t: (key, options) => (options ? `${key}:${JSON.stringify(options)}` : key) }),
 }));
 
-let host, root;
 const card = { icon: "memory", label: "CPU", value: 2, unit: "核心", caption: "目前使用" };
 async function render(props) {
   await act(async () => root.render(<KpiCard {...card} {...props} />));
 }
 const bar = () => host.querySelector('[role="progressbar"]');
 
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 it("cuts the bar into the given units and leaves it whole otherwise", async () => {
   await render({ pct: 40, segments: 4 });

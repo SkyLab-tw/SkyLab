@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import TotpStepView from "./TotpStepView";
+import { host, root, setupRoot } from "../../../testUtils";
 
 const auth = vi.hoisted(() => ({ totpLogin: vi.fn() }));
 
@@ -11,20 +11,11 @@ vi.mock("../../../contexts/AuthContext", () => ({ useAuth: () => auth }));
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("驗證碼錯誤後輸入框清空、重新啟用並拿回焦點", async () => {
   auth.totpLogin.mockImplementationOnce(

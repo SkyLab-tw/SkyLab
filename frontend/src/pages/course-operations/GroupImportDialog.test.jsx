@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import GroupImportDialog from "./GroupImportDialog";
-import { flush } from "../../testUtils";
+import { flush, root, setupRoot } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -18,8 +17,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => ({ t: mocks.t }),
 }));
 
-let root;
-let host;
 let client;
 
 async function render(props = {}) {
@@ -36,20 +33,16 @@ function submitButton() {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
   client = createTestQueryClient();
   mocks.list.mockReset();
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 describe("GroupImportDialog", () => {
   test("preselects the first group that has students and imports it", async () => {

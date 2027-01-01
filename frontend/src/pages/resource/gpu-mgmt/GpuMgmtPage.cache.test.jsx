@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { resourceDetailKeys } from "../../../queries/resourceDetail";
 import GpuMgmtPage from "./GpuMgmtPage";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMappings: vi.fn(),
@@ -40,24 +39,14 @@ const mapping = {
   used_by: [],
 };
 
-let host;
-let root;
-
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.listMappings.mockResolvedValue({ data: [mapping] });
   mocks.deleteMapping.mockResolvedValue({});
   mocks.confirm.mockResolvedValue(true);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("mapping deletion invalidates only resource-detail GPU caches", async () => {
   const client = createTestQueryClient();

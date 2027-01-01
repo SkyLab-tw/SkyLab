@@ -4,12 +4,11 @@
  * 重新整理或另開瀏覽器分頁要停在同一個分頁（畫面分頁尤其需要）。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import ResourceDetailPage from "./ResourceDetailPage";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
-import { flush } from "../../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -41,8 +40,6 @@ vi.mock("./BackupsTab", () => ({ default: () => <p data-testid="backups-tab" /> 
 vi.mock("./AuditLogsTab", () => ({ default: () => <p data-testid="audit-tab" /> }));
 vi.mock("./AdvancedSettingsTab", () => ({ default: () => <p data-testid="advanced-tab" /> }));
 vi.mock("./ResourceDetailGuideDemo", () => ({ default: ({ tab }) => <p data-testid={`guide-demo-${tab}`} /> }));
-
-let host, root;
 
 function LocationProbe() {
   mocks.location = useLocation();
@@ -76,22 +73,15 @@ async function clickTab(key) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.location = null;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
   mocks.get.mockResolvedValue({ access_role: "owner", can_manage: true, type: "lxc", status: "running" });
   mocks.getSnapshotCapability.mockResolvedValue({ available: true, reason: null });
   mocks.getBackupCapability.mockResolvedValue({ available: false, reason: "not_configured" });
   mocks.listForResource.mockResolvedValue({ count: 0 });
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("被分享的使用者也有畫面分頁（可以用主控台，只是不能改設定）", async () => {
   mocks.get.mockResolvedValue({ access_role: "shared", can_manage: false, owner_email: "owner@example.edu" });

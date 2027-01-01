@@ -1,17 +1,14 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../queries/testing";
 import usePveOverview from "./usePveOverview";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getOverview: vi.fn() }));
 vi.mock("../services/monitoring", () => ({ MonitoringService: { getOverview: mocks.getOverview } }));
 
-let host;
-let root;
 let seen;
 const history = [];
 
@@ -24,16 +21,9 @@ function Probe() {
 beforeEach(() => {
   vi.resetAllMocks();
   history.length = 0;
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("loading until the first result, then the overview", async () => {
   mocks.getOverview.mockResolvedValue({ nodes_total: 2 });

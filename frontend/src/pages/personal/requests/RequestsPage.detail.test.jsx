@@ -1,9 +1,8 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { flush } from "../../../testUtils";
+import { beforeEach, expect, it, vi } from "vitest";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const listMock = vi.fn();
 const listMyMock = vi.fn();
@@ -52,8 +51,6 @@ const SPEC_REQUEST = {
   review_comment: null, created_at: "2026-12-01T06:00:00Z", applied_at: null,
 };
 
-let host, root;
-
 async function renderPage({ requests = [VM_REQUEST], specs = [] } = {}) {
   listMock.mockResolvedValue({ data: requests });
   listMyMock.mockResolvedValue({ data: specs });
@@ -70,14 +67,10 @@ async function click(element) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   confirmMock.mockResolvedValue(false);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 it("opens the request detail with the full reason and review note when the row is clicked", async () => {
   await renderPage();

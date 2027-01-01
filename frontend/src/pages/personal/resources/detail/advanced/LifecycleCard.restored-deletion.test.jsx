@@ -4,9 +4,8 @@
  * 要告訴使用者延期就留得住，而且申請延期的按鈕這段期間真的能用。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { flush } from "../../../../../testUtils";
+import { beforeEach, expect, it, vi } from "vitest";
+import { flush, host, root, setupRoot } from "../../../../../testUtils";
 
 const { specs, auth, i18n } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -27,9 +26,6 @@ const { withQueryClient } = await import("../../../../../queries/testing");
 const DAY = 24 * 60 * 60 * 1000;
 const isoDate = (offsetDays) => new Date(Date.now() + offsetDays * DAY).toISOString().slice(0, 10);
 
-let host;
-let root;
-
 async function renderCard(resource) {
   await act(async () => root.render(withQueryClient(
     <LifecycleCard
@@ -44,15 +40,11 @@ async function renderCard(resource) {
 const button = (text) => [...document.body.querySelectorAll("button")].find((node) => node.textContent.includes(text));
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   specs.listMy.mockResolvedValue({ data: [] });
   specs.create.mockResolvedValue({ id: "r1" });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 it.each([
   ["already expired", -15],

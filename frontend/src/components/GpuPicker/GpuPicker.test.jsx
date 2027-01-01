@@ -4,27 +4,15 @@
  * 假資料照後端 backend/app/schemas/gpu.py 的 VmGpuOption（繼承 GPUSummary）與 GPUProfileOption。
  */
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import i18n from "../../i18n";
 import GpuPicker from "./GpuPicker";
+import { host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 /** 一筆 VmGpuOption：GPUSummary 的欄位＋顯卡調整多出來的 selectable／blocked_reason／needs_move／target_node／node_free */
 const option = (over) => ({

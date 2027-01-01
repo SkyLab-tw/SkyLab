@@ -2,13 +2,12 @@
 /* 窄版（useTableFit）：表格區放得下就照表格收欄；手機收到底仍放不下改成一個範本一張卡片：
    名稱＋VMID、狀態徽章、⋮，類型、可見範圍、版本點卡片原地展開（範本沒有詳情頁） */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import TemplatesPage from "./TemplatesPage";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -41,8 +40,6 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 let tableWidth;
-let host;
-let root;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -52,17 +49,14 @@ beforeEach(() => {
     configurable: true,
     get() { return this.parentElement?.getAttribute("data-guide") === "templates-table" ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   notifyManager.setScheduler((cb) => setTimeout(cb, 0));
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 const TEMPLATE = {
   id: 1,

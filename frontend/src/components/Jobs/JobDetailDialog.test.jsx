@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import JobDetailDialog from "./JobDetailDialog";
 import { JobsService } from "../../services/jobs";
@@ -8,6 +7,7 @@ import zhTWComponents from "../../locales/zh-TW/components.json";
 import enComponents from "../../locales/en/components.json";
 import jaComponents from "../../locales/ja/components.json";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
+import { root, setupRoot } from "../../testUtils";
 
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { id: "u1", role: "student" } }) }));
 vi.mock("react-i18next", async (importOriginal) => ({
@@ -16,8 +16,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
 }));
 vi.mock("../../services/jobs", () => ({ JobsService: { detail: vi.fn() } }));
 
-let host;
-let root;
 let client;
 
 const job = (id, title, status) => ({
@@ -48,19 +46,15 @@ beforeEach(() => {
   /* reset 而不是 clear：連 mockResolvedValueOnce 排好的回應一起清掉，前一個測試沒用完的不會漏到下一個 */
   vi.resetAllMocks();
   vi.useFakeTimers();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 test("keeps polling after a failed background refresh and shows the final status", async () => {
   JobsService.detail

@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   confirmSignup: vi.fn(),
@@ -22,24 +21,15 @@ vi.mock("./views/PasswordField", () => ({
 }));
 
 import VerifySignupPage from "./VerifySignupPage";
-import { setNativeValue as typeInto } from "../../testUtils";
+import { host, root, setNativeValue as typeInto, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function setPasswords(password, confirm) {
   const [first, second] = host.querySelectorAll("input");

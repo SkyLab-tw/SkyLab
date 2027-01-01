@@ -1,9 +1,8 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 import PortInput from "./PortInput";
-import { setNativeValue as setInputValue } from "../../testUtils";
+import { host, root, setNativeValue as setInputValue, setupRoot } from "../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
@@ -25,19 +24,7 @@ function Harness({ onChange }) {
   );
 }
 
-let root;
-let host;
-
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
-});
-
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const input = () => host.querySelector("[data-port-input]");
 const toggle = () => host.querySelector("button[aria-label='ConnectionDialog.commonPorts']");

@@ -4,8 +4,7 @@
  * 否則瀏覽器會把頁面捲到該區、搶走正在看其他區的使用者焦點。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 const toastMock = vi.hoisted(() => ({ success: vi.fn(), info: vi.fn(), error: vi.fn() }));
 
@@ -52,21 +51,9 @@ vi.mock("../fakeTotpService", () => {
 });
 
 import { TotpSection } from "./FlowSections";
+import { host, root, setupRoot } from "../../../testUtils";
 
-let host;
-let root;
-
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("取到金鑰後示範頁的驗證碼欄不自動聚焦", async () => {
   await act(async () => root.render(<TotpSection />));

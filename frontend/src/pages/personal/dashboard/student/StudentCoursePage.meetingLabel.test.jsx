@@ -7,10 +7,9 @@
  */
 
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { flush } from "../../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../../testUtils";
 
 const courses = {
   listClasses: vi.fn(),
@@ -35,7 +34,6 @@ const { default: StudentWeekPage } = await import("../../courses/StudentWeekPage
 const { createTestQueryClient, withQueryClient } = await import("../../../../queries/testing");
 const { default: i18n } = await import("../../../../i18n");
 
-let host, root;
 async function render(path) {
   await act(async () => root.render(withQueryClient(
     <MemoryRouter initialEntries={[path]}>
@@ -59,7 +57,6 @@ const TUESDAY = meeting("w1-tue", "2026-09-08", 1, "13:10:00", "Linux 權限");
 const THURSDAY = meeting("w1-thu", "2026-09-10", 3, "09:10:00", "防火牆", "12:00:00");
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   // 只換掉 Date：2026-09-10（四）台北時間上午十點
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -71,15 +68,12 @@ beforeEach(() => {
   courses.getWeeklyTasks.mockResolvedValue([TUESDAY, THURSDAY]);
   courses.getPracticeMachines.mockResolvedValue([]);
   resources.list.mockResolvedValue([]);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 it("lists each meeting of a twice-a-week course with its weekday", async () => {
   await render("/courses/class-1");

@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "./queryClient";
 import { createTestQueryClient, withQueryClient } from "./testing";
@@ -25,7 +24,7 @@ import {
   useSpecsQuery,
   useSshKeyQuery,
 } from "./resourceDetail";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -43,8 +42,6 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../services/resources", () => ({ ResourcesService: mocks }));
 
-let host;
-let root;
 let client;
 let seen;
 
@@ -55,17 +52,10 @@ async function render(ui) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("resourceDetailKeys", () => {
   test("every read of one machine shares the vmid scope prefix", () => {

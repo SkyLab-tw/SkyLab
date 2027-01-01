@@ -5,9 +5,8 @@
  * - 管理員沒有申請鈕，改成「調整到期日」：不用審核，可以定日期也可以改成無期限。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { flush } from "../../../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../../../testUtils";
 
 const { resources, specs, i18n, auth, toast } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -36,18 +35,13 @@ const REASON = "研究室長期服務，不再設到期日";
 /* 管理員調整一律帶瀏覽器時區：選的日期是他當地的那一天 */
 const BROWSER_TZ = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   specs.listMy.mockResolvedValue({ data: [] });
   specs.create.mockResolvedValue({ id: "s9" });
   resources.updateExpiryDirect.mockResolvedValue({ vmid: 105, expiry_date: null });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 const machine = (extra = {}) => ({
   vmid: 105, name: "lab-01", type: "lxc", status: "stopped", access_role: "owner", can_manage: true,

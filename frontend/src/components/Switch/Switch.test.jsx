@@ -1,27 +1,15 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import Switch from "./Switch";
-
-let host, root;
+import { host, root, setupRoot } from "../../testUtils";
 
 async function render(props) {
   await act(async () => root.render(<Switch {...props} />));
   return host.querySelector('[role="switch"]');
 }
 
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("Switch", () => {
   test("停用時不能切換", async () => {

@@ -4,12 +4,11 @@
  * 備份分頁的顯示條件：快照不能用、而且所屬叢集有開放備份時，才以備份分頁取代。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import ResourceDetailPage from "./ResourceDetailPage";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
-import { flush } from "../../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -69,8 +68,6 @@ vi.mock("./BackupsTab", () => ({
   ),
 }));
 
-let host;
-let root;
 let client;
 
 /* 點擊後可能觸發重查（invalidate → 重抓），要等兩輪才會畫到結果 */
@@ -81,22 +78,15 @@ async function click(el) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.overviewMounts.length = 0;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
   mocks.get.mockResolvedValue({ access_role: "owner", can_manage: true });
   mocks.listForResource.mockResolvedValue({ count: 0 });
   mocks.getBackupCapability.mockResolvedValue({ available: false, reason: "not_configured" });
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderPage(path = "/my-resources/105") {
   await act(async () => {

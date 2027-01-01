@@ -5,13 +5,10 @@
  */
 import { act, useRef } from "react";
 import { createPortal } from "react-dom";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import useAnchoredMenu from "./useAnchoredMenu";
 import { anchorLayer } from "./anchoredMenuPosition";
-
-let host;
-let root;
+import { root, setupRoot } from "../testUtils";
 
 function Menu({ anchorRef }) {
   const { ref } = useAnchoredMenu({ anchorRef, onClose: () => {} });
@@ -31,21 +28,17 @@ function Harness({ overlayZ }) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   const style = document.createElement("style");
   style.id = "menu-style";
   style.textContent = ".menu { position: fixed; z-index: 150; }";
   document.head.append(style);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   document.getElementById("menu-style")?.remove();
 });
+
+setupRoot();
 
 const menu = () => document.querySelector('[data-testid="menu"]');
 

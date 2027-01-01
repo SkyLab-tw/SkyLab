@@ -7,14 +7,13 @@
  * 沒有資料時重抓把 status 改回 pending，loading = status === null && isPending。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import GatewayInstallTab from "./GatewayInstallTab";
 import { createQueryClient } from "../../../queries/queryClient";
 import { withQueryClient } from "../../../queries/testing";
-import { flushChain as flush } from "../../../testUtils";
+import { flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getInstallStatus: vi.fn(),
@@ -34,26 +33,20 @@ vi.mock("../../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => vi.fn() }));
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 
-let root;
-let host;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   /* 與正式環境相同保留 refetchOnWindowFocus；staleTime 0 省掉等 5 秒 */
   client = createQueryClient({ queries: { retry: false, staleTime: 0, gcTime: 0 } });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   focusManager.setFocused(undefined);
 });
+
+setupRoot();
 
 test("returning to the window while the install status is unreadable keeps the error card", async () => {
   let rejectRetry;

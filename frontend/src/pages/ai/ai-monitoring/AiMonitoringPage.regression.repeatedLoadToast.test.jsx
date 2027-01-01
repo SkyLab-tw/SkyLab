@@ -11,13 +11,12 @@
  */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import AiMonitoringPage from "./AiMonitoringPage";
-import { advance } from "../../../testUtils";
+import { advance, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   overview: vi.fn(),
@@ -68,30 +67,23 @@ vi.mock("../../../components/SegmentedControl/SegmentedControl", () => ({
   ),
 }));
 
-let root;
-let host;
-
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
   notifyManager.setScheduler((cb) => cb());
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.runtime.mockResolvedValue({ gateway: { status: "available", readiness: true }, models: [], summary: {} });
   mocks.listProxyCalls.mockResolvedValue({ data: [], count: 0 });
   mocks.listTemplateCalls.mockResolvedValue({ data: [], count: 0 });
   mocks.listUsersUsage.mockResolvedValue({ data: [], count: 0 });
   mocks.createGrafanaSession.mockResolvedValue({ enabled: false });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   notifyManager.setScheduler((cb) => setTimeout(cb, 0));
   vi.useRealTimers();
 });
+
+setupRoot();
 
 function overviewWith(totalCalls) {
   return {

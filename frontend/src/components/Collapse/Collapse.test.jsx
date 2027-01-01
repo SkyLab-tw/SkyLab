@@ -1,24 +1,11 @@
 // @vitest-environment happy-dom
 import { act, createRef } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 
 import Collapse from "./Collapse";
+import { host, root, setupRoot } from "../../testUtils";
 
-let root;
-let host;
-
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("Collapse", () => {
   test("keeps the content mounted, inert while closed, and forwards id and ref", () => {

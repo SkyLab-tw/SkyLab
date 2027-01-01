@@ -1,19 +1,16 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "./queryClient";
 import { withQueryClient } from "./testing";
 import { governanceKeys, useGovernanceCacheUpdater, useGovernanceConfigQuery } from "./governance";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getConfig: vi.fn() }));
 vi.mock("../services/governance", () => ({ GovernanceService: { getConfig: mocks.getConfig } }));
 
-let host;
-let root;
 let client;
 let seen;
 
@@ -25,20 +22,16 @@ function Probe() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   /* 用正式的全站預設（切回分頁會重抓），確認這支 hook 自己關掉了 */
   client = createQueryClient({ queries: { staleTime: 0, gcTime: 0 } });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   focusManager.setFocused(undefined);
 });
+
+setupRoot();
 
 describe("useGovernanceConfigQuery", () => {
   test("loads once and does not refetch when the tab regains focus (would wipe unsaved edits)", async () => {

@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
@@ -10,7 +9,7 @@ import {
   useRegistrationPolicyQuery,
   useUserCacheUpdater,
 } from "./users";
-import { deferred, flush } from "../testUtils";
+import { deferred, flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -21,8 +20,6 @@ vi.mock("../services/users", () => ({ UsersService: mocks }));
 
 const user = (id, extra = {}) => ({ id, email: `${id}@example.edu`, ...extra });
 
-let host;
-let root;
 let client;
 let seen;
 
@@ -46,20 +43,16 @@ async function renderProbe() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.listPendingRegistrations.mockResolvedValue({ data: [user("p")] });
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: true });
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 /* listAll 的回傳形狀：{ data, count, truncated } */
 const page = (data, extra = {}) => ({ data, count: data.length, truncated: false, ...extra });

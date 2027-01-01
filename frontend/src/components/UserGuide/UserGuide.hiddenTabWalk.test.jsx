@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import UserGuide from "./UserGuide";
 import Tabs from "../Tabs/Tabs";
+import { root, setupRoot } from "../../testUtils";
 
 const state = vi.hoisted(() => ({ user: null, updateUser: vi.fn(), markSeen: vi.fn() }));
 const route = vi.hoisted(() => ({ pathname: "/ai-api" }));
@@ -17,8 +17,6 @@ vi.mock("react-router-dom", () => ({
 }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 
-let root;
-let host;
 let availableWidth = 300;
 const originalResizeObserver = globalThis.ResizeObserver;
 const originalRect = HTMLElement.prototype.getBoundingClientRect;
@@ -155,7 +153,6 @@ function ClassHarness() {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   localStorage.clear();
   sessionStorage.clear();
@@ -189,13 +186,9 @@ beforeEach(() => {
     configurable: true,
     get() { return isRoot(this) ? availableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   vi.useRealTimers();
   document.body.innerHTML = "";
   delete HTMLElement.prototype.scrollWidth;
@@ -203,6 +196,8 @@ afterEach(async () => {
   HTMLElement.prototype.getBoundingClientRect = originalRect;
   globalThis.ResizeObserver = originalResizeObserver;
 });
+
+setupRoot();
 
 const dialog = () => document.querySelector('[role="dialog"]');
 const buttonByText = (text) => [...document.querySelectorAll("button")].find((button) => button.textContent.includes(text));

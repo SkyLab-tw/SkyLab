@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "./queryClient";
 import { withQueryClient } from "./testing";
 import { useManualWireGuardConfigQuery, useWireGuardCacheUpdater } from "./wireguard";
+import { root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getManualConfig: vi.fn() }));
 vi.mock("../services/wireguard", () => ({ WireGuardService: mocks }));
@@ -13,8 +13,6 @@ vi.mock("../services/wireguard", () => ({ WireGuardService: mocks }));
 const ACTIVE = { configured: true, active: true, interface_address: "10.250.0.2/32" };
 const IDLE = { configured: true, active: false, interface_address: "10.250.0.2/32" };
 
-let host;
-let root;
 let client;
 let seen;
 
@@ -33,19 +31,15 @@ async function render(ui) {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createQueryClient({ queries: { staleTime: 0, gcTime: 0, refetchOnWindowFocus: false } });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 describe("manual WireGuard config queries", () => {
   test("the status is not read until the dialog asks for it", async () => {

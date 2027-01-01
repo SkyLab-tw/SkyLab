@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
@@ -13,7 +12,7 @@ import {
   useJobDetailQuery,
   useJobsQuery,
 } from "./jobs";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn() }));
 vi.mock("../services/jobs", () => ({ JobsService: { list: mocks.list, detail: mocks.detail } }));
@@ -47,8 +46,6 @@ describe("jobDetailPollInterval", () => {
   });
 });
 
-let host;
-let root;
 let seen;
 
 function ListProbe({ params, options }) {
@@ -66,16 +63,9 @@ function DetailProbe({ jobId, options }) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("useJobsQuery", () => {
   test("invalidate() refetches every jobs list", async () => {

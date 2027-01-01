@@ -5,7 +5,6 @@
  * 啟用開關與刪除鈕留在卡片上，順序與備註點卡片展開。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const fw = vi.hoisted(() => ({
@@ -31,6 +30,7 @@ vi.mock("./MiniTopology", () => ({ default: () => <div data-testid="mini-topolog
 
 import { createTestQueryClient, withQueryClient } from "../../../../../queries/testing";
 import FirewallCard from "./FirewallCard";
+import { host, root, setupRoot } from "../../../../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -43,8 +43,6 @@ const MACRO_SSH = { pos: 0, type: "in", action: "ACCEPT", enable: 1, macro: "SSH
 const NO_SELECTORS = { pos: 1, type: "in", action: "ACCEPT", enable: 1, proto: null, dport: null, macro: null, sport: null, iface: null };
 const SPORT_ONLY = { pos: 2, type: "in", action: "ACCEPT", enable: 1, sport: "1024:2048" };
 
-let host;
-let root;
 let tableWidth;
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 
@@ -59,16 +57,14 @@ beforeEach(() => {
     configurable: true,
     get() { return String(this.className).includes("tableFit") ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
 });
+
+setupRoot();
 
 async function renderAt(width) {
   tableWidth = width;

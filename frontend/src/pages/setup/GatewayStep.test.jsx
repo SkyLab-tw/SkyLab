@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import GatewayStep from "./GatewayStep";
 import { setupKeys } from "../../queries/setup";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
-import { deferred, flushChain as flush, typeInto } from "../../testUtils";
+import { deferred, flushChain as flush, host, root, setupRoot, typeInto } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getGateway: vi.fn(),
@@ -65,26 +64,20 @@ const INSTALL_IDLE = {
   log: "",
 };
 
-let host;
-let root;
 let client;
 let onConfigured;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
   onConfigured = vi.fn();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 async function renderStep() {
   await act(async () => {

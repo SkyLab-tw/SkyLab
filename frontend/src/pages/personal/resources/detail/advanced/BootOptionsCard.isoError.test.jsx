@@ -4,8 +4,7 @@
  * 成功取得空清單時才顯示沒有 ISO。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 const { service, toastApi, i18n } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -24,10 +23,7 @@ vi.mock("../../../../../components/ConfirmDialog/ConfirmProvider", () => ({ useC
 
 import BootOptionsCard from "./BootOptionsCard";
 import { withQueryClient } from "../../../../../queries/testing";
-import { flush } from "../../../../../testUtils";
-
-let host;
-let root;
+import { flush, host, root, setupRoot } from "../../../../../testUtils";
 
 const INITIAL = {
   vmid: 7,
@@ -54,13 +50,9 @@ async function renderCard() {
 const buttonWith = (text) => [...host.querySelectorAll("button")].find((b) => b.textContent.includes(text));
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 test("a failed ISO list shows an error with retry, not noIsoImages, and retry recovers", async () => {
   service.listIsoImages

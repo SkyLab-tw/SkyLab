@@ -6,12 +6,11 @@
  * 新版 error = healthQuery.isError：沒有資料時 TanStack Query v5 每次重抓都把 status 改回 pending。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { monitoringKeys } from "../../../queries/monitoring";
-import { flushChain as flush } from "../../../testUtils";
+import { flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getSystemHealth: vi.fn(),
@@ -29,24 +28,18 @@ vi.mock("react-i18next", async (importOriginal) => ({
 
 const { default: SystemHealthCard } = await import("./SystemHealthCard");
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 test("a background retry after the first load failed keeps the error message instead of flashing back to loading", async () => {
   let rejectRetry;

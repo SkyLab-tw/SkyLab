@@ -3,12 +3,11 @@
    VMID、備註收進 IP 底下（單行截斷），分配時間收到用途徽章底下（只寫日期，完整時間在 title）；
    收到底仍放不下（手機）改成卡片，分配時間與備註點卡片展開 */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import { formatDate, formatDateTime } from "../../../utils/formatDate";
-import { flushChain as flush } from "../../../testUtils";
+import { flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAllocations: vi.fn(),
@@ -37,8 +36,6 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 let tableWidth;
-let host;
-let root;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -47,17 +44,14 @@ beforeEach(() => {
     configurable: true,
     get() { return this.getAttribute("data-guide") === "ip-table" ? tableWidth : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   else delete HTMLElement.prototype.clientWidth;
 });
+
+setupRoot();
 
 const ALLOCATED_AT = "2026-11-17T06:30:15Z";
 /* 系統配發的 VM：備註就是「VMID 101」；管理員手動保留的：備註是自己寫的、沒有 VMID */

@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import QuotasSection from "./QuotasSection";
 import { withQueryClient } from "../../../queries/testing";
-import { flushLong as flush, typeIntoAsync as typeInto } from "../../../testUtils";
+import { flushLong as flush, host, root, setupRoot, typeIntoAsync as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -46,12 +45,8 @@ const GLOBAL = {
   ai_max_in_progress: 3,
 };
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.list.mockResolvedValue([
     { id: "q1", user_id: "u1", user_email: "a@example.edu", ...GLOBAL },
   ]);
@@ -61,15 +56,9 @@ beforeEach(() => {
   mocks.create.mockResolvedValue(undefined);
   mocks.listAll.mockResolvedValue({ data: [], count: 0, truncated: false });
   mocks.confirm.mockResolvedValue(true);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function openCreateDialogAndPickStudent() {
   const addBtn = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("QuotasTab.addQuota"));

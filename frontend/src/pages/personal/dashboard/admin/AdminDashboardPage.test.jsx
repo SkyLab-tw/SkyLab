@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { aiApiKeys } from "../../../../queries/aiApi";
-import { flush } from "../../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../../testUtils";
 
 const listAllRequests = vi.fn();
 const listMining = vi.fn();
@@ -32,16 +31,11 @@ vi.mock("../../../../services/vmRequests", () => ({ VmRequestsService: { listAll
 
 const { default: AdminDashboardPage } = await import("./AdminDashboardPage");
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.resetAllMocks();
   listJobs.mockResolvedValue([]);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 async function renderPage(client) {
   await act(async () => root.render(withQueryClient(<MemoryRouter><AdminDashboardPage /></MemoryRouter>, client)));

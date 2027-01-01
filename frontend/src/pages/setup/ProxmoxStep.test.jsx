@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   testProxmox: vi.fn(),
@@ -22,23 +21,13 @@ vi.mock("../../services/setup", () => ({
 vi.mock("../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 
 import { ProxmoxStep } from "./SetupPage";
-import { flush, typeInto } from "../../testUtils";
-
-let container;
-let root;
+import { flush, host as container, root, setupRoot, typeInto } from "../../testUtils";
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.resetAllMocks();
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  container.remove();
-});
+setupRoot();
 
 function selectValue(select, value) {
   const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;

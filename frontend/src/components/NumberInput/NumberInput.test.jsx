@@ -1,17 +1,10 @@
 // @vitest-environment happy-dom
 import React, { act, useState } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import NumberInput from "./NumberInput";
+import { host, root, setupRoot } from "../../testUtils";
 
-let host, root;
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 /* 模擬頁面：定稿值存在父層 state，跟表單實際用法一致 */
 function Harness({ initial = 20, min = 20, max = 500, step = 1, onCommit = () => {} }) {

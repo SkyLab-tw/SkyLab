@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { deferred, flushChain as flush } from "../../../testUtils";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import { deferred, flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -34,9 +33,6 @@ vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () =>
 const { default: DomainPage } = await import("./DomainPage");
 const { withQueryClient } = await import("../../../queries/testing");
 
-let root;
-let host;
-
 function buttonByText(text) {
   return [...host.querySelectorAll("button")].find((b) => b.textContent.includes(text));
 }
@@ -45,7 +41,6 @@ const record = (id, name) => ({ id, name, type: "A", content: "10.0.0.1", ttl: 1
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.getConfig.mockResolvedValue({ is_configured: true, account_id: "acc" });
   mocks.listZones.mockResolvedValue({
     items: [
@@ -53,15 +48,9 @@ beforeEach(() => {
       { id: "z2", name: "b.example.edu", status: "active" },
     ],
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("DomainPage DNS records", () => {
   test("switching zones shows loading instead of the previous zone's records", async () => {

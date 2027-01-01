@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import AiApiPage, { getCredentialState } from "./AiApiPage";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   user: { role: "student" },
@@ -84,18 +83,12 @@ const newCredential = {
   api_key: "ccai_new_example_secret",
 };
 
-let root;
-let host;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.user = { role: "student" };
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
   mocks.listMyCredentials.mockResolvedValue({ data: [oldCredential] });
   mocks.listMyRequests.mockResolvedValue({ data: [] });
   mocks.getMyUsage.mockResolvedValue({
@@ -121,12 +114,12 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   delete document.execCommand;
   delete globalThis.ClipboardItem;
   vi.clearAllMocks();
 });
+
+setupRoot();
 
 async function renderPage() {
   await act(async () => root.render(withQueryClient(<AiApiPage />, client)));

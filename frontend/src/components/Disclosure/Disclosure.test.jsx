@@ -1,27 +1,14 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import Disclosure from "./Disclosure";
 import DisclosureToggle from "./DisclosureToggle";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("../MIcon", () => ({ default: ({ name, className }) => <i data-icon={name} className={className} /> }));
 
-let host;
-let root;
-
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("Disclosure", () => {
   const summary = () => host.querySelector("button[aria-expanded]");

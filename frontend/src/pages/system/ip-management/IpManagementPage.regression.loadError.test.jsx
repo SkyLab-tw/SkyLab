@@ -4,12 +4,11 @@
  * 管理員會以為設定不見了而重建、蓋掉原設定；子網還沒讀到時頁首不該開出空白的新建表單。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { ipManagementKeys } from "../../../queries/ipManagement";
-import { flushChain as flush } from "../../../testUtils";
+import { flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAllocations: vi.fn(),
@@ -43,24 +42,18 @@ vi.mock("../../../components/ErrorState/ErrorState", () => ({
 
 const { default: IpManagementPage } = await import("./IpManagementPage");
 
-let root;
-let host;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 test("三支查詢首載都失敗時顯示錯誤與重試，不顯示成尚未設定；按重試成功後才顯示建立入口", async () => {
   mocks.listAllocations

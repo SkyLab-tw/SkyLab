@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import LoginPage from "./LoginPage";
+import { host, root, setupRoot } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getLoginMethods: vi.fn(),
@@ -41,21 +41,11 @@ vi.mock("./views/RegisterView", () => ({ default: () => null }));
 vi.mock("./views/ResetView", () => ({ default: () => null }));
 vi.mock("./views/DeviceApprovalView", () => ({ default: () => null }));
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 function renderPage(props) {
   act(() => {

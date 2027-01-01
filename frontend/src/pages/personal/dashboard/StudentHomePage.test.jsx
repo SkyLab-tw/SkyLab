@@ -1,9 +1,8 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { flush } from "../../../testUtils";
+import { beforeEach, expect, it, vi } from "vitest";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const courses = { listSchedule: vi.fn() };
 const resources = { list: vi.fn(), get: vi.fn(), start: vi.fn(), shutdown: vi.fn() };
@@ -26,16 +25,11 @@ const { sessionDayLabel } = await import("./CourseTicket");
 const { createTestQueryClient, withQueryClient } = await import("../../../queries/testing");
 const { resourceKeys } = await import("../../../queries/resources");
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   localStorage.clear();
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 it("renders the home overview from the schedule, resources and quick templates only", async () => {
   courses.listSchedule.mockResolvedValue([

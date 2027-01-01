@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import AuditPage from "./AuditPage";
 import { createQueryClient } from "../../../queries/queryClient";
 import { withQueryClient } from "../../../queries/testing";
-import { deferred, flushLong as flush, typeIntoAsync as setDate } from "../../../testUtils";
+import { deferred, flushLong as flush, host, root, setupRoot, typeIntoAsync as setDate } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -44,8 +43,6 @@ function statsWith(total) {
   return { total, danger: 0, login_failed: 0, active_users: 0 };
 }
 
-let host;
-let root;
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 
 /* happy-dom 沒有版面：指定表格區（data-guide="audit-table"）的寬度，useTableFit 才會收欄 */
@@ -58,21 +55,17 @@ function setTableWidth(width) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.list.mockResolvedValue({ data: [], count: 0 });
   mocks.actions.mockResolvedValue([]);
   mocks.users.mockResolvedValue([]);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   else delete HTMLElement.prototype.clientWidth;
 });
+
+setupRoot();
 
 function dateInputs() {
   return [...host.querySelectorAll('input[type="date"]')];

@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 import PasswordRules from "./PasswordRules";
 import { WINDOWS_PASSWORD_RULES } from "../../utils/windowsPassword";
 import { PASSWORD_RULES } from "../../utils/passwordPolicy";
 import translations from "../../locales/zh-TW/common.json";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -15,17 +15,7 @@ vi.mock("react-i18next", () => ({
   }),
 }));
 
-let host, root;
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const render = (password) =>
   act(() => root.render(<PasswordRules password={password} rules={WINDOWS_PASSWORD_RULES} />));

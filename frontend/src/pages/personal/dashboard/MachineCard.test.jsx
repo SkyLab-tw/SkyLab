@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 vi.mock("react-i18next", async (original) => ({ ...await original(),
   useTranslation: () => ({ t: (key) => key, i18n: { language: "zh-TW" } }),
@@ -9,22 +8,11 @@ vi.mock("react-i18next", async (original) => ({ ...await original(),
 vi.mock("./MachineTerminal", () => ({ default: () => null }));
 
 import MachineCard from "./MachineCard";
+import { host, root, setupRoot } from "../../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderCard(machine, props = {}) {
   await act(async () => {

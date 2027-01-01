@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
@@ -10,32 +9,26 @@ import {
   useCloudflareConfigQuery,
   useCloudflareDnsRecordsQuery,
 } from "./cloudflare";
-import { deferred, flush } from "../testUtils";
+import { deferred, flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getConfig: vi.fn(), listDnsRecords: vi.fn() }));
 vi.mock("../services/cloudflare", () => ({
   CloudflareService: { getConfig: mocks.getConfig, listDnsRecords: mocks.listDnsRecords },
 }));
 
-let host;
-let root;
 let client;
 let seen;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 describe("useCloudflareDnsRecordsQuery", () => {
   function Probe({ zoneId }) {

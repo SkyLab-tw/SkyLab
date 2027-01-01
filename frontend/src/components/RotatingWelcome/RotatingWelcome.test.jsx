@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 // 模擬 lazyLocaleBackend：只有已載入的語言能取到自己的翻譯，
@@ -49,11 +48,9 @@ vi.mock("react-i18next", async (importOriginal) => ({
 }));
 
 import RotatingWelcome from "./RotatingWelcome";
+import { host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
-let host;
-let root;
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -61,16 +58,13 @@ beforeEach(() => {
   fake.state.loaded = new Set(["zh-TW|login"]);
   fake.state.loadCalls = [];
   fake.state.pending = [];
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 const shown = () => host.querySelector("span[lang]");
 

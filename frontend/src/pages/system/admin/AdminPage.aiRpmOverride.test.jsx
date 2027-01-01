@@ -4,12 +4,11 @@
    無限制送 0、管理者不顯示也不送、清單標記合成一顆、後端 422 時不關對話框 */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import AdminPage, { buildUserPayload } from "./AdminPage";
 import { withQueryClient } from "../../../queries/testing";
-import { flush, setNativeValue as typeInto } from "../../../testUtils";
+import { flush, host, root, setNativeValue as typeInto, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -64,25 +63,15 @@ const STUDENT = {
 };
 const DEFAULTS = { ai_rpm_student: 10, ai_rpm_teacher: 30, ai_max_in_progress: 3 };
 
-let root;
-let host;
-
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: true, approval_required: false, google_signup_enabled: true });
   mocks.listPendingRegistrations.mockResolvedValue({ data: [] });
   mocks.listAll.mockResolvedValue({ data: [ME, STUDENT], count: 2, truncated: false });
   mocks.getGlobal.mockResolvedValue(DEFAULTS);
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const dialog = () => document.body.querySelector("[role='dialog']");
 const section = () => dialog().querySelector('[data-guide="admin-user-ai-quota"]');

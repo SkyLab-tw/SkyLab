@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const { setLanguage, i18nState } = vi.hoisted(() => ({
@@ -20,23 +19,19 @@ vi.mock("react-i18next", async (importOriginal) => ({
 }));
 
 import { LanguagePicker } from "./wizardParts";
+import { host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
-let host;
-let root;
-
 beforeEach(() => {
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
   setLanguage.mockClear();
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 function checkedLang() {
   return host.querySelector('button[aria-pressed="true"]').getAttribute("lang");

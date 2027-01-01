@@ -1,19 +1,16 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { CoursesService } from "../../../services/courses";
 import { withQueryClient } from "../../../queries/testing";
 import StudentCoursesPage from "./StudentCoursesPage";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const translation = { t: (key) => key, i18n: { language: "zh-TW" } };
 vi.mock("react-i18next", async (original) => ({ ...await original(),
   useTranslation: () => translation,
 }));
-
-let host, root;
 
 async function render() {
   await act(async () => {
@@ -25,18 +22,14 @@ async function render() {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.spyOn(CoursesService, "listClasses").mockResolvedValue([{ id: "class-1", title: "Course" }]);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
+
+setupRoot();
 
 test("課表載入成功但沒有這門課時才標成未排課", async () => {
   vi.spyOn(CoursesService, "listSchedule").mockResolvedValue([]);

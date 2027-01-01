@@ -1,15 +1,13 @@
 // @vitest-environment happy-dom
 import { act, useRef, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import useAutoGrowTextarea from "./useAutoGrowTextarea";
+import { host, root, setupRoot } from "../testUtils";
 
 /* happy-dom 不排版：內容高度、含框寬度、有沒有版面（offsetParent）都由測試指定。
    內容高度可以依當下的 overflow-y 回傳不同值，模擬「冒出捲軸、字被擠到下一行」 */
 const MAX = 168;
-let host;
-let root;
 let measure;
 let outerWidth;
 let visible;
@@ -20,7 +18,6 @@ let setActive;
 const originalResizeObserver = globalThis.ResizeObserver;
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   measure = () => 36;
   outerWidth = 300;
   visible = true;
@@ -43,19 +40,16 @@ beforeEach(() => {
     configurable: true,
     get() { return visible ? document.body : null; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   delete HTMLTextAreaElement.prototype.scrollHeight;
   delete HTMLTextAreaElement.prototype.offsetWidth;
   delete HTMLTextAreaElement.prototype.offsetParent;
   globalThis.ResizeObserver = originalResizeObserver;
 });
+
+setupRoot();
 
 function Harness({ initialActive = true }) {
   const ref = useRef(null);

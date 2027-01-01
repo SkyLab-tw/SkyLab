@@ -7,12 +7,11 @@
  */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import AdminPage from "./AdminPage";
 import { withQueryClient } from "../../../queries/testing";
-import { flush, setNativeValue as typeInto } from "../../../testUtils";
+import { flush, host, root, setNativeValue as typeInto, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -43,9 +42,6 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 /* 「新增使用者」按鈕在 PageHeader 的 actions 裡，這裡要用真的 PageHeader */
 vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () => <div data-testid="loading" /> }));
 
-let root;
-let host;
-
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: true, approval_required: false, google_signup_enabled: true });
@@ -57,16 +53,9 @@ beforeEach(() => {
     count: 1,
     truncated: false,
   });
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const buttonByText = (text) => [...host.querySelectorAll("button")].find((button) => button.textContent.includes(text));
 const dialog = () => document.body.querySelector("[role='dialog']");

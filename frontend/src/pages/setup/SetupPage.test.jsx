@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import SetupPage from "./SetupPage";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
-import { deferred, flushChain as flush, typeInto } from "../../testUtils";
+import { deferred, flushChain as flush, host, root, setupRoot, typeInto } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   status: null,
@@ -124,14 +123,11 @@ const INSTALL_SUCCEEDED = {
   log: "",
 };
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
   sessionStorage.clear();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.status = {
     completed: false,
     steps: { admin: true, proxmox: true, subnet: true, gateway: true, platform_entry: false },
@@ -142,17 +138,14 @@ beforeEach(() => {
   mocks.getGateway.mockResolvedValue(GATEWAY_CONFIG);
   mocks.getGatewayInstallStatus.mockResolvedValue(INSTALL_SUCCEEDED);
   mocks.getPlatformEntry.mockResolvedValue(ENTRY);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
   client = createTestQueryClient();
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 async function renderPage() {
   await act(async () => {

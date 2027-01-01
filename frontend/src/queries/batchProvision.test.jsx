@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
@@ -9,15 +8,13 @@ import {
   useAllBatchProvisionQuery,
   useBatchProvisionCacheUpdater,
 } from "./batchProvision";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ listAll: vi.fn(), getRecurrencePreview: vi.fn() }));
 vi.mock("../services/batchProvision", () => ({
   BatchProvisionService: { listAll: mocks.listAll, getRecurrencePreview: mocks.getRecurrencePreview },
 }));
 
-let host;
-let root;
 let seen;
 
 /* useQuery 的結果是存取追蹤的：欄位要在 render 期間讀過，資料變了才會重繪 */
@@ -30,16 +27,9 @@ function ListProbe({ params }) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("batchProvisionKeys", () => {
   test("list keys differ by params; preview keys stringify the job id", () => {

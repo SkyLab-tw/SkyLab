@@ -14,13 +14,12 @@
  */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import AiApiPage from "./AiApiPage";
-import { advance } from "../../../testUtils";
+import { advance, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMyCredentials: vi.fn(),
@@ -64,25 +63,18 @@ const PENDING_REQUEST = Object.freeze({
   created_at: "2026-10-20T00:00:00Z",
 });
 
-let root;
-let host;
-
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
   notifyManager.setScheduler((cb) => cb());
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   notifyManager.setScheduler((cb) => setTimeout(cb, 0));
   vi.useRealTimers();
 });
+
+setupRoot();
 
 describe("AiApiPage：金鑰清單首載失敗、申請有待審", () => {
   test("背景輪詢重試期間錯誤畫面維持，不閃回載入畫面", async () => {

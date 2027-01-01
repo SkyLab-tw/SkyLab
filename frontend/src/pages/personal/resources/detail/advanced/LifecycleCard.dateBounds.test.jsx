@@ -6,9 +6,8 @@
  * 不受一年上限限制，不套 max。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { flush } from "../../../../../testUtils";
+import { flush, root, setupRoot } from "../../../../../testUtils";
 
 const { resources, specs, i18n, auth } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -31,17 +30,12 @@ vi.mock("./SharingCard", () => ({ default: () => null }));
 const { default: AdvancedSettingsTab } = await import("../AdvancedSettingsTab");
 const { withQueryClient } = await import("../../../../../queries/testing");
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   specs.listMy.mockResolvedValue({ data: [] });
   specs.create.mockResolvedValue({ id: "s9" });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 const machine = (extra = {}) => ({
   vmid: 105, name: "lab-01", type: "lxc", status: "stopped", access_role: "owner", can_manage: true,

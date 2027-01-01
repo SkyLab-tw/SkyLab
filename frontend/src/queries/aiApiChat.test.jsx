@@ -1,17 +1,14 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { aiApiChatKeys, apiKeyFingerprint, useAiModelsQuery } from "./aiApiChat";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ listModels: vi.fn() }));
 vi.mock("../services/aiApiChat", () => ({ AiApiChatService: { listModels: mocks.listModels } }));
 
-let host;
-let root;
 let client;
 let seen;
 
@@ -28,17 +25,10 @@ function Probe({ apiKey }) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("apiKeyFingerprint", () => {
   test("is stable per key, differs between keys and never contains the key", () => {

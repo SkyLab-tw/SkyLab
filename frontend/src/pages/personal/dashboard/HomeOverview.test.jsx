@@ -1,15 +1,14 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { recordMachineUse } from "../../../services/recentMachines";
 import HomeOverview from "./HomeOverview";
+import { host, root, setupRoot } from "../../../testUtils";
 
 vi.mock("react-i18next", async (original) => ({ ...await original(),
   useTranslation: () => ({ t: (key) => key, i18n: { language: "zh-TW" } }),
 }));
-let host, root;
 const defaults = { courses: [], resources: [], templates: [], templatesLoading: false,
   openingMachineId: null, onOpenMachine: vi.fn(), todayLabel: "9/17" };
 function Location() { const location = useLocation(); return <output data-create={Boolean(location.state?.create)}>{location.pathname}</output>; }
@@ -17,14 +16,10 @@ async function render(props = {}) {
   await act(async () => root.render(<MemoryRouter><HomeOverview {...defaults} {...props} /><Location /></MemoryRouter>));
 }
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   localStorage.clear();
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 const allCoursesButton = () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("HomeOverview.allCourses"));
 

@@ -7,13 +7,12 @@
  */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import TemplatesPage from "./TemplatesPage";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -62,24 +61,17 @@ const template = (overrides) => ({
   ...overrides,
 });
 
-let root;
-let host;
-
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.auth.user = { id: "teacher-1", role: "teacher" };
   notifyManager.setScheduler((cb) => cb());
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   notifyManager.setScheduler((cb) => setTimeout(cb, 0));
 });
+
+setupRoot();
 
 const menuButtonOf = (name) =>
   [...host.querySelectorAll("tr")].find((tr) => tr.textContent.includes(name)).querySelector('[data-guide="templates-menu"]');

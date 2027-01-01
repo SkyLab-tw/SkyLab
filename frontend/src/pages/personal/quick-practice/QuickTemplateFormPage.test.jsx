@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 
 const { service, toast, i18n } = vi.hoisted(() => ({
   service: { getTemplate: vi.fn(), launch: vi.fn() },
@@ -20,17 +19,12 @@ vi.mock("../../../hooks/useToast", () => ({ useToast: () => toast }));
 
 import QuickTemplateFormPage from "./QuickTemplateFormPage";
 import { withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 function templateFixture() {
   const nodes = [1, 2, 3].map((n) => ({

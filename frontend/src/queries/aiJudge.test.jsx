@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -20,6 +19,7 @@ import {
   useAiJudgeSessionMessagesQuery,
   useAiJudgeSessionsQuery,
 } from "./aiJudge";
+import { root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listSessions: vi.fn(),
@@ -34,29 +34,23 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../services/aiJudge", () => ({ AiJudgeService: mocks }));
 
-let host;
-let root;
 let seen;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   /* 同步通知：讀取結果在同一個 act 裡就反映到 probe（假 timer 也適用） */
   notifyManager.setScheduler((callback) => callback());
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   notifyManager.setScheduler((callback) => setTimeout(callback, 0));
   vi.useRealTimers();
 });
+
+setupRoot();
 
 async function render(ui) {
   await act(async () => { root.render(withQueryClient(ui, client)); });

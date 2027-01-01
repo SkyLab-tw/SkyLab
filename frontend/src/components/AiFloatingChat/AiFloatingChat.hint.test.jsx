@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, afterEach, expect, test, vi } from "vitest";
 import AiFloatingChat from "./AiFloatingChat";
@@ -10,6 +9,7 @@ import { AiTemplateRecommendationApi } from "../../services/aiTemplateRecommenda
 import translations from "../../locales/zh-TW/components.json";
 import { USER_GUIDE_START_EVENT } from "../UserGuide/routeGuides";
 import { withQueryClient } from "../../queries/testing";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { id: "hint-student" } }) }));
 vi.mock("react-i18next", async (importOriginal) => ({ ...await importOriginal(), useTranslation: () => ({ t: (key) => translations[key] ?? key }) }));
@@ -19,7 +19,6 @@ vi.mock("../../services/aiAssistant", async (importOriginal) => ({
   AiAssistantService: { surfaces: vi.fn().mockResolvedValue([]), chat: vi.fn() }, matchSurface: () => null,
 }));
 vi.mock("../OctoPet/OctoPet", () => ({ default: () => <span /> }));
-let host, root;
 function Harness() {
   const [open, setOpen] = useState(false);
   return <LayoutContext.Provider value={{ requestForm: null, surface: null, requestSubmission: null }}>
@@ -27,14 +26,15 @@ function Harness() {
   </LayoutContext.Provider>;
 }
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers(); vi.clearAllMocks(); localStorage.clear(); sessionStorage.clear();
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-  host = document.createElement("div"); document.body.append(host); root = createRoot(host);
+    
 });
 afterEach(async () => {
-  await act(async () => root.unmount()); host.remove(); vi.useRealTimers();
+    vi.useRealTimers();
 });
+
+setupRoot();
 async function render() {
   await act(async () => root.render(withQueryClient(<MemoryRouter initialEntries={["/my-resources"]}><Harness /></MemoryRouter>)));
   await act(async () => vi.advanceTimersByTimeAsync(1500));

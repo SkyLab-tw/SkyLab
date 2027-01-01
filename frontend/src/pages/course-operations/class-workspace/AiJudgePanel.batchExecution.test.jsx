@@ -2,7 +2,6 @@
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { TeacherReviewTab } from "./AiJudgePanel";
@@ -10,9 +9,8 @@ import { AiJudgeService } from "../../../services/aiJudge";
 import { ConfirmProvider } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { toast } from "sonner";
+import { host as container, root, setupRoot } from "../../../testUtils";
 
-let root;
-let container;
 let queryClient;
 const pending = (id) => ({
   run_batch_id: id, status: "pending", summary: { targets: 100, completed: 0, failed: 0 },
@@ -33,19 +31,16 @@ beforeEach(() => {
   vi.spyOn(AiJudgeService, "listSessionRunBatches").mockResolvedValue([]);
   vi.spyOn(AiJudgeService, "getSessionRunBatch").mockRejectedValue({ status: 404 });
   vi.spyOn(AiJudgeService, "createSessionScriptSetRun").mockRejectedValue({ status: 408, timeout: true });
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  root = createRoot(container);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  container.remove();
   vi.useRealTimers();
   notifyManager.setScheduler((callback) => setTimeout(callback, 0));
   queryClient.clear();
   vi.restoreAllMocks();
 });
+
+setupRoot();
 
 async function flush(ms = 50) {
   await act(async () => { await vi.advanceTimersByTimeAsync(ms); });

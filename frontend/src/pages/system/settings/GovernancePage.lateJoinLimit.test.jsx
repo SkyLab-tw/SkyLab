@@ -4,14 +4,13 @@
  * 0 是合法值（只有管理員能補加），表單要照原樣顯示 0、不能當成空白；改值後存檔要把數字送出去。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import en from "../../../locales/en/system.json";
 import ja from "../../../locales/ja/system.json";
 import zhTW from "../../../locales/zh-TW/system.json";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { flushLong as flush, typeIntoAsync as typeInto } from "../../../testUtils";
+import { flushLong as flush, host, root, setupRoot, typeIntoAsync as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -72,23 +71,13 @@ function governanceConfig(overrides = {}) {
   };
 }
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   /* 存檔回傳送出去的內容，跟後端存好後回整份設定一樣 */
   mocks.updateConfig.mockImplementation(async (payload) => ({ ...payload }));
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderPage(config) {
   mocks.getConfig.mockResolvedValue(config);

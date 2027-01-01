@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import BatchActionBar from "./BatchActionBar";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   batchActionInChunks: vi.fn(),
@@ -59,9 +58,6 @@ vi.mock("../../../components/PowerMenu/PowerMenu", () => ({
   ),
 }));
 
-let root;
-let host;
-
 async function renderBar(selected) {
   await act(async () => {
     root.render(
@@ -80,16 +76,9 @@ async function clickButton(label) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("BatchActionBar 失敗提示", () => {
   test("部分失敗時把後端逐台原因帶進錯誤提示，同一原因只列一次", async () => {

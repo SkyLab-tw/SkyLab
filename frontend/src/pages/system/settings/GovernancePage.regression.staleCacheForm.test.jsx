@@ -6,13 +6,12 @@
  * 舊版（ce7675b9^ GovernancePage.jsx:124-145）每次進頁都 getConfig() 後才填表，一定是最新值。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "../../../queries/queryClient";
 import { withQueryClient } from "../../../queries/testing";
 import { governanceKeys } from "../../../queries/governance";
-import { flushLong as flush } from "../../../testUtils";
+import { flushLong as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -36,25 +35,19 @@ vi.mock("react-i18next", async (importOriginal) => ({
 
 const { default: GovernancePage } = await import("./GovernancePage");
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   /* 與正式環境相同：離開頁面後快取留著（gcTime 預設 5 分鐘），回來時已過 staleTime 要重抓 */
   client = createQueryClient({ queries: { retry: false, staleTime: 0, refetchInterval: false } });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 function concurrencyInput() {
   const label = [...host.querySelectorAll("label")]

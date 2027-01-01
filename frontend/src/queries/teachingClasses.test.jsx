@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createQueryClient } from "./queryClient";
 import { createTestQueryClient, withQueryClient } from "./testing";
@@ -12,7 +11,7 @@ import {
   useTeachingClassesQuery,
   useTeachingClassQuery,
 } from "./teachingClasses";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), provisionStatus: vi.fn(), reconcile: vi.fn() }));
 vi.mock("../services/teachingClasses", () => ({
@@ -21,22 +20,13 @@ vi.mock("../services/teachingClasses", () => ({
   },
 }));
 
-let host;
-let root;
 let seen;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 /* 全站預設（staleTime 5 秒）但不靠視窗焦點重抓，才看得出「快取還新鮮時會不會重抓」 */
 function siteDefaultClient() {

@@ -4,7 +4,6 @@
  * 與批量列「會略過 N 台未運行的機器」的提示一致，不把略過的機器算進送出台數。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const toastMock = vi.hoisted(() => ({ success: vi.fn(), info: vi.fn(), error: vi.fn() }));
@@ -24,28 +23,22 @@ vi.mock("../../../components/Switch/Switch", () => ({ default: () => null }));
 vi.mock("../../../components/Pagination/Pagination", () => ({ default: () => null }));
 
 import { TablesSection } from "./DataSections";
-
-let host;
-let root;
+import { host, root, setupRoot } from "../../../testUtils";
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   toastMock.success.mockReset();
   toastMock.info.mockReset();
   toastMock.error.mockReset();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+setupRoot();
 
 test("全選含未運行機器後按關機，只對運行中的機器計數", async () => {
   await act(async () => root.render(<TablesSection />));

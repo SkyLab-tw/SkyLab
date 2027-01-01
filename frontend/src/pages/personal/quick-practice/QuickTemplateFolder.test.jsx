@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import QuickTemplateFolder from "./QuickTemplateFolder";
 import styles from "./QuickTemplateFolder.module.scss";
+import { host, root, setupRoot } from "../../../testUtils";
 
 vi.mock("react-i18next", async (original) => ({ ...await original(),
   useTranslation: () => ({
@@ -12,18 +12,11 @@ vi.mock("react-i18next", async (original) => ({ ...await original(),
   }),
 }));
 
-let host, root;
 async function render(template) {
   await act(async () => root.render(<QuickTemplateFolder template={template} onOpen={() => {}} />));
 }
 
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 it("renders no description box when there is no description, so the spec row still sticks to the bottom", async () => {
   await render({

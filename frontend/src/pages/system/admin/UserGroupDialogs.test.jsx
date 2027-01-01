@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { GroupManagerDialog, GroupPickDialog } from "./UserGroupDialogs";
-import { flush } from "../../../testUtils";
+import { flush, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   create: vi.fn(),
@@ -33,9 +32,6 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({
   useConfirm: () => mocks.confirm,
 }));
 
-let root;
-let host;
-
 function group(id, name) {
   return { id, name, member_count: 2, student_count: 2, created_at: "2026-09-01T00:00:00Z" };
 }
@@ -50,10 +46,6 @@ function buttonByText(text, scope = dialog()) {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
   mocks.confirm.mockResolvedValue(true);
   mocks.rename.mockResolvedValue({ id: "g1", name: "資管四甲" });
   mocks.create.mockResolvedValue({ id: "g2", name: "新群組" });
@@ -61,10 +53,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 describe("GroupManagerDialog rename", () => {
   test("opening rename after a background refresh uses the current name, not the mount-time name", async () => {

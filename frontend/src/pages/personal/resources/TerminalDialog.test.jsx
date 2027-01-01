@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const { state, i18n, toast } = vi.hoisted(() => ({
@@ -67,6 +66,7 @@ vi.mock("../../../components/Modal/Modal", () => ({
 }));
 
 import TerminalDialog from "./TerminalDialog";
+import { host, root, setupRoot } from "../../../testUtils";
 
 class FakeWebSocket {
   static OPEN = 1;
@@ -93,9 +93,7 @@ class FakeResizeObserver {
   trigger() { this.callback([], this); }
 }
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   vi.stubGlobal("WebSocket", FakeWebSocket);
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
@@ -107,16 +105,13 @@ beforeEach(() => {
   state.writeCallbacks = [];
   state.resizeObservers = [];
   i18n.i18n.language = "zh-TW";
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 function binary(text) {
   return new TextEncoder().encode(text).buffer;

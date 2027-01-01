@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
@@ -14,7 +13,7 @@ import {
   useMyAiRequestsQuery,
   useMyAiUsageQuery,
 } from "./aiApi";
-import { deferred, flush } from "../testUtils";
+import { deferred, flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMyRequests: vi.fn(),
@@ -27,8 +26,6 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../services/aiApi", () => ({ AiApiService: mocks }));
 
-let host;
-let root;
 let client;
 let seen;
 
@@ -38,17 +35,10 @@ function render(ui) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 /* useQuery 的結果是存取追蹤的：欄位要在 render 期間讀過，資料變了才會重繪（頁面本來就是這樣用） */
 function MineProbe() {

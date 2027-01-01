@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
-import { flushChain as flush } from "../../../testUtils";
+import { flushChain as flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getSystemHealth: vi.fn(),
@@ -44,13 +43,10 @@ const HEALTH = {
   ],
 };
 
-let host;
-let root;
 let originalClientWidth;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   /* 任務明細預設收起：測試要看表格，先記成展開 */
   window.localStorage.setItem("skylab.monitoringHealthOpen", "1");
   /* happy-dom 沒有版面：包著表格的那一層（.tableScroll）當成手機寬（約 325px） */
@@ -59,18 +55,15 @@ beforeEach(() => {
     configurable: true,
     get() { return this.firstElementChild?.tagName === "TABLE" ? 325 : 0; },
   });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
   window.localStorage.removeItem("skylab.monitoringHealthOpen");
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   else delete HTMLElement.prototype.clientWidth;
 });
+
+setupRoot();
 
 const cardCells = (row) => [...row.children].filter((td) => !td.hasAttribute("data-card-part"));
 

@@ -1,9 +1,8 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import zhTWCommon from "../../../locales/zh-TW/common.json";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   vmRequests: { advise: vi.fn(), create: vi.fn() },
@@ -62,9 +61,7 @@ async function renderForm() {
   await flush();
 }
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.availabilityDraft = null;
   mocks.availabilityProps = null;
@@ -73,11 +70,8 @@ beforeEach(() => {
   mocks.resources.listLxcOsImages.mockResolvedValue([]);
   mocks.resources.listVmOsTemplates.mockResolvedValue([{ vmid: 9001, name: "ubuntu-24.04", node: "pve1", disk_gb: 20 }]);
   mocks.policies.getUsernameRules.mockResolvedValue({ max_length: 32, reserved_prefixes: [] });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 /* React 受控欄位要透過原生 setter 改值再丟事件，onChange 才收得到 */
 function typeInto(element, value) {

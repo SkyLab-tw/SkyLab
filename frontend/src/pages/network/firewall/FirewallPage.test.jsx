@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act, useEffect, useRef, useState } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import FirewallPage from "./FirewallPage";
 import { firewallKeys } from "../../../queries/firewall";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { deferred, flush } from "../../../testUtils";
+import { deferred, flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getTopology: vi.fn(),
@@ -131,8 +130,6 @@ vi.mock("./nodes/VMNode", () => ({ default: () => null }));
 vi.mock("./nodes/GroupNode", () => ({ default: () => null }));
 vi.mock("./edges/ConnectionEdge", () => ({ default: () => null }));
 
-let root;
-let host;
 let client;
 
 /* 等 debounce（600ms）或離場動畫（220ms）跑完 */
@@ -182,22 +179,15 @@ async function renderPage() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   localStorage.clear();
   mocks.userId = "user-a";
   mocks.detailPanelProps = undefined;
   mocks.dialogProps = undefined;
   mocks.saveLayout.mockResolvedValue({});
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("FirewallPage topology loading", () => {
   test("an older topology response arriving after a newer one is ignored", async () => {

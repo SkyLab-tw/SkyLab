@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import Tabs from "./Tabs";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("../MIcon", () => ({ default: ({ name }) => <i data-icon={name} /> }));
 
@@ -13,8 +13,6 @@ const OPTIONS = [
   { value: "users", label: "使用者用量" },
 ];
 
-let host;
-let root;
 let changes;
 
 function Harness({ initial = "models", options = OPTIONS }) {
@@ -23,17 +21,10 @@ function Harness({ initial = "models", options = OPTIONS }) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   changes = [];
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const tabs = () => [...host.querySelectorAll('[role="tab"]')];
 const press = (key) => act(() => {

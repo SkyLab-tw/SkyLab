@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 /** 我的資源的搜尋：機器列、群組、建立中的申請一起篩；機器列維持後端給的順序 */
 
@@ -31,8 +30,6 @@ vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => nul
 vi.mock("../../../components/QuotaUsageBar/QuotaUsageBar", () => ({ default: () => null }));
 vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ default: () => null }));
 
-let root;
-let host;
 let client;
 
 async function renderPage() {
@@ -68,22 +65,18 @@ beforeEach(() => {
   vi.resetAllMocks();
   window.localStorage.clear();
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.list.mockResolvedValue(RESOURCES);
   mocks.listMySessions.mockResolvedValue([]);
   mocks.listRequests.mockResolvedValue({ data: [
     { id: "q1", hostname: "lab-pending", status: "pending", resource_type: "lxc", vmid: null },
   ] });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   window.localStorage.clear();
 });
+
+setupRoot();
 
 describe("ResourcesPage search", () => {
   test("searching filters machines, groups and creating rows together, keeping order", async () => {

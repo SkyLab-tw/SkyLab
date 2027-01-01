@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import LoginPreflightPage from "./LoginPreflightPage";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
-import { advance } from "../../testUtils";
+import { advance, host, root, setupRoot } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   preflight: vi.fn(),
@@ -45,27 +44,21 @@ const RESULT_AT = 900;
 const SETTLED_AT = RESULT_AT + 6 * 260;
 const FINISH_AT = SETTLED_AT + 700;
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
   mocks.user = { role: "admin" };
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<LoginPreflightPage />, client)); });

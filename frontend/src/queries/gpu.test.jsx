@@ -1,19 +1,16 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { gpuKeys, useGpuCacheUpdater, useGpuMappingsQuery, useGpuOptionsQuery } from "./gpu";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ listOptions: vi.fn(), listMappings: vi.fn() }));
 vi.mock("../services/gpu", () => ({
   GpuService: { listOptions: mocks.listOptions, listMappings: mocks.listMappings },
 }));
 
-let host;
-let root;
 let seen;
 
 /* useQuery 的結果是存取追蹤的：欄位要在 render 期間讀過，資料變了才會重繪 */
@@ -32,16 +29,9 @@ function MappingsProbe() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("gpuKeys", () => {
   test("option keys are per params", () => {

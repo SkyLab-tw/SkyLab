@@ -12,8 +12,7 @@
  * 這段期間使用者再按一次只會拿到錯誤。LifecycleCard 撤回延期申請（requestCache.update）是同一個寫法。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 
 const { resources, specRequests, quotas, toastApi, auth, i18n } = vi.hoisted(() => ({
   i18n: { t: (key, opts) => (opts?.value != null ? `${key}:${opts.value}` : key), i18n: { language: "zh-TW" } },
@@ -38,25 +37,16 @@ vi.mock("../../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConf
 import SpecificationsTab from "./SpecificationsTab";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { specChangeRequestKeys } from "../../../../queries/specChangeRequests";
-import { flush } from "../../../../testUtils";
-
-let host, root;
+import { flush, host, root, setupRoot } from "../../../../testUtils";
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   resources.get.mockResolvedValue({ vmid: 300, can_request_spec_change: true });
   resources.getSpecs.mockResolvedValue({ vmid: 300, resource_type: "lxc", cpu_cores: 2, memory_mb: 1024, disk_gb: 8 });
   quotas.getMyUsage.mockResolvedValue(null);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 const ready = {
   id: "r3", vmid: 300, status: "approved", apply_status: "ready",

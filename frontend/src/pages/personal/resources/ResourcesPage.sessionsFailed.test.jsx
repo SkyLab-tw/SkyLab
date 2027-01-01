@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { resourceKeys } from "../../../queries/resources";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 /** session 端點失敗時機器清單仍顯示，但要提示練習機器可能未正確分組，且持續失敗不重複跳 */
 
@@ -33,8 +32,6 @@ vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: () => nul
 vi.mock("../../../components/QuotaUsageBar/QuotaUsageBar", () => ({ default: () => null }));
 vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ default: () => null }));
 
-let root;
-let host;
 let client;
 
 async function renderPage() {
@@ -56,19 +53,15 @@ beforeEach(() => {
   vi.resetAllMocks();
   window.localStorage.clear();
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.list.mockResolvedValue([RESOURCE]);
   mocks.listRequests.mockResolvedValue({ data: [] });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   window.localStorage.clear();
 });
+
+setupRoot();
 
 describe("ResourcesPage sessions failure", () => {
   test("a first-load session failure still lists the machine but announces the grouping may be incomplete", async () => {

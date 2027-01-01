@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   confirmEmailChange: vi.fn(),
@@ -18,24 +17,16 @@ vi.mock("./PageShell", () => ({
 }));
 
 import VerifyEmailChangePage from "./VerifyEmailChangePage";
+import { host, root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
-let host;
-let root;
 
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.user = { id: "user" };
-  host = document.createElement("div");
-  document.body.appendChild(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderAt(url) {
   window.history.replaceState(null, "", url);

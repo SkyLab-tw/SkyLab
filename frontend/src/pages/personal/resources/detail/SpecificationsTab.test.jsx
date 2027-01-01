@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { resources, specRequests, quotas, toastApi, auth, i18n, confirmFn } = vi.hoisted(() => ({
   /* 帶 value 或 error 的文字把值接在 key 後面，斷言看得到插進去的內容 */
@@ -38,9 +37,7 @@ vi.mock("../../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConf
 import SpecificationsTab from "./SpecificationsTab";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { SPEC_APPLY_POLL_INTERVAL, specChangeRequestKeys } from "../../../../queries/specChangeRequests";
-import { flush } from "../../../../testUtils";
-
-let host, root;
+import { flush, host, root, setupRoot } from "../../../../testUtils";
 
 async function render(client = createTestQueryClient()) {
   await act(async () => root.render(withQueryClient(<SpecificationsTab vmid={300} />, client)));
@@ -77,7 +74,6 @@ async function submit() {
 const coresNumberInput = () => host.querySelector('input[type="number"][aria-label="SpecificationsTab.cpuCoresLabel"]');
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   auth.user = { id: "u1", role: "student" };
   resources.get.mockResolvedValue({ vmid: 300, can_request_spec_change: true });
@@ -86,15 +82,9 @@ beforeEach(() => {
   specRequests.listAll.mockResolvedValue({ data: [], count: 0 });
   specRequests.create.mockResolvedValue({ id: "r1", vmid: 300, status: "pending" });
   quotas.getMyUsage.mockResolvedValue(null);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("LXC 沒設核心上限", () => {
   beforeEach(() => {

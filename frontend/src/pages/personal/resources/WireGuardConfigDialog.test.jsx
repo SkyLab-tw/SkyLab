@@ -5,8 +5,7 @@
  * 有設定檔之後啟用、延長、中斷、重新產生、移除。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const { service, toastApi, i18n, keygen, download, confirmApi } = vi.hoisted(() => ({
   /* 參數接在 key 後面，測試才看得到插進去的值 */
@@ -40,7 +39,7 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 import WireGuardConfigDialog from "./WireGuardConfigDialog";
 import { withQueryClient } from "../../../queries/testing";
 import { formatShortDateTime } from "../../../utils/formatDate";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const PUBLIC_KEY = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 const PRIVATE_KEY = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
@@ -78,8 +77,6 @@ const CONFIG = {
 
 const K = (name) => `WireGuardConfigDialog.${name}`;
 
-let host;
-let root;
 let onClose;
 
 async function open(...statuses) {
@@ -116,17 +113,10 @@ async function type(input, value) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   onClose = vi.fn();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("沒有設定檔", () => {
   test("先講這是什麼、一次啟用能用多久", async () => {

@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import UserGuide from "./UserGuide";
+import { root, setupRoot } from "../../testUtils";
 
 const state = vi.hoisted(() => ({ user: null, updateUser: vi.fn(), markSeen: vi.fn() }));
 const route = vi.hoisted(() => ({ pathname: "/my-resources/105" }));
@@ -14,11 +14,7 @@ vi.mock("react-router-dom", () => ({
 }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 
-let root;
-let host;
-
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   localStorage.clear();
   sessionStorage.clear();
@@ -30,16 +26,14 @@ beforeEach(() => {
     "<h1>資源詳情</h1><span data-user-guide-slot></span>",
     '<div data-guide="resource-detail-tabs"></div>',
   ].join("");
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(async () => {
-  await act(async () => root.unmount());
   vi.useRealTimers();
   document.body.innerHTML = "";
 });
+
+setupRoot();
 
 test("已看過狀態在等待期間回寫時，接續的導覽仍會打開", async () => {
   /* 上一頁按下一步寫下的接續標記 */

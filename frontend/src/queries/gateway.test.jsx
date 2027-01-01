@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { onlineManager } from "@tanstack/react-query";
 
@@ -18,7 +17,7 @@ import {
   useGatewayServiceConfigQuery,
   usePlatformEntryQuery,
 } from "./gateway";
-import { deferred, flush } from "../testUtils";
+import { deferred, flush, host, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getCertificate: vi.fn(),
@@ -39,26 +38,20 @@ vi.mock("../services/gateway", () => ({
   },
 }));
 
-let host;
-let root;
 let client;
 let seen;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   onlineManager.setOnline(true);
 });
+
+setupRoot();
 
 describe("installPollInterval", () => {
   test("polls every 3 seconds only while an install is running", () => {

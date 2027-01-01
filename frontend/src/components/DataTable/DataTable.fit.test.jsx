@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
@@ -8,6 +7,7 @@ import DataTable, { DataTableCells } from "./DataTable";
 import { baseFeatures } from "./features";
 import { useTableFitContext } from "./TableFitContext";
 import useTableFit, { fitColumns } from "../../hooks/useTableFit";
+import { host, root, setupRoot } from "../../testUtils";
 
 /*
  * 表格窄版收欄（樣式規範「表格」規則四）：表格區不夠寬時依 fold 順序收起次要欄位，
@@ -72,15 +72,12 @@ function FitTable({ fitColumns = FIT_COLUMNS }) {
   );
 }
 
-let host;
-let root;
 let wrapWidth;
 let resizeCallbacks;
 const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
 const originalResizeObserver = globalThis.ResizeObserver;
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   wrapWidth = 0;
   resizeCallbacks = [];
   /* happy-dom 沒有版面，表格區寬度由測試指定；ResizeObserver 換成手動觸發 */
@@ -93,17 +90,14 @@ beforeEach(() => {
     observe() { resizeCallbacks.push(this.callback); }
     disconnect() { resizeCallbacks = resizeCallbacks.filter((callback) => callback !== this.callback); }
   };
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   globalThis.ResizeObserver = originalResizeObserver;
 });
+
+setupRoot();
 
 const headers = () => [...host.querySelectorAll("thead th")].map((th) => th.textContent);
 const colWidths = () => [...host.querySelectorAll("colgroup col")].map((col) => col.style.width);

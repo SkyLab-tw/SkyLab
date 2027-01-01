@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { createColumnHelper, useTable } from "@tanstack/react-table";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test } from "vitest";
 
 import DataTable from "./DataTable";
 import { baseFeatures } from "./features";
+import { host, root, setupRoot } from "../../testUtils";
 
 const columnHelper = createColumnHelper();
 
@@ -42,8 +42,6 @@ const ITEMS = [
   { id: 2, name: "beta", size: 20 },
 ];
 
-let host;
-let root;
 let picked;
 
 function SimpleTable({ items = ITEMS, ...props }) {
@@ -58,17 +56,10 @@ function SimpleTable({ items = ITEMS, ...props }) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   picked = null;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("DataTable", () => {
   test("renders the same markup as a hand-written table: thead/th classes, rows, td classes", async () => {

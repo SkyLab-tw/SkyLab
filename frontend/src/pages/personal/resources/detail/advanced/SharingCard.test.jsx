@@ -5,8 +5,7 @@
  * 快速練習的機器後端不接受轉移（409），卡片不顯示轉移列，共享仍可用。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 const { service, toastApi, navigate } = vi.hoisted(() => ({
   service: {
@@ -54,10 +53,7 @@ vi.mock("../../../../../queries/resources", () => ({
 }));
 
 import SharingCard from "./SharingCard";
-import { flush } from "../../../../../testUtils";
-
-let host;
-let root;
+import { flush, host, root, setupRoot } from "../../../../../testUtils";
 
 async function renderCard(accessRole, resourceOverrides = {}) {
   await act(async () => {
@@ -119,16 +115,12 @@ async function submitShare(email) {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   service.addShare.mockResolvedValue({ message: "ok" });
   service.transferOwnership.mockResolvedValue({ message: "ok" });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 test("owner: transfer keeps the owner's own access by default", async () => {
   await renderCard("owner");

@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { act, useRef, useState } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 import ListboxPopover, { LISTBOX_MAX_HEIGHT } from "./ListboxPopover";
+import { root, setupRoot } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -13,19 +13,7 @@ const OPTIONS = [
   { value: "w4", label: "第 4 週" },
 ];
 
-let host;
-let root;
-
-beforeEach(() => {
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 function Harness({ onSelect, onClose: onCloseSpy, value = "w2" }) {
   const anchorRef = useRef(null);

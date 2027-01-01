@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({ getMyUsage: vi.fn() }));
 
@@ -19,15 +18,13 @@ vi.mock("../../services/quotas", () => ({ QuotasService: { getMyUsage: mocks.get
 import QuotaUsageBar from "./QuotaUsageBar";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import { quotaKeys } from "../../queries/quotas";
-import { flush } from "../../testUtils";
+import { flush, host, root, setupRoot } from "../../testUtils";
 
 const usage = {
   used_cpu_cores: 2, used_memory_mb: 2048, used_disk_gb: 20, used_instances: 1,
   quota: { max_cpu_cores: 8, max_memory_mb: 8192, max_disk_gb: 100, max_instances: 4 },
 };
 
-let host;
-let root;
 let client;
 
 async function render() {
@@ -53,18 +50,11 @@ function fillClasses() {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("renders nothing until the usage arrives, then the meters", async () => {
   let resolveUsage;

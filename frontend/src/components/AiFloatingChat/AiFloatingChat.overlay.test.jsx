@@ -1,12 +1,12 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import AiFloatingChat from "./AiFloatingChat";
 import { LayoutContext } from "../../layout/layoutContext";
 import translations from "../../locales/zh-TW/components.json";
 import { withQueryClient } from "../../queries/testing";
+import { host, root, setupRoot } from "../../testUtils";
 
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { id: "overlay-teacher" } }) }));
 vi.mock("react-i18next", async (importOriginal) => ({ ...await importOriginal(), useTranslation: () => ({ t: (key) => translations[key] ?? key }) }));
@@ -17,24 +17,14 @@ vi.mock("../../services/aiAssistant", async (importOriginal) => ({
 }));
 vi.mock("../OctoPet/OctoPet", () => ({ default: () => <span /> }));
 
-let host;
-let root;
-
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   localStorage.clear();
   sessionStorage.clear();
   /* 寬螢幕（≥1440）：平常是並排停靠，不是覆蓋層 */
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderOpen(forceOverlay) {
   await act(async () => root.render(withQueryClient(

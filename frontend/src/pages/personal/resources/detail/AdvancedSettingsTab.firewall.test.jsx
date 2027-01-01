@@ -7,9 +7,8 @@
  * 把 canManage 露出來的替身，這裡只驗分頁的判斷。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { flush } from "../../../../testUtils";
+import { beforeEach, expect, it, vi } from "vitest";
+import { flush, host, root, setupRoot } from "../../../../testUtils";
 
 const { resources, i18n } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -34,20 +33,11 @@ vi.mock("./advanced/SharingCard", () => ({ default: () => null }));
 const { default: AdvancedSettingsTab } = await import("./AdvancedSettingsTab");
 const { withQueryClient } = await import("../../../../queries/testing");
 
-let host, root;
-
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderTab(machine) {
   resources.get.mockResolvedValue(machine);

@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 /**
  * 建立中佔位列：立即模式送出時後端把 start_at 設成送出當下，排進 worker 之前
@@ -38,9 +37,6 @@ vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ defaul
 
 const NOW = new Date("2026-10-29T03:00:00Z");
 
-let root;
-let host;
-
 function approvedRequest(overrides) {
   return {
     id: "req-1",
@@ -70,19 +66,15 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.list.mockResolvedValue([]);
   mocks.listMySessions.mockResolvedValue([]);
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 describe("ResourcesPage creating row", () => {
   test("an immediate request that was just submitted is not shown as overdue", async () => {

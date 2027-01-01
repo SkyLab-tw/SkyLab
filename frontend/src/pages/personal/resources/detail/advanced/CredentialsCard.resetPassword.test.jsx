@@ -5,8 +5,7 @@
  * 還沒生效（要重新開機）才多一句說明。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 const { service, toastApi, i18n, confirmApi } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -42,10 +41,7 @@ vi.mock("../../../../../components/Modal/Modal", () => ({
 
 import CredentialsCard from "./CredentialsCard";
 import { withQueryClient } from "../../../../../queries/testing";
-import { flush } from "../../../../../testUtils";
-
-let host;
-let root;
+import { flush, host, root, setupRoot } from "../../../../../testUtils";
 
 const CREDENTIALS = {
   vmid: 7, resource_type: "qemu", running: true, username: "student",
@@ -82,15 +78,11 @@ async function submit() {
 }
 
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   confirmApi.calls = [];
   confirmApi.result = false;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 test("system-generated: one click, and the card says the password can be seen again on the overview", async () => {
   service.resetPassword.mockResolvedValue({

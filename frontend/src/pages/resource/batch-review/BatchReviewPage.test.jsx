@@ -1,13 +1,12 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
 import BatchReviewPage from "./BatchReviewPage";
 import { batchProvisionKeys } from "../../../queries/batchProvision";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import i18n from "../../../i18n";
-import { deferred, flushLong as flush } from "../../../testUtils";
+import { deferred, flushLong as flush, host, root, setupRoot } from "../../../testUtils";
 
 // en／ja 語系檔用到才載入
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
@@ -76,8 +75,6 @@ function job(id, status, createdAt, classId = `class-${id}`) {
   };
 }
 
-let root;
-let host;
 /* 每個測試自己的 QueryClient；背景刷新在測試裡用 refreshList() 觸發（原本是 useAutoRefresh 的回呼） */
 let client;
 
@@ -96,16 +93,9 @@ function buttonByText(text) {
 beforeEach(() => {
   vi.resetAllMocks();
   client = createTestQueryClient();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("BatchReviewPage", () => {
   test("pending batches older than the newest list window still show up", async () => {

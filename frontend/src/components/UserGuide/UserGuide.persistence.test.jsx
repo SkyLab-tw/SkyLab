@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { beforeEach, afterEach, expect, test, vi } from "vitest";
 import UserGuide from "./UserGuide";
+import { root, setupRoot } from "../../testUtils";
 
 const state = vi.hoisted(() => ({ user: null, updateUser: vi.fn(), markSeen: vi.fn() }));
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => state }));
@@ -12,22 +12,20 @@ vi.mock("react-router-dom", () => ({
   useSearchParams: () => [new URLSearchParams(""), () => {}],
 }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
-let root, host;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   localStorage.clear(); sessionStorage.clear();
   state.user = { id: "u1", role: "student", seen_user_guides: [] };
   state.markSeen.mockReset().mockResolvedValue({ seen_user_guides: ["student-home"] });
   state.updateUser.mockReset();
   document.body.innerHTML = '<h1>Home</h1><span data-user-guide-slot></span><div data-guide="home-schedule"></div>';
-  host = document.createElement("div"); document.body.append(host);
-  root = createRoot(host);
+   
 });
 afterEach(async () => {
-  await act(async () => root.unmount());
   vi.useRealTimers(); document.body.innerHTML = "";
 });
+
+setupRoot();
 async function render() {
   await act(async () => root.render(<UserGuide />));
   await act(async () => vi.advanceTimersByTimeAsync(600));

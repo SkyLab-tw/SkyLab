@@ -5,12 +5,11 @@
  */
 
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import TemplateCloneDialog from "./TemplateCloneDialog";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   clone: vi.fn(),
@@ -32,9 +31,6 @@ const TEMPLATE = Object.freeze({
   node: "pve-a",
   password_settable: false,
 });
-
-let host;
-let root;
 
 async function open() {
   await act(async () => {
@@ -65,16 +61,9 @@ async function submit() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("後端沒給 failed_count 時用請求數與回傳任務數推算失敗筆數", async () => {
   mocks.clone.mockResolvedValue({ tasks: [{}] });

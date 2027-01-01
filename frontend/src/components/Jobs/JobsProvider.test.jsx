@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -8,7 +7,7 @@ import { toast } from "sonner";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import { jobKeys } from "../../queries/jobs";
 import JobsProvider, { useJobs } from "./JobsProvider";
-import { flush } from "../../testUtils";
+import { flush, root, setupRoot } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -72,8 +71,6 @@ vi.mock("./JobDetailDialog", () => ({ default: () => null }));
 
 const RUNNING_KEY = jobKeys.list({ statuses: ["running"], limit: 200, historyDays: 30 });
 
-let host;
-let root;
 let client;
 let ctx;
 let ws;
@@ -105,7 +102,6 @@ function restObserver() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   localStorage.clear();
   mocks.t = (key) => key;
   mocks.confirmLeave.mockResolvedValue(true);
@@ -128,16 +124,13 @@ beforeEach(() => {
   });
   mocks.listReminders.mockResolvedValue([]);
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
 });
+
+setupRoot();
 
 describe("REST fallback for running jobs", () => {
   test("loads running jobs once on mount", async () => {

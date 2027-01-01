@@ -8,9 +8,8 @@
  * 「容器範本」optgroup 不見、老師也選不到平台 LXC 範本（requires_gpu 的判斷同樣失效）。
  */
 import React, { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { flush } from "../../../testUtils";
+import { beforeEach, expect, it, vi } from "vitest";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   vmRequests: { advise: vi.fn(), create: vi.fn() },
@@ -36,9 +35,7 @@ vi.mock("../../../components/AvailabilityPanel/AvailabilityPanel", () => ({ defa
 const { default: RequestFormPage } = await import("./RequestFormPage");
 const { withQueryClient } = await import("../../../queries/testing");
 
-let host, root;
 beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.vmRequests.advise.mockResolvedValue({ resource_type: "vm" });
   mocks.resources.listLxcOsImages.mockResolvedValue([]);
@@ -59,11 +56,8 @@ beforeEach(() => {
     }],
   });
   mocks.templates.catalog.mockResolvedValue({ data: [] });
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+setupRoot();
 
 it("lists the platform LXC templates for a teacher, like the pre-TanStack form did", async () => {
   await act(async () => root.render(withQueryClient(<RequestFormPage onBack={() => {}} />)));

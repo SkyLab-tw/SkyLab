@@ -4,29 +4,16 @@
  * 排在最後一列；疊層示意也要以 Toast 為最上層。
  */
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 vi.mock("../../../contexts/ThemeContext", () => ({
   useTheme: () => ({ theme: "light", style: "glass", primaryColor: null }),
 }));
 
 import { ZIndexSection } from "./FoundationSections";
+import { host, root, setupRoot } from "../../../testUtils";
 
-let host;
-let root;
-
-beforeEach(() => {
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
-});
-
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 test("層級表把 Toast 排在最後，值寫 sonner 預設值", async () => {
   await act(async () => root.render(<ZIndexSection />));

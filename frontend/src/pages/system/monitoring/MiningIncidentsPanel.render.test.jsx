@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -44,23 +43,13 @@ const BASE = {
   detected_at: "2026-10-15T20:12:00Z",
 };
 
-let host;
-let root;
-
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.listExemptions.mockResolvedValue([]);
   mocks.setExemption.mockResolvedValue({ vmid: 10388, exempt: false });
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 async function renderPanel(props = {}) {
   await act(async () => root.render(withQueryClient(

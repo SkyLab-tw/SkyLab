@@ -1,12 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import LoginPage from "./LoginPage";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
-import { advance } from "../../testUtils";
+import { advance, host, root, setupRoot } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getLoginMethods: vi.fn(),
@@ -40,26 +39,20 @@ vi.mock("./views/ResetView", () => ({
 }));
 vi.mock("./views/DeviceApprovalView", () => ({ default: () => null }));
 
-let host;
-let root;
 let client;
 
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   client = createTestQueryClient();
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
 afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
   client.clear();
   vi.useRealTimers();
 });
+
+setupRoot();
 
 async function renderPage() {
   await act(async () => {

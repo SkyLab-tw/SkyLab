@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { withQueryClient } from "../../../queries/testing";
-import { flush } from "../../../testUtils";
+import { flush, host, root, setupRoot } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -35,9 +34,6 @@ vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ defaul
 vi.mock("./TerminalDialog", () => ({ default: ({ resource }) => <div data-dialog="terminal">{resource.name}</div> }));
 vi.mock("./VncDialog", () => ({ default: ({ resource }) => <div data-dialog="vnc">{resource.name}</div> }));
 
-let root;
-let host;
-
 async function renderPage(resources) {
   mocks.list.mockResolvedValue(resources);
   await act(async () => { root.render(withQueryClient(<ResourcesPage />)); });
@@ -51,19 +47,12 @@ function launchButton(name) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.listMySessions.mockResolvedValue([]);
   mocks.listRequests.mockResolvedValue({ data: [] });
   mocks.start.mockResolvedValue({});
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("ResourcesPage 操作欄主鈕", () => {
   test("文字跟著機器狀態換：執行中進入、關機啟動並進入、開機中正在啟動", async () => {

@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import {
@@ -12,15 +11,13 @@ import {
   useTemplateCacheUpdater,
   useTemplatesQuery,
 } from "./templates";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), listAttachments: vi.fn() }));
 vi.mock("../services/templates", () => ({
   TemplatesService: { list: mocks.list, listAttachments: mocks.listAttachments },
 }));
 
-let host;
-let root;
 let seen;
 
 /* useQuery 的結果是存取追蹤的：欄位要在 render 期間讀過，資料變了才會重繪 */
@@ -40,16 +37,9 @@ function AttachmentsProbe({ templateId }) {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("templatesPollInterval", () => {
   test("polls every 4 seconds while a template is creating or updating, otherwise 30 seconds", () => {

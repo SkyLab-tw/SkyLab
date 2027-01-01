@@ -1,17 +1,14 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "./testing";
 import { useMySpecChangeRequestsQuery } from "./specChangeRequests";
-import { flush } from "../testUtils";
+import { flush, root, setupRoot } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ listMy: vi.fn() }));
 vi.mock("../services/specChangeRequests", () => ({ SpecChangeRequestsService: { listMy: mocks.listMy } }));
 
-let host;
-let root;
 let seen;
 
 function Probe() {
@@ -22,16 +19,9 @@ function Probe() {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-  host = document.createElement("div");
-  document.body.append(host);
-  root = createRoot(host);
 });
 
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-});
+setupRoot();
 
 describe("useMySpecChangeRequestsQuery", () => {
   test("取自己的規格調整申請並把 query 的 signal 往下傳給 service", async () => {
