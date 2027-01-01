@@ -389,34 +389,7 @@ def test_create_artifact_set_regenerate_context_mismatch(
     assert exc.value.status_code == 409
 
 
-# ------------------------------------------------------------- approve / rename
-
-
-@pytest.mark.parametrize(
-    ("status", "policy", "review"),
-    [
-        (TeacherJudgeScriptStatus.approved, {"approved": True}, {"approved": True}),
-        (TeacherJudgeScriptStatus.reviewed, {"approved": False}, {"approved": True}),
-        (TeacherJudgeScriptStatus.reviewed, {"approved": True}, {"approved": False}),
-    ],
-)
-def test_approve_artifact_rejections(
-    status: TeacherJudgeScriptStatus,
-    policy: dict[str, Any],
-    review: dict[str, Any],
-) -> None:
-    session = make_session()
-    class_id = uuid.uuid4()
-    row = _artifact(class_id, status=status, policy=policy, review=review)
-    _persist(session, row)
-    with pytest.raises(HTTPException) as exc:
-        svc.approve_artifact(
-            session=session,
-            teaching_class_id=class_id,
-            artifact_id=row.id,
-            approved_by=None,
-        )
-    assert exc.value.status_code == 400
+# ------------------------------------------------------------- rename
 
 
 def test_rename_artifact_blank_name() -> None:
@@ -572,101 +545,6 @@ def test_archived_session_blocks_rename_archive_and_delete() -> None:
     session.refresh(row)
     assert row.trashed_at is None
     assert row.status == TeacherJudgeScriptStatus.approved
-
-
-# ------------------------------------------------------------- legacy approval
-
-
-def test_approve_legacy_reviewed_artifact_activates_its_set() -> None:
-    session = make_session()
-    class_id = uuid.uuid4()
-    workspace = make_script_workspace(session, class_id)
-    set_id = uuid.uuid4()
-    row = _artifact(
-        class_id,
-        status=TeacherJudgeScriptStatus.reviewed,
-        set_id=set_id,
-        session_id=workspace.id,
-    )
-    _persist(session, row)
-
-    approved = svc.approve_artifact(
-        session=session,
-        teaching_class_id=class_id,
-        artifact_id=row.id,
-        approved_by=None,
-    )
-    assert approved.status == "approved"
-    session.refresh(workspace)
-    assert workspace.active_artifact_set_id == set_id
-
-
-def test_approve_waits_until_every_child_of_the_set_is_approved() -> None:
-    session = make_session()
-    class_id = uuid.uuid4()
-    workspace = make_script_workspace(session, class_id)
-    set_id = uuid.uuid4()
-    first = _artifact(
-        class_id,
-        status=TeacherJudgeScriptStatus.reviewed,
-        set_id=set_id,
-        session_id=workspace.id,
-        node_key="web",
-    )
-    second = _artifact(
-        class_id,
-        status=TeacherJudgeScriptStatus.reviewed,
-        set_id=set_id,
-        session_id=workspace.id,
-        node_key="db",
-    )
-    _persist(session, first, second)
-
-    svc.approve_artifact(
-        session=session,
-        teaching_class_id=class_id,
-        artifact_id=first.id,
-        approved_by=None,
-    )
-    session.refresh(workspace)
-    assert workspace.active_artifact_set_id is None
-
-    svc.approve_artifact(
-        session=session,
-        teaching_class_id=class_id,
-        artifact_id=second.id,
-        approved_by=None,
-    )
-    session.refresh(workspace)
-    assert workspace.active_artifact_set_id == set_id
-
-
-def test_approve_old_reviewed_set_does_not_replace_newer_active_set() -> None:
-    session = make_session()
-    class_id = uuid.uuid4()
-    workspace = make_script_workspace(session, class_id)
-    old_set_id = uuid.uuid4()
-    newer_set_id = uuid.uuid4()
-    workspace.active_artifact_set_id = newer_set_id
-    session.add(workspace)
-    session.commit()
-    row = _artifact(
-        class_id,
-        status=TeacherJudgeScriptStatus.reviewed,
-        set_id=old_set_id,
-        session_id=workspace.id,
-    )
-    _persist(session, row)
-
-    approved = svc.approve_artifact(
-        session=session,
-        teaching_class_id=class_id,
-        artifact_id=row.id,
-        approved_by=None,
-    )
-    assert approved.status == "approved"
-    session.refresh(workspace)
-    assert workspace.active_artifact_set_id == newer_set_id
 
 
 def test_japanese_artifact_messages_use_rubric_term() -> None:

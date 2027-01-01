@@ -61,9 +61,6 @@
   "run.artifact_set_not_approved": "腳本組的所有節點腳本都必須通過審查後才能執行。",
 
   "artifact.name_blank": "腳本名稱不可空白。",
-  "artifact.not_reviewed": "只有審查通過的腳本可以核准。",
-  "artifact.policy_check_failed": "腳本未通過安全/品質檢查。",
-  "artifact.ai_review_failed": "腳本未通過 AI reviewer。",
   "artifact.restore_session_unavailable": "這份腳本所屬的檢查在資源回收桶裡或已不存在；請先還原那個檢查，再還原腳本。",
   "artifact.restore_active_set_conflict": "這份腳本屬於檢查目前正在使用的那組腳本，還原會改動正在使用的版本，所以無法還原。",
   "artifact.workspace_not_found": "找不到 Teacher Judge 工作區。",

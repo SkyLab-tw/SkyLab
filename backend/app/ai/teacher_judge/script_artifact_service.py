@@ -835,68 +835,6 @@ def _ensure_artifact_session_active(
     ensure_active(workspace)
 
 
-def approve_artifact(
-    *,
-    session: Session,
-    teaching_class_id: uuid.UUID,
-    artifact_id: uuid.UUID,
-    approved_by: uuid.UUID | None,
-) -> TeacherJudgeScriptArtifactPublic:
-    artifact = get_artifact(
-        session=session,
-        teaching_class_id=teaching_class_id,
-        artifact_id=artifact_id,
-    )
-    _ensure_artifact_session_active(session, artifact)
-    if artifact.status != TeacherJudgeScriptStatus.reviewed:
-        raise HTTPException(status_code=400, detail=t("artifact.not_reviewed"))
-    if artifact.policy_check_result_json.get("approved") is not True:
-        raise HTTPException(status_code=400, detail=t("artifact.policy_check_failed"))
-    if artifact.ai_review_result_json.get("approved") is not True:
-        raise HTTPException(status_code=400, detail=t("artifact.ai_review_failed"))
-    # 切換生效組前先鎖住對話：與製作新腳本的發布共用同一把鎖，
-    # 鎖住之後再看目前的生效組，避免核准舊腳本時把老師後來製作的
-    # 生效組換回舊組。沒有掛對話或沒有組 id 的舊腳本不需鎖。
-    workspace: TeacherJudgeSession | None = None
-    if artifact.session_id is not None and artifact.artifact_set_id is not None:
-        workspace = lock_script_workspace(
-            session, artifact.session_id, teaching_class_id
-        )
-        from app.ai.teacher_judge.session_service import ensure_active
-
-        ensure_active(workspace)
-    artifact.status = TeacherJudgeScriptStatus.approved
-    artifact.approved_by = approved_by
-    artifact.approved_at = _now()
-    artifact.updated_at = _now()
-    session.add(artifact)
-    # 舊流程的 reviewed 腳本：整組都核准後才切換成對話正在使用的那組，
-    # 否則 require_active_artifact 仍會以 409 擋下執行。新製作的腳本
-    # 本來就直接是 approved 且已設為生效組，不會走這條路徑。
-    # 對話已有另一組生效時只核准這一支，不覆寫老師後來製作的生效組。
-    if workspace is not None:
-        siblings = session.exec(
-            select(TeacherJudgeScriptArtifact).where(
-                TeacherJudgeScriptArtifact.teaching_class_id == teaching_class_id,
-                TeacherJudgeScriptArtifact.session_id == artifact.session_id,
-                TeacherJudgeScriptArtifact.artifact_set_id == artifact.artifact_set_id,
-            )
-        ).all()
-        if (
-            siblings
-            and all(row.status == TeacherJudgeScriptStatus.approved for row in siblings)
-            and workspace.active_artifact_set_id in (None, artifact.artifact_set_id)
-        ):
-            workspace.active_artifact_set_id = artifact.artifact_set_id
-            workspace.updated_at = _now()
-            session.add(workspace)
-    session.commit()
-    session.refresh(artifact)
-    return _artifact_to_public(
-        artifact, _class_machine_display_names(session, teaching_class_id)
-    )
-
-
 def archive_artifact(
     *, session: Session, teaching_class_id: uuid.UUID, artifact_id: uuid.UUID
 ) -> TeacherJudgeScriptArtifactPublic:

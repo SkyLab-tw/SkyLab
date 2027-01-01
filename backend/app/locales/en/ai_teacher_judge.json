@@ -61,9 +61,6 @@
   "run.artifact_set_not_approved": "All node scripts in the artifact set must be approved before they can run.",
 
   "artifact.name_blank": "The script name cannot be blank.",
-  "artifact.not_reviewed": "Only scripts that have passed review can be approved.",
-  "artifact.policy_check_failed": "The script did not pass the safety/quality check.",
-  "artifact.ai_review_failed": "The script did not pass the AI reviewer.",
   "artifact.restore_session_unavailable": "The check this script belongs to is in the Recycle Bin or no longer exists. Restore that check first, then restore the script.",
   "artifact.restore_active_set_conflict": "This script belongs to the set of scripts the check is currently using. Restoring it would change the version in use, so it can't be restored.",
   "artifact.workspace_not_found": "Teacher Judge workspace not found",

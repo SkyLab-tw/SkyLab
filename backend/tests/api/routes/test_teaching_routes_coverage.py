@@ -53,7 +53,6 @@ def tj_scripts(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         require=MagicMock(),
         list_artifacts=MagicMock(return_value=["a"]),
         get_artifact_public=MagicMock(return_value="artifact"),
-        approve_artifact=MagicMock(return_value="approved"),
         rename_artifact=MagicMock(return_value="renamed"),
         archive_artifact=MagicMock(return_value="archived"),
         delete_artifact=MagicMock(return_value=None),
@@ -66,7 +65,6 @@ def tj_scripts(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     for name in (
         "list_artifacts",
         "get_artifact_public",
-        "approve_artifact",
         "rename_artifact",
         "archive_artifact",
         "delete_artifact",
@@ -109,12 +107,6 @@ def test_tj_scripts_routes_delegate_to_services(tj_scripts: SimpleNamespace) -> 
         == "artifact"
     )
     assert (
-        tj_scripts_route.approve_class_teacher_judge_script(
-            **common, script_id=script_id
-        )
-        == "approved"
-    )
-    assert (
         tj_scripts_route.rename_class_teacher_judge_script(
             **common, script_id=script_id, payload=SimpleNamespace(name="新名稱")
         )
@@ -138,12 +130,6 @@ def test_tj_scripts_routes_delegate_to_services(tj_scripts: SimpleNamespace) -> 
         )
         is None
     )
-    tj_scripts.approve_artifact.assert_called_once_with(
-        session=session,
-        teaching_class_id=class_id,
-        artifact_id=script_id,
-        approved_by=_USER.id,
-    )
     tj_scripts.rename_artifact.assert_called_once_with(
         session=session,
         teaching_class_id=class_id,
@@ -151,7 +137,7 @@ def test_tj_scripts_routes_delegate_to_services(tj_scripts: SimpleNamespace) -> 
         name="新名稱",
     )
     tj_scripts.delete_artifact.assert_called_once()
-    assert tj_scripts.require.call_count == 7
+    assert tj_scripts.require.call_count == 6
 
 
 def test_tj_scripts_create_run_submits_background_job(

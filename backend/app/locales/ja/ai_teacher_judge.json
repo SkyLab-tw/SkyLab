@@ -61,9 +61,6 @@
   "run.artifact_set_not_approved": "スクリプトセット内のすべてのノードスクリプトが承認されるまで実行できません。",
 
   "artifact.name_blank": "スクリプト名を空白にすることはできません。",
-  "artifact.not_reviewed": "審査に合格したスクリプトのみ承認できます。",
-  "artifact.policy_check_failed": "スクリプトが安全性・品質チェックに合格しませんでした。",
-  "artifact.ai_review_failed": "スクリプトが AI レビューアーに合格しませんでした。",
   "artifact.restore_session_unavailable": "このスクリプトが属するチェックはごみ箱にあるか、すでに存在しません。先にそのチェックを復元してから、スクリプトを復元してください。",
   "artifact.restore_active_set_conflict": "このスクリプトは、チェックで現在使用中のスクリプト一式に含まれています。復元すると使用中のバージョンが変わるため、復元できません。",
   "artifact.workspace_not_found": "Teacher Judge のワークスペースが見つかりません",
