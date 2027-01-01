@@ -1,21 +1,24 @@
 """Sentry 錯誤追蹤初始化（backend 與 arq worker 共用）。
 
 ``SENTRY_DSN`` 留空時完全不啟用。FastAPI／Starlette 整合由 sentry-sdk 依已安裝
-套件自動掛上；worker 端沒有 HTTP，但未處理例外與 ERROR 日誌一樣會送出。
+套件自動掛上；worker 端沒有 HTTP，但未處理例外與 ERROR 日誌一樣會送出。sentry-sdk 3
+起 logging 整合要自己加、也不再預設把 ERROR 日誌變成事件，所以在這裡明確開啟。
 
-個資與憑證防護：後端不送請求內文與堆疊區域變數（``max_request_body_size``
-與 ``include_local_variables``），並以遞迴遮罩與 ``before_send`` 雙重擋下
-鍵名含 password／secret／token 等的欄位與 WebSocket 網址裡的 access token，
-避免明文密碼與 ``?token=`` 隨事件外流。
+個資與憑證防護：sentry-sdk 3 預設會收使用者身分、請求內文、cookie 與堆疊區域變數，
+``_DATA_COLLECTION`` 全部關掉；``before_send``／``before_send_span`` 再遮掉鍵名含
+password／secret／token 等的欄位與網址裡的敏感參數，避免明文密碼與 ``?token=``
+隨事件外流。兩層都要留：SDK 在 ``before_send_span`` 出錯時會送出原本的 span。
 """
 
 from __future__ import annotations
 
+import logging
+import re
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
 import sentry_sdk
-from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 from app.core.config import settings
 
@@ -24,8 +27,7 @@ _state = {"initialized": False}
 _FILTERED = "[Filtered]"
 
 # 鍵名含這些片段就遮掉（小寫比對）：涵蓋 current_password、new_password、
-# plain_password、login_password、bind_password、access_token 等專案用名，
-# 預設 scrubber 只比對完全相同的鍵名，擋不住這些。
+# plain_password、login_password、bind_password、access_token 等專案用名。
 _SENSITIVE_KEY_MARKERS = (
     "password",
     "passwd",
@@ -39,25 +41,69 @@ _SENSITIVE_KEY_MARKERS = (
     "plain_text",
 )
 
-_PROJECT_DENYLIST = [
-    "current_password",
-    "new_password",
-    "plain_password",
-    "plain_text",
-    "login_password",
-    "bind_password",
-    "vnc_ticket",
-    "access_token",
-    "refresh_token",
-]
-
-_SENSITIVE_EXACT = {key.lower() for key in [*DEFAULT_DENYLIST, *_PROJECT_DENYLIST]}
+# 鍵名完全相同才遮的（上面的片段蓋不到、但單獨出現時就是憑證或個資）
+_SENSITIVE_EXACT = frozenset(
+    {
+        "auth",
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set_cookie",
+        "set-cookie",
+        "session",
+        "sessionid",
+        "_session",
+        "user_session",
+        "aiohttp_session",
+        "phpsessid",
+        "connect.sid",
+        "symfony",
+        "csrf",
+        "_csrf",
+        "_xsrf",
+        "mysql_pwd",
+        "vnc_ticket",
+        "x_forwarded_for",
+        "x-forwarded-for",
+        "x_real_ip",
+        "x-real-ip",
+        "ip_address",
+        "remote_addr",
+    }
+)
 
 # query string 裡即使鍵名不含上面片段，也要遮掉的參數（/ws/* 的 token 與
 # vnc_ticket、OAuth 的 code）。
 _QUERY_SENSITIVE_KEYS = frozenset(
     {"code", "ticket", "vnc_ticket", "key", "session", "sessionid"}
 )
+
+# 事件（breadcrumb）與 span 裡放網址、查詢字串的欄位
+_URL_KEYS = frozenset({"url", "url.full", "http.url"})
+_QUERY_KEYS = frozenset({"url.query", "http.query"})
+_URL_USERINFO = re.compile(r"//[^/?#]*@")
+
+# 個資相關的標頭與參數：sentry-sdk 自己的清單只認得憑證類的名稱
+_PERSONAL_TERMS = ["forwarded", "-ip", "remote-", "via", "-user"]
+
+_DATA_COLLECTION: Any = {
+    "user_info": False,
+    "cookies": {"mode": "off"},
+    "http_headers": {
+        "request": {"mode": "denylist", "terms": [*_PERSONAL_TERMS, "cookie"]}
+    },
+    "http_bodies": [],
+    "url_query_params": {
+        "mode": "denylist",
+        "terms": [*_PERSONAL_TERMS, "ticket", "code"],
+    },
+    "graphql": {"document": False, "variables": False},
+    "gen_ai": {"inputs": False, "outputs": False},
+    "mcp": {"inputs": False, "outputs": False},
+    "database_query_data": False,
+    "queues": False,
+    "stack_frame_variables": False,
+}
 
 
 def _is_sensitive_key(key: object) -> bool:
@@ -87,14 +133,48 @@ def _redact_query_string(query_string: str) -> str | None:
     return urlencode(kept) if kept else None
 
 
+def _split_url(url: str) -> SplitResult | None:
+    """拿掉帳密後拆開網址；拆不開回 None。
+
+    先拿掉帳密再拆：SDK 會把它換成 ``[Filtered]:[Filtered]``，方括號會讓
+    urlsplit 當成 IPv6 而拋錯。這裡不能讓例外傳出去，SDK 會因此丟掉整個事件。
+    """
+    try:
+        return urlsplit(_URL_USERINFO.sub("//", url, count=1))
+    except ValueError:
+        return None
+
+
+def _is_ws_url(url: str) -> bool:
+    """網址是否指向 /ws/：WebSocket 握手的 query string 帶 access token
+    與 VNC ticket，整段都不能外流，不只敏感鍵名。"""
+    parts = _split_url(url)
+    return parts is not None and (
+        parts.path == "/ws" or parts.path.startswith("/ws/")
+    )
+
+
+def _redact_url(url: str) -> str:
+    """拿掉網址裡的帳密、敏感參數與片段；/ws/ 的查詢字串整段移除。"""
+    parts = _split_url(url)
+    if parts is None:
+        return _FILTERED
+    query = "" if _is_ws_url(url) else _redact_query_string(parts.query) or ""
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+
+
 def _scrub_value(value: Any) -> None:
     """遞迴遮罩 dict／list 裡敏感鍵的值，並清掉所有 frame 的區域變數。"""
     if isinstance(value, dict):
         for key in list(value):
             if key == "vars":
-                # include_local_variables=False 已預設關閉；這裡再清一次，
-                # 避免任何路徑把含密碼 repr 的區域變數送出去。
+                # stack_frame_variables 已關閉；這裡再清一次，避免任何路徑把
+                # 含密碼 repr 的區域變數送出去。
                 del value[key]
+            elif key in _URL_KEYS and isinstance(value[key], str):
+                value[key] = _redact_url(value[key])
+            elif key in _QUERY_KEYS and isinstance(value[key], str):
+                value[key] = _redact_query_string(value[key]) or ""
             elif _is_sensitive_key(key):
                 value[key] = _FILTERED
             else:
@@ -104,25 +184,15 @@ def _scrub_value(value: Any) -> None:
             _scrub_value(item)
 
 
-def _is_ws_request(request: dict[str, Any]) -> bool:
-    """請求網址是否指向 /ws/：WebSocket 握手的 query string 帶 access token
-    與 VNC ticket，整段都不能外流，不只敏感鍵名。"""
-    url = request.get("url")
-    if not isinstance(url, str):
-        return False
-    path = urlsplit(url).path
-    return path == "/ws" or path.startswith("/ws/")
-
-
-def _scrub_event(event: dict[str, Any]) -> dict[str, Any]:
+def _before_send(
+    event: Any,
+    hint: Any = None,  # noqa: ARG001
+) -> Any:
     request = event.get("request")
     if isinstance(request, dict):
-        if _is_ws_request(request):
-            # /ws/ 的 query string 整段移除；網址若帶了查詢字串也一併截掉。
+        url = request.get("url")
+        if isinstance(url, str) and _is_ws_url(url):
             request.pop("query_string", None)
-            url = request.get("url")
-            if isinstance(url, str) and "?" in url:
-                request["url"] = url.split("?", 1)[0]
         elif isinstance(request.get("query_string"), str):
             redacted = _redact_query_string(request["query_string"])
             if redacted is None:
@@ -133,18 +203,22 @@ def _scrub_event(event: dict[str, Any]) -> dict[str, Any]:
     return event
 
 
-def _before_send(
-    event: dict[str, Any],
-    hint: dict[str, Any] | None = None,  # noqa: ARG001
-) -> dict[str, Any] | None:
-    return _scrub_event(event)
-
-
-def _before_send_transaction(
-    event: dict[str, Any],
-    hint: dict[str, Any] | None = None,  # noqa: ARG001
-) -> dict[str, Any] | None:
-    return _scrub_event(event)
+def _before_send_span(
+    span: Any,
+    hint: Any = None,  # noqa: ARG001
+) -> Any:
+    """span 的屬性是攤平的（``http.request.header.authorization``），敏感鍵看最後一段。"""
+    attributes = span.get("attributes")
+    if not isinstance(attributes, dict):
+        return span
+    url = attributes.get("url.full")
+    if isinstance(url, str) and _is_ws_url(url):
+        attributes.pop("url.query", None)
+    for key in list(attributes):
+        if _is_sensitive_key(key.rpartition(".")[2]):
+            attributes[key] = _FILTERED
+    _scrub_value(attributes)
+    return span
 
 
 def init_sentry(component: str) -> bool:
@@ -156,16 +230,12 @@ def init_sentry(component: str) -> bool:
         environment=settings.ENVIRONMENT,
         release=settings.SENTRY_RELEASE or None,
         traces_sample_rate=settings.SENTRY_TRACES_SAMPLE_RATE,
-        send_default_pii=False,
         max_request_body_size="never",
-        include_local_variables=False,
-        event_scrubber=EventScrubber(
-            denylist=[*DEFAULT_DENYLIST, *_PROJECT_DENYLIST],
-            recursive=True,
-            send_default_pii=False,
-        ),
+        data_collection=_DATA_COLLECTION,
+        # level=None：日誌只用來產生事件與 breadcrumb，不另外整批送到 Sentry Logs
+        integrations=[LoggingIntegration(event_level=logging.ERROR, level=None)],
         before_send=_before_send,
-        before_send_transaction=_before_send_transaction,
+        before_send_span=_before_send_span,
     )
     sentry_sdk.set_tag("component", component)
     _state["initialized"] = True

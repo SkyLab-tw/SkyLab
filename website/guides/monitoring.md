@@ -66,7 +66,7 @@ nginx generates a `$request_id` for every request, forwards it to the backend as
 
 - Backend and worker: set `SENTRY_DSN` in `.env` (optionally `SENTRY_RELEASE` and `SENTRY_TRACES_SAMPLE_RATE`).
 - Frontend (browser): set `VITE_SENTRY_DSN` in `.env`, then **rebuild the frontend image** (`docker compose build frontend`). The SDK is a separate chunk that is only loaded when a DSN was set at build time. We recommend a separate Browser project in Sentry so it can be viewed apart from the backend.
-- Neither side sends personal data (`send_default_pii=False`). Tests (pytest) always disable Sentry, so exceptions raised by tests never reach the production project.
+- Neither side sends personal data: request bodies, cookies and local variables are not collected, and the backend masks passwords, tokens and IP addresses before an event is sent. Tests (pytest) always disable Sentry, so exceptions raised by tests never reach the production project.
 
 ### Container log rotation
 

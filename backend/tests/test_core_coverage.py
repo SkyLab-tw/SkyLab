@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 import warnings
 from types import SimpleNamespace
 from typing import Any
@@ -227,7 +228,6 @@ def test_init_sentry_initializes_once(monkeypatch: pytest.MonkeyPatch) -> None:
     init_kwargs = calls[0][1]
     assert init_kwargs["dsn"] == "https://key@sentry.example/1"
     assert init_kwargs["release"] is None
-    assert init_kwargs["send_default_pii"] is False
     assert calls[1] == ("tag", ("component", "worker"))
 
 
@@ -250,13 +250,72 @@ def test_init_sentry_disables_request_body_and_local_variables(
 
     init_kwargs = calls[0][1]
     assert init_kwargs["max_request_body_size"] == "never"
-    assert init_kwargs["include_local_variables"] is False
-    assert callable(init_kwargs["before_send"])
-    assert callable(init_kwargs["before_send_transaction"])
-    scrubber = init_kwargs["event_scrubber"]
-    assert scrubber.recursive is True
-    for key in ("current_password", "new_password", "login_password", "plain_text"):
-        assert key in scrubber.denylist
+    collected = init_kwargs["data_collection"]
+    assert collected["http_bodies"] == []
+    assert collected["stack_frame_variables"] is False
+    assert collected["user_info"] is False
+    assert collected["cookies"] == {"mode": "off"}
+
+
+def test_sentry_sends_error_logs_without_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """用真的 SDK 走一遍，只把送出的那一步換掉：ERROR 日誌要變成事件，
+    對外請求的網址、標頭與區域變數裡的憑證不能跟著送出去。"""
+    import logging
+
+    import httpx
+    import sentry_sdk
+    from sentry_sdk.transport import Transport
+
+    sent: list[bytes] = []
+
+    class _Capture(Transport):
+        def capture_envelope(self, envelope: Any) -> None:
+            sent.append(envelope.serialize())
+
+    real_init = sentry_sdk.init
+    monkeypatch.setattr(
+        sentry.sentry_sdk,
+        "init",
+        lambda **kwargs: real_init(**kwargs, transport=_Capture),
+    )
+    monkeypatch.setattr(sentry, "_state", {"initialized": False})
+    monkeypatch.setattr(settings, "SENTRY_DSN", "https://key@sentry.example/1")
+    monkeypatch.setattr(settings, "SENTRY_TRACES_SAMPLE_RATE", 1.0)
+    previous = sentry_sdk.get_global_scope().client
+    # 用亂數：事件會附上出錯處前後幾行原始碼，寫死的值會從那裡出現而誤判
+    url_password, ticket, token, bearer, login_password = (
+        uuid.uuid4().hex for _ in range(5)
+    )
+    try:
+        assert sentry.init_sentry("backend") is True
+        transport = httpx.MockTransport(lambda _request: httpx.Response(200))
+        with sentry_sdk.start_span(name="outer"), httpx.Client(
+            transport=transport
+        ) as client:
+            client.get(
+                f"https://user:{url_password}@upstream.example/ws/vnc/1"
+                f"?vnc_ticket={ticket}",
+            )
+            client.get(
+                f"https://upstream.example/api?token={token}&page=2",
+                headers={"Authorization": f"Bearer {bearer}"},
+            )
+            try:
+                raise RuntimeError("upstream failed")
+            except RuntimeError:
+                logging.getLogger("app.test").exception("Request failed")
+        sentry_sdk.flush()
+    finally:
+        sentry_sdk.get_global_scope().set_client(previous)
+
+    body = b"\n".join(sent).decode()
+    assert "Request failed" in body
+    assert "upstream failed" in body
+    assert "page=2" in body
+    for secret in (url_password, ticket, token, bearer, login_password):
+        assert secret not in body
 
 
 def test_before_send_scrubs_passwords_frame_vars_and_query_tokens() -> None:
@@ -310,12 +369,12 @@ def test_before_send_scrubs_passwords_frame_vars_and_query_tokens() -> None:
     assert event["extra"]["note"] == "ok"
 
 
-def test_before_send_transaction_drops_token_only_query_string() -> None:
+def test_before_send_drops_token_only_query_string() -> None:
     event: dict[str, Any] = {
         "request": {"query_string": "token=eyJfake&vnc_ticket=abc"},
     }
 
-    assert sentry._before_send_transaction(event) is event
+    assert sentry._before_send(event) is event
     assert "query_string" not in event["request"]
 
 
@@ -334,7 +393,7 @@ def test_before_send_drops_whole_query_string_for_ws_requests() -> None:
     assert event["request"]["url"] == "ws://localhost/ws/vnc/100"
 
 
-def test_before_send_transaction_strips_query_from_ws_url() -> None:
+def test_before_send_strips_query_from_ws_url() -> None:
     event: dict[str, Any] = {
         "request": {
             "url": "ws://localhost/ws/terminal/7?token=eyJfake&events=1",
@@ -342,9 +401,61 @@ def test_before_send_transaction_strips_query_from_ws_url() -> None:
         },
     }
 
-    assert sentry._before_send_transaction(event) is event
+    assert sentry._before_send(event) is event
     assert "query_string" not in event["request"]
     assert event["request"]["url"] == "ws://localhost/ws/terminal/7"
+
+
+def test_before_send_redacts_urls_in_breadcrumbs() -> None:
+    event: dict[str, Any] = {
+        "breadcrumbs": {
+            "values": [
+                {
+                    "data": {
+                        "url": "https://a:b@host/x?page=2&token=eyJfake#frag",
+                        "http.query": "page=2&token=eyJfake",
+                    }
+                }
+            ]
+        }
+    }
+
+    assert sentry._before_send(event) is event
+    data = event["breadcrumbs"]["values"][0]["data"]
+    assert data == {"url": "https://host/x?page=2", "http.query": "page=2"}
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://[Filtered]:[Filtered]@host/x?page=2", "https://host/x?page=2"),
+        ("https://[not-an-address/x?token=eyJfake", "[Filtered]"),
+        ("/api/v1/users?token=eyJfake", "/api/v1/users"),
+    ],
+)
+def test_redact_url_never_raises(url: str, expected: str) -> None:
+    """before_send 拋例外時 SDK 會丟掉整個事件，拆不開的網址也要有結果。"""
+    assert sentry._redact_url(url) == expected
+
+
+def test_before_send_span_redacts_urls_and_sensitive_attributes() -> None:
+    span: dict[str, Any] = {
+        "name": "GET /ws/vnc/100",
+        "attributes": {
+            "url.full": "wss://host/ws/vnc/100?token=eyJfake&events=1",
+            "url.query": "token=eyJfake&events=1",
+            "http.request.header.authorization": ["Bearer eyJfake"],
+            "http.response.status_code": 101,
+        },
+    }
+
+    assert sentry._before_send_span(span) is span
+    assert span["attributes"] == {
+        "url.full": "wss://host/ws/vnc/100",
+        "http.request.header.authorization": "[Filtered]",
+        "http.response.status_code": 101,
+    }
+    assert sentry._before_send_span({"name": "x"}) == {"name": "x"}
 
 
 def test_before_send_keeps_non_sensitive_query_for_http_requests() -> None:

@@ -66,7 +66,7 @@ nginx 為每個請求產生 `$request_id`，以 `X-Request-ID` 轉給 backend �
 
 - 後端與 worker：`.env` 設 `SENTRY_DSN`（可另設 `SENTRY_RELEASE`、`SENTRY_TRACES_SAMPLE_RATE`）。
 - 前端（瀏覽器）：`.env` 設 `VITE_SENTRY_DSN` 後**重新建置 frontend 映像**（`docker compose build frontend`）。SDK 是獨立的 chunk，只有建置時設了 DSN 才會載入。建議在 Sentry 另開一個 Browser 專案，和後端分開看。
-- 兩邊都不送個資（`send_default_pii=False`）。測試（pytest）一律停用 Sentry，不會把測試產生的例外送到正式專案。
+- 兩邊都不送個資：不收請求內文、cookie 與區域變數，後端送出事件前還會遮掉密碼、token 與 IP。測試（pytest）一律停用 Sentry，不會把測試產生的例外送到正式專案。
 
 ### 容器日誌輪替
 

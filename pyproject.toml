@@ -8,4 +8,4 @@ members = ["backend"]
 # 注意：Docker 映像只在建置階段 bind-mount 這份檔案與 uv.lock，執行期容器裡沒有它，
 # 所以容器內的腳本（prestart.sh 等）不可再用 `uv run`，否則會只拿 backend/pyproject.toml
 # 重解依賴而少了這條 override、直接無解失敗；要直接呼叫 /app/.venv 裡的執行檔。
-override-dependencies = ["redis[hiredis]>=8.1.0"]
+override-dependencies = ["redis[hiredis]>=8.2.1"]

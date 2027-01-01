@@ -3,9 +3,8 @@ FROM python:3.15-slim
 ENV PYTHONUNBUFFERED=1
 
 # slim 沒有 curl，但 compose 的 backend healthcheck 要靠它打 health-check。
-# 其餘相依套件在 lock 裡都有 manylinux wheel，不需要編譯工具鏈；唯一例外是 pyyaml 還沒有
-# Python 3.15 的 wheel，會從原始碼裝成純 Python 版（少了 libyaml 加速，後端只用它讀兩份
-# 小設定檔，影響可忽略）。
+# 其餘相依套件在 lock 裡都有 manylinux wheel，不需要編譯工具鏈；唯一例外是 dkimpy 只有
+# 原始碼，但它是純 Python，裝的時候不用編譯。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
