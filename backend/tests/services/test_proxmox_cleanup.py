@@ -229,6 +229,3 @@ def test_parse_mapping_maps_accepts_string_or_list() -> None:
 def test_bus_key_groups_by_domain_and_bus() -> None:
     assert gpu_service._bus_key("0000:15:01.3") == "0000:15"
     assert gpu_service._bus_key("weird") == "weird"
-
-
-

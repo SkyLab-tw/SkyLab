@@ -458,7 +458,9 @@ def test_main_reports_staged_file_without_key_when_env_commit_fails(
 
 
 def test_main_passes_old_key_through_and_warns_about_recreate(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     captured: dict[str, object] = {}
     monkeypatch.setattr(rsk, "rotate", lambda **kwargs: (captured.update(kwargs), 0)[1])
@@ -481,6 +483,9 @@ def test_main_passes_old_key_through_and_warns_about_recreate(
     assert captured["new_key"] == "N" * 32
     assert "docker compose up -d backend worker" in caplog.text
     assert "/opt/skylab/.env" in caplog.text
+    # The only copy of the new key goes to stdout once, never to the log.
+    assert "SECRET_KEY=" + "N" * 32 in capsys.readouterr().out
+    assert "N" * 32 not in caplog.text
 
 
 def test_main_rescue_run_with_new_key_already_current(
@@ -711,7 +716,9 @@ def test_main_prints_staged_file_and_reraises_on_keyboard_interrupt(
 
 
 def test_main_keyboard_interrupt_without_staged_file_prints_key(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     # With --skip-env-update there is no staged .env, so an interrupt
     # during COMMIT leaves the only copy of the new key in memory: it
@@ -731,7 +738,9 @@ def test_main_keyboard_interrupt_without_staged_file_prints_key(
             rsk.main()
     assert "輪替被中斷，無法確定資料庫是否已提交。" in caplog.text
     assert "確認方法" in caplog.text
-    assert "SECRET_KEY=" + "N" * 32 in caplog.text
+    # The only copy of the new key goes to stdout once, never to the log.
+    assert "SECRET_KEY=" + "N" * 32 in capsys.readouterr().out
+    assert "N" * 32 not in caplog.text
 
 
 def test_main_keyboard_interrupt_in_preview_does_not_print_key(
@@ -755,7 +764,9 @@ def test_main_keyboard_interrupt_in_preview_does_not_print_key(
 
 
 def test_main_commit_uncertain_prints_new_key_and_reraises(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     def _rotate_commit_uncertain(**_kwargs: object) -> int:
         raise rsk.CommitUncertainError("提交交易時發生錯誤") from RuntimeError(
@@ -773,7 +784,9 @@ def test_main_commit_uncertain_prints_new_key_and_reraises(
     # Without --env-file there is no staged file holding the key, so
     # the generated key itself must be printed; claiming the database
     # was not committed would be wrong when COMMIT may have landed.
-    assert "SECRET_KEY=" + "K" * 48 in caplog.text
+    # The key goes to stdout once, never to the log.
+    assert "SECRET_KEY=" + "K" * 48 in capsys.readouterr().out
+    assert "K" * 48 not in caplog.text
     assert "無法確定資料庫是否已提交" in caplog.text
     assert "資料庫未提交" not in caplog.text
 

@@ -319,8 +319,8 @@ def _log_commit_uncertain_check(staged_env: Path | None) -> None:
     """Tell the operator how to tell whether the database committed.
 
     The check never prints a key value: with a staged .env the key lives
-    in that file, and without one the caller prints the value itself
-    after this message.
+    in that file, and without one the caller writes the value to stdout
+    itself after this message.
     """
     if staged_env is not None:
         logger.error(
@@ -335,6 +335,22 @@ def _log_commit_uncertain_check(staged_env: Path | None) -> None:
             "若預覽回報無法解密的值，表示資料庫已提交，"
             "請把 .env 的 SECRET_KEY 改成下面這個值："
         )
+
+
+def _print_secret_key_once(new_key: str) -> None:
+    """Write the only remaining copy of the new key to stdout, once.
+
+    The key must not go through the logger: logging output can be
+    collected by the host or Sentry.  The warning itself is logged
+    without the value, so the operator still sees why the next stdout
+    line is present.
+    """
+    logger.warning(
+        "下面這行只在終端機 stdout 輸出一次，請立刻複製到安全位置；"
+        "不要把這行寫進日誌、聊天紀錄或版控。"
+    )
+    sys.stdout.write(f"SECRET_KEY={new_key}\n")
+    sys.stdout.flush()
 
 
 def prepare_env_update(env_path: Path, new_key: str) -> Path:
@@ -753,7 +769,7 @@ def main() -> int:
             _log_commit_uncertain_check(staged_env)
         elif not args.fix_legacy_salt:
             _log_commit_uncertain_check(None)
-            logger.error("SECRET_KEY=%s", new_key)
+            _print_secret_key_once(new_key)
         raise
     except KeyboardInterrupt:
         # Ctrl+C is a BaseException, so the handler below does not see
@@ -777,7 +793,7 @@ def main() -> int:
             # runs already holding the key in .env must not print a key.
             logger.error("輪替被中斷，無法確定資料庫是否已提交。")
             _log_commit_uncertain_check(None)
-            logger.error("SECRET_KEY=%s", new_key)
+            _print_secret_key_once(new_key)
         raise
     except Exception as exc:
         # Failures before transaction.commit() leave the database
@@ -828,7 +844,7 @@ def main() -> int:
                 "資料庫已改用新金鑰加密，但 .env 未更新。請立刻把 .env 的 "
                 "SECRET_KEY 改成下面這個值（backend 與 worker 共用）："
             )
-            logger.warning("SECRET_KEY=%s", new_key)
+            _print_secret_key_once(new_key)
             logger.warning(
                 "若這台主機由 GitHub Actions 部署（deploy-pve-test.yml），"
                 "也要把同一把金鑰寫進 /opt/skylab/.env，否則下次部署會用舊值蓋回來。"

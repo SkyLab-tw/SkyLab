@@ -412,9 +412,3 @@ def test_git_repo_owner_uid_finds_repo_root(tmp_path, monkeypatch):
         raise OSError("missing")
     monkeypatch.setattr(os, "stat", _missing)
     assert owner_uid(["git", "-C", str(repository), "status"]) is None
-
-
-
-
-
-

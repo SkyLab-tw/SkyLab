@@ -1389,4 +1389,3 @@ def test_deadline_expired_steps_are_unknown_but_result_still_printed(
         json.loads(check["raw"])["error_code"] == "script_deadline_exceeded"
         for check in payload["checks"]
     )
-
