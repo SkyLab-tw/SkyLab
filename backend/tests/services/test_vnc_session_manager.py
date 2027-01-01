@@ -282,9 +282,21 @@ class TestSessionLifecycle:
 
 class TestStopSessionsForClass:
     async def test_stops_only_that_class_and_frees_vmids(
-        self, manager: VncSessionManager
+        self, manager: VncSessionManager, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """封存一個班級要把它的直播與監看都收掉，別班的 session 不受影響。"""
+
+        # 每台各接一條上游：共用同一條的話，關掉第一台會連帶弄斷其他台，
+        # 結束原因就變成「上游斷線」
+        async def connect_own_upstream(
+            self: VncSessionManager,  # noqa: ARG001
+            vmid: int,  # noqa: ARG001
+        ) -> tuple[FakeUpstream, ServerInitInfo]:
+            return FakeUpstream(), INIT
+
+        monkeypatch.setattr(
+            VncSessionManager, "_connect_upstream", connect_own_upstream
+        )
         other_class = uuid.uuid4()
         ended: list[tuple[str, str]] = []
 

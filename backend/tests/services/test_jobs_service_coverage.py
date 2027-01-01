@@ -1809,14 +1809,16 @@ def test_student_titles_and_details_hide_vmid() -> None:
     assert backup.title == "備份"
 
     owner_id = uuid.uuid4()
+    # 回應裡有隨機的 UUID 與時間，短的編號（例如 101）會剛好出現在裡面
+    vmid = 987654321
     record = _record(
         task_type="resource.backup",
         user_id=owner_id,
         status=TaskRecordStatus.succeeded,
-        payload={"vmid": 101, "node": "pve1"},
-        result={"vmid": 101, "detail": {"resource_vmid": 101, "ok": True}},
+        payload={"vmid": vmid, "node": "pve1"},
+        result={"vmid": vmid, "detail": {"resource_vmid": vmid, "ok": True}},
     )
-    record.resource_vmid = 101
+    record.resource_vmid = vmid
     session = _Session(
         objects={
             (TaskRecord, record.id): record,
@@ -1832,16 +1834,16 @@ def test_student_titles_and_details_hide_vmid() -> None:
     assert "resource_vmid" not in detail.extra
     assert detail.extra["payload"] == {"node": "pve1"}
     assert detail.extra["result"] == {"detail": {"ok": True}}
-    assert "101" not in detail.model_dump_json()
+    assert str(vmid) not in detail.model_dump_json()
 
     admin_detail = jobs_service._detail_task_record(
         session,  # type: ignore[arg-type]
         str(record.id),
         _admin(),
     )
-    assert admin_detail.item.title == "備份：VMID 101"
-    assert admin_detail.extra["resource_vmid"] == 101
-    assert admin_detail.extra["payload"]["vmid"] == 101
+    assert admin_detail.item.title == f"備份：VMID {vmid}"
+    assert admin_detail.extra["resource_vmid"] == vmid
+    assert admin_detail.extra["payload"]["vmid"] == vmid
 
 
 def test_student_detail_hides_vmid_in_restore_volid() -> None:

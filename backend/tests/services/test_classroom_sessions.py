@@ -199,9 +199,11 @@ async def test_monitor_session_ends_when_everyone_left(
     await manager.set_controller(session.id, TEACHER)
 
     ws.disconnect()
-    await eventually(lambda: manager.get_session(session.id) is None)
+    # 先從清單移除、關完上游才通知，所以等的是通知
+    await eventually(lambda: bool(ended))
 
     assert ended == ["idle"]
+    assert manager.get_session(session.id) is None
     assert manager.is_input_blocked(100) is False
     await asyncio.gather(task)
     # 收掉之後同一台可以再開

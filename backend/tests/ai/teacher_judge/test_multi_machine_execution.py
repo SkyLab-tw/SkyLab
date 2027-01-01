@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import runpy
 import shutil
 import subprocess
@@ -39,6 +40,12 @@ from app.models.teacher_judge_script_run import (
 )
 from app.models.teaching_class import TeachingClassMachineNode
 from tests.ai.teacher_judge.helpers import make_script_workspace, make_session
+from tests.ai.teacher_judge.test_deterministic_compiler import (
+    PEER_IP,
+    _fake_ping,
+    _install_fake_ping_executable,
+    _read_fake_ping_calls,
+)
 
 
 def _item(
@@ -214,7 +221,7 @@ def test_create_artifact_set_writes_one_child_per_executor_node(
                 "executor": {"node_key": "db"},
                 "peers": {
                     "web": {
-                        "ip_address": "192.0.2.10",
+                        "ip_address": PEER_IP,
                         "resolution_status": "ready",
                         "reason_code": None,
                     }
@@ -224,16 +231,21 @@ def test_create_artifact_set_writes_one_child_per_executor_node(
         encoding="utf-8",
     )
     calls: list[list[str]] = []
+    calls_path: Path | None = None
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(subprocess, "run", _fake_ping_run(calls))
-    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    if os.name == "posix":
+        calls_path = _install_fake_ping_executable(monkeypatch, tmp_path, "reachable")
+    else:
+        monkeypatch.setattr(subprocess, "run", _fake_ping("reachable", calls))
+        monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
     capsys.readouterr()
     runpy.run_path(str(tmp_path / "script.py"), run_name="__main__")
+    if calls_path is not None:
+        calls = _read_fake_ping_calls(calls_path)
     payload = json.loads(capsys.readouterr().out)
-    # Python 3.11's platform module goes through subprocess.run as well
-    pings = [call for call in calls if call[0] == "ping"]
-    assert len(pings) == 1
-    assert pings[0][-1] == "192.0.2.10"
+    assert len(calls) == 1
+    assert calls[0][0] == "ping"
+    assert calls[0][-1] == PEER_IP
     assert len(payload["checks"]) == 1
     check = payload["checks"][0]
     assert check["id"] == "db-to-web.check"
@@ -385,18 +397,6 @@ else:
     argv = ["{command}", "-c", "1", ip_address]
     subprocess.run(argv, capture_output=True, text=True, timeout=30)
 '''.strip()
-
-
-def _fake_ping_run(calls: list[list[str]]):
-    """Fake ``subprocess.run`` for a compiled peer_ping script: reachable."""
-
-    def run(argv, **kwargs):
-        calls.append(list(argv))
-        return subprocess.CompletedProcess(
-            argv, 0, "1 packets transmitted, 1 received\n", ""
-        )
-
-    return run
 
 
 def _peer_snapshot() -> dict[str, object]:

@@ -433,7 +433,8 @@ def test_smtp_context_without_ca_file_keeps_default_strictness(
     context = email_utils._smtp_context()
 
     _assert_verified_context(context)
-    assert context.verify_flags & ssl.VERIFY_X509_STRICT
+    # 預設的嚴格程度隨 Python 版本不同（3.13 起才多了 X509 strict），所以和預設的比
+    assert context.verify_flags == ssl.create_default_context().verify_flags
 
 
 def test_smtp_context_missing_ca_file_names_the_setting(tmp_path, monkeypatch) -> None:

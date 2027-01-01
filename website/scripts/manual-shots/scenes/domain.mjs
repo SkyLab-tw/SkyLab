@@ -1,6 +1,6 @@
 // Manual page: manual/domain.md
 import { D, H, ago } from "../lib/mock.mjs";
-import { escapeRegExp } from "../lib/run.mjs";
+import { escapeRegExp } from "../lib/text.mjs";
 import { GATEWAY_PUBLIC_IP, ZONES, firewallMocks, studentTopology } from "../mocks/network.mjs";
 
 const ACCOUNT = "7c41e2b9a05d48f3b6e1d2c3a4f50918";
