@@ -120,6 +120,17 @@ def test_sync_lxc_platform_key_lxc_sets_key_and_password(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def blocked_subnets(monkeypatch) -> list[tuple]:
+    from app.services.network import firewall_service
+
+    applied: list[tuple] = []
+    monkeypatch.setattr(
+        firewall_service, "ensure_blocked_subnets", lambda *a: applied.append(a)
+    )
+    return applied
+
+
 def test_adopt_returns_none_when_no_existing_resource(monkeypatch) -> None:
     monkeypatch.setattr(
         coordinator.scheduling_support,
@@ -133,7 +144,7 @@ def test_adopt_returns_none_when_no_existing_resource(monkeypatch) -> None:
 
 
 def test_adopt_untracked_lxc_creates_resource_and_starts(
-    monkeypatch, noop_audit
+    monkeypatch, noop_audit, blocked_subnets
 ) -> None:
     req = _request(
         resource_type="lxc",
@@ -221,6 +232,35 @@ def test_adopt_untracked_lxc_creates_resource_and_starts(
     assert controls == [("pve2", 321, "lxc", "start")]
     assert synced[0]["resource_type"] == "lxc"
     assert noop_audit[0]["action"] == "resource_start"
+    assert blocked_subnets == [("pve2", 321, "lxc")]
+
+
+def test_adopt_is_deferred_when_blocked_subnets_cannot_be_applied(monkeypatch) -> None:
+    # 建機行程可能在寫封鎖網段之前就中斷：補不上就不登記、不開機，下一輪再試
+    from app.exceptions import ProxmoxError
+    from app.services.network import firewall_service
+
+    def _fail(*_args) -> None:
+        raise ProxmoxError("extra-block rules not fully applied")
+
+    monkeypatch.setattr(
+        coordinator.scheduling_support,
+        "find_existing_resource_for_request",
+        lambda **kw: {"vmid": "321", "node": "pve2"},
+    )
+    monkeypatch.setattr(coordinator, "_machine_fully_configured", lambda **kw: True)
+    monkeypatch.setattr(firewall_service, "ensure_blocked_subnets", _fail)
+    monkeypatch.setattr(
+        coordinator.resource_repo,
+        "create_resource",
+        lambda **kw: pytest.fail("不該登記"),
+    )
+    monkeypatch.setattr(
+        coordinator.proxmox_service, "control", lambda *a, **k: pytest.fail("不該開機")
+    )
+
+    with pytest.raises(coordinator._AdoptTransient):
+        coordinator._adopt_existing_resource(session=_FakeSession(), request=_request())
 
 
 # ---------------------------------------------------------------------------
@@ -383,7 +423,7 @@ def test_machine_fully_configured_requires_firewall_rules(monkeypatch) -> None:
 
 
 def test_adopt_fully_configured_lxc_without_ssh_public_keys(
-    monkeypatch, noop_audit
+    monkeypatch, noop_audit, blocked_subnets
 ) -> None:
     # 端到端走真實的 _machine_fully_configured：LXC 設定查詢不回傳
     # ssh-public-keys，但規格、配發 IP 與防火牆規則都已就緒時要認領，

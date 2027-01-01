@@ -471,6 +471,39 @@ def _apply_extra_block_rules(
     return stats
 
 
+def _require_extra_block_rules(
+    node: str,
+    vmid: int,
+    resource_type: ResourceType,
+    targets: list[str],
+) -> None:
+    """套用額外封鎖網段；有任何一筆沒套上就拋 ProxmoxError。"""
+    if not targets:
+        return
+    stats = _apply_extra_block_rules(node, vmid, resource_type, targets)
+    if stats["errors"]:
+        raise ProxmoxError(
+            f"VM {vmid}: extra-block rules not fully applied: {stats['errors']}"
+        )
+    logger.info(
+        "VM %s: extra-block 規則 created=%s updated=%s deleted=%s",
+        vmid,
+        len(stats["created"]),
+        len(stats["updated"]),
+        len(stats["deleted"]),
+    )
+
+
+def ensure_blocked_subnets(node: str, vmid: int, resource_type: ResourceType) -> None:
+    """確認管理員的封鎖網段都在這台機器上，缺的補上；補不上就拋例外。
+
+    給認領既有機器用：建機行程可能在寫完第一條預設規則、還沒寫封鎖網段時中斷，
+    只看「有沒有規則」分不出來。
+    """
+    extra_blocks, _gateway_vm_ip, _platform_ip = _load_subnet_settings()
+    _require_extra_block_rules(node, vmid, resource_type, extra_blocks)
+
+
 def _platform_ssh_rule(platform_ip: str) -> dict[str, Any]:
     return {
         "type": "in",
@@ -1365,7 +1398,7 @@ def setup_default_rules(
     - 啟用防火牆
     - policy_in=DROP（預設拒絕入站）
     - policy_out=ACCEPT（允許出站）
-    - 套用管理員設定的額外封鎖網段（來自 IP 管理設定）
+    - 套用管理員設定的額外封鎖網段（來自 IP 管理設定）；套不上就讓建機失敗
     - 新增預設出站 ACCEPT 規則作為往網關的 topology 標記
     - 有設主系統 IP 時放行主系統 → 機器的 SSH（導師檢查用）
     - 限制機器只能用配發的 IP（``FIREWALL_IPFILTER_ENABLED`` 開啟時，見 ip_filter）
@@ -1401,37 +1434,14 @@ def setup_default_rules(
         _firewall_api(node, vmid, resource_type).rules.post(**gateway_rule)
         logger.info(f"VM {vmid}: 已新增預設出站規則（往網關）")
 
-        # 額外封鎖網段、Gateway VM IP、主系統 IP 都在 IP 管理設定裡，讀一次給下面用；
-        # 讀不到就全部略過（非致命，與各步驟失敗時的處理一致）
-        try:
-            extra_blocks, gw_ip, platform_ip = _load_subnet_settings()
-        except Exception as e:
-            logger.error(
-                f"VM {vmid}: 讀取 IP 管理設定失敗，略過額外封鎖網段、Gateway 全埠與主系統 SSH 規則: {e}"
-            )
-            extra_blocks, gw_ip, platform_ip = [], None, None
+        # 額外封鎖網段、Gateway VM IP、主系統 IP 都在 IP 管理設定裡，讀一次給下面用。
+        # 讀不到就讓建立失敗：不知道有沒有封鎖網段，不能當成沒有設定
+        extra_blocks, gw_ip, platform_ip = _load_subnet_settings()
 
         # 套用管理員設定的額外封鎖網段（多筆）。一定要在 gateway:default 之後做：
         # 那條 ACCEPT 不限目的，DROP 得排在它前面才會生效，順序反過來就白寫了。
-        if extra_blocks:
-            try:
-                sub = _apply_extra_block_rules(node, vmid, resource_type, extra_blocks)
-                if sub["errors"]:
-                    logger.error(
-                        f"VM {vmid}: extra-block 規則套用失敗 created={len(sub['created'])} "
-                        f"updated={len(sub['updated'])} deleted={len(sub['deleted'])} "
-                        f"errors={sub['errors']}"
-                    )
-                else:
-                    logger.info(
-                        f"VM {vmid}: extra-block 規則 created={len(sub['created'])} "
-                        f"updated={len(sub['updated'])} deleted={len(sub['deleted'])} "
-                        f"errors=0"
-                    )
-            except Exception as e:
-                logger.error(
-                    f"VM {vmid}: 套用額外封鎖網段規則失敗 (非致命): {e}"
-                )
+        # 有一筆沒套上就讓建立失敗，不可交出一台連得到封鎖網段的機器
+        _require_extra_block_rules(node, vmid, resource_type, extra_blocks)
 
         # 新增 Gateway VM → VM 全埠 ACCEPT 規則（1-65535 TCP+UDP）
         if gw_ip:

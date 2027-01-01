@@ -193,6 +193,29 @@ def _machine_fully_configured(
     )
 
 
+def _ensure_adopted_blocked_subnets(node: str, vmid: int, resource_type: str) -> None:
+    """認領前補齊管理員的封鎖網段。
+
+    _machine_fully_configured 只看得出預設規則寫過，看不出封鎖網段寫到哪裡。
+    補不上就不認領、下一輪再試，和建機時套不上就失敗一致。
+    """
+    from app.services.network import firewall_service
+
+    try:
+        firewall_service.ensure_blocked_subnets(node, vmid, resource_type)
+    except Exception as exc:
+        logger.error(
+            "Failed to apply blocked subnets to VMID %s on node %s: %s",
+            vmid,
+            node,
+            exc,
+            exc_info=True,
+        )
+        raise _AdoptTransient(
+            f"Blocked subnets could not be applied to VMID {vmid}: {exc}"
+        ) from exc
+
+
 def _release_adopted_ip(session: Session, vmid: int, *, node: str = "") -> None:
     """半成品刪掉後放掉它的 IP。放不掉不中斷重建，改由租約對帳再放一次。"""
     try:
@@ -278,6 +301,7 @@ def _adopt_existing_resource(
             resource_type, vmid, request.id,
         )
         return None
+    _ensure_adopted_blocked_subnets(actual_node, vmid, resource_type)
     if not resource_repo.get_resource_by_vmid(session=session, vmid=vmid):
         # 原本的 plan（連同密碼）已隨中斷的 worker 消失。LXC 可於開機後補設：
         # 申請單上還留著的密碼先存成待套用，下方 _sync_lxc_platform_key 會套進去。

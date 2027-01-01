@@ -764,7 +764,7 @@ def test_setup_default_rules_full_path(monkeypatch: pytest.MonkeyPatch) -> None:
     assert applied == [(100, ["10.9.0.0/16"])]
 
 
-def test_setup_default_rules_logs_extra_block_errors_at_error_level(
+def test_setup_default_rules_fails_when_a_block_rule_is_not_applied(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -772,53 +772,52 @@ def test_setup_default_rules_logs_extra_block_errors_at_error_level(
     monkeypatch.setattr(
         fw,
         "_load_subnet_settings",
-        lambda: (["10.9.0.0/16"], None, None),
+        lambda: (["10.9.0.0/16", "10.8.0.0/16"], None, None),
     )
     monkeypatch.setattr(
         fw,
         "_apply_extra_block_rules",
         lambda *_a: {
-            "created": [],
+            "created": ["10.8.0.0/16"],
             "updated": [],
             "deleted": [],
             "errors": [{"vmid": 100, "dest": "10.9.0.0/16", "error": "moveto boom"}],
         },
     )
 
-    with caplog.at_level("ERROR", logger=fw.__name__):
+    with (
+        caplog.at_level("ERROR", logger=fw.__name__),
+        pytest.raises(ProxmoxError),
+    ):
         fw.setup_default_rules("pve1", 100, "qemu")
 
+    # 使用者只看到通用訊息，是哪個網段、為什麼失敗要留在日誌裡
     assert any(
-        record.levelname == "ERROR" and "moveto boom" in record.getMessage()
+        "10.9.0.0/16" in record.getMessage() and "moveto boom" in record.getMessage()
         for record in caplog.records
     )
 
 
-def test_setup_default_rules_settings_unreadable_skips_extras(
+def test_setup_default_rules_fails_when_settings_are_unreadable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    firewall = _install_fw(monkeypatch, FakeFirewall())
+    _install_fw(monkeypatch, FakeFirewall())
 
     def boom() -> tuple:
         raise RuntimeError("db down")
 
     monkeypatch.setattr(fw, "_load_subnet_settings", boom)
 
-    fw.setup_default_rules("pve1", 100, "lxc")
-
-    posts = [c[1] for c in firewall.calls if c[0] == "post"]
-    assert [p["comment"] for p in posts] == [GATEWAY_DEFAULT]
+    with pytest.raises(ProxmoxError):
+        fw.setup_default_rules("pve1", 100, "lxc")
 
 
-def test_setup_default_rules_nonfatal_step_failures(
+def test_setup_default_rules_fails_when_applying_blocks_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    firewall = _install_fw(
-        monkeypatch,
-        FakeFirewall(fail_post_comment="SkyLab:gateway:full-access"),
-    )
+    _install_fw(monkeypatch, FakeFirewall())
     monkeypatch.setattr(
-        fw, "_load_subnet_settings", lambda: (["10.9.0.0/16"], "10.0.0.254", None)
+        fw, "_load_subnet_settings", lambda: (["10.9.0.0/16"], None, None)
     )
 
     def boom(*args: Any) -> dict:
@@ -826,10 +825,55 @@ def test_setup_default_rules_nonfatal_step_failures(
 
     monkeypatch.setattr(fw, "_apply_extra_block_rules", boom)
 
+    with pytest.raises(ProxmoxError):
+        fw.setup_default_rules("pve1", 100, "qemu")
+
+
+def test_setup_default_rules_gateway_full_access_failure_is_nonfatal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    firewall = _install_fw(
+        monkeypatch,
+        FakeFirewall(fail_post_comment="SkyLab:gateway:full-access"),
+    )
+    monkeypatch.setattr(
+        fw, "_load_subnet_settings", lambda: ([], "10.0.0.254", None)
+    )
+
     fw.setup_default_rules("pve1", 100, "qemu")
 
     posts = [c[1] for c in firewall.calls if c[0] == "post"]
     assert [p["comment"] for p in posts] == [GATEWAY_DEFAULT]
+
+
+def test_ensure_blocked_subnets_applies_missing_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 建機行程寫完往網關的規則就中斷：認領時要把封鎖網段補在它前面
+    firewall = _DigestFakeFirewall(
+        [{"type": "out", "action": "ACCEPT", "comment": GATEWAY_DEFAULT}]
+    )
+    monkeypatch.setattr(fw, "_firewall_api", lambda *_a: firewall)
+    monkeypatch.setattr(
+        fw, "_load_subnet_settings", lambda: (["10.9.0.0/16"], None, None)
+    )
+
+    fw.ensure_blocked_subnets("pve1", 100, "qemu")
+
+    rules = sorted(firewall.rules.get(), key=lambda r: int(r["pos"]))
+    assert [(r["action"], r.get("dest")) for r in rules] == [
+        ("DROP", "10.9.0.0/16"),
+        ("ACCEPT", None),
+    ]
+
+
+def test_ensure_blocked_subnets_without_blocks_does_not_touch_pve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fw, "_firewall_api", lambda *_a: pytest.fail("不該碰 PVE"))
+    monkeypatch.setattr(fw, "_load_subnet_settings", lambda: ([], "10.0.0.2", None))
+
+    fw.ensure_blocked_subnets("pve1", 100, "qemu")
 
 
 def test_setup_default_rules_platform_ssh_failure_is_nonfatal(
@@ -893,31 +937,6 @@ def test_setup_default_rules_raises_when_clearing_existing_rules_fails(
         fw.setup_default_rules("pve1", 100, "qemu")
 
     assert not any(c[0] == "options_put" for c in firewall.calls)
-
-
-def test_setup_default_rules_apply_exception_logs_error(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    # _apply_extra_block_rules 拋例外時仍是非致命（建置照常），但要記 ERROR
-    # 附上原因，不可只記 WARNING 讓失敗消失
-    _install_fw(monkeypatch, FakeFirewall())
-    monkeypatch.setattr(
-        fw, "_load_subnet_settings", lambda: (["10.9.0.0/16"], None, None)
-    )
-
-    def boom(*args: Any, **kwargs: Any) -> dict:
-        raise RuntimeError("apply boom")
-
-    monkeypatch.setattr(fw, "_apply_extra_block_rules", boom)
-
-    with caplog.at_level("ERROR", logger=fw.__name__):
-        fw.setup_default_rules("pve1", 100, "qemu")
-
-    assert any(
-        record.levelname == "ERROR" and "apply boom" in record.getMessage()
-        for record in caplog.records
-    )
 
 
 # ─── 主系統 SSH 規則 ─────────────────────────────────────────────────────────

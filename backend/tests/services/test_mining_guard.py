@@ -852,6 +852,9 @@ def test_adopting_an_interrupted_build_respects_the_hold(
     # 中斷的那次建機已經把設定做完：這支只驗認領時是否開機，不驗
     # 「半成品」的判定（IP 分配與防火牆規則要真的 PVE 設定才查得到）
     monkeypatch.setattr(coordinator, "_machine_fully_configured", lambda **_kw: True)
+    monkeypatch.setattr(
+        coordinator, "_ensure_adopted_blocked_subnets", lambda *_a: None
+    )
     machine.type = "lxc"
     machine.power = "stopped"
     # 沒被扣住的那一組：同一個 VMID 的前一台機器留下的事件
