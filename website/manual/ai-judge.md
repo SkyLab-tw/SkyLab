@@ -114,7 +114,7 @@ The button looks dimmed while a proposal is waiting or the checklist is empty; c
 
 1. Under the student's results, type **This week's reply to the student** (optional). The student sees it on this week's page.
 2. Click **Save** (or press Ctrl+Enter in the reply box). Your pass/fail decisions and the reply for that student are saved together.
-3. If new results arrive while you have unsaved decisions, a notice asks you to save first; **Discard unsaved reviews and load** drops the drafts and loads the new results.
+3. If new results arrive while you have unsaved decisions or replies, a notice asks you to save first; **Discard unsaved reviews or replies and load** drops the drafts and loads the new results.
 
 ![Reply to a student and save (numbers match the steps above)](/manual-shots/en/ai-judge/s09.webp)
 

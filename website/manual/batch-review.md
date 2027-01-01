@@ -37,7 +37,7 @@ Administrators only. Teachers submit the batches from their class (see [Class Se
 1. Click a batch in the list. The panel on the right shows:
    - **Request Type**: **Class Batch**.
    - **Course**, **Resource Type** (VM / LXC) and **VM Count**.
-   - **Spec / Summary** and **OS / Template**. When the class has several machine nodes with different specs or templates, each one is listed.
+   - **Spec / Summary**, **OS / Template** and **Machine Name**. When the class has several machine nodes with different specs or templates, each one is listed. **Machine Name** is the name the teacher gave the machine node (for example "Web server"); it is shown separately from the OS / Template.
    - **Submitted At** and **Applicant Email**.
    - **Provisioning Progress**: a bar with created machines in one colour and failed ones in another, and "created / total". If any failed, "N failed to provision" is shown below.
    - **Batch Members (N)**: each student with the VMID of their machine, or the status of their task if no machine exists yet.

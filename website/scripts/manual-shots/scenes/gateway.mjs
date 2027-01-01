@@ -1,6 +1,6 @@
 // Manual page: manual/gateway.md
 import { D, MIN, ago, later } from "../lib/mock.mjs";
-import { GATEWAY_PUBLIC_IP, SUBNET } from "../mocks/network.mjs";
+import { GATEWAY_PUBLIC_IP, SUBNET, ZONES } from "../mocks/network.mjs";
 
 const PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK7pV3f0Qm2xYd8sRz4LwHq9cNbT1eJ5uGv6FhXo2Ak3 skylab@platform";
 
@@ -116,6 +116,11 @@ function gatewayMocks(m) {
     ["GET", /^\/api\/v1\/gateway\/install$/, () => installStatus(st.install)],
     ["POST", /^\/api\/v1\/gateway\/install$/, () => { st.install = "running"; return installStatus("running"); }],
     ["POST", /^\/api\/v1\/reverse-proxy\/rules\/sync$/, () => ({ message: m.L("Synced 4 domain rules and 6 port forwards to the Gateway", "已同步 4 條網域規則與 6 條 Port 轉發到 Gateway") })],
+    ["GET", /^\/api\/v1\/reverse-proxy\/setup-context$/, () => ({
+      enabled: true, gateway_ready: true, cloudflare_ready: true, reasons: [],
+      zones: ZONES.filter((z) => z.status === "active").map(({ id, name }) => ({ id, name })),
+      default_dns_target_type: "A", default_dns_target_value: GATEWAY_PUBLIC_IP,
+    })],
     ["GET", /^\/api\/v1\/gateway\/certificate$/, () => certPublic()],
     ["PUT", /^\/api\/v1\/gateway\/certificate$/, ({ body }) => { st.cert = { ...body }; return certPublic(); }],
     ["GET", /^\/api\/v1\/gateway\/certificate\/status$/, () => st.cert.ssl_certificate_path

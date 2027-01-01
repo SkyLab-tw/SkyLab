@@ -33,6 +33,8 @@
 
 變更「預設 DNS Target 類型」或「預設 DNS Target 值」不會自動更新 SkyLab 已經建立的紀錄。儲存之後，若仍有受管紀錄指向舊目標，Zone 清單上方會出現提示「預設 DNS 目標已變更：仍有 `<n>` 筆受管紀錄指向舊目標，請重新套用。」（無法確認時，提示會改說無法確認既有受管紀錄是否仍指向舊目標。）按「重新套用預設 DNS 目標」即可把這些紀錄指向新目標。若有紀錄套用失敗，提示會保留失敗的筆數，畫面也會告知成功與失敗各幾筆。提示只在儲存後出現，離開或重新整理這一頁就會消失，請當下就按重新套用。
 
+![變更預設 DNS 目標後重新套用](/manual-shots/zh-TW/domain/s02.webp)
+
 ### 瀏覽 Zone 的 DNS 紀錄
 
 1. 左側的「Zones」清單列出帳號中的每個網域與其狀態，標題中的數字是網域數量。
@@ -44,7 +46,7 @@
    - 「Proxied」或「DNS only」：流量是否經過 Cloudflare。
 5. 要找某筆紀錄時，在搜尋框輸入名稱的一部分並按 Enter。
 
-![瀏覽 Zone 的 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s02.webp)
+![瀏覽 Zone 的 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s03.webp)
 
 ### 新增 DNS 紀錄
 
@@ -55,14 +57,14 @@
 5. 視需要填寫「備註」。A、AAAA 與 CNAME 紀錄還可以勾選「經由 Cloudflare Proxy（橘色雲）」。
 6. 按「儲存」。
 
-![新增 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s03.webp)
+![新增 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s04.webp)
 
 ### 編輯或刪除 DNS 紀錄
 
 1. 按紀錄上的編輯按鈕，修改欄位後按「儲存」。清空「備註」會移除備註。
 2. 按紀錄上的刪除按鈕，再按「刪除」確認。此操作無法復原。
 
-![編輯或刪除 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s04.webp)
+![編輯或刪除 DNS 紀錄（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s05.webp)
 
 ### 讓機器擁有自己的網址
 
@@ -74,7 +76,7 @@
 
 新的紀錄之後會出現在這裡，並帶有「本系統 · VM」徽章。在防火牆頁刪除那條連線時，它的 DNS 紀錄也會一併刪除。
 
-![讓機器擁有自己的網址（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s05.webp)
+![讓機器擁有自己的網址（圖中編號對應上方步驟）](/manual-shots/zh-TW/domain/s06.webp)
 
 ## 欄位與選項
 

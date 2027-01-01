@@ -44,8 +44,16 @@ function domainMocks(m, { connected = true } = {}) {
   m.use([
     ["GET", /^\/api\/v1\/cloudflare\/config$/, () => st.cf],
     ["PUT", /^\/api\/v1\/cloudflare\/config$/, ({ body }) => {
+      const previous = st.cf;
+      const nextType = body.default_dns_target_type ?? previous.default_dns_target_type;
+      const nextValue = body.default_dns_target_value ?? previous.default_dns_target_value;
+      const targetChanged = Boolean(previous.default_dns_target_value)
+        && (nextType !== previous.default_dns_target_type || nextValue !== previous.default_dns_target_value);
+      const staleCount = targetChanged
+        ? records(m, ZONES[0].id, st.published).filter((r) => r.managed_by_system).length
+        : 0;
       st.cf = { ...st.cf, ...body, api_token: undefined, is_configured: true, has_api_token: true, has_default_dns_target: Boolean(body.default_dns_target_value), updated_at: ago(0), last_verified_at: ago(0) };
-      return st.cf;
+      return { ...st.cf, stale_dns_record_count: staleCount };
     }],
     ["POST", /^\/api\/v1\/cloudflare\/config\/test$/, () => { st.cf = { ...st.cf, last_verified_at: ago(0) }; return { success: true, message: m.L("Connected successfully: the token is active", "連線成功：Token 有效"), token_status: "active" }; }],
     ["GET", /^\/api\/v1\/cloudflare\/zones$/, () => st.cf.is_configured
@@ -104,7 +112,18 @@ export default {
         await s.shot(6, [btn(s, "Test Connection", "測試連線"), t, s.page.locator('[data-guide="domain-status"]')], { crop: { x: 340, y: 0, width: 1100, height: 480 } });
       },
     },
-    // s02 Browse the DNS records of a zone
+    // s02 Reapply the default DNS target after changing it
+    async (s) => {
+      await s.go("/domain", { wait: 1000 });
+      const open = btn(s, "Connection Settings", "連線設定");
+      await s.click(open, { wait: 800 });
+      await s.fill(field(s, "Default DNS Target Value", "預設 DNS Target 值").locator("input"), "203.145.220.99");
+      await s.click(dlg(s).getByRole("button", { name: s.t("Save", "儲存"), exact: true }), { wait: 1200 });
+      const reapply = btn(s, "Reapply default DNS target", "重新套用預設 DNS 目標");
+      await reapply.waitFor({ timeout: 15000 });
+      await s.shot(0, reapply.locator("xpath=.."));
+    },
+    // s03 Browse the DNS records of a zone
     async (s) => {
       await s.go("/domain", { wait: 1000 });
       const search = s.page.getByPlaceholder(s.t("Search record name, press Enter to search", "搜尋紀錄名稱，Enter 查詢"));
@@ -116,7 +135,7 @@ export default {
       await s.shot(4, [portal.locator('[class*="_badge_"]').first(), row(s, "ntubcloud.tw").locator('[class*="_badge_"]').first(), row(s, "docs.ntubcloud.tw").locator('[class*="_badge_"]').nth(1), portal.locator('[class*="_badge_"]').nth(1)], { crop: "viewport" });
       await s.shot(5, search, { crop: "viewport" });
     },
-    // s03 Add a DNS record
+    // s04 Add a DNS record
     async (s) => {
       await s.go("/domain", { wait: 1000 });
       const add = btn(s, "Add Record", "新增紀錄");
@@ -131,10 +150,10 @@ export default {
       await s.shot(2, [field(s, "Type", "類型"), field(s, "TTL", "TTL")]);
       await s.shot(3, [field(s, "Name", "名稱"), field(s, "Content", "內容")]);
       await s.shot(4, field(s, "Priority", "優先順序"));
-      await s.shot(5, [field(s, "Comment", "備註"), dlg(s).locator('[class*="_checkRow_"]')]);
+      await s.shot(5, field(s, "Comment", "備註"));
       await s.shot(6, dlg(s).getByRole("button", { name: s.t("Save", "儲存"), exact: true }));
     },
-    // s04 Edit or delete a DNS record
+    // s05 Edit or delete a DNS record
     async (s) => {
       await s.go("/domain", { wait: 1000 });
       const docs = row(s, "docs.ntubcloud.tw");
@@ -149,7 +168,7 @@ export default {
       const confirm = s.page.getByRole("alertdialog").or(s.page.getByRole("dialog")).last();
       await s.shot(2, confirm.getByRole("button", { name: s.t("Delete", "刪除"), exact: true }));
     },
-    // s05 Give a machine its own URL (published from the Firewall page, then seen here)
+    // s06 Give a machine its own URL (published from the Firewall page, then seen here)
     {
       mocks(m) { firewallMocks(m, studentTopology(m)); },
       run: async (s) => {

@@ -37,7 +37,7 @@ When the window is too narrow for the whole tab bar of an active class, the tabs
    - **Some machines or network settings failed** — see [Recover from a partly failed build](#recover-from-a-partly-failed-build).
    - **Class is ready** — the class is active.
    - **Class has ended** — the class is archived.
-3. The **This week's class** (or **Next class**, **Current week**, **Last week**) card shows the week number (with the day, for a class that meets more than once a week), topic, date and file count. **View all weeks** opens **Weekly Content**.
+3. The **This week's class** (or **Next class**, **Current week**, **Final week**) card shows the week number (with the day, for a class that meets more than once a week), topic, date and file count. **View all weeks** opens **Weekly Content**.
 4. The machine row shows either how many machines will be provisioned (before submission) or how many are ready (after). Click it to open **Teaching Environment**.
 5. Expand **Class info** to see the **Course period**, the **Boot lead time** before class and the **Shutdown after class** grace period.
 

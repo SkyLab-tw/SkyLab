@@ -423,15 +423,15 @@ The look comes from `Modal`'s compact card: a 400px frosted-glass card with `$sp
 
 #### Toast after moving to the recycle bin
 
-When deleting means "move to the recycle bin", report success **with the shared `useTrashedToast()`** (`hooks/useTrashedToast`); do not write `toast.success("Moved to the recycle bin")` page by page:
+When deleting means "move to the recycle bin", report success **with the shared `useTrashedToast()`** (`hooks/useTrashedToast`); do not write `toast.success("Moved to the Recycle Bin")` page by page:
 
 ```jsx
 const trashedToast = useTrashedToast();
 trashedToast({ items: [{ kind: "template", id: template.id }], name: template.name });
-// batch: pass every item that went to the recycle bin and no name; the toast says "Moved N items to the recycle bin"
+// batch: pass every item that went to the recycle bin and no name; the toast says "Moved N items to the Recycle Bin"
 ```
 
-- The text is always "Moved “name” to the recycle bin", with an "Undo" button next to it; the toast stays 8 seconds (hovering pauses the countdown)
+- The text is always "Moved “name” to the Recycle Bin", with an "Undo" button next to it; the toast stays 8 seconds (hovering pauses the countdown)
 - "Undo" restores straight from the recycle bin (one item at a time); on success every query is invalidated so the item reappears in its list. Screens that keep their own copy of the data (editors, dialogs) pass `onRestored` to reload it
 - `kind` / `id` match the recycle bin API; when the backend's delete response has no recycle bin id (backups return `trash_id`), have the backend return it first
 - Deletes that skip the recycle bin (machines not registered on the platform, snapshots) keep the plain toast with no "Undo"

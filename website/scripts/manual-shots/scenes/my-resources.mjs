@@ -178,7 +178,7 @@ export default {
       // width (the manual says so); the marks are spread over the rows so they do not overlap.
       const n = "ubuntu-desktop";
       const name = await col(s, n, "name");
-      await s.shot(1, [textPart(name.locator("strong")), textPart(name.locator("small").first(), s.t("Virtual Machine (VM)", "虛擬機 (VM)"))], T(s));
+      await s.shot(1, [textPart(name.locator('[data-guide="resource-open-detail"]')), textPart(name.locator("small").first(), s.t("Virtual Machine (VM)", "虛擬機 (VM)"))], T(s));
       await s.shot(2, (await col(s, n, "kind")).locator("span").first(), T(s));
       await s.shot(3, textPart((await col(s, "mysql-team-db", "name")).locator("small").nth(1)), T(s));
       await s.shot(4, await statusBadge(s, n), T(s));

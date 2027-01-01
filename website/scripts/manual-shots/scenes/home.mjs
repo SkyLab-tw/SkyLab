@@ -292,8 +292,12 @@ export default {
         await s.click(machineCard(s, "jupyter-ml-lab").locator("button").first(), { wait: 1500 });
         // The terminal fills the screen; keep its title bar and the first lines of output.
         const term = await s.page.locator('[role="dialog"]').last().boundingBox();
-        const title = s.page.locator('[role="dialog"] [class*="_titleGroup_"]').last();
-        await shotNew(s, 2, title, { crop: { x: term.x - 16, y: term.y - 16, width: term.width + 32, height: 300 } });
+        // The title group stretches to the right-hand buttons, so outline the
+        // machine name and the connection status themselves instead.
+        const title = s.page.locator('[role="dialog"] [class*="_title_"]').last();
+        const statusDot = s.page.locator('[role="dialog"] [class*="_dot_"]').last();
+        const statusText = s.page.locator('[role="dialog"] [class*="_statusText_"]').last();
+        await shotNew(s, 2, [title, statusDot, statusText], { crop: { x: term.x - 16, y: term.y - 16, width: term.width + 32, height: 300 } });
       },
     },
     // s10 Shut down a machine

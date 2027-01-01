@@ -495,33 +495,40 @@ export function batchJobs(m) {
       schedule_slots: (o.slots ?? []).map((s, i) => ({ id: `${id}-slot${i + 1}`, weekday: s.weekday, start_time: `${s.start}:00`, end_time: `${s.end}:00` })),
       boot_lead_minutes: o.slots ? 10 : null, shutdown_grace_minutes: o.slots ? 30 : null,
       schedule_timezone: o.slots ? "Asia/Taipei" : null, next_window_start: null, next_window_end: null,
-      spec: o.spec ?? { cores: 2, memory: 2048, rootfs_size: 16, os_info: "Ubuntu 24.04 (LXC)" },
+      // spec.os_info is the machine name the teacher gave the node, not the OS;
+      // the OS / template source comes from template_name (see BatchReviewPage.osLabel).
+      spec: o.spec ?? { cores: 2, memory: 2048, rootfs_size: 16, template_name: "Ubuntu 24.04 (LXC)", os_info: m.L("Workstation", "工作站") },
       tasks,
     };
   };
   const web = m.L("Web Programming (IM 3A)", "網頁程式設計（資管三甲）");
   return [
     job({ cls: cls(1), className: web, prefix: "web-app", status: "pending_review", total: 24, created: ago(3 * H),
-      spec: { cores: 2, memory: 4096, rootfs_size: 20, os_info: "Node.js 22 + Nginx (LXC)" } }),
+      spec: { cores: 2, memory: 4096, rootfs_size: 20, template_name: "Node.js 22 + Nginx (LXC)", os_info: m.L("Web server", "網站伺服器") } }),
     job({ cls: cls(1), className: web, prefix: "web-db", status: "pending_review", total: 24, created: ago(3 * H - MIN),
-      spec: { cores: 1, memory: 2048, rootfs_size: 16, os_info: "PostgreSQL 16 (LXC)" } }),
+      spec: { cores: 1, memory: 2048, rootfs_size: 16, template_name: "PostgreSQL 16 (LXC)", os_info: m.L("Database", "資料庫") } }),
     job({ cls: cls(2), className: m.L("Database Systems (IM 2B)", "資料庫系統（資管二乙）"), prefix: "dbms", status: "pending_review", total: 20,
       created: ago(20 * H), by: P.chen, slots: [{ weekday: 0, start: "09:10", end: "12:00" }, { weekday: 2, start: "09:10", end: "12:00" }],
-      spec: { cores: 2, memory: 4096, rootfs_size: 20, os_info: "MySQL 8.4 (LXC)" } }),
+      spec: { cores: 2, memory: 4096, rootfs_size: 20, template_name: "MySQL 8.4 (LXC)", os_info: m.L("Database", "資料庫") } }),
     job({ cls: cls(9), className: m.L("Generative AI Workshop (IM 4A)", "生成式 AI 實務（資管四甲）"), prefix: "ai-workshop", status: "pending_review", total: 10, type: "vm", created: ago(1 * D + 4 * H),
       slots: [{ weekday: 5, start: "13:10", end: "16:00" }], over: true,
-      spec: { cores: 4, memory: 8192, disk_size: 64, os_info: "Ubuntu 24.04 LTS" } }),
+      spec: { cores: 4, memory: 8192, disk_size: 64, template_name: "Ubuntu 24.04 LTS", os_info: m.L("GPU workstation", "GPU 工作站") } }),
     job({ cls: cls(3), className: m.L("Linux System Administration (IM 2A)", "Linux 系統管理（資管二甲）"), prefix: "linux-lab", status: "running", total: 30, done: 18,
-      vmidBase: 20410, created: ago(2 * D), reviewed: ago(25 * MIN) }),
+      vmidBase: 20410, created: ago(2 * D), reviewed: ago(25 * MIN),
+      spec: { cores: 2, memory: 2048, rootfs_size: 16, template_name: "Ubuntu 24.04 (LXC)", os_info: m.L("Linux workstation", "Linux 工作站") } }),
     job({ cls: cls(4), className: m.L("Computer Networks (IM 3B)", "計算機網路（資管三乙）"), prefix: "net-lab", status: "failed", total: 25, done: 22, failed: 3,
       vmidBase: 20210, type: "vm", created: ago(4 * D), reviewed: ago(4 * D - 2 * H),
-      spec: { cores: 2, memory: 4096, disk_size: 32, os_info: "Ubuntu 24.04 LTS" } }),
+      spec: { cores: 2, memory: 4096, disk_size: 32, template_name: "Ubuntu 24.04 LTS", os_info: m.L("Network lab", "網路實驗") } }),
     job({ cls: cls(5), className: m.L("Python Programming (IM 1A)", "Python 程式設計（資管一甲）"), prefix: "py-lab", status: "completed", total: 30, done: 30,
-      vmidBase: 20010, created: ago(9 * D), reviewed: ago(9 * D - 3 * H), comment: m.L("Approved for the first week of class.", "第一週上課使用，核准。") }),
-    job({ cls: cls(6), className: m.L("Cloud Computing (IM 4A)", "雲端運算（資管四甲）"), prefix: "cloud-lab", status: "pending", total: 28, created: ago(5 * H), reviewed: ago(10 * MIN) }),
+      vmidBase: 20010, created: ago(9 * D), reviewed: ago(9 * D - 3 * H), comment: m.L("Approved for the first week of class.", "第一週上課使用，核准。"),
+      spec: { cores: 2, memory: 2048, rootfs_size: 16, template_name: "Ubuntu 24.04 (LXC)", os_info: m.L("Python lab", "Python 實驗") } }),
+    job({ cls: cls(6), className: m.L("Cloud Computing (IM 4A)", "雲端運算（資管四甲）"), prefix: "cloud-lab", status: "pending", total: 28, created: ago(5 * H), reviewed: ago(10 * MIN),
+      spec: { cores: 2, memory: 2048, rootfs_size: 16, template_name: "Ubuntu 24.04 (LXC)", os_info: m.L("Cloud lab", "雲端實驗") } }),
     job({ cls: cls(7), className: m.L("Game Design Club", "遊戲設計社"), prefix: "mc-server", status: "rejected", total: 12, created: ago(6 * D), reviewed: ago(5 * D),
-      comment: m.L("Club activities are not covered by the teaching quota. Please use the club's own server.", "社團活動不在教學配額內，請使用社團自己的主機。") }),
-    job({ cls: cls(8), className: m.L("Big Data Analytics (IM 4B)", "巨量資料分析（資管四乙）"), prefix: "spark", status: "cancelled", total: 15, created: ago(12 * D) }),
+      comment: m.L("Club activities are not covered by the teaching quota. Please use the club's own server.", "社團活動不在教學配額內，請使用社團自己的主機。"),
+      spec: { cores: 2, memory: 2048, rootfs_size: 16, template_name: "Ubuntu 24.04 (LXC)", os_info: m.L("Game server", "遊戲伺服器") } }),
+    job({ cls: cls(8), className: m.L("Big Data Analytics (IM 4B)", "巨量資料分析（資管四乙）"), prefix: "spark", status: "cancelled", total: 15, created: ago(12 * D),
+      spec: { cores: 2, memory: 2048, rootfs_size: 16, template_name: "Ubuntu 24.04 (LXC)", os_info: m.L("Spark worker", "Spark 節點") } }),
   ];
 }
 

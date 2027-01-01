@@ -450,6 +450,16 @@ export function useAudit(m, { stats = true } = {}) {
   ]);
 }
 
+// ---------------------------------------------------------------- mining exemptions
+
+// The monitoring page's mining-incident panel reads the exemption list
+// (GET /mining-incidents/exemptions); no machine is exempt in the mock data.
+export function useMiningExemptions(m) {
+  m.use([
+    ["GET", /^\/api\/v1\/mining-incidents\/exemptions$/, () => []],
+  ]);
+}
+
 // ---------------------------------------------------------------- scene helpers (system pages)
 
 // Scrolls an element to the middle of its scroll container.

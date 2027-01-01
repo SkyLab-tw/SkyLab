@@ -1,6 +1,7 @@
 // Manual page: manual/monitoring.md
 import { D, H, MIN, NOW, ago } from "../lib/mock.mjs";
 import { GB, main, toastOf, waitToast } from "../mocks/infra.mjs";
+import { useMiningExemptions } from "../mocks/system.mjs";
 
 const unix = (ms) => (NOW - ms) / 1000;
 
@@ -114,6 +115,7 @@ function routes(m) {
   const st = m.state;
   st.alerts = alerts(m);
   st.incidents = incidents(m);
+  useMiningExemptions(m);
   const ov = overview();
   m.use([
     ["GET", /^\/api\/v1\/monitoring\/system-health$/, () => health(m)],

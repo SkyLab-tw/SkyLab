@@ -92,6 +92,8 @@ If applying the new settings fails, the platform tries to restore the original s
 
 The same edit button appears in the resource detail page's firewall card for a machine you can manage.
 
+![Edit a published service (numbers match the steps above)](/manual-shots/en/firewall/s07.webp)
+
 ### Write a raw firewall rule
 
 1. Choose **Write a rule myself** (or click **Add Rule** in a machine's rules panel, which opens this directly with the machine fixed).
@@ -103,7 +105,7 @@ Raw rules are written straight to the machine's Proxmox firewall and do not appe
 
 Users who are not administrators cannot use an outbound allow rule to open a network that an administrator has blocked. If the whole destination lies inside a blocked network, the rule is refused with a message. Any other outbound allow rule is created, but the blocked networks still take precedence: a rule with a blank destination, for example, does not let the machine reach them. If you need to reach a blocked network, contact an administrator; see [Limits and behaviour to know](#limits-and-behaviour-to-know).
 
-![Write a raw firewall rule (numbers match the steps above)](/manual-shots/en/firewall/s07.webp)
+![Write a raw firewall rule (numbers match the steps above)](/manual-shots/en/firewall/s08.webp)
 
 ### Manage a machine's rules
 
@@ -116,7 +118,7 @@ Users who are not administrators cannot use an outbound allow rule to open a net
 
 On a class machine, a student sees "This is a class machine. Rules are view-only here; ask your class teacher to change the firewall." and no buttons.
 
-![Manage a machine's rules (numbers match the steps above)](/manual-shots/en/firewall/s08.webp)
+![Manage a machine's rules (numbers match the steps above)](/manual-shots/en/firewall/s09.webp)
 
 ### Delete a connection
 
@@ -127,7 +129,7 @@ Deleting the line from a machine to the **Internet** stops the machine from init
 
 Connections marked **Managed by environment template** belong to a teaching environment and cannot be deleted here.
 
-![Delete a connection (numbers match the steps above)](/manual-shots/en/firewall/s09.webp)
+![Delete a connection (numbers match the steps above)](/manual-shots/en/firewall/s10.webp)
 
 ### Arrange and filter the map
 
@@ -138,7 +140,7 @@ Connections marked **Managed by environment template** belong to a teaching envi
 
 None of these buttons change any firewall rule.
 
-![Arrange and filter the map (numbers match the steps above)](/manual-shots/en/firewall/s10.webp)
+![Arrange and filter the map (numbers match the steps above)](/manual-shots/en/firewall/s11.webp)
 
 ## Fields and options
 

@@ -51,7 +51,7 @@ A machine held because of suspected mining can only be converted by an administr
 
 1. Open the **⋯** menu and choose **Edit / Visibility**.
 2. Change the name, description, visibility, GPU requirement or default CPU and memory.
-3. Upload or remove attachments. In this dialog uploads and removals take effect immediately; a removed attachment moves to the [Recycle Bin](/manual/recycle-bin), and a message reads **Moved “`<filename>`” to the recycle bin** with an **Undo** button.
+3. Upload or remove attachments. In this dialog uploads and removals take effect immediately; a removed attachment moves to the [Recycle Bin](/manual/recycle-bin), and a message reads **Moved “`<filename>`” to the Recycle Bin** with an **Undo** button.
 4. Click **Save Changes**.
 
 Setting the visibility to **Private** removes the template from the request form; machines already made from it are not affected.
@@ -94,7 +94,7 @@ The staging machine gets a new IP address of its own, which is released when you
 ### Delete a template
 
 1. Open the **⋯** menu and choose **Delete Template**.
-2. Click **Confirm Delete**. The template moves to the Recycle Bin right away, and a message reads **Moved “`<name>`” to the recycle bin** with an **Undo** button.
+2. Click **Confirm Delete**. The template moves to the Recycle Bin right away, and a message reads **Moved “`<name>`” to the Recycle Bin** with an **Undo** button.
 
 The template disappears from the list, the request form and the clone menus, but its machine and disk on PVE and its attachments are kept. Within 30 days you can restore it from the [Recycle Bin](/manual/recycle-bin) and use it as before. Only when it is deleted forever (or the 30 days are up) are the template's machine, disk and attachments deleted in the background, and that can't be undone. The system refuses the deletion while:
 

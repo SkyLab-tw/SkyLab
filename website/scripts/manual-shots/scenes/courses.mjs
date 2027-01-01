@@ -272,7 +272,7 @@ export default {
     // s06 Open a week
     async (s) => {
       await s.go(`/courses/${CLASS}`, { wait: 800 });
-      const row = s.page.locator("#weekly-task-week-wk-5").locator("button[aria-controls]");
+      const row = s.page.locator("#weekly-task-week-wk-5").locator("button").first();
       const open = s.page.getByRole("button", { name: s.t("Open this week", "查看本週") });
       await s.shot(1, [row, open], { scroll: false });
       await s.click(open, { wait: 800 });

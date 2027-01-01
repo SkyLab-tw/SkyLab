@@ -39,7 +39,7 @@ function resource(m, o) {
     vmid: null, request_id: null, teaching_class_id: null, allocation_scope: "personal", control_policy: "owner",
     name: "", status: "running", node: "pve-01", type: "lxc", is_placeholder: false,
     can_control: true, can_delete: true, can_request_spec_change: true, can_extend: true,
-    environment_type: null, os_info: null, guest_os: null, expiry_date: null, ip_address: null,
+    environment_type: null, os_info: null, guest_os: null, expiry_date: null, created_at: ago(44 * D), ip_address: null,
     ssh_public_key: null, has_login_password: true, cpu: 0.08, maxcpu: 2, mem: 1.2 * GB, maxmem: 4 * GB,
     uptime: 2 * 86400 + 7200, auto_stop_at: null, auto_stop_reason: null, idle_since: null,
     scheduled_deletion_at: null, mining_exempt: false, access_role: "owner", can_manage: true, owner_email: null,

@@ -5,7 +5,7 @@ import { D, H, MIN, NOW, ago, iso, later } from "../lib/mock.mjs";
 
 function requests(m) {
   const base = {
-    resource_type: "lxc", cores: 2, memory: 4096, storage: "local-lvm", gpu_mapping_id: null, os_info: "Ubuntu 24.04 (LXC)",
+    resource_type: "lxc", cores: 2, memory: 4096, rootfs_size: 16, disk_size: null, storage: "local-lvm", gpu_mapping_id: null, os_info: "Ubuntu 24.04 (LXC)",
     username: null, assigned_node: "pve-03", desired_node: null, requested_mode: "auto", review_comment: null,
     provisioning_error: null, resource_warning: null, environment_type: "Custom", request_kind: "research",
   };
@@ -23,11 +23,11 @@ function requests(m) {
     row("req-03", "docker-lab", "approved", "running", { start_at: ago(5 * MIN), created_at: ago(D),
       reason: m.L("Docker and Compose practice for the cloud computing course.", "雲端運算實務課程的 Docker 與 Compose 練習。") }),
     row("req-04", "ubuntu-desktop", "approved", "completed", {
-      resource_type: "vm", vmid: 10231, os_info: "Ubuntu 24.04 LTS", username: "student", cores: 4, memory: 8192, start_at: ago(10 * D), created_at: ago(12 * D),
+      resource_type: "vm", vmid: 10231, os_info: "Ubuntu 24.04 LTS", username: "student", cores: 4, memory: 8192, disk_size: 64, rootfs_size: null, start_at: ago(10 * D), created_at: ago(12 * D),
       reason: m.L("Operating systems course labs that need a graphical desktop.", "作業系統課程需要圖形桌面環境做實驗。"),
     }),
     row("req-05", "cuda-training", "approved", "completed", {
-      resource_type: "vm", vmid: 10287, os_info: "Ubuntu 24.04 CUDA", username: "student", cores: 8, memory: 32768, gpu_mapping_id: "h200-vgpu",
+      resource_type: "vm", vmid: 10287, os_info: "Ubuntu 24.04 CUDA", username: "student", cores: 8, memory: 32768, disk_size: 120, rootfs_size: null, gpu_mapping_id: "h200-vgpu",
       start_at: ago(H), created_at: ago(5 * D),
       resource_warning: m.L("Not enough free GPU memory on pve-gpu-01 (needs 35 GB, 18 GB free). Retrying every minute.", "pve-gpu-01 的 GPU 記憶體不足（需要 35 GB，剩 18 GB），每分鐘自動重試。"),
       reason: m.L("Graduation project: fine-tuning a small language model.", "畢業專題：微調小型語言模型。"),
@@ -202,7 +202,7 @@ async function blurAll(s) {
   await s.page.evaluate(() => document.activeElement?.blur?.());
 }
 
-async function fillPeriod(s, start = "2026-10-14T08:00", end = "2026-12-31T23:00") {
+async function fillPeriod(s, start = "2026-10-14T08:00", end = "2026-10-20T23:00") {
   await s.fill(field(s, "start_at").locator("input"), start);
   await s.fill(field(s, "end_at").locator("input"), end);
   await blurAll(s);
@@ -274,6 +274,7 @@ export default {
         const r = {
           ...requests(m)[0], id: "req-new", hostname: body.hostname, resource_type: body.resource_type, status: "pending", provisioning_status: "idle",
           os_info: body.os_info, cores: body.cores, memory: body.memory, username: body.username ?? null, reason: body.reason,
+          rootfs_size: body.rootfs_size ?? null, disk_size: body.disk_size ?? null,
           created_at: iso(NOW), start_at: body.start_at, end_at: body.end_at,
         };
         m.state.list = [r, ...m.state.list];
@@ -403,7 +404,7 @@ export default {
       s.m.state.noGpu = true;
       await openForm(s);
       await pickOs(s, "vm:9003");
-      await fillPeriod(s, "2026-10-19T08:00", "2026-10-23T18:00");
+      await fillPeriod(s, "2026-10-19T08:00", "2026-10-20T18:00");
       const none = s.page.locator("p", { hasText: s.t("No GPUs are currently available", "此時段目前沒有可用 GPU") });
       await scrollTo(s, none, "center");
       await mark(s, 4, none, { h: 300, newFrame: true });
@@ -425,7 +426,7 @@ export default {
       s.m.state.failAvail = true;
       await openForm(s);
       await pickOs(s, IMG_UBUNTU);
-      await fillPeriod(s, "2026-10-19T08:00", "2026-10-30T18:00");
+      await fillPeriod(s, "2026-10-19T08:00", "2026-10-20T18:00");
       const reload = cal.getByRole("button", { name: s.t("Reload", "重新載入") });
       await scrollTo(s, reload, "center");
       await mark(s, 3, [reload, field(s, "start_at").locator("input"), field(s, "end_at").locator("input")], { h: 360, newFrame: true });

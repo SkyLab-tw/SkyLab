@@ -33,6 +33,8 @@ To change the settings later, click **Connection Settings** in the header. Leave
 
 Changing **Default DNS Target Type** or **Default DNS Target Value** does not update records that SkyLab already created. After saving, if any managed records still point at the old target, a notice appears above the zone list saying **The default DNS target has changed: `<n>` managed record(s) still point to the old target. Please reapply.** (When SkyLab cannot confirm, the notice says it cannot confirm whether existing managed records still point to the old target.) Click **Reapply default DNS target** to point those records at the new target. If some records fail, the notice stays with the failed count and a message reports how many were updated and how many failed. The notice appears only right after saving and is gone once you leave or reload the page, so reapply right away.
 
+![Reapply the default DNS target after changing it](/manual-shots/en/domain/s02.webp)
+
 ### Browse the DNS records of a zone
 
 1. The **Zones** list on the left shows every domain in the account with its status; the number in the title is how many there are.
@@ -44,7 +46,7 @@ Changing **Default DNS Target Type** or **Default DNS Target Value** does not up
    - **Proxied** or **DNS only**: whether traffic goes through Cloudflare.
 5. To find a record, type part of its name in the search box and press Enter.
 
-![Browse the DNS records of a zone (numbers match the steps above)](/manual-shots/en/domain/s02.webp)
+![Browse the DNS records of a zone (numbers match the steps above)](/manual-shots/en/domain/s03.webp)
 
 ### Add a DNS record
 
@@ -55,14 +57,14 @@ Changing **Default DNS Target Type** or **Default DNS Target Value** does not up
 5. Optionally add a **Comment**. For A, AAAA and CNAME records, you can also tick **Proxied through Cloudflare (orange cloud)**.
 6. Click **Save**.
 
-![Add a DNS record (numbers match the steps above)](/manual-shots/en/domain/s03.webp)
+![Add a DNS record (numbers match the steps above)](/manual-shots/en/domain/s04.webp)
 
 ### Edit or delete a DNS record
 
 1. Click the edit button on a record, change the fields and click **Save**. Clearing **Comment** removes the comment.
 2. Click the delete button on a record and confirm with **Delete**. This cannot be undone.
 
-![Edit or delete a DNS record (numbers match the steps above)](/manual-shots/en/domain/s04.webp)
+![Edit or delete a DNS record (numbers match the steps above)](/manual-shots/en/domain/s05.webp)
 
 ### Give a machine its own URL
 
@@ -74,7 +76,7 @@ Machine URLs are not created on this page. A machine owner (or their teacher, or
 
 The new record then appears here with the **This system · VM** badge. Deleting that connection on the Firewall page also deletes its DNS record.
 
-![Give a machine its own URL (numbers match the steps above)](/manual-shots/en/domain/s05.webp)
+![Give a machine its own URL (numbers match the steps above)](/manual-shots/en/domain/s06.webp)
 
 ## Fields and options
 

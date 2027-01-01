@@ -95,6 +95,8 @@ Click **View details in Grafana**. The SkyLab AI dashboard opens in a new tab, a
 2. The export uses the current time range and all sources, with the **API Key Calls** status filter and any model filter from the Models tab applied. Text typed in the search box is not included.
 3. The file is named `skylab-ai-usage-<date>.csv` (local date). While the export runs, the button shows **Exporting…**.
 
+![Export the usage data as CSV (numbers match the steps above)](/manual-shots/en/ai-monitoring/s09.webp)
+
 ## Fields and options
 
 | Item | Meaning | Notes |

@@ -89,6 +89,13 @@ async function hideFloatingAssistant(s) {
   });
 }
 
+// The "no connection app yet?" card covers the top of the table on /my-resources:
+// dismissed before the page loads, the same way my-resources.mjs does it.
+async function dismissDesktopPrompt(s) {
+  const key = `skylab:desktop-client-prompt:${s.m.users[s.m.state.role].id}`;
+  await s.page.addInitScript((k) => localStorage.setItem(k, "1"), key);
+}
+
 // The My Resources table folds columns by its width (at 1440 px Environment / OS goes under the name,
 // Expiry Date under the status), so a column is found by its header, not by its position.
 async function columnIndex(s, en, zh) {
@@ -170,6 +177,7 @@ export default {
         ]);
       },
       run: async (s) => {
+        await dismissDesktopPrompt(s);
         await s.go("/quick-create", { wait: 800 });
         await s.click(s.page.locator('[data-guide="quick-template-folder"]').first(), { wait: 800 });
         const launch = s.page.locator('[data-guide="quick-launch-actions"] button').last();
@@ -194,6 +202,7 @@ export default {
     {
       mocks(m) { resourcePageMocks(m, () => practice(m, "ready")); },
       run: async (s) => {
+        await dismissDesktopPrompt(s);
         await s.go("/my-resources", { wait: 900 });
         const title = templates(s.m)[0].name;
         const groupRow = s.page.locator("tr", { hasText: title }).first();
@@ -213,6 +222,7 @@ export default {
     {
       mocks(m) { resourcePageMocks(m, () => practice(m, "ready", ["postgres-db"])); },
       run: async (s) => {
+        await dismissDesktopPrompt(s);
         await s.go("/my-resources", { wait: 900 });
         const btn = s.page.getByRole("button", { name: s.t("Group power", "整組電源") }).first();
         await s.shot(1, btn, tableCrop(s));
@@ -226,6 +236,7 @@ export default {
     {
       mocks(m) { resourcePageMocks(m, () => practice(m, "ready")); },
       run: async (s) => {
+        await dismissDesktopPrompt(s);
         await s.go("/my-resources", { wait: 900 });
         const btn = s.page.getByRole("button", { name: s.t("Group power", "整組電源") }).first();
         await s.click(btn);

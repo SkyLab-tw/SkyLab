@@ -57,7 +57,10 @@ function routes(m, opts = {}) {
     ["GET", /^\/api\/v1\/proxmox-config\/nodes$/, () => st.nodes],
     ["PUT", /^\/api\/v1\/proxmox-config\/nodes\/(\d+)$/, ({ mt, body }) => {
       const n = st.nodes.find((x) => x.id === Number(mt[1]));
-      Object.assign(n, body, { priority: Number(body.priority), port: Number(body.port) });
+      const updates = body ?? {};
+      Object.assign(n, updates);
+      if ("priority" in updates) n.priority = Number(updates.priority);
+      if ("port" in updates) n.port = Number(updates.port);
       return n;
     }],
   ]);
@@ -203,7 +206,7 @@ export default {
       await s.click(edit, { wait: 600 });
       const d = dialog(s);
       await s.fill(field(d, s.t("Priority", "優先度")), "3");
-      await s.shot(2, [field(d, s.t("Host", "主機位址")), field(d, s.t("Port", "連接埠")), field(d, s.t("Priority", "優先度"))]);
+      await s.shot(2, field(d, s.t("Priority", "優先度")));
       await s.shot(3, d.getByRole("button", { name: s.t("Save", "儲存"), exact: true }));
     },
   ],
