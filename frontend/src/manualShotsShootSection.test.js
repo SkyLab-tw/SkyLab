@@ -15,7 +15,7 @@ function runShoot(...args) {
   return { status: result.status, output: `${result.stdout ?? ""}\n${result.stderr ?? ""}` };
 }
 
-describe("shoot.mjs 的 --section 參數驗證（L-905）", () => {
+describe("shoot.mjs 的 --section 參數驗證", () => {
   test.each([
     ["s05"],
     ["0"],

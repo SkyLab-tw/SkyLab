@@ -66,6 +66,27 @@ describe("chatHistory properties", () => {
     );
   });
 
+  it("keeps the answerOnly mark of assistant replies so the answer is not cut again after reload", () => {
+    const user = "answer-only-user";
+    saveChatHistory(user, {
+      conversations: [{
+        id: "chat-1", title: "第一段", model: "NVIDIA-Nemotron-Nano-9B-v2-FP8",
+        messages: [
+          { id: "m1", role: "user", content: "問題", createdAt: "2026-09-26T00:00:00Z" },
+          { id: "m2", role: "assistant", content: "說明：標籤 `</think>` 之後才是答案", model: "NVIDIA-Nemotron-Nano-9B-v2-FP8", createdAt: "2026-09-26T00:01:00Z", answerOnly: true },
+          { id: "m3", role: "assistant", content: "舊推理</think>舊答案", model: "NVIDIA-Nemotron-Nano-9B-v2-FP8", createdAt: "2026-09-26T00:02:00Z" },
+        ],
+      }],
+      activeId: "chat-1",
+    });
+    const loaded = loadChatHistory(user);
+    expect(loaded.conversations[0].messages[1].answerOnly).toBe(true);
+    expect(loaded.conversations[0].messages[1].content).toBe("說明：標籤 `</think>` 之後才是答案");
+    // 沒有標記的舊紀錄不應憑空多出 answerOnly
+    expect(loaded.conversations[0].messages[0]).not.toHaveProperty("answerOnly");
+    expect(loaded.conversations[0].messages[2]).not.toHaveProperty("answerOnly");
+  });
+
   it("falls back to the first conversation when the saved active id is unknown", async () => {
     await fc.assert(
       fc.property(userId, history, fc.option(fc.uuid(), { nil: undefined }), (user, saved, stray) => {

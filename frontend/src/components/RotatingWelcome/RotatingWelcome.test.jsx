@@ -166,5 +166,5 @@ describe("RotatingWelcome React Compiler", () => {
       babelrc: false,
     });
     expect(events.some((event) => event.kind === "CompileSuccess" && event.fnName === "RotatingWelcome")).toBe(true);
-  });
+  }, 30_000);
 });

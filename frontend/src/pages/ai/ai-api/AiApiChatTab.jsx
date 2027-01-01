@@ -95,7 +95,11 @@ function mergeChatHistories(baseline, current, stored) {
 
 function Message({ message, t, streaming = false }) {
   const user = message.role === "user";
-  const visibleContent = user ? message.content : stripThinkingContent(message.content, message.model);
+  // answerOnly 的回覆 content 已在串流與存檔時去除推理，不可再切一次；
+  // 沒有標記的舊紀錄仍要依模型切掉開頭的推理內容
+  const visibleContent = user || message.answerOnly === true
+    ? message.content
+    : stripThinkingContent(message.content, message.model);
   return <article className={`${styles.message} ${user ? styles.userMessage : ""}`}>
     <div className={`${styles.avatar} ${user ? styles.userAvatar : styles.assistantAvatar}`} aria-hidden="true">
       <MIcon name={user ? "person" : "support_agent"} size={17} />
@@ -212,7 +216,11 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
   }, [compact]);
   const historyTriggerRef = useRef(null);
   const historyListId = useId();
-  const lastSavedRef = useRef({ conversations, activeId });
+  /* 合併基準：最後一次成功同步到儲存處的內容。存檔失敗、備份失敗、讀取失敗時都不可更新，
+     否則合併會把沒存進去的對話誤認成被其他分頁刪掉而丟掉；初值是掛載時讀到的內容 */
+  const syncedRef = useRef({ conversations: initial.conversations, activeId: initial.activeId });
+  /* 這次 render 的內容是否已被存檔效果處理過，避免同一份狀態重複存檔；不是合併基準 */
+  const lastRenderedRef = useRef({ conversations: initial.conversations, activeId: initial.activeId });
   const corruptBackupPendingRef = useRef(initial.backupPending);
   const historyBackedUpRef = useRef(initial.backedUp);
   const manualKeyMode = !credentialsLoading && credentials.length === 0;
@@ -241,9 +249,8 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
   const modelAvailable = models.includes(model);
 
   useEffect(() => {
-    if (lastSavedRef.current.conversations === conversations && lastSavedRef.current.activeId === activeId) return;
-    const previous = lastSavedRef.current;
-    lastSavedRef.current = { conversations, activeId };
+    if (lastRenderedRef.current.conversations === conversations && lastRenderedRef.current.activeId === activeId) return;
+    lastRenderedRef.current = { conversations, activeId };
     if (corruptBackupPendingRef.current) {
       try { backupChatHistory(userId); }
       catch { setStorageWarning("storageBackupFailed"); return; }
@@ -259,36 +266,46 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
       stored = null;
     }
     let toSave = { conversations, activeId };
-    if (stored && JSON.stringify(stored) !== JSON.stringify(previous)) {
-      // 其他分頁已經寫入新內容：依對話 id 合併，不用舊快照整份蓋掉
-      toSave = mergeChatHistories(previous, { conversations, activeId }, stored);
+    if (stored && JSON.stringify(stored) !== JSON.stringify(syncedRef.current)) {
+      // 其他分頁已經寫入新內容：以最後一次成功同步的內容為基準合併，不用舊快照整份蓋掉
+      toSave = mergeChatHistories(syncedRef.current, { conversations, activeId }, stored);
       if (JSON.stringify(toSave) !== JSON.stringify({ conversations, activeId })) {
-        lastSavedRef.current = toSave;
+        lastRenderedRef.current = toSave;
         setConversations(toSave.conversations);
         setActiveId(toSave.activeId);
       }
     }
     try {
       saveChatHistory(userId, toSave);
+      syncedRef.current = toSave;
       setStorageWarning((current) => (current === "storageWarning" ? null : current));
     } catch { setStorageWarning("storageWarning"); }
   }, [conversations, activeId, userId]);
 
-  /* 其他分頁寫入後同步清單；本分頁還有沒存進去的變更時不直接採用，
-     交給上面的存檔效果重讀合併，避免用舊快照蓋掉另一邊的對話。
+  /* 其他分頁寫入後同步清單：沒有未存成功的變更時直接採用儲存處的清單；
      目前選取的對話是各分頁自己的狀態：只同步 conversations，activeId 保留
      本分頁目前的值（新對話的 null 也是），只有指向的對話已被其他分頁刪掉
-     時才改成 null；草稿留在元件狀態，不受影響 */
+     時才改成 null；草稿留在元件狀態，不受影響。
+     本分頁有沒存成功的變更時不能整份採用：以最後一次成功同步的內容為基準合併，
+     未存的對話才不會被儲存處的舊清單蓋掉，合併結果再由上面的存檔效果寫回去 */
   useEffect(() => {
     if (!userId) return;
     const onStorage = (event) => {
       if (event.key !== chatStorageKey(userId) || !event.newValue) return;
-      if (lastSavedRef.current.conversations !== conversations || lastSavedRef.current.activeId !== activeId) return;
       let stored;
       try { stored = loadChatHistory(userId); } catch { return; }
+      if (syncedRef.current.conversations !== conversations || syncedRef.current.activeId !== activeId) {
+        const merged = mergeChatHistories(syncedRef.current, { conversations, activeId }, stored);
+        if (JSON.stringify(merged) !== JSON.stringify({ conversations, activeId })) {
+          setConversations(merged.conversations);
+          if (merged.activeId !== activeId) setActiveId(merged.activeId);
+        }
+        return;
+      }
       const nextActiveId = activeId == null
         || stored.conversations.some((item) => item.id === activeId) ? activeId : null;
-      lastSavedRef.current = { conversations: stored.conversations, activeId: nextActiveId };
+      syncedRef.current = { conversations: stored.conversations, activeId: nextActiveId };
+      lastRenderedRef.current = { conversations: stored.conversations, activeId: nextActiveId };
       setConversations(stored.conversations);
       if (nextActiveId !== activeId) setActiveId(nextActiveId);
     };
@@ -368,7 +385,8 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
     const replyModel = targetInfo?.model ?? model;
     const replyMessage = {
       id: randomUuid(), role: "assistant", content: reply, model: replyModel,
-      createdAt: new Date().toISOString(), ...(stopped ? { stopped: true } : {}),
+      // content 來自串流服務，已經去除推理；存檔後重新整理也不用再切一次
+      createdAt: new Date().toISOString(), answerOnly: true, ...(stopped ? { stopped: true } : {}),
     };
     /* 在 updater 裡以最新 items 的那段對話加上新訊息：串流期間其他分頁
        寫入的變更若已同步進來，就不會被送出當時的舊物件整段覆寫 */
@@ -422,7 +440,8 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
         const partialSource = error?.code === "incomplete_reply"
           ? (typeof error.reply === "string" ? error.reply : streamedReplyRef.current)
           : "";
-        const partial = partialSource ? stripThinkingContent(partialSource, model).trim() : "";
+        // partialSource 來自串流服務，已經去除推理，只去空白
+        const partial = partialSource ? partialSource.trim() : "";
         if (partial) saveReply(userMessage, partial, true);
         else setDraft(content);
       }
@@ -442,8 +461,8 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
     if (!chatRequestRef.current || !pending) return;
     chatRequestRef.current.abort();
     chatRequestRef.current = null;
-    // 已經吐出看得到的字才存成（標「已停止」的）回覆；只有思考內容或還沒開始，問題放回輸入框
-    const visibleReply = stripThinkingContent(streamedReplyRef.current, sendTargetRef.current?.model ?? model).trim();
+    // 串流服務給的文字已經去除推理，只去空白；還沒吐出可見內容時，問題放回輸入框
+    const visibleReply = streamedReplyRef.current.trim();
     if (visibleReply) saveReply(pending, visibleReply, true);
     else setDraft(pending.content);
     focusAfterReplyRef.current = true;
@@ -587,6 +606,8 @@ function ChatWorkspace({ userId, credentials, credentialsLoading, active }) {
               <Message message={pending} t={t} />
               <Message message={{
                 id: "streaming-reply", role: "assistant", content: streamedReply, model, createdAt: pending.createdAt,
+                // onDelta 給的文字已經去除推理，不可再切一次
+                answerOnly: true,
               }} t={t} streaming />
             </>}
           </div>}

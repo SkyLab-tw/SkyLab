@@ -13,4 +13,14 @@ describe("ResourcesPage 名稱按鈕樣式", () => {
     expect(css).toMatch(/\.nameCell \.nameLink\s*\{[^}]*max-width:\s*100%/);
     expect(css).toMatch(/\.nameCell \.nameLink:hover\s*\{[^}]*color:\s*var\(--color-primary\)/);
   });
+
+  test("收起來源欄時名稱在橫排裡跟來源徽章垂直置中，而不是貼上緣", () => {
+    const { css } = compile(
+      fileURLToPath(new URL("./ResourcesPage.module.scss", import.meta.url)),
+    );
+
+    expect(css).toMatch(/\.nameLine > \.nameLink\s*\{[^}]*align-self:\s*center/);
+    /* 優先度相同時要靠較晚的規則蓋過 .nameCell .nameLink 的貼上緣 */
+    expect(css.indexOf(".nameLine > .nameLink")).toBeGreaterThan(css.indexOf(".nameCell .nameLink"));
+  });
 });

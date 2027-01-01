@@ -132,6 +132,25 @@ test("帶入上下文時依每則回覆自己的模型清除推理，不用目�
   ]);
 });
 
+test("帶 answerOnly 的歷史回覆直接送出完整內容，且不把標記送給 API", async () => {
+  fetchMock.mockResolvedValueOnce(sseResponse([
+    'data: {"choices":[{"delta":{"content":"回覆"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ]));
+  await AiApiChatService.chat("NVIDIA-Nemotron-Nano-9B-v2-FP8", [
+    { role: "assistant", content: "說明：標籤 `</think>` 之後才是答案", model: "NVIDIA-Nemotron-Nano-9B-v2-FP8", answerOnly: true },
+    { role: "assistant", content: "舊推理</think>舊答案", model: "NVIDIA-Nemotron-Nano-9B-v2-FP8" },
+    { role: "user", content: "請回答" },
+  ], { apiKey: KEY });
+  const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+  expect(body.messages.slice(1)).toEqual([
+    { role: "assistant", content: "說明：標籤 `</think>` 之後才是答案" },
+    { role: "assistant", content: "舊答案" },
+    { role: "user", content: "請回答" },
+  ]);
+  expect(JSON.stringify(body)).not.toContain("answerOnly");
+});
+
 test("gpt-oss 的 Harmony analysis 不進入串流、回覆或下次對話上下文", async () => {
   fetchMock.mockResolvedValueOnce(sseResponse([
     'data: {"choices":[{"delta":{"content":"<|start|>assistant<|channel|>analysis<|message|>內部推理"}}]}\n\n',

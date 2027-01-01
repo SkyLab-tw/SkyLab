@@ -232,6 +232,13 @@ function TemplateFormDialogBody({
     } else if (accepted.length === 1) {
       // 只傳一個檔時沿用後端的錯誤原因，比列檔名有用
       toast.error(lastError?.message ?? t("Error.generic", { ns: "common" }));
+    } else if (lastError?.message) {
+      toast.error(
+        t("TemplateFormDialog.attachmentUploadPartialFailWithReason", {
+          files: joinList(failed),
+          reason: lastError.message,
+        }),
+      );
     } else {
       toast.error(t("TemplateFormDialog.attachmentUploadPartialFail", { files: joinList(failed) }));
     }

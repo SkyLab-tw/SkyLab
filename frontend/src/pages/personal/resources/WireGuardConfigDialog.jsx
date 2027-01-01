@@ -23,6 +23,7 @@ import { useQueryView } from "../../../hooks/useQueryLoadState";
 import { useManualWireGuardConfigQuery, useWireGuardCacheUpdater } from "../../../queries/wireguard";
 import { downloadBlob } from "../../../services/api";
 import { WireGuardService } from "../../../services/wireguard";
+import { copyText } from "../../../utils/copyText";
 import { formatShortDateTime } from "../../../utils/formatDate";
 import {
   WIREGUARD_CONFIG_FILENAME,
@@ -246,12 +247,11 @@ export default function WireGuardConfigDialog({ closing, onClose }) {
   }
 
   async function copy(text) {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       setCopied(true);
       clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
-    } catch {
+    } else {
       toast.error(t("WireGuardConfigDialog.copyFailed"));
     }
   }

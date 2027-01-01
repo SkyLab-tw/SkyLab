@@ -10,7 +10,7 @@ const source = readFileSync(
   "utf8",
 );
 
-describe("ApiReference 卸載清理（L-001）", () => {
+describe("ApiReference 卸載清理", () => {
   test("onBeforeUnmount 呼叫 instance.destroy() 並把 instance 設為 null", () => {
     const hookIndex = source.indexOf("onBeforeUnmount");
     expect(hookIndex).toBeGreaterThan(-1);
@@ -29,7 +29,7 @@ describe("ApiReference 卸載清理（L-001）", () => {
   });
 });
 
-describe("ApiReference 切換主題傳完整設定（L-002）", () => {
+describe("ApiReference 切換主題傳完整設定", () => {
   test("scalarConfig 回傳含 url 與各 hide 選項的完整設定", () => {
     const fnIndex = source.indexOf("function scalarConfig");
     expect(fnIndex).toBeGreaterThan(-1);

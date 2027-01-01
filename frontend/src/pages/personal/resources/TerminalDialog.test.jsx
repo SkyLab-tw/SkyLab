@@ -289,6 +289,7 @@ it("keeps a shared size for other terminal query replies, including DCS and OSC 
     "\x1b[?25;1$y",
     /* 帶修飾鍵的 F3 也是這種形狀：只略過搶大小，不丟資料 */
     "\x1b[1;2R",
+    "\x1b[?1;1R",
     "\x1bP1$r0m\x1b\\",
     "\x1b]11;rgb:0000/0000/0000\x07",
     "\x1b]11;rgb:0000/0000/0000\x1b\\",
@@ -537,4 +538,33 @@ it("still uses a toast for the copy failure outside fullscreen", async () => {
 
   expect(toast.error).toHaveBeenCalledWith("TerminalDialog.copyFailed");
   expect(host.querySelector('[data-testid="terminal-copy-notice"]')).toBeNull();
+});
+
+it("copies the selection with the legacy path when the Clipboard API is unavailable", async () => {
+  toast.error.mockReset();
+  await open();
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+  let valueInTextarea;
+  document.execCommand = vi.fn(() => {
+    valueInTextarea = document.querySelector("textarea")?.value;
+    return true;
+  });
+  const focusTarget = document.createElement("button");
+  document.body.append(focusTarget);
+  focusTarget.focus();
+  try {
+    await pressCopyShortcut();
+
+    expect(document.execCommand).toHaveBeenCalledWith("copy");
+    expect(valueInTextarea).toBe("selected text");
+    expect(document.querySelector("textarea")).toBeNull();
+    expect(document.activeElement).toBe(focusTarget);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-testid="terminal-copy-notice"]')).toBeNull();
+  } finally {
+    Object.defineProperty(navigator, "clipboard", { value: originalClipboard, configurable: true });
+    delete document.execCommand;
+    focusTarget.remove();
+  }
 });

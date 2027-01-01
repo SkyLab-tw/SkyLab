@@ -110,12 +110,12 @@ export default function ConsoleHeader({
     const observer = new ResizeObserver((entries = []) => {
       const width = Math.round(entries[0]?.contentRect?.width ?? header.clientWidth);
       if (width === lastWidth) return;
+      lastWidth = width;
       // 選單開著時不量，但記下有變過：關閉時由上面的 effect 補量一次
       if (menuOpenRef.current) {
         remeasureOnCloseRef.current = true;
         return;
       }
-      lastWidth = width;
       if (collapsedRef.current) setCollapsed(false);
       else if (cramped()) setCollapsed(true);
     });

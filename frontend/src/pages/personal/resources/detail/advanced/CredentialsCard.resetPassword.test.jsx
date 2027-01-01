@@ -125,6 +125,37 @@ test("system-generated: one click, and the card says the password can be seen ag
   expect(host.textContent).not.toContain("Tq7#mWz2");
 });
 
+test("copying the new password without a Clipboard API succeeds through the legacy copy", async () => {
+  service.resetPassword.mockResolvedValue({
+    vmid: 7, password: "Tq7#mWz2", applied_immediately: true, rebooting: false, message: "applied now",
+  });
+  await renderCard();
+  await openDialog();
+  await submit();
+
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+  let copiedValue;
+  document.execCommand = vi.fn((command) => {
+    expect(command).toBe("copy");
+    /* 舊式複製的 textarea 直接掛在 body 下，和畫面上的新增金鑰欄位分開抓 */
+    copiedValue = document.querySelector("body > textarea")?.value;
+    return true;
+  });
+  try {
+    await act(async () => { button("CredentialsCard.copy").click(); });
+    await flush();
+
+    expect(copiedValue).toBe("Tq7#mWz2");
+    expect(document.execCommand).toHaveBeenCalledWith("copy");
+    expect(document.querySelector("body > textarea")).toBeNull();
+    expect(button("CredentialsCard.copied")).toBeTruthy();
+    expect(toastApi.error).not.toHaveBeenCalled();
+  } finally {
+    delete document.execCommand;
+    delete navigator.clipboard;
+  }
+});
+
 test("own password: rules are not flagged while typing, only after submitting; then it is sent", async () => {
   service.resetPassword.mockResolvedValue({
     vmid: 7, password: "abcdefgh", applied_immediately: true, rebooting: false, message: "applied now",

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   AiPveMarkdownContent,
   AiPveToolHistory,
+  describeAiPveConfirmContinuationFailure,
   describeAiPveConfirmResult,
   initialAiPveMessages,
   isAiPveConfirmExecuted,
@@ -182,6 +183,108 @@ describe("SSH confirmation result description", () => {
       stderr: "",
     }, t, "fallback");
     expect(described).toContain("````\na ``` b\n````");
+  });
+});
+
+describe("confirmation messages keep Markdown-special characters literal", () => {
+  function zhT(key, options = {}) {
+    let text = zh[key] ?? key;
+    for (const [name, value] of Object.entries(options)) {
+      text = text.replaceAll(`{{${name}}}`, String(value ?? ""));
+    }
+    return text;
+  }
+
+  function renderConfirmMessage(content) {
+    return renderToStaticMarkup(React.createElement(AiPveMarkdownContent, { content }));
+  }
+
+  it("keeps <none> and __init__ in the command when rendered as Markdown", () => {
+    const grepHtml = renderConfirmMessage(describeAiPveConfirmResult(
+      { command: "docker images | grep <none>", exit_code: 0 }, zhT,
+    ));
+    expect(grepHtml).toContain("docker images | grep &lt;none&gt;");
+    expect(grepHtml).not.toContain("<none>");
+
+    const catHtml = renderConfirmMessage(describeAiPveConfirmResult(
+      { command: "cat /srv/__init__.py", exit_code: 0 }, zhT,
+    ));
+    expect(catHtml).toContain("<code>cat /srv/__init__.py</code>");
+    expect(catHtml).not.toContain("<strong>init</strong>");
+  });
+
+  it("keeps glob stars and backtick boundaries in the command literal", () => {
+    const globHtml = renderConfirmMessage(describeAiPveConfirmResult(
+      { command: "ls /a/*b* /c", exit_code: 0 }, zhT,
+    ));
+    expect(globHtml).toContain("<code>ls /a/*b* /c</code>");
+    expect(globHtml).not.toContain("<em>b</em>");
+
+    const backtickHtml = renderConfirmMessage(describeAiPveConfirmResult(
+      { command: "`echo hi`", exit_code: 0 }, zhT,
+    ));
+    expect(backtickHtml).toContain("<code>`echo hi`</code>");
+
+    const runHtml = renderConfirmMessage(describeAiPveConfirmResult(
+      { command: "echo ``hi``", exit_code: 0 }, zhT,
+    ));
+    expect(runHtml).toContain("<code>echo ``hi``</code>");
+  });
+
+  it("puts a multiline command in a fenced block instead of joining it into the sentence", () => {
+    const described = describeAiPveConfirmResult(
+      { command: "ls -l\ncat /srv/__init__.py", exit_code: 0 }, zhT,
+    );
+    expect(described).toContain("```\nls -l\ncat /srv/__init__.py\n```");
+    const html = renderConfirmMessage(described);
+    expect(html).toContain("<pre>");
+    expect(html).toContain("ls -l\ncat /srv/__init__.py");
+    expect(html).not.toContain("<strong>init</strong>");
+  });
+
+  it("keeps blocked reasons and failure details literal in every message kind", () => {
+    const blockedHtml = renderConfirmMessage(describeAiPveConfirmResult(
+      {
+        command: "rm -rf /",
+        exit_code: null,
+        blocked: true,
+        block_reason: "黑名單：*重要* <none>",
+      }, zhT,
+    ));
+    expect(blockedHtml).toContain("<code>rm -rf /</code>");
+    expect(blockedHtml).toContain("黑名單：*重要* &lt;none&gt;");
+    expect(blockedHtml).not.toContain("<em>重要</em>");
+
+    const failedHtml = renderConfirmMessage(describeAiPveConfirmResult(
+      {
+        command: "systemctl restart nginx",
+        exit_code: -1,
+        error: "連線失敗：*逾時* <none>",
+      }, zhT,
+    ));
+    expect(failedHtml).toContain("連線失敗：*逾時* &lt;none&gt;");
+    expect(failedHtml).not.toContain("<em>逾時</em>");
+
+    const continuationHtml = renderConfirmMessage(describeAiPveConfirmContinuationFailure(
+      { command: "ls /a/*b* /c", exit_code: 0, stdout: "ok" }, zhT,
+    ));
+    expect(continuationHtml).toContain("<code>ls /a/*b* /c</code>");
+    expect(continuationHtml).not.toContain("<em>b</em>");
+
+    const notExecutedHtml = renderConfirmMessage(describeAiPveConfirmResult(
+      { command: "", exit_code: null, error: "權杖無效 <none>" }, zhT,
+    ));
+    expect(notExecutedHtml).toContain("權杖無效 &lt;none&gt;");
+  });
+
+  it("puts a multiline failure detail in a fenced block", () => {
+    const described = describeAiPveConfirmResult(
+      { command: "uptime", exit_code: -1, error: "第一行 *重要*\n第二行 <none>" }, zhT,
+    );
+    expect(described).toContain("```\n第一行 *重要*\n第二行 <none>\n```");
+    const html = renderConfirmMessage(described);
+    expect(html).toContain("第一行 *重要*\n第二行 &lt;none&gt;");
+    expect(html).not.toContain("<em>重要</em>");
   });
 });
 

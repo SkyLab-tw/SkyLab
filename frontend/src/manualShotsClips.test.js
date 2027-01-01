@@ -26,7 +26,7 @@ const reviewSource = readClip("review");
 const myResourcesSource = readScene("my-resources");
 const resourceDetailSource = readScene("resource-detail");
 
-describe("console 示範短片的按鈕與連線文字（L-900、L-005）", () => {
+describe("console 示範短片的按鈕與連線文字", () => {
   test("VM 與 LXC 都用 Enter / 進入機器 的精確名稱找主按鈕", () => {
     const enterButtons = consoleSource.match(/s\.t\("Enter", "進入機器"\), exact: true/g) ?? [];
     expect(enterButtons.length).toBeGreaterThanOrEqual(2);
@@ -40,7 +40,7 @@ describe("console 示範短片的按鈕與連線文字（L-900、L-005）", () =
   });
 });
 
-describe("手冊場景的連線文字（L-005）", () => {
+describe("手冊場景的連線文字", () => {
   test.each([
     ["my-resources", myResourcesSource],
     ["resource-detail", resourceDetailSource],
@@ -50,7 +50,7 @@ describe("手冊場景的連線文字（L-005）", () => {
   });
 });
 
-describe("示範短片在進我的資源前關掉連線 App 提示卡（L-901）", () => {
+describe("示範短片在進我的資源前關掉連線 App 提示卡", () => {
   test.each([
     ["console", consoleSource],
     ["review", reviewSource],

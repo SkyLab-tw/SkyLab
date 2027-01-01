@@ -218,27 +218,27 @@ test("停止後保留已顯示的回答，遲到的片段不會覆蓋下一輪",
   await act(async () => finishSecond("新的完整回答"));
 });
 
-test("只吐出思考內容就停止：問題放回輸入框，不存成回覆", async () => {
+test("停止時還沒吐出可見內容：問題放回輸入框，不存成回覆", async () => {
   mocks.chat.mockImplementationOnce(() => new Promise(() => {}));
   await render();
   await send("先想一下");
-  await act(async () => mocks.chat.mock.calls[0][2].onDelta("<think>推理中"));
+  // 串流服務只會把切過推理的文字送進 onDelta，思考中不會有可見內容
   await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("AiApiChat.stop")).click());
   expect(host.querySelector("textarea").value).toBe("先想一下");
   expect(loadChatHistory("user-a").conversations).toEqual([]);
 });
 
-test("停止行內推理模型的回覆只保留 think 結束後的答案", async () => {
+test("停止時存下已切好的答案並標記為已停止", async () => {
   mocks.listModels.mockResolvedValue(["NVIDIA-Nemotron-Nano-9B-v2-FP8"]);
   mocks.chat.mockImplementationOnce(() => new Promise(() => {}));
   await render();
   await send("問一個問題");
-  await act(async () => mocks.chat.mock.calls[0][2].onDelta("不應顯示的推理</think>可見答案"));
+  // onDelta 給的文字已由串流服務切過推理，停止時直接存下
+  await act(async () => mocks.chat.mock.calls[0][2].onDelta("可見答案"));
   await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("AiApiChat.stop")).click());
   expect(host.querySelector("textarea").value).toBe("");
   expect(loadChatHistory("user-a").conversations[0].messages.map((message) => message.content)).toEqual(["問一個問題", "可見答案"]);
   expect(loadChatHistory("user-a").conversations[0].messages[1].stopped).toBe(true);
-  expect(host.querySelector('[role="log"]').textContent).not.toContain("不應顯示的推理");
   expect(host.querySelector('[role="log"]').textContent).toContain("可見答案");
 });
 
@@ -254,7 +254,8 @@ test("回覆中斷時保留已寫出的文字並顯示中斷說明", async () =>
 });
 
 test("回覆中斷但沒有可顯示的文字時放回輸入框", async () => {
-  mocks.chat.mockRejectedValueOnce({ status: 502, code: "incomplete_reply", reply: "<think>推理中" });
+  // error.reply 已由串流服務切過推理，沒有可顯示的文字時是空字串
+  mocks.chat.mockRejectedValueOnce({ status: 502, code: "incomplete_reply", reply: "" });
   await render();
   await send("再試一次");
   expect(host.querySelector('[role="alert"]').textContent).toBe("AiApiChat.incompleteReply");
@@ -768,4 +769,79 @@ test("取得完整金鑰失敗時錯誤旁有重試鈕，重試成功後可送�
   expect(host.querySelector('[role="alert"]')).toBeNull();
   await draft("重試後");
   expect(host.querySelector('[type="submit"]').disabled).toBe(false);
+});
+
+test("存檔失敗時切到新對話不會丟掉未存成功的對話", async () => {
+  await render();
+  const actualStorage = localStorage;
+  vi.stubGlobal("localStorage", {
+    getItem: actualStorage.getItem.bind(actualStorage),
+    setItem: () => { throw new DOMException("Full", "QuotaExceededError"); },
+    removeItem: actualStorage.removeItem.bind(actualStorage),
+  });
+  await send("儲存失敗");
+  expect(host.textContent).toContain("AiApiChat.storageWarning");
+  await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("AiApiChat.newChat")).click());
+  // 存檔一直失敗時，未存成功的對話仍留在清單上，不被誤認成被其他分頁刪掉
+  expect(host.querySelectorAll('button[aria-label^="AiApiChat.deleteConversation"]')).toHaveLength(1);
+  const entry = [...host.querySelectorAll("aside button")].find((button) => button.textContent.includes("儲存失敗"));
+  await act(async () => entry.click());
+  expect(host.querySelector('[role="log"]').textContent).toContain("儲存失敗");
+});
+
+test("存檔失敗時收到其他分頁的 storage 事件，未存成功的對話仍保留並與新對話合併", async () => {
+  await render();
+  const actualStorage = localStorage;
+  vi.stubGlobal("localStorage", {
+    getItem: actualStorage.getItem.bind(actualStorage),
+    setItem: () => { throw new DOMException("Full", "QuotaExceededError"); },
+    removeItem: actualStorage.removeItem.bind(actualStorage),
+  });
+  await send("未存成功的對話");
+  expect(host.textContent).toContain("AiApiChat.storageWarning");
+  vi.stubGlobal("localStorage", actualStorage);
+  saveChatHistory("user-a", { activeId: "b", conversations: [
+    { id: "b", title: "另一分頁的對話", model: "model-b", messages: [
+      { id: "2", role: "user", content: "B 的問題", createdAt: "2026-09-27T00:00:00Z" },
+    ] },
+  ] });
+  await emitStorageEvent();
+  const aside = host.querySelector("aside");
+  expect(aside.textContent).toContain("未存成功的對話");
+  expect(aside.textContent).toContain("另一分頁的對話");
+  expect(host.querySelector('[role="log"]').textContent).toContain("未存成功的對話");
+});
+
+test("行內推理模型已切好的答案串流與存檔後都完整顯示", async () => {
+  const answer = "說明：標籤 `</think>` 之後才是答案";
+  mocks.listModels.mockResolvedValue(["NVIDIA-Nemotron-Nano-9B-v2-FP8"]);
+  let pushDelta;
+  let finish;
+  mocks.chat.mockImplementation((_model, _messages, options) => {
+    pushDelta = options.onDelta;
+    return new Promise((resolve) => { finish = resolve; });
+  });
+  await render();
+  await send("請回答");
+  await act(async () => pushDelta(answer));
+  expect(host.querySelector('[role="log"]').textContent).toContain("說明：標籤");
+  await act(async () => finish(answer));
+  const saved = loadChatHistory("user-a").conversations[0].messages[1];
+  expect(saved.content).toBe(answer);
+  expect(saved.answerOnly).toBe(true);
+  expect(host.querySelector('[role="log"]').textContent).toContain("說明：標籤");
+});
+
+test("停止行內推理模型的回覆時，已切好的答案完整存下", async () => {
+  const answer = "說明：標籤 `</think>` 之後才是答案";
+  mocks.listModels.mockResolvedValue(["NVIDIA-Nemotron-Nano-9B-v2-FP8"]);
+  mocks.chat.mockImplementation(() => new Promise(() => {}));
+  await render();
+  await send("問一個問題");
+  await act(async () => mocks.chat.mock.calls[0][2].onDelta(answer));
+  await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent.includes("AiApiChat.stop")).click());
+  const saved = loadChatHistory("user-a").conversations[0].messages;
+  expect(saved.map((message) => message.content)).toEqual(["問一個問題", answer]);
+  expect(saved[1].stopped).toBe(true);
+  expect(host.querySelector('[role="log"]').textContent).toContain("說明：標籤");
 });

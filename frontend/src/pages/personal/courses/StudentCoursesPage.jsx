@@ -11,7 +11,7 @@ import CourseTicket from "../dashboard/CourseTicket";
 import styles from "./StudentCoursesPage.module.scss";
 
 /* 票券要的時間地點欄位只在課表裡；我的班級清單只有 id 與名稱 */
-const SCHEDULE_FIELDS = ["state", "session_date", "start_at", "end_at", "location", "teacher"];
+const SCHEDULE_FIELDS = ["state", "session_date", "start_at", "end_at", "location", "teacher", "timezone"];
 
 const EMPTY = [];
 

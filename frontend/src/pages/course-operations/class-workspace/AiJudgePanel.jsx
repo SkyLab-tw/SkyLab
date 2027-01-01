@@ -1997,6 +1997,10 @@ export function RubricsTab({
   /* 伺服器還原進行中，老師上傳或移除附件時標記：還原結果較舊，不要蓋掉畫面上的新狀態。
      以 ref 判斷、不再讀瀏覽器儲存比對，儲存讀取拋錯時伺服器清單仍可套用 */
   const pendingAttachmentsChangedRef = useRef(false);
+  /* 成功回來時要用最新清單計算：請求進行中伺服器還原可能已套用較新的清單，
+     舊閉包的 pendingAttachments 不能蓋掉它 */
+  const pendingAttachmentsRef = useRef(pendingAttachments);
+  pendingAttachmentsRef.current = pendingAttachments;
   const [isSendingMessage, setIsChatting] = useState(false);
   /* 對話紀錄：查詢快取就是畫面上的對話（送出中的訊息、AI 回覆、忽略提案都寫進快取）。
      伺服器還在處理上一輪時每 30 秒背景重抓；自己傳送中暫停，免得重抓蓋掉剛送出的訊息 */
@@ -2239,7 +2243,9 @@ export function RubricsTab({
     pendingAttachmentsChangedRef.current = false;
     if (pendingAttachmentsRestoredRef.current !== contextKey) {
       pendingAttachmentsRestoredRef.current = contextKey;
-      setPendingAttachments(readStoredPendingAttachments(classId, sessionId));
+      const storedAttachments = readStoredPendingAttachments(classId, sessionId);
+      pendingAttachmentsRef.current = storedAttachments;
+      setPendingAttachments(storedAttachments);
     }
     if (!sessionId) return undefined;
     let cancelled = false;
@@ -2249,6 +2255,7 @@ export function RubricsTab({
         const restored = (Array.isArray(rows) ? rows : [])
           .filter((attachment) => attachment?.id && attachment?.original_filename)
           .slice(0, 5);
+        pendingAttachmentsRef.current = restored;
         setPendingAttachments(restored);
         writeStoredPendingAttachments(classId, sessionId, restored);
       })
@@ -2400,6 +2407,7 @@ export function RubricsTab({
 
   function updatePendingAttachments(nextAttachments) {
     pendingAttachmentsChangedRef.current = true;
+    pendingAttachmentsRef.current = nextAttachments;
     setPendingAttachments(nextAttachments);
     writeStoredPendingAttachments(classId, sessionId, nextAttachments);
   }
@@ -2410,12 +2418,10 @@ export function RubricsTab({
       toast.error(t("AiJudgePanel.attachmentTypeError"));
       return false;
     }
-    if (pendingAttachments.length >= 5) {
+    if (pendingAttachmentsRef.current.length >= 5) {
       toast.error(t("AiJudgePanel.attachmentLimit", { count: 5 }));
       return false;
     }
-    /* 上傳期間伺服器還原若先回來，畫面上的狀態已在變動，別讓還原結果蓋掉 */
-    pendingAttachmentsChangedRef.current = true;
     setIsUploading(true);
     try {
       const response = await AiJudgeService.uploadSessionAttachment(
@@ -2424,7 +2430,13 @@ export function RubricsTab({
         file,
       );
       const attachment = response.attachment ?? response;
-      updatePendingAttachments([...pendingAttachments, attachment]);
+      const latestAttachments = Array.isArray(pendingAttachmentsRef.current)
+        ? pendingAttachmentsRef.current
+        : [];
+      const alreadyAdded = attachment?.id
+        ? latestAttachments.some((item) => item?.id === attachment.id)
+        : false;
+      updatePendingAttachments(alreadyAdded ? latestAttachments : [...latestAttachments, attachment]);
       return true;
     } catch (err) {
       toast.error(err?.message ?? t("AiJudgePanel.attachmentReadFailed"));
@@ -2436,15 +2448,16 @@ export function RubricsTab({
 
   async function handleRemoveAttachment(attachment) {
     if (!judgeSession?.id || !attachment?.id || isUploading) return;
-    /* 刪除期間伺服器還原若先回來，畫面上的狀態已在變動，別讓還原結果蓋掉 */
-    pendingAttachmentsChangedRef.current = true;
     try {
       await AiJudgeService.deleteSessionAttachment(
         classId,
         judgeSession.id,
         attachment.id,
       );
-      updatePendingAttachments(pendingAttachments.filter((item) => item.id !== attachment.id));
+      const latestAttachments = Array.isArray(pendingAttachmentsRef.current)
+        ? pendingAttachmentsRef.current
+        : [];
+      updatePendingAttachments(latestAttachments.filter((item) => item.id !== attachment.id));
     } catch (err) {
       toast.error(err?.message ?? t("AiJudgePanel.attachmentRemoveFailed"));
     }
@@ -4433,7 +4446,7 @@ export function TeacherReviewTab({
   }
 
   // 老師只需要兩件事：全班多少人打勾完成；檢查過的學生裡成功幾位、失敗幾位
-  // （以學生為單位：通過＋未通過＋待確認＋尚未檢查＝全班）
+  // （以學生為單位：通過＋未通過＋執行異常＋待確認＋檢查未完成＋尚未檢查＝全班）
   const summary = useMemo(() => studentRows.reduce((counts, student) => {
     counts.total += 1;
     if (student.report?.ready) counts.reported += 1;

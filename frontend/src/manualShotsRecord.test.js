@@ -27,7 +27,7 @@ function fakePageAndCdp() {
   return { page, cdp };
 }
 
-describe("Recorder 的暫存影格目錄清理（L-006）", () => {
+describe("Recorder 的暫存影格目錄清理", () => {
   test("encode() 的 ffmpeg 起不來時仍刪除暫存目錄", () => {
     const rec = new Recorder({});
     rec.dir = makeFrameDir();

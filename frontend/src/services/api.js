@@ -17,6 +17,8 @@ import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   LOGIN_REQUEST_TIMEOUT_MS,
   fetchWithTimeout,
+  networkError,
+  readJsonBody,
   requestTimeoutError,
 } from "./fetchWithTimeout";
 import { readResponseError, readResponseMessage } from "./responseMessage";
@@ -244,7 +246,7 @@ async function recoverUnauthorized({ requestSnapshot, authRetryCount, retry }) {
 const JSON_RESPONSE = {
   defaultTimeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
   bodyTimeout: true,
-  readBody: (res) => (res.status === 204 ? null : res.json()),
+  readBody: (res) => (res.status === 204 ? null : readJsonBody(res)),
 };
 
 /** 檔案下載：回傳 Blob。等標頭用 timeoutMs；讀 body 改看閒置逾時（見 readBlobBody），
@@ -351,7 +353,8 @@ async function readBlobBody(res, { signal, timeoutMs, startedAt } = {}) {
     if (cancelled || signal?.aborted) {
       throw { status: 0, message: "Request cancelled", cancelled: true };
     }
-    throw error;
+    /* 標頭回來後連線在串流中途斷掉時，瀏覽器拋出的 TypeError 要換成統一的網路錯誤文案 */
+    throw networkError(error);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
@@ -522,7 +525,7 @@ export async function apiPostForm(path, params, options = {}) {
     timeoutMs,
   );
   if (res.ok) {
-    return res.status === 204 ? null : await withBodyTimeout(res.json(), startedAt, timeoutMs);
+    return res.status === 204 ? null : await withBodyTimeout(readJsonBody(res), startedAt, timeoutMs);
   }
   const errorInfo = await withErrorBodyTimeout(readResponseError(res), startedAt, timeoutMs);
   throw {

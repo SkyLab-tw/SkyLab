@@ -75,7 +75,7 @@
   "VMNode.originQuickPracticeOwner": "Quick practice machine of {{owner}}. Its firewall can't be changed.",
   "VMNode.originNoPermission": "You can't manage this machine's firewall",
   "VMNode.firewallUnknown": "Unknown",
-  "VMNode.firewallUnknownHint": "This machine's firewall status couldn't be read. It doesn't mean the firewall is off.",
+  "VMNode.firewallUnknownHint": "The firewall status for this machine was not retrieved. It doesn't mean the firewall is off.",
   "GatewayNode.internet": "Internet",
   "GroupNode.count_one": "{{count}} machine",
   "GroupNode.count": "{{count}} machines",

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import MIcon from "../MIcon";
 import Disclosure from "../Disclosure/Disclosure";
+import { copyText } from "../../utils/copyText";
 import styles from "./CrashState.module.scss";
 
 /**
@@ -38,10 +39,8 @@ export default function CrashState({ error, componentStack, fullPage = false }) 
       componentStack ? `\nComponent stack:${componentStack}` : "",
     ].join("\n").trim();
     let next = "copied";
-    try {
-      await navigator.clipboard.writeText(report);
-    } catch {
-      /* 瀏覽器不給寫剪貼簿（非安全連線、權限被擋）：選取畫面上的錯誤訊息，至少能自己按 Ctrl+C */
+    if (!(await copyText(report))) {
+      /* 兩種方式都寫不進剪貼簿（非安全連線、權限被擋）：選取畫面上的錯誤訊息，至少能自己按 Ctrl+C */
       if (preRef.current) window.getSelection()?.selectAllChildren(preRef.current);
       next = "selected";
     }

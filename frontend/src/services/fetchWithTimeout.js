@@ -34,6 +34,18 @@ export function networkError(cause) {
   };
 }
 
+/* 標頭回來後連線在讀 body 中途斷掉時，res.json() 會拋瀏覽器的 TypeError；
+   只把 TypeError 換成統一的網路錯誤文案，JSON 格式錯誤的 SyntaxError
+   等其他錯誤照舊往外拋。 */
+export async function readJsonBody(res) {
+  try {
+    return await res.json();
+  } catch (error) {
+    if (error instanceof TypeError) throw networkError(error);
+    throw error;
+  }
+}
+
 export async function fetchWithTimeout(url, init, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
   const upstreamSignal = init.signal;

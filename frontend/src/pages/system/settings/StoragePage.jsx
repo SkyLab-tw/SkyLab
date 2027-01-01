@@ -43,14 +43,19 @@ export function parsePriorityDraft(raw) {
 
 /* 非受控的優先度輸入框：key 只用 storage.id，存檔回應不會重建輸入框而吃掉
    焦點與新草稿。已存值改變時，只有沒有焦點、或內容仍等於剛送出的值，
-   才把輸入框換成新值；有焦點且內容已是新的草稿時保留原樣 */
-function PriorityInput({ storage, onCommit }) {
+   才把輸入框換成新值；有焦點且內容已是新的草稿時保留原樣。
+   還有未完成的優先度存檔時，若回來的值不是最後送出的那個值，
+   也不改輸入框：那是較早一筆的結果，輸入框目前顯示的是後一筆要存的值 */
+function PriorityInput({ storage, onCommit, hasPendingPriority }) {
   const inputRef = useRef(null);
   const lastSentRef = useRef(null);
 
   useEffect(() => {
     const input = inputRef.current;
     if (!input) return;
+    if (hasPendingPriority?.(storage.id) && storage.user_priority !== lastSentRef.current) {
+      return;
+    }
     const focused = document.activeElement === input;
     const stillSent = lastSentRef.current !== null && input.value === String(lastSentRef.current);
     if (!focused || stillSent) {
@@ -166,6 +171,9 @@ function StorageList() {
      不同列互不影響。控制項不因存檔中而停用，後續修改排隊等前一筆完成，
      以最新快取為基準送出（優先度失焦觸發的存檔不會吃掉緊接著的勾選） */
   const saveChainsRef = useRef(new Map());
+  /* 每列最後一筆已排隊、還沒完成的優先度存檔：判斷草稿有沒有變與
+     失敗要不要還原時，都要和這筆比，不能只看快取裡的舊值 */
+  const pendingPriorityRef = useRef(new Map());
   function save(storage, patch) {
     const storageId = storage.id;
     const previous = saveChainsRef.current.get(storageId) ?? Promise.resolve();
@@ -182,15 +190,36 @@ function StorageList() {
      剛送出的值，讓它判斷前一筆回應要不要同步覆蓋目前的輸入 */
   async function commitPriority(storage, input, onSent) {
     const next = parsePriorityDraft(input.value);
-    const current = latestStorage(storage.id)?.user_priority ?? storage.user_priority;
+    /* 還有未完成的優先度存檔時，基準是那筆要存的值，不是快取裡的舊值；
+       否則改回和舊值相同的數字會被誤判成沒變而漏送。真正送出時
+       executeSave 會再以最新快取去重相同的值 */
+    const current =
+      pendingPriorityRef.current.get(storage.id)?.value ??
+      latestStorage(storage.id)?.user_priority ??
+      storage.user_priority;
     if (next === null || next === current) {
       input.value = String(current);
       return;
     }
+    const token = {};
+    pendingPriorityRef.current.set(storage.id, { value: next, token });
     onSent?.(next);
-    const ok = await save(storage, { user_priority: next });
-    if (!ok && input.isConnected) {
-      input.value = String(latestStorage(storage.id)?.user_priority ?? current);
+    try {
+      const ok = await save(storage, { user_priority: next });
+      if (!ok && input.isConnected) {
+        /* 只有這筆仍是最後排隊的一筆、且輸入框沒有焦點或內容仍是
+           這筆送出的值時才還原成已存值：使用者已改出新草稿時，
+           無條件還原會把還沒送出的草稿蓋掉 */
+        const stillLatest = pendingPriorityRef.current.get(storage.id)?.token === token;
+        const focused = document.activeElement === input;
+        if (stillLatest && (!focused || input.value === String(next))) {
+          input.value = String(latestStorage(storage.id)?.user_priority ?? current);
+        }
+      }
+    } finally {
+      if (pendingPriorityRef.current.get(storage.id)?.token === token) {
+        pendingPriorityRef.current.delete(storage.id);
+      }
     }
   }
 
@@ -278,7 +307,12 @@ function StorageList() {
                 </label>
                 <label className={styles.inlineField} data-guide="storage-priority">
                   <span>{t("SettingsPage.userPriorityTitle")}</span>
-                  <PriorityInput key={storage.id} storage={storage} onCommit={commitPriority} />
+                  <PriorityInput
+                    key={storage.id}
+                    storage={storage}
+                    onCommit={commitPriority}
+                    hasPendingPriority={(id) => pendingPriorityRef.current.has(id)}
+                  />
                 </label>
                 <label className={styles.checkRow} data-guide="storage-enabled">
                   <input

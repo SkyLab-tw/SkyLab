@@ -106,3 +106,13 @@ test("課表回傳 ended 的進行中班級仍顯示今天已結束", async () =
   expect(ticket.textContent).not.toContain("CourseTicket.status.finished");
   expect(host.textContent).not.toContain("Error.generic");
 });
+
+test("課表的班級時區會用來換算票券的時間", async () => {
+  vi.spyOn(CoursesService, "listSchedule").mockResolvedValue([
+    { id: "class-1", state: "later", session_date: "2026-06-01", start_at: "2026-06-01T00:00:00Z", end_at: "2026-06-01T01:00:00Z", timezone: "Asia/Tokyo" },
+  ]);
+  await render();
+  const ticket = host.querySelector("button");
+  expect(ticket.textContent).toContain("09:00–10:00");
+  expect(ticket.textContent).not.toContain("08:00–09:00");
+});

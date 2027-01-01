@@ -23,6 +23,7 @@ import useDialogPresence from "../../../../../hooks/useDialogPresence";
 import { useToast } from "../../../../../hooks/useToast";
 import { useConfirm } from "../../../../../components/ConfirmDialog/ConfirmProvider";
 import { ResourcesService } from "../../../../../services/resources";
+import { copyText } from "../../../../../utils/copyText";
 import { downloadBlob, isNotFound } from "../../../../../services/api";
 import {
   useCredentialsQuery,
@@ -218,12 +219,11 @@ export default function CredentialsCard({ vmid, onShowOverview }) {
   }, [vmid]);
 
   const copy = async (text) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       setCopied(true);
       clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
-    } catch {
+    } else {
       toast.error(t("CredentialsCard.copyFailed"));
     }
   };

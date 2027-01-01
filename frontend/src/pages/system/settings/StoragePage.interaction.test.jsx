@@ -241,6 +241,119 @@ test("第一筆存檔未回時聚焦改 7，回應後仍保留 7 與焦點，失
   expect(mocks.updateStorage.mock.calls[1][1]).toEqual({ user_priority: 7 });
 });
 
+test("3 未回時改回 5 並失焦，第一筆回應後第二次送出 5，輸入框仍是 5", async () => {
+  const resolvers = [];
+  mocks.updateStorage.mockImplementation(
+    (id, payload) => new Promise((resolve) => { resolvers.push(() => resolve({ ...STORAGE, ...payload })); }),
+  );
+  await renderPage();
+
+  await setPriority(0, 3);
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(1);
+  expect(mocks.updateStorage.mock.calls[0][1]).toEqual({ user_priority: 3 });
+
+  /* 第一筆還沒回來時改回和已存值相同的 5：和排隊中的 3 比是有變動，
+     要排隊送出，不能被誤判成沒變而漏掉 */
+  await setPriority(0, 5);
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(1);
+
+  await act(async () => { resolvers[0](); });
+  await flush();
+  await flush();
+
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(2);
+  expect(mocks.updateStorage.mock.calls[1][1]).toEqual({ user_priority: 5 });
+  expect(priorityInputs()[0].value).toBe("5");
+
+  await act(async () => { resolvers[1](); });
+  await flush();
+  await flush();
+
+  expect(priorityInputs()[0].value).toBe("5");
+});
+
+test("3 未回時聚焦改 7，第一筆失敗後草稿與焦點保留，失焦才送出 7", async () => {
+  let rejectFirst;
+  let first = true;
+  mocks.updateStorage.mockImplementation((id, payload) => {
+    if (first) {
+      first = false;
+      return new Promise((_, reject) => { rejectFirst = reject; });
+    }
+    return Promise.resolve({ ...STORAGE, ...payload });
+  });
+  await renderPage();
+
+  await setPriority(0, 3);
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(1);
+  expect(mocks.updateStorage.mock.calls[0][1]).toEqual({ user_priority: 3 });
+
+  const input = priorityInputs()[0];
+  await act(async () => {
+    input.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "7");
+  });
+  expect(document.activeElement).toBe(input);
+
+  /* 第一筆失敗時輸入框還有焦點、內容已是新草稿 7，不能還原成已存的 5 */
+  await act(async () => { rejectFirst(new Error("boom")); });
+  await flush();
+  await flush();
+
+  expect(input.value).toBe("7");
+  expect(document.activeElement).toBe(input);
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+  });
+  await flush();
+  await flush();
+
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(2);
+  expect(mocks.updateStorage.mock.calls[1][1]).toEqual({ user_priority: 7 });
+});
+
+test("依序送 3、7 後聚焦輸入框，兩筆回應後輸入框仍是 7，失焦不再送出", async () => {
+  const resolvers = [];
+  mocks.updateStorage.mockImplementation(
+    (id, payload) => new Promise((resolve) => { resolvers.push(() => resolve({ ...STORAGE, ...payload })); }),
+  );
+  await renderPage();
+
+  await setPriority(0, 3);
+  await setPriority(0, 7);
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(1);
+
+  /* 只聚焦，不改內容：第一筆回應 3 時不能把輸入框換成 3 */
+  const input = priorityInputs()[0];
+  await act(async () => { input.focus(); });
+  expect(document.activeElement).toBe(input);
+
+  await act(async () => { resolvers[0](); });
+  await flush();
+  await flush();
+
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(2);
+  expect(mocks.updateStorage.mock.calls[1][1]).toEqual({ user_priority: 7 });
+  expect(input.value).toBe("7");
+
+  await act(async () => { resolvers[1](); });
+  await flush();
+  await flush();
+
+  expect(input.value).toBe("7");
+
+  await act(async () => {
+    input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+  });
+  await flush();
+  await flush();
+
+  /* 已存值就是 7，失焦不該再送出一次 3 蓋掉剛存好的 7 */
+  expect(mocks.updateStorage).toHaveBeenCalledTimes(2);
+});
+
 test("兩個連線時連線名稱徽章帶 title，截斷時看得到完整名稱", async () => {
   /* 兩個不同的 connection_id 才會 multiConnection，名稱後面才會接連線名稱徽章 */
   const other = { ...STORAGE, id: 2, storage: "local", connection_id: 2, connection_name: "資訊大樓機房叢集" };

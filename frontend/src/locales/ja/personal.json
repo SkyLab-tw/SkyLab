@@ -1322,7 +1322,7 @@
   "CredentialsCard.resetPassword": "パスワードを再設定",
   "CredentialsCard.regenerateKey": "鍵を再生成",
   "CredentialsCard.requiresRunning": "資格情報を変更するにはコンテナが実行中である必要があります。先に起動してください",
-  "CredentialsCard.passwordResetUnsupported": "このマシンはテンプレートに組み込まれたパスワードを使用しているため、プラットフォームからは再設定できません。講師または管理者にパスワードを確認するか、マシンにログインして自分で変更してください。",
+  "CredentialsCard.passwordResetUnsupported": "このマシンのログイン用パスワードはプラットフォームから再設定できません。講師または管理者にパスワードを確認するか、マシンにログインして自分で変更してください。",
   "CredentialsCard.cloudInitNote": "このマシンの資格情報は cloud-init で設定されます。鍵の変更は再起動後に反映されます。実行中にパスワードを再設定すると、反映のため自動的に再起動します",
   "CredentialsCard.usernameLabel": "ログインユーザー",
   "CredentialsCard.usernameDefault": "イメージの既定ユーザー",

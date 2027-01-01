@@ -180,6 +180,20 @@ describe("loginLdap", () => {
     }
   });
 
+  test("標頭回來後登入回應的 body 讀到一半連線中斷時丟統一的網路錯誤，而不是瀏覽器的 TypeError", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () => Promise.reject(new TypeError("network error")),
+    });
+
+    await expect(loginLdap("s1234567", "secret")).rejects.toMatchObject({
+      status: 0,
+      networkError: true,
+    });
+    expect(AuthStorage.getAccessToken()).toBe(null);
+  });
+
   test("帳密錯誤（401）throw { status, message }，不儲存 token 也不重試", async () => {
     fetchMock.mockResolvedValueOnce(jsonRes(401, { detail: "帳號或密碼錯誤" }));
 

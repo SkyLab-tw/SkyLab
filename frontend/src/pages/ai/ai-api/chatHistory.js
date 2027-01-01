@@ -35,6 +35,8 @@ export function loadChatHistory(userId) {
           ...(message.role === "assistant" && typeof message.model === "string" ? { model: message.model } : {}),
           // 按停止留下的半截回覆
           ...(message.role === "assistant" && message.stopped === true ? { stopped: true } : {}),
+          // content 已去除推理：重新整理後仍不可再切一次
+          ...(message.role === "assistant" && message.answerOnly === true ? { answerOnly: true } : {}),
         };
       }),
     };

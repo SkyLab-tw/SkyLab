@@ -12,6 +12,7 @@ import ConsoleHeader from "../../../components/Console/ConsoleHeader";
 import ConsoleOverlay from "../../../components/Console/ConsoleOverlay";
 import useConsoleKeyboard, { isKeyboardLockSupported } from "../../../hooks/useConsoleKeyboard";
 import { useToast } from "../../../hooks/useToast";
+import { copyText } from "../../../utils/copyText";
 import styles from "./ConsoleDialog.module.scss";
 
 /* 保留瀏覽器的剪貼簿動作：Ctrl+Shift+V、Shift+Insert 觸發 paste、Ctrl+Insert 觸發 copy，
@@ -60,8 +61,8 @@ function isTerminalAutoResponse(data) {
       const final = data[end];
       if (final === "c") {
         /* 裝置屬性回報：\x1b[?1;2c、\x1b[>0;276;0c 等 */
-      } else if (final === "R" && /^\d+(;\d+)?$/.test(params)) {
-        /* 游標位置回報：\x1b[1;1R */
+      } else if (final === "R" && /^\??\d+(;\d+)?$/.test(params)) {
+        /* 游標位置回報：\x1b[1;1R、\x1b[?1;1R */
       } else if (final === "n" && /^\d+$/.test(params)) {
         /* 裝置狀態回報：\x1b[0n */
       } else if (final === "y" && /^\??\d+(;\d+)?\$$/.test(params)) {
@@ -190,9 +191,10 @@ export default function TerminalConsole({ resource, frameRef, titleId, onClose }
       if (!isCopyShortcut(event)) return true;
       if (term.hasSelection()) {
         const text = term.getSelection();
-        /* 非 https 沒有 Clipboard API；明講複製失敗，Ctrl+Insert 走 copy 事件不受限 */
-        if (!navigator.clipboard?.writeText) showCopyFailed();
-        else navigator.clipboard.writeText(text).catch(showCopyFailed);
+        /* 非 https 沒有 Clipboard API 時改走舊式複製，Ctrl+Insert 走 copy 事件不受限 */
+        copyText(text).then((copied) => {
+          if (!copied) showCopyFailed();
+        });
       }
       return false;
     });

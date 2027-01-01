@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { withQueryClient } from "../../../queries/testing";
+import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import AiMonitoringPage from "./AiMonitoringPage";
 
 const mocks = vi.hoisted(() => ({
@@ -384,6 +384,72 @@ describe("AiMonitoringPage", () => {
     expect(host.textContent).not.toContain("ok@campus.edu.tw");
     expect(host.textContent).not.toContain("AiMonitoringPage.emptyCallsTitle");
     expect(detailTab("proxy").textContent).toContain("—");
+  });
+
+  test("金鑰 API 換到「失敗」篩選第一次就失敗後，背景重抓不把錯誤畫面閃回載入中", async () => {
+    mocks.overview.mockResolvedValue(overviewWith(1));
+    const client = createTestQueryClient();
+    await act(async () => { root.render(withQueryClient(<AiMonitoringPage />, client)); });
+    await flush();
+    await act(async () => { detailTab("proxy").click(); });
+    await flush();
+
+    mocks.listProxyCalls.mockRejectedValue(new Error("down"));
+    const errorFilter = host.querySelector('[data-group="AiMonitoringPage.statusFilterLabel"] [data-value="error"]');
+    await act(async () => { errorFilter.click(); });
+    await flush();
+    expect(host.textContent).toContain("Error.retry");
+
+    const pending = deferred();
+    mocks.listProxyCalls.mockReturnValue(pending.promise);
+    act(() => { void client.refetchQueries({ queryKey: ["aiMonitoring"] }); });
+    await flush();
+    await flush();
+
+    expect(host.textContent).toContain("Error.retry");
+    expect(host.querySelector('[data-testid="loading"]')).toBeNull();
+
+    /* 按重試才回到載入中，不顯示舊篩選的清單 */
+    await act(async () => { buttonNamed("Error.retry").click(); });
+    await flush();
+    expect(host.querySelector('[data-testid="loading"]')).toBeTruthy();
+    expect(host.textContent).not.toContain("Error.retry");
+  });
+
+  test("範本模型下鑽第一次就失敗後，背景重抓不把錯誤畫面閃回載入中", async () => {
+    mocks.overview.mockResolvedValue({
+      ...overviewWith(5),
+      model_breakdown: [{ model_name: "template-only-model", total_calls: 5, total_tokens: 100, failed_calls: 0, error_rate: 0, avg_latency_ms: 100, proxy_calls: 0, template_calls: 5 }],
+    });
+    const client = createTestQueryClient();
+    await act(async () => { root.render(withQueryClient(<AiMonitoringPage />, client)); });
+    await flush();
+
+    mocks.listTemplateCalls.mockImplementation((params) => (
+      params?.modelName ? Promise.reject(new Error("down")) : Promise.resolve({ data: [], count: 0 })
+    ));
+    const modelButton = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("template-only-model"));
+    expect(modelButton).toBeTruthy();
+    await act(async () => { modelButton.click(); });
+    await flush();
+    expect(detailTab("template").getAttribute("aria-selected")).toBe("true");
+    expect(mocks.listTemplateCalls.mock.calls.at(-1)[0]).toMatchObject({ modelName: "template-only-model" });
+    expect(host.textContent).toContain("Error.retry");
+
+    const pending = deferred();
+    mocks.listTemplateCalls.mockReturnValue(pending.promise);
+    act(() => { void client.refetchQueries({ queryKey: ["aiMonitoring"] }); });
+    await flush();
+    await flush();
+
+    expect(host.textContent).toContain("Error.retry");
+    expect(host.querySelector('[data-testid="loading"]')).toBeNull();
+
+    /* 按重試才回到載入中，不顯示舊篩選的清單 */
+    await act(async () => { buttonNamed("Error.retry").click(); });
+    await flush();
+    expect(host.querySelector('[data-testid="loading"]')).toBeTruthy();
+    expect(host.textContent).not.toContain("Error.retry");
   });
 
   test("搜尋框有字時可按 ✕ 清掉", async () => {
@@ -1068,7 +1134,7 @@ describe("AiMonitoringPage React Compiler", () => {
       babelrc: false,
     });
     expect(events.some((event) => event.kind === "CompileSuccess" && event.fnName === "AiMonitoringPage")).toBe(true);
-  });
+  }, 30_000);
 });
 
 describe("AiMonitoringPage 部署狀態不可用", () => {

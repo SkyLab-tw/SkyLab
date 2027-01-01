@@ -21,6 +21,7 @@ import {
   useSetupGatewayQuery,
 } from "../../queries/setup";
 import { SetupService } from "../../services/setup";
+import { copyText } from "../../utils/copyText";
 import {
   firstIpv4,
   hasCoreServices,
@@ -231,17 +232,14 @@ export default function GatewayStep({ onConfigured, onSkip, onBack, onNext }) {
     }
   }
 
-  function copyPublicKey() {
-    const write = navigator.clipboard?.writeText?.bind(navigator.clipboard);
-    // http 連線（還沒有 https）沒有剪貼簿 API，下方的公鑰文字可以直接選取複製
-    if (!write) {
+  async function copyPublicKey() {
+    /* http 連線（還沒有 https）沒有剪貼簿 API，copyText 走舊式複製；兩種都失敗才提示，
+       下方的公鑰文字仍可直接選取複製 */
+    if (await copyText(config.public_key)) {
+      toast.success(ts("GatewayPage.toastPublicKeyCopied"));
+    } else {
       toast.error(ts("GatewayPage.toastCopyFailed"));
-      return;
     }
-    write(config.public_key).then(
-      () => toast.success(ts("GatewayPage.toastPublicKeyCopied")),
-      () => toast.error(ts("GatewayPage.toastCopyFailed")),
-    );
   }
 
   if (loading) {

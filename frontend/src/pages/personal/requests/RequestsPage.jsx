@@ -34,6 +34,7 @@ import LoadingState from "../../../components/LoadingState/LoadingState";
 import PageHeader from "../../../components/PageHeader/PageHeader";
 import { useConfirm } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { formatDate, formatDateTime } from "../../../utils/formatDate";
+import { copyText } from "../../../utils/copyText";
 import { canTeachUser, isAdminUser } from "../../../utils/roles";
 import { isRowBackgroundClick } from "../resources/resourceRows";
 
@@ -289,10 +290,9 @@ function ErrorLogModal({ req, closing, onClose }) {
   const toast = useToast();
 
   async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(req.provisioning_error);
+    if (await copyText(req.provisioning_error)) {
       toast.success(t("ErrorLogModal.copied"));
-    } catch {
+    } else {
       toast.error(t("ErrorLogModal.copyFailed"));
     }
   }

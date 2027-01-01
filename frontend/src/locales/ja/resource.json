@@ -337,6 +337,7 @@
   "TemplateFormDialog.attachmentUploaded": "添付ファイルをアップロードしました",
   "TemplateFormDialog.attachmentUploadedMultiple": "{{count}} 件の添付ファイルをアップロードしました",
   "TemplateFormDialog.attachmentUploadPartialFail": "次の添付ファイルのアップロードに失敗しました：{{files}}",
+  "TemplateFormDialog.attachmentUploadPartialFailWithReason": "次の添付ファイルのアップロードに失敗しました：{{files}}。{{reason}}",
   "TemplateFormDialog.attachmentDeleteFailed": "添付ファイルの削除に失敗しました",
   "TemplateFormDialog.pendingUploadPartialFail": "一部のファイルのアップロードに失敗しました：{{files}}。後で「編集」から再アップロードできます",
   "TemplateFormDialog.convertConfirmTitle": "テンプレートへの変換を開始しますか？",

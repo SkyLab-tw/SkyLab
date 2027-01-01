@@ -74,7 +74,7 @@
   "VMNode.originQuickPracticeOwner": "{{owner}} 的快速練習機器，防火牆不開放調整",
   "VMNode.originNoPermission": "你沒有這台機器的防火牆管理權",
   "VMNode.firewallUnknown": "狀態不明",
-  "VMNode.firewallUnknownHint": "讀不到這台機器的防火牆狀態，不代表防火牆已關閉",
+  "VMNode.firewallUnknownHint": "沒有取得這台機器的防火牆狀態，不代表防火牆已關閉",
   "GatewayNode.internet": "網際網路",
   "GroupNode.count": "{{count}} 台",
   "GroupNode.running": "{{count}} 台開機",

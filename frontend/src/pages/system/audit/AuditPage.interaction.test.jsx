@@ -437,6 +437,27 @@ test("換篩選前上一組 count 超過上限、新清單還沒回來時，不�
   expect(mocks.exportCsv).toHaveBeenCalledWith(expect.objectContaining({ action: "a1", limit: 10000 }));
 });
 
+test("換篩選後清單讀取失敗時匯出鈕停用，不可用退回 0 的 count 直接匯出", async () => {
+  const row = { id: "l1", created_at: "2026-09-01T00:00:00Z", action: "a1", details: "detail-1" };
+  mocks.stats.mockResolvedValue(statsWith(0));
+  mocks.actions.mockResolvedValue([{ value: "a1" }]);
+  mocks.list
+    .mockResolvedValueOnce({ data: [row], count: 3 })
+    .mockRejectedValue(new Error("500"));
+  mocks.exportCsv.mockResolvedValue(new Blob(["id,action"]));
+
+  await act(async () => root.render(withQueryClient(<AuditPage />)));
+  await flush();
+  await pickAction("a1");
+
+  /* 新條件失敗後沒有資料可依賴：顯示錯誤狀態，匯出鈕停用 */
+  expect(host.querySelector('[data-testid="load-error"]')).toBeTruthy();
+  expect(host.querySelector('[data-guide="audit-export"]').disabled).toBe(true);
+  await clickExport();
+  expect(mocks.confirm).not.toHaveBeenCalled();
+  expect(mocks.exportCsv).not.toHaveBeenCalled();
+});
+
 test("匯出檔名用本地日期，台灣早上 7 點不標成前一天", async () => {
   mocks.stats.mockResolvedValue(statsWith(0));
   mocks.list.mockResolvedValue({

@@ -118,7 +118,7 @@
   "AiFloatingChat.pageTemplatesSuggestion2": "How do I let students use my template?",
   "AiFloatingChat.pageTemplatesSuggestion3": "How do I choose a GPU?",
   "AiFloatingChat.pageTemplatesTitle": "Templates",
-  "AiFloatingChat.planCores": "{{cores}} cores",
+  "AiFloatingChat.planCores": "Cores: {{cores}}",
   "AiFloatingChat.planDisk": "{{gb}} GB disk",
   "AiFloatingChat.planGoToFormDetail": "Opens the request form with this config filled in — you'll still enter the account and password yourself",
   "AiFloatingChat.planGoToFormTitle": "Take me to the pre-filled request form",

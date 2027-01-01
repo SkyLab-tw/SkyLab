@@ -1322,7 +1322,7 @@
   "CredentialsCard.resetPassword": "重設密碼",
   "CredentialsCard.regenerateKey": "重新產生金鑰",
   "CredentialsCard.requiresRunning": "容器要在執行中才能修改憑證，請先開機",
-  "CredentialsCard.passwordResetUnsupported": "這台機器沿用範本內建的登入密碼，平台無法重設密碼；請向老師或管理員確認密碼，或登入機器後自行變更。",
+  "CredentialsCard.passwordResetUnsupported": "這台機器不支援由平台重設登入密碼；請向老師或管理員確認密碼，或登入機器後自行變更。",
   "CredentialsCard.cloudInitNote": "這台機器透過 cloud-init 設定憑證：金鑰改完要重新開機才會生效；重設密碼時若機器執行中會自動重新開機套用",
   "CredentialsCard.usernameLabel": "登入帳號",
   "CredentialsCard.usernameDefault": "映像預設帳號",

@@ -13,7 +13,7 @@ const governanceScene = read("../../website/scripts/manual-shots/scenes/governan
 const homeScene = read("../../website/scripts/manual-shots/scenes/home.mjs");
 const jobsScene = read("../../website/scripts/manual-shots/scenes/jobs.mjs");
 
-describe("courses s08 標的是「機器與主控台」，不是第一個 button（L-011）", () => {
+describe("courses s08 標的是「機器與主控台」，不是第一個 button", () => {
   test("StudentWeekPage 在「機器與主控台」之前先畫複製鈕，所以不能取第一個 button", () => {
     const page = read("../../frontend/src/pages/personal/courses/StudentWeekPage.jsx");
     expect(page.indexOf("CopyButton")).toBeGreaterThan(-1);
@@ -27,7 +27,7 @@ describe("courses s08 標的是「機器與主控台」，不是第一個 button
   });
 });
 
-describe("gateway s01 的中文欄位標籤對得上 zh-TW 語系（L-012）", () => {
+describe("gateway s01 的中文欄位標籤對得上 zh-TW 語系", () => {
   test("場景的中文參數是現行語系的標籤文字", () => {
     expect(gatewayScene).toContain('field(s, "Host / IP", "主機位址")');
     expect(gatewayScene).toContain('field(s, "SSH Port", "SSH 連接埠")');
@@ -45,7 +45,7 @@ describe("gateway s01 的中文欄位標籤對得上 zh-TW 語系（L-012）", (
   });
 });
 
-describe("governance s09 從欄位容器找「無限制」勾選框（L-904）", () => {
+describe("governance s09 從欄位容器找「無限制」勾選框", () => {
   test("LimitField 的數字框包在 control 裡，「無限制」label 是它的兄弟", () => {
     const field = read("../../frontend/src/components/LimitField/LimitField.jsx");
     const control = field.indexOf("<span className={styles.control}>");
@@ -65,7 +65,7 @@ describe("governance s09 從欄位容器找「無限制」勾選框（L-904）",
   });
 });
 
-describe("home s09 用 ConsoleHeader 現行的標題 class（L-013）", () => {
+describe("home s09 用 ConsoleHeader 現行的標題 class", () => {
   test("ConsoleHeader 沒有 headerTitle，標題在 titleGroup 裡", () => {
     const header = read("../../frontend/src/components/Console/ConsoleHeader.jsx");
     expect(header).not.toContain("headerTitle");

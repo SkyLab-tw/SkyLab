@@ -261,14 +261,10 @@ function aiPveConfirmOutput(result) {
   return parts.length > 500 ? `${parts.slice(0, 500)}…` : parts;
 }
 
-/** 把指令輸出包進程式碼區塊呈現：直接接在訊息後面時，換行會被
- *  Markdown 併成一段，`*`、`#`、`_`、`<none>` 也會被當成格式標記
- *  或被移除。圍欄長度要大於輸出裡最長的連續反引號，否則輸出裡的
- *  反引號會把區塊提早關掉。 */
-function aiPveFencedOutput(output) {
+function aiPveLongestBacktickRun(value) {
   let longestRun = 0;
   let currentRun = 0;
-  for (const ch of output) {
+  for (const ch of String(value ?? "")) {
     if (ch === "`") {
       currentRun += 1;
       longestRun = Math.max(longestRun, currentRun);
@@ -276,8 +272,51 @@ function aiPveFencedOutput(output) {
       currentRun = 0;
     }
   }
-  const fence = "`".repeat(Math.max(3, longestRun + 1));
+  return longestRun;
+}
+
+/** 把指令輸出包進程式碼區塊呈現：直接接在訊息後面時，換行會被
+ *  Markdown 併成一段，`*`、`#`、`_`、`<none>` 也會被當成格式標記
+ *  或被移除。圍欄長度要大於輸出裡最長的連續反引號，否則輸出裡的
+ *  反引號會把區塊提早關掉。 */
+function aiPveFencedOutput(output) {
+  const fence = "`".repeat(Math.max(3, aiPveLongestBacktickRun(output) + 1));
   return `${fence}\n${output}\n${fence}`;
+}
+
+/** 把單行文字包成 Markdown 行內程式碼再代入翻譯，`*`、`_`、`<none>`
+ *  等字元才不會被當成格式標記或被移除。反引號數量要大於文字裡最長的
+ *  連續反引號；文字以反引號開頭或結尾時內側補一個空白，否則反引號
+ *  會和外層的界定符黏在一起。 */
+function aiPveInlineCode(value) {
+  const text = String(value ?? "");
+  if (!text) return "";
+  const delimiter = "`".repeat(Math.max(1, aiPveLongestBacktickRun(text) + 1));
+  return text.startsWith("`") || text.endsWith("`")
+    ? `${delimiter} ${text} ${delimiter}`
+    : `${delimiter}${text}${delimiter}`;
+}
+
+function aiPveHasLineBreak(value) {
+  return /[\r\n]/.test(String(value ?? ""));
+}
+
+/** 含換行的文字不能放進行內程式碼：翻譯模板是單行句子，換行會被
+ *  Markdown 併成一段。回傳空字串讓模板先留空，真正的內容改由
+ *  aiPveAppendFencedBlocks 以程式碼區塊補在訊息後面。 */
+function aiPveInlineCodeParam(value) {
+  return aiPveHasLineBreak(value) ? "" : aiPveInlineCode(value);
+}
+
+function aiPveAppendFencedBlocks(message, values) {
+  let result = message;
+  for (const value of values) {
+    const text = String(value ?? "");
+    if (text && aiPveHasLineBreak(text)) {
+      result += `\n\n${aiPveFencedOutput(text)}`;
+    }
+  }
+  return result;
 }
 
 /** 把 confirmSsh 的結果變成對話裡看得見的一則訊息，讓管理員不用靠
@@ -285,23 +324,44 @@ function aiPveFencedOutput(output) {
 export function describeAiPveConfirmResult(result, t, fallbackCommand = "") {
   const command = String(result?.command || fallbackCommand || "").trim();
   if (result?.blocked) {
-    return t("AiPveChat.commandBlocked", {
-      command,
-      reason: String(result?.block_reason || result?.error || "").trim(),
-    });
+    const reason = String(result?.block_reason || result?.error || "").trim();
+    return aiPveAppendFencedBlocks(
+      t("AiPveChat.commandBlocked", {
+        command: aiPveInlineCodeParam(command),
+        reason: aiPveInlineCodeParam(reason),
+      }),
+      [command, reason],
+    );
   }
   if (result?.error && result?.exit_code != null) {
     // 連不上、查不到 IP 或金鑰、逾時：exit_code 是 -1 這個失敗
     // 哨兵值，不是遠端真正的結束碼，指令並沒有正常完成。
-    return t("AiPveChat.commandFailed", { command, detail: String(result.error) });
+    const detail = String(result.error);
+    return aiPveAppendFencedBlocks(
+      t("AiPveChat.commandFailed", {
+        command: aiPveInlineCodeParam(command),
+        detail: aiPveInlineCodeParam(detail),
+      }),
+      [command, detail],
+    );
   }
   if (isAiPveConfirmExecuted(result)) {
     const output = aiPveConfirmOutput(result);
-    const header = t("AiPveChat.commandExecuted", { command, exitCode: result?.exit_code ?? "" });
+    const header = aiPveAppendFencedBlocks(
+      t("AiPveChat.commandExecuted", {
+        command: aiPveInlineCodeParam(command),
+        exitCode: result?.exit_code ?? "",
+      }),
+      [command],
+    );
     return output ? `${header}\n\n${aiPveFencedOutput(output)}` : header;
   }
   if (result?.error) {
-    return t("AiPveChat.commandNotExecuted", { detail: String(result.error) });
+    const detail = String(result.error);
+    return aiPveAppendFencedBlocks(
+      t("AiPveChat.commandNotExecuted", { detail: aiPveInlineCodeParam(detail) }),
+      [detail],
+    );
   }
   return "";
 }
@@ -310,13 +370,23 @@ export function describeAiPveConfirmContinuationFailure(result, t, fallbackComma
   const command = String(result?.command || fallbackCommand || "").trim();
   if (result?.error && result?.exit_code != null) {
     // 指令根本沒有正常完成，接續失敗也不該說成「指令已執行」。
-    return t("AiPveChat.commandFailed", { command, detail: String(result.error) });
+    const detail = String(result.error);
+    return aiPveAppendFencedBlocks(
+      t("AiPveChat.commandFailed", {
+        command: aiPveInlineCodeParam(command),
+        detail: aiPveInlineCodeParam(detail),
+      }),
+      [command, detail],
+    );
   }
   const output = aiPveConfirmOutput(result);
-  const header = t("AiPveChat.commandContinuationFailed", {
-    command,
-    exitCode: result?.exit_code ?? "",
-  });
+  const header = aiPveAppendFencedBlocks(
+    t("AiPveChat.commandContinuationFailed", {
+      command: aiPveInlineCodeParam(command),
+      exitCode: result?.exit_code ?? "",
+    }),
+    [command],
+  );
   return output ? `${header}\n\n${aiPveFencedOutput(output)}` : header;
 }
 

@@ -91,10 +91,13 @@ export function stripThinkingContent(content, model) {
 function requestMessages(messages, model) {
   return [
     { role: "system", content: TRADITIONAL_CHINESE_SYSTEM_PROMPT },
-    ...messages.map(({ role, content, model: messageModel }) => ({
+    // answerOnly 的回覆 content 已去除推理，直接送出；標記本身不送給 API
+    ...messages.map(({ role, content, model: messageModel, answerOnly }) => ({
       role,
       // 依該則回覆自己的模型判斷推理標籤；舊紀錄沒記模型時才用目前送出的模型
-      content: role === "assistant" ? stripThinkingContent(content, messageModel ?? model) : content,
+      content: role === "assistant" && answerOnly !== true
+        ? stripThinkingContent(content, messageModel ?? model)
+        : content,
     })),
   ];
 }

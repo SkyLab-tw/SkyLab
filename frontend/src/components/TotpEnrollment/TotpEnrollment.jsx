@@ -5,6 +5,7 @@ import MIcon from "../MIcon";
 import ErrorState from "../ErrorState/ErrorState";
 import { useToast } from "../../hooks/useToast";
 import { AccountService } from "../../services/account";
+import { copyText } from "../../utils/copyText";
 import styles from "./TotpEnrollment.module.scss";
 
 /**
@@ -83,12 +84,11 @@ export default function TotpEnrollment({ onConfirmed, onCancel, confirmLabel, ch
 
   async function copySecret() {
     if (!setup?.secret) return;
-    try {
-      await navigator.clipboard.writeText(setup.secret);
+    if (await copyText(setup.secret)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      /* http 等非安全來源沒有 navigator.clipboard，或權限不足時複製會失敗：
+    } else {
+      /* 兩種方式都寫不進剪貼簿（http 等非安全來源沒有 Clipboard API、舊式複製也被擋）：
          明確提示並把金鑰選取起來，使用者可直接按鍵盤複製 */
       setCopied(false);
       toast.error(t("TotpEnrollment.copyFailed"));

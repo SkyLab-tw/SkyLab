@@ -71,6 +71,33 @@ describe("ResourceDetailGuideDemo", () => {
     expect(grid.parentElement.className.split(" ")).toContain(ov.kpiGridWrap);
   });
 
+  test("沒有 Clipboard API 時複製仍走舊式複製並顯示已複製", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    let copiedValue;
+    document.execCommand = vi.fn((command) => {
+      expect(command).toBe("copy");
+      copiedValue = document.querySelector("textarea")?.value;
+      return true;
+    });
+    try {
+      await render("overview");
+      const button = [...host.querySelectorAll("button")].find(
+        (b) => b.textContent.includes("OverviewTab.copy"),
+      );
+      expect(button).not.toBeUndefined();
+      await act(async () => button.click());
+      expect(document.execCommand).toHaveBeenCalledWith("copy");
+      expect(copiedValue).toBe("10.20.0.24");
+      expect(document.querySelector("textarea")).toBeNull();
+      expect(button.textContent).toContain("OverviewTab.copied");
+    } finally {
+      delete document.execCommand;
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+      else delete navigator.clipboard;
+    }
+  });
+
   test("畫面分頁是一張示範用的終端畫面，不會真的連線", async () => {
     const sockets = vi.fn();
     vi.stubGlobal("WebSocket", sockets);

@@ -337,6 +337,7 @@
   "TemplateFormDialog.attachmentUploaded": "附件已上傳",
   "TemplateFormDialog.attachmentUploadedMultiple": "已上傳 {{count}} 個附件",
   "TemplateFormDialog.attachmentUploadPartialFail": "以下附件上傳失敗：{{files}}",
+  "TemplateFormDialog.attachmentUploadPartialFailWithReason": "以下附件上傳失敗：{{files}}。{{reason}}",
   "TemplateFormDialog.attachmentDeleteFailed": "附件刪除失敗",
   "TemplateFormDialog.pendingUploadPartialFail": "部分檔案上傳失敗：{{files}}。可稍後在「編輯」重新上傳",
   "TemplateFormDialog.convertConfirmTitle": "開始轉換為範本？",

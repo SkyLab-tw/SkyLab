@@ -44,23 +44,48 @@ function VerifyEmailChangeBody() {
   const attemptingRef = useRef(false);
   const attemptRef = useRef(null);
   const tokenRef = useRef(null);
+  const pendingTokenRef = useRef(null);
+  const inFlightTokenRef = useRef(null);
 
   const attempt = useCallback(async (tokenValue) => {
-    if (!tokenValue || attemptingRef.current) return;
+    if (!tokenValue) return;
+    if (attemptingRef.current) {
+      /* 驗證進行中換了新連結時記下最新的 token，等目前的請求結束後再驗證，
+         同一個 token 不重複送出 */
+      if (tokenValue !== inFlightTokenRef.current) {
+        pendingTokenRef.current = tokenValue;
+      }
+      return;
+    }
+    inFlightTokenRef.current = tokenValue;
     attemptingRef.current = true;
     setStatus("checking");
     setErrorMessage("");
     setRetryable(false);
+    let succeeded = false;
+    let failure = null;
     try {
       await AccountService.confirmEmailChange(tokenValue);
-      setStatus("success");
+      succeeded = true;
     } catch (err) {
-      const described = describeError(err, t);
+      failure = err;
+    }
+    attemptingRef.current = false;
+    inFlightTokenRef.current = null;
+    const pendingToken = pendingTokenRef.current;
+    pendingTokenRef.current = null;
+    if (pendingToken && pendingToken !== tokenValue) {
+      /* 有較新的 token 等著驗證時，舊請求的結果不顯示，直接接著驗證新的 */
+      void attemptRef.current?.(pendingToken);
+      return;
+    }
+    if (succeeded) {
+      setStatus("success");
+    } else {
+      const described = describeError(failure, t);
       setErrorMessage(described.message);
       setRetryable(described.retryable);
       setStatus("error");
-    } finally {
-      attemptingRef.current = false;
     }
   }, [t]);
   /* 掛載只取一次 token：attempt 的參照隨 t 變化，所以取 token 的動作

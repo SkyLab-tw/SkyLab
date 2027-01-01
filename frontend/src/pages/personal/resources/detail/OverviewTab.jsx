@@ -22,6 +22,7 @@ import LoadingState from "../../../../components/LoadingState/LoadingState";
 import ErrorState from "../../../../components/ErrorState/ErrorState";
 import NotFoundState from "../../../../components/ErrorState/NotFoundState";
 import { ResourcesService } from "../../../../services/resources";
+import { copyText } from "../../../../utils/copyText";
 import { downloadBlob, isNotFound } from "../../../../services/api";
 import {
   useCurrentStatsQuery,
@@ -240,13 +241,12 @@ export default function OverviewTab({ vmid, access = null }) {
   };
 
   const copy = async (text, id) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       setCopied(id);
       /* 存下 handle：離開分頁時清掉，不讓已卸載的元件被 setState */
       clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = setTimeout(() => setCopied(""), 2000);
-    } catch {
+    } else {
       toast.error(t("OverviewTab.copyFailed"));
     }
   };

@@ -14,6 +14,7 @@ import { randomUuid } from "../utils/randomUuid";
 import {
   LOGIN_REQUEST_TIMEOUT_MS,
   fetchWithTimeout,
+  readJsonBody,
   requestTimeoutError,
 } from "./fetchWithTimeout";
 import { readResponseMessage } from "./responseMessage";
@@ -298,7 +299,7 @@ export async function getLoginMethods() {
     LOGIN_REQUEST_TIMEOUT_MS,
   );
   if (!res.ok) await throwApiError(res, startedAt, LOGIN_REQUEST_TIMEOUT_MS);
-  return withBodyTimeout(res.json(), startedAt, LOGIN_REQUEST_TIMEOUT_MS);
+  return withBodyTimeout(readJsonBody(res), startedAt, LOGIN_REQUEST_TIMEOUT_MS);
 }
 
 /**
@@ -323,7 +324,7 @@ export async function loginLdap(username, password, { turnstileToken } = {}) {
   );
   if (!res.ok) await throwApiError(res, startedAt, LOGIN_REQUEST_TIMEOUT_MS);
 
-  const tokens = await withBodyTimeout(res.json(), startedAt, LOGIN_REQUEST_TIMEOUT_MS);
+  const tokens = await withBodyTimeout(readJsonBody(res), startedAt, LOGIN_REQUEST_TIMEOUT_MS);
   if (tokens?.totp_required) return tokens; // 第一階段通過，還要驗證碼
   AuthStorage.setTokens(tokens);
   return tokens;
@@ -346,7 +347,7 @@ export async function loginTotp(totpToken, code) {
   );
   if (!res.ok) await throwApiError(res, startedAt, LOGIN_REQUEST_TIMEOUT_MS);
 
-  const tokens = await withBodyTimeout(res.json(), startedAt, LOGIN_REQUEST_TIMEOUT_MS);
+  const tokens = await withBodyTimeout(readJsonBody(res), startedAt, LOGIN_REQUEST_TIMEOUT_MS);
   AuthStorage.setTokens(tokens);
   return tokens;
 }

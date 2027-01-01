@@ -384,7 +384,7 @@ export default function AuditPage() {
     if (exporting) return;
     /* 換篩選後新清單還沒回來時，count 還是上一組條件的筆數（keepPreviousData），
        不能拿它判斷要不要提示截斷；等新資料到齊、鈕重新啟用再匯出 */
-    if (logsQuery.isPlaceholderData) return;
+    if (logsQuery.isPlaceholderData || logsQuery.data === undefined) return;
     /* 符合條件的筆數超過單次上限時，只會匯出最新幾筆：不論有沒有篩選都要先說明，免得使用者以為檔案是完整的 */
     if (count > EXPORT_LIMIT) {
       const ok = await confirm({
@@ -421,7 +421,7 @@ export default function AuditPage() {
           type="button"
           className={styles.btnSecondary}
           onClick={handleExport}
-          disabled={exporting || logsQuery.isPlaceholderData}
+          disabled={exporting || logsQuery.isPlaceholderData || logsQuery.data === undefined}
           data-guide="audit-export"
         >
           <MIcon name="download" size={16} />

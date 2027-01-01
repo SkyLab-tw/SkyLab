@@ -321,6 +321,12 @@ $card-meta-sep: 1.45em;
   }
 }
 
+/* 收起來源欄時名稱在橫排的 .nameLine 裡：跟旁邊的來源徽章垂直置中，
+   不用上面直欄父層的貼上緣；這條放在 .nameCell 之後，優先度相同時以較晚的規則為準 */
+.nameLine > .nameLink {
+  align-self: center;
+}
+
 .nameIcon {
   width: 34px;
   height: 34px;

@@ -79,10 +79,34 @@ test("copying the key writes the ungrouped secret to the clipboard", async () =>
 
 test("when the clipboard is unavailable, copying reports failure and selects the key", async () => {
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
-  const copyButton = await renderWithSecret();
-  await act(async () => copyButton.click());
-  expect(toastMock.error).toHaveBeenCalledWith("TotpEnrollment.copyFailed");
-  expect(window.getSelection().toString()).toBe("ABCD EFGH IJKL MNOP");
+  /* 舊式複製也失敗時才算複製失敗，不能只靠測試環境沒有 execCommand */
+  document.execCommand = vi.fn(() => false);
+  try {
+    const copyButton = await renderWithSecret();
+    await act(async () => copyButton.click());
+    expect(toastMock.error).toHaveBeenCalledWith("TotpEnrollment.copyFailed");
+    expect(window.getSelection().toString()).toBe("ABCD EFGH IJKL MNOP");
+  } finally {
+    delete document.execCommand;
+  }
+});
+
+test("without a Clipboard API, copying the key succeeds through the legacy copy", async () => {
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+  let copiedValue;
+  document.execCommand = vi.fn((command) => {
+    expect(command).toBe("copy");
+    copiedValue = document.querySelector("textarea")?.value;
+    return true;
+  });
+  try {
+    const copyButton = await renderWithSecret();
+    await act(async () => copyButton.click());
+    expect(copiedValue).toBe("ABCDEFGHIJKLMNOP");
+    expect(toastMock.error).not.toHaveBeenCalled();
+  } finally {
+    delete document.execCommand;
+  }
 });
 
 function renderWithPendingSetup(props = {}) {

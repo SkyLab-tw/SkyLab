@@ -134,3 +134,53 @@ test("pasting a new #token= link in the same tab re-verifies with the new token"
   expect(window.location.hash).toBe("");
   expect(leadText()).toBe("ProfileTab.emailVerified");
 });
+
+test("a new link pasted while the first request is pending is verified after it fails", async () => {
+  let rejectFirst;
+  const firstRequest = new Promise((_, reject) => {
+    rejectFirst = reject;
+  });
+  mocks.confirmEmailChange.mockImplementationOnce(() => firstRequest).mockResolvedValue({});
+  await renderAt("/verify-email-change#token=old");
+
+  expect(mocks.confirmEmailChange).toHaveBeenCalledWith("old");
+  expect(mocks.confirmEmailChange).toHaveBeenCalledTimes(1);
+
+  window.location.hash = "token=new";
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  expect(mocks.confirmEmailChange).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    rejectFirst({ status: 400, message: "bad token" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  expect(mocks.confirmEmailChange).toHaveBeenCalledWith("new");
+  expect(mocks.confirmEmailChange).toHaveBeenCalledTimes(2);
+  expect(window.location.hash).toBe("");
+  expect(leadText()).toBe("ProfileTab.emailVerified");
+});
+
+test("VerifyEmailChangeBody 可被 React Compiler 編譯，不被整個略過", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const babelModule = await import("@babel/core");
+  const compilerModule = await import("babel-plugin-react-compiler");
+  const transformSync = babelModule.transformSync ?? babelModule.default?.transformSync;
+  const reactCompiler = compilerModule.default ?? compilerModule;
+  const sourcePath = path.join(path.dirname(fileURLToPath(import.meta.url)), "VerifyEmailChangePage.jsx");
+  const events = [];
+  const logger = { logEvent: (_filename, event) => { events.push(event); } };
+  transformSync(fs.readFileSync(sourcePath, "utf8"), {
+    filename: "VerifyEmailChangePage.jsx",
+    plugins: [[reactCompiler, { logger }]],
+    parserOpts: { plugins: ["jsx"] },
+    configFile: false,
+    babelrc: false,
+  });
+  expect(events.some((event) => event.kind === "CompileSuccess" && event.fnName === "VerifyEmailChangeBody")).toBe(true);
+}, 30_000);

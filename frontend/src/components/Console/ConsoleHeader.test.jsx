@@ -240,6 +240,31 @@ test("選單開著時變寬、關閉後補量展開回來", async () => {
   expect(button("清除畫面")).not.toBeNull();
 });
 
+test("選單開著時寬度跳變，關閉後再回到原寬度仍會依截斷收合", async () => {
+  layout.cramped = true;
+  await render();
+  await resizeTo(500);
+  expect(moreButton()).not.toBeNull();
+
+  await act(async () => moreButton().click());
+  expect(document.querySelectorAll('[role="menuitem"]')).toHaveLength(2);
+
+  layout.cramped = false;
+  await resizeTo(900);
+  /* 選單開著時不動，仍收合 */
+  expect(moreButton()).not.toBeNull();
+
+  await act(async () => moreButton().click());
+  expect(moreButton()).toBeNull();
+  expect(button("清除畫面")).not.toBeNull();
+
+  /* 回到選單開著前記過的寬度時，名稱被截也要收合，不能因為寬度相同就略過 */
+  layout.cramped = true;
+  await resizeTo(500);
+  expect(moreButton()).not.toBeNull();
+  expect(button("清除畫面")).toBeNull();
+});
+
 test("按 Esc 關閉 ⋮ 選單時焦點留在同一個 ⋮", async () => {
   layout.cramped = true;
   await render();

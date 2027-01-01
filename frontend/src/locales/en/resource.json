@@ -342,6 +342,7 @@
   "TemplateFormDialog.attachmentUploaded": "Attachment uploaded",
   "TemplateFormDialog.attachmentUploadedMultiple": "{{count}} attachments uploaded",
   "TemplateFormDialog.attachmentUploadPartialFail": "Failed to upload: {{files}}",
+  "TemplateFormDialog.attachmentUploadPartialFailWithReason": "Failed to upload: {{files}}. {{reason}}",
   "TemplateFormDialog.attachmentDeleteFailed": "Failed to delete attachment",
   "TemplateFormDialog.pendingUploadPartialFail": "Some files failed to upload: {{files}}. You can retry from \"Edit\" later",
   "TemplateFormDialog.convertConfirmTitle": "Start converting to a template?",

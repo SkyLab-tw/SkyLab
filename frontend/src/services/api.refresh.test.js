@@ -697,6 +697,55 @@ describe("request cancellation and timeout", () => {
     }
   });
 
+  test("Blob 串流下載到一半連線中斷時丟統一的網路錯誤，而不是瀏覽器的 TypeError", async () => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode("first"));
+        controller.error(new TypeError("Failed to fetch"));
+      },
+    });
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      body,
+      headers: { get: () => "application/pdf" },
+    });
+
+    await expect(apiGetBlob("/api/v1/report.pdf")).rejects.toMatchObject({
+      status: 0,
+      networkError: true,
+    });
+  });
+
+  test("標頭回來後 JSON body 讀到一半連線中斷時丟統一的網路錯誤，而不是瀏覽器的 TypeError", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () => Promise.reject(new TypeError("network error")),
+    });
+
+    await expect(apiGet("/api/v1/users/me")).rejects.toMatchObject({
+      status: 0,
+      networkError: true,
+    });
+  });
+
+  test("標頭回來後 apiPostForm 的 body 讀到一半連線中斷時丟統一的網路錯誤，而不是瀏覽器的 TypeError", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: () => Promise.reject(new TypeError("network error")),
+    });
+
+    await expect(
+      apiPostForm("/api/v1/login/access-token", { username: "u", password: "p" }),
+    ).rejects.toMatchObject({
+      status: 0,
+      networkError: true,
+    });
+  });
+
   test("apiPost 支援 per-request timeout", async () => {
     fetchMock.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
       init.signal.addEventListener(

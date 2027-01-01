@@ -338,8 +338,14 @@ it("submits the preselected vGPU profile for a scheduled request too", async () 
   await prepareGpuForm(vgpuCard("gpu-a"));
   await act(async () => [...host.querySelectorAll("button")]
     .find((el) => el.textContent.includes("RequestFormPage.modeScheduled")).click());
+  /* 切到預約模式會重抓清單：等 gpu-a 這個選項真的出現再選，否則選擇會落空 */
+  await flush();
+  await vi.waitFor(() => {
+    expect(gpuSelect()?.querySelector('option[value="gpu-a"]')).toBeTruthy();
+  });
   /* 先選卡再選時段：清單會依時段重查一次，預設規格要留著 */
   await pickGpu("gpu-a");
+  expect(gpuSelect().value).toBe("gpu-a");
   const pad = (n) => String(n).padStart(2, "0");
   const localDay = (days) => {
     const date = new Date(Date.now() + days * 86_400_000);

@@ -69,6 +69,19 @@ async function mountRubricsTab(sessionId) {
   return { container, cleanup };
 }
 
+async function uploadFile(container, name) {
+  const input = container.querySelector('input[type="file"]');
+  expect(input).toBeTruthy();
+  Object.defineProperty(input, "files", {
+    configurable: true,
+    value: [new File(["內容"], name)],
+  });
+  await act(async () => {
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+}
+
 describe("RubricsTab 從伺服器還原未送出的附件", () => {
   test("進頁時向伺服器讀取未送出附件並顯示，可移除釋放名額", async () => {
     const listPending = vi.spyOn(AiJudgeService, "listPendingAttachments")
@@ -109,9 +122,14 @@ describe("RubricsTab 從伺服器還原未送出的附件", () => {
   });
 
   test("瀏覽器儲存讀取拋錯時，仍向伺服器還原未送出附件", async () => {
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new Error("儲存被封鎖");
-    });
+    const blocked = {
+      getItem() { throw new Error("儲存被封鎖"); },
+      setItem() { throw new Error("儲存被封鎖"); },
+      removeItem() { throw new Error("儲存被封鎖"); },
+      clear() {},
+    };
+    vi.spyOn(window, "localStorage", "get").mockReturnValue(blocked);
+    expect(() => window.localStorage.getItem("x")).toThrow();
     vi.spyOn(AiJudgeService, "listPendingAttachments").mockResolvedValue([
       { id: "att-server", original_filename: "server-notes.md", status: "ready" },
     ]);
@@ -119,6 +137,46 @@ describe("RubricsTab 從伺服器還原未送出的附件", () => {
     const { container, cleanup } = await mountRubricsTab("session-blocked-storage");
 
     expect(container.textContent).toContain("server-notes.md");
+    cleanup();
+  });
+
+  test("上傳失敗後，伺服器清單回來仍顯示未送出附件", async () => {
+    let resolveList;
+    const listPromise = new Promise((resolve) => { resolveList = resolve; });
+    vi.spyOn(AiJudgeService, "listPendingAttachments").mockReturnValue(listPromise);
+    vi.spyOn(AiJudgeService, "uploadSessionAttachment")
+      .mockRejectedValue(new Error("上傳失敗"));
+
+    const { container, cleanup } = await mountRubricsTab("session-upload-failed");
+
+    await uploadFile(container, "failed.md");
+    await act(async () => {
+      resolveList([{ id: "att-server", original_filename: "server-notes.md", status: "ready" }]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(container.textContent).toContain("server-notes.md");
+    cleanup();
+  });
+
+  test("上傳成功後，較舊的伺服器清單不蓋掉新附件", async () => {
+    let resolveList;
+    const listPromise = new Promise((resolve) => { resolveList = resolve; });
+    vi.spyOn(AiJudgeService, "listPendingAttachments").mockReturnValue(listPromise);
+    vi.spyOn(AiJudgeService, "uploadSessionAttachment").mockResolvedValue({
+      attachment: { id: "att-new", original_filename: "new.md", status: "ready" },
+    });
+
+    const { container, cleanup } = await mountRubricsTab("session-upload-succeeded");
+
+    await uploadFile(container, "new.md");
+    expect(container.textContent).toContain("new.md");
+    await act(async () => {
+      resolveList([]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(container.textContent).toContain("new.md");
     cleanup();
   });
 });

@@ -7,7 +7,7 @@ import * as infra from "../../website/scripts/manual-shots/mocks/infra.mjs";
 
 // stableTokens 在 infra.mjs 曾以一週到期的 token 覆寫 common.mjs 的
 // refresh-token，但 common.mjs 的 fakeJwt 現在也是 NOW + 7 天到期，
-// 兩者回應相同，所以覆寫已刪除（L-008）。這裡鎖住：共用預設本身就
+// 兩者回應相同，所以覆寫已刪除。這裡鎖住：共用預設本身就
 // 提供一週到期的 refresh-token，且五個場景不再匯入或呼叫 stableTokens。
 
 const read = (path) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), "utf8");
@@ -27,7 +27,7 @@ function dispatch(m, method, pathname, opts = {}) {
   });
 }
 
-describe("manual-shots refresh-token 只靠 common.mjs（L-008）", () => {
+describe("manual-shots refresh-token 只靠 common.mjs", () => {
   test("fakeJwt 在 NOW 之後一週到期", () => {
     expect(decodePayload(fakeJwt("user-1"))).toMatchObject({
       sub: "user-1",

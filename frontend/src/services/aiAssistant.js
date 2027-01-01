@@ -209,9 +209,9 @@ export function matchSurface(surfaces, path) {
   );
 }
 
-/* 切換語言時清掉依語言存的快取，並讓助手畫面清單的 TanStack Query 重新抓：
-   那個查詢的 key 只帶身分、staleTime 還長達 10 分鐘，不作廢的話面板會繼續
-   顯示切換前語言的標題，直到快取過期才換。 */
+/* 切換語言時清掉依語言存的快取，並作廢助手畫面清單的 TanStack Query：
+   那個查詢的 key 帶身分與語言、staleTime 還長達 10 分鐘；用前綴作廢
+   把所有語言的舊查詢一併標記失效，面板才不會繼續顯示切換前語言的標題。 */
 if (typeof i18n?.on === "function") {
   i18n.on("languageChanged", () => {
     surfacesByLanguage.clear();

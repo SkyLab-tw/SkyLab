@@ -74,7 +74,7 @@
   "VMNode.originQuickPracticeOwner": "{{owner}} のクイック練習用マシン。ファイアウォールは変更できません",
   "VMNode.originNoPermission": "このマシンのファイアウォールを管理する権限がありません",
   "VMNode.firewallUnknown": "不明",
-  "VMNode.firewallUnknownHint": "このマシンのファイアウォール状態を取得できませんでした。無効であることを意味しません。",
+  "VMNode.firewallUnknownHint": "このマシンのファイアウォール状態は取得されていません。無効であることを意味しません。",
   "GatewayNode.internet": "インターネット",
   "GroupNode.count": "{{count}} 台",
   "GroupNode.running": "{{count}} 台起動中",

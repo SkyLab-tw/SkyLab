@@ -1130,8 +1130,10 @@ export default function AiMonitoringPage() {
   /* 明細分頁各自看自己的資料：模型分頁合併總覽與執行狀態，明細三份先到也不能讓它提早畫出空狀態或 0 */
   const detailLoadingByTab = {
     models: overviewView.loading || runtimeView.loading,
-    proxy: proxyView.loading || proxyFilterPending,
-    template: templateView.loading || templateFilterPending,
+    /* 有錯誤時不算換篩選中：背景重抓的佔位資料會讓 proxyFilterPending／templateFilterPending
+       變回 true，錯誤畫面不該閃回載入中；按重試時 view.error 先清掉，這裡才回到載入中 */
+    proxy: proxyView.loading || (proxyFilterPending && !proxyView.error),
+    template: templateView.loading || (templateFilterPending && !templateView.error),
     users: usersView.loading,
   };
   const detailLoading = detailLoadingByTab[detailTab];

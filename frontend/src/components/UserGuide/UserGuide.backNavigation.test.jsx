@@ -3,6 +3,7 @@ import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import UserGuide from "./UserGuide";
+import { requestGuideOnArrival } from "./guideCommands";
 import Tabs from "../Tabs/Tabs";
 
 const state = vi.hoisted(() => ({ user: null, updateUser: vi.fn(), markSeen: vi.fn() }));
@@ -277,4 +278,29 @@ test("AI 監控導覽走到 proxy 與 template 時，對應分頁要被選中", 
   await nextStep();
   expect(dialog().textContent).toContain("UserGuide.aiMonitoring.template.title");
   expect(document.querySelector('[data-guide-tab="ai-monitoring-template"]')?.getAttribute("aria-selected")).toBe("true");
+});
+
+test("退回後跳過導覽，再換頁打光時仍等目標晚一點出現", async () => {
+  route.pathname = "/my-resources";
+  mountResourcesPage();
+  await startGuide();
+  await nextStep();
+  await nextStep();
+  await act(async () => buttonByText("UserGuide.backButton").click());
+  await advance();
+  expect(dialog().textContent).toContain("UserGuide.myResources.request.title");
+  await act(async () => buttonByText("UserGuide.skipButton").click());
+
+  requestGuideOnArrival("/firewall", { type: "spot", selector: '[data-guide="late"]', title: "T", text: "X" });
+  route.pathname = "/firewall";
+  await act(async () => root.render(<UserGuide />));
+  await advance();
+  expect(dialog()).toBeNull();
+
+  const late = document.createElement("div");
+  late.dataset.guide = "late";
+  document.body.append(late);
+  await advance();
+  expect(dialog()).not.toBeNull();
+  expect(dialog().textContent).toContain("UserGuide.spotDismissButton");
 });

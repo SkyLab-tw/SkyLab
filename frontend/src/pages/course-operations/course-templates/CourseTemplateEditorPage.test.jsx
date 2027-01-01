@@ -705,6 +705,40 @@ it("does not pull the user back or toast when leaving while a publish request is
   expect(queryClient.getQueryData(courseEnvironmentKeys.detail("env-1"))?.status).toBe("published");
 });
 
+it("reports a publish failure even when leaving while the publish request is in flight", async () => {
+  let rejectPublish;
+  mocks.publish.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectPublish = reject; }));
+  function LeaveToElsewhere() {
+    const navigate = useNavigate();
+    return <button type="button" onClick={() => navigate("/elsewhere")}>Leave to elsewhere</button>;
+  }
+  sessionStorage.setItem("courseTemplateEditorDraft:test:new", JSON.stringify(initial));
+  await act(async () => {
+    root.render(withQueryClient(<MemoryRouter initialEntries={["/course-template-management/new?tab=machines&returnTo=/done"]}>
+      <LeaveToElsewhere />
+      <Routes>
+        <Route path="/course-template-management/new" element={<CourseTemplateEditorPage />} />
+        <Route path="/done" element={<p>Published</p>} />
+        <Route path="/elsewhere" element={<p>Elsewhere</p>} />
+      </Routes>
+    </MemoryRouter>));
+  });
+  await flush();
+  const publish = [...host.querySelectorAll("button")].find((button) => button.textContent.includes("CourseTemplateEditorPage.publishLabel"));
+  await act(async () => publish.click());
+  await flush();
+  expect(mocks.publish).toHaveBeenCalledTimes(1);
+  const leave = [...host.querySelectorAll("button")].find((button) => button.textContent === "Leave to elsewhere");
+  await act(async () => leave.click());
+  await flush();
+  expect(host.textContent).toContain("Elsewhere");
+  await act(async () => { rejectPublish(new Error("boom")); });
+  await flush();
+  expect(mocks.toast.error).toHaveBeenCalledWith("boom");
+  expect(host.textContent).toContain("Elsewhere");
+  expect(host.textContent).not.toContain("Published");
+});
+
 /* 後端上限 255／2000：欄位先擋，舊草稿超長時送出前也要擋下來並指出是哪一欄 */
 it("limits the environment name and description fields to the backend maximums", async () => {
   await renderPublished();

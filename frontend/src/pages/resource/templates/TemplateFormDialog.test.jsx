@@ -210,8 +210,32 @@ describe("TemplateFormDialog 附件一次多檔", () => {
     expect(document.body.textContent).toContain("a.pdf");
     expect(mocks.toast.success).not.toHaveBeenCalled();
     expect(mocks.toast.error).toHaveBeenCalledWith(
-      translate("TemplateFormDialog.attachmentUploadPartialFail", { files: "b.pdf" }),
+      translate("TemplateFormDialog.attachmentUploadPartialFailWithReason", {
+        files: "b.pdf",
+        reason: "磁碟已滿",
+      }),
     );
+  });
+
+  test("編輯模式多檔都因附件數量（含回收桶）達上限失敗時，提示含檔名與後端原因", async () => {
+    mocks.listAttachments.mockResolvedValue({ data: [] });
+    const reason = "附件數量（含資源回收桶裡的檔案）已達上限 10 個，請先到資源回收桶永久刪除不需要的附件";
+    mocks.uploadAttachment.mockRejectedValue(new Error(reason));
+    await render(TEMPLATE);
+
+    await drop([file("a.pdf"), file("b.pdf")]);
+
+    expect(attachmentCount()).toBe(0);
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+    expect(mocks.toast.error).toHaveBeenCalledWith(
+      translate("TemplateFormDialog.attachmentUploadPartialFailWithReason", {
+        files: "a.pdf、b.pdf",
+        reason,
+      }),
+    );
+    expect(mocks.toast.error.mock.calls[0][0]).toContain("a.pdf");
+    expect(mocks.toast.error.mock.calls[0][0]).toContain("b.pdf");
+    expect(mocks.toast.error.mock.calls[0][0]).toContain(reason);
   });
 
   test("編輯模式只傳一個檔失敗時沿用後端的錯誤原因", async () => {

@@ -9,6 +9,11 @@ import PageShell from "./PageShell";
 import BackButton from "./views/BackButton";
 import styles from "./LoginPage.module.scss";
 
+/* 重讀到的使用者已不需要再綁定，表示綁定已在別處完成 */
+function enrollmentFinished(result) {
+  return result?.user?.totp_setup_required === false;
+}
+
 /**
  * 強制綁定兩步驟驗證（帳號被管理員勾選「強制兩步驟驗證」（user.totp_required）但尚未綁定時，登入後只會到這裡）。
  * 沿用登入頁的外框樣式；完成綁定後 updateUser 清掉旗標，App 就會切回正常路由。
@@ -37,9 +42,7 @@ export default function TotpEnrollPage() {
     async function resyncAfterFailure() {
       try {
         const result = await retrySession();
-        if (result?.user && result.user.totp_setup_required === false) {
-          completeRef.current?.();
-        }
+        if (enrollmentFinished(result)) completeRef.current();
       } catch {
         /* 重讀也失敗時仍以原本的錯誤為準，不另外顯示重讀的錯誤 */
       }

@@ -27,7 +27,7 @@ function freshMock() {
   return m;
 }
 
-describe("manual-shots batch review (L-009)", () => {
+describe("manual-shots batch review", () => {
   test("班級審核回傳整個 jobs 陣列，不只第一筆", () => {
     const m = freshMock();
     useBatchReview(m);
@@ -78,7 +78,7 @@ describe("manual-shots batch review (L-009)", () => {
   });
 });
 
-describe("manual-shots global quota (L-902)", () => {
+describe("manual-shots global quota", () => {
   test("useGovernance 的全域配額含三個 AI 額度欄位", () => {
     const m = freshMock();
     useGovernance(m);
@@ -111,7 +111,7 @@ describe("manual-shots global quota (L-902)", () => {
   });
 });
 
-describe("manual-shots ai-model-limits (L-010)", () => {
+describe("manual-shots ai-model-limits", () => {
   test("GET 回傳 AIModelLimitPublic 形狀的陣列", () => {
     const m = freshMock();
     useGovernance(m);
@@ -188,7 +188,7 @@ describe("manual-shots ai-model-limits (L-010)", () => {
   });
 });
 
-describe("manual-shots ai-api usage records (L-903)", () => {
+describe("manual-shots ai-api usage records", () => {
   // myUsageRecords 固定把第 3 筆（i === 2）與第 18 筆（i === 17）做成失敗（status: "error"），
   // 其餘都是 "success"，所以失敗筆數恆為 2。
   const records = (m, query) => dispatch(m, "GET", "/api/v1/ai-api/usage/records/my", { query });

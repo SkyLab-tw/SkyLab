@@ -67,6 +67,53 @@ describe("personal 語系的數量與申請原因提示", () => {
     expect(ja["RequestFormPage.quotaShortInstances"]).toContain("ごみ箱にあるマシンも含みます");
   });
 
+  test("密碼重設不支援的說明三語都寫明不支援重設，不說是範本內建密碼", () => {
+    /* 無 cloud-init 碟的機器同樣重設不了，不只範本內建密碼的機器 */
+    expect(zhTW["CredentialsCard.passwordResetUnsupported"]).toBe(
+      "這台機器不支援由平台重設登入密碼；請向老師或管理員確認密碼，或登入機器後自行變更。",
+    );
+    expect(en["CredentialsCard.passwordResetUnsupported"]).toBe(
+      "This machine does not support resetting its login password from the platform. Ask your instructor or administrator for the password, or change it from inside the machine.",
+    );
+    expect(ja["CredentialsCard.passwordResetUnsupported"]).toBe(
+      "このマシンのログイン用パスワードはプラットフォームから再設定できません。講師または管理者にパスワードを確認するか、マシンにログインして自分で変更してください。",
+    );
+    for (const catalog of [zhTW, en, ja]) {
+      expect(catalog["CredentialsCard.passwordResetUnsupported"]).not.toContain("範本內建");
+      expect(catalog["CredentialsCard.passwordResetUnsupported"]).not.toContain("built into");
+      expect(catalog["CredentialsCard.passwordResetUnsupported"]).not.toContain("テンプレートに組み込まれた");
+    }
+  });
+
+  test("英文核心數量在數量為 1 時不會出現複數", () => {
+    /* 呼叫端不傳 count，i18next 不會挑單數形；數字後面接「cores」時，1 會變成「1 cores」 */
+    expect(en["RequestsPage.specDisplay"]).toBe("Cores: {{cores}} / {{mem}} / {{disk}}");
+    expect(en["RequestFormPage.templateRecommendedSpec"]).toBe(
+      "Recommended template specs — Cores: {{cores}} · Memory: {{memory}}",
+    );
+    expect(en["RequestFormPage.quotaCapCores"]).toBe(
+      "Based on your remaining quota, you can request up to {{max}} core(s).",
+    );
+    expect(en["RequestFormPage.quotaShortCores"]).toBe(
+      "Only {{left}} CPU core(s) left in your quota, but at least {{min}} required. Delete machines you no longer need and permanently delete them from the Recycle Bin (machines in the Recycle Bin still count toward your quota), or ask an administrator to adjust your quota.",
+    );
+    expect(en["SpecificationsTab.currentLabel"]).toBe("Current cores: {{value}}");
+    expect(en["SpecificationsTab.quotaCapCores"]).toBe(
+      "Based on your remaining quota, you can go up to {{max}} core(s).",
+    );
+    for (const key of [
+      "RequestsPage.specDisplay",
+      "RequestFormPage.templateRecommendedSpec",
+      "RequestFormPage.quotaCapCores",
+      "RequestFormPage.quotaShortCores",
+      "SpecificationsTab.currentLabel",
+      "SpecificationsTab.quotaCapCores",
+    ]) {
+      /* 數字插值後面不能直接接「cores」，否則 1 會渲染成「1 cores」；寫成「core(s)」或把標籤寫在數字前面沒問題 */
+      expect(en[key]).not.toMatch(/\{\{[^}]+\}\}\s+cores\b/);
+    }
+  });
+
   test("申請原因的提示三語都寫明至少 10 個字", () => {
     /* 送出時才會擋下未滿 10 字的原因，提示文字本身就要先說清楚下限 */
     expect(en["RequestFormPage.reasonPlaceholder"]).toContain("at least 10 characters");

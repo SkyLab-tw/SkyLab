@@ -994,8 +994,8 @@ export default function UserGuide() {
           : null;
         const resourceTabMissing = Boolean(pendingResourceTab && selectedTab
           && selectedTab.dataset.guideTab !== `resource-${pendingResourceTab}`);
-        /* 後退時目標所在的畫面早就載入：等不到不必重試 40 次；隱藏分頁走訪進行中時繼續等 */
-        const maxAttempts = navDirectionRef.current < 0 ? 5 : 40;
+        /* 後退且目標不需要先啟動時，目標所在的畫面早就載入：等不到不必重試 40 次；隱藏分頁走訪進行中時繼續等 */
+        const maxAttempts = !spotStep && navDirectionRef.current < 0 && !current.activateSelector ? 5 : 40;
         if (!resourceTabMissing && !hiddenWalkMissing && (hiddenWalkActive || targetAttempts < maxAttempts)) {
           targetAttempts += 1;
           targetTimer = window.setTimeout(attachTarget, 100);
@@ -1133,6 +1133,7 @@ export default function UserGuide() {
     }
     enteredByGuide.current = false;
     prevStepRef.current = null;
+    navDirectionRef.current = 1;
     if (activeStep?.deactivateSelector) {
       document.querySelector(activeStep.deactivateSelector)?.click();
     }

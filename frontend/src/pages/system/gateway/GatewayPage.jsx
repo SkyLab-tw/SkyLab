@@ -22,6 +22,7 @@ import {
   useWireGuardOverviewQuery,
 } from "../../../queries/gateway";
 import PageHeader from "../../../components/PageHeader/PageHeader";
+import { copyText } from "../../../utils/copyText";
 import Tabs from "../../../components/Tabs/Tabs";
 
 /* 日誌變化快，比站上預設的 30 秒更新得勤；每次重抓只是一次短暫的 SSH journalctl */
@@ -185,15 +186,10 @@ function ConnectionTab({ config, onConfigChange, onDirtyChange }) {
 
   async function copyPublicKey() {
     if (!config?.public_key) return;
-    /* http 且非 localhost 的非安全環境沒有 Clipboard API，先檢查再呼叫，避免同步丟出 TypeError 而沒有任何提示 */
-    if (!navigator.clipboard?.writeText) {
-      toast.error(t("GatewayPage.toastCopyFailed"));
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(config.public_key);
+    /* copyText 在沒有 Clipboard API 或寫入失敗時走舊式複製，兩種都失敗才提示 */
+    if (await copyText(config.public_key)) {
       toast.success(t("GatewayPage.toastPublicKeyCopied"));
-    } catch {
+    } else {
       toast.error(t("GatewayPage.toastCopyFailed"));
     }
   }

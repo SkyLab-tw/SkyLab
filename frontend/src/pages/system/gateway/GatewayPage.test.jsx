@@ -244,6 +244,8 @@ describe("GatewayPage connection tab", () => {
     });
     const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    /* 舊式複製也失敗時才算複製失敗，不能只靠測試環境沒有 execCommand */
+    document.execCommand = vi.fn(() => false);
     try {
       await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
       await flush();
@@ -254,6 +256,38 @@ describe("GatewayPage connection tab", () => {
       expect(mocks.toast.error).toHaveBeenCalledWith("GatewayPage.toastCopyFailed");
       expect(mocks.toast.success).not.toHaveBeenCalled();
     } finally {
+      delete document.execCommand;
+      if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+      else delete navigator.clipboard;
+    }
+  });
+
+  test("copying the public key without a Clipboard API succeeds through the legacy copy", async () => {
+    mocks.getConfig.mockResolvedValue({
+      is_configured: true, host: "gw.example.edu", ssh_port: 22, ssh_user: "root", public_key: "ssh-ed25519 AAAA",
+    });
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    let copiedValue;
+    document.execCommand = vi.fn((command) => {
+      expect(command).toBe("copy");
+      copiedValue = document.querySelector("textarea")?.value;
+      return true;
+    });
+    try {
+      await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
+      await flush();
+
+      await act(async () => { buttonByTextIncludes("GatewayPage.copy").click(); });
+      await flush();
+
+      expect(copiedValue).toBe("ssh-ed25519 AAAA");
+      expect(document.execCommand).toHaveBeenCalledWith("copy");
+      expect(document.querySelector("textarea")).toBeNull();
+      expect(mocks.toast.success).toHaveBeenCalledWith("GatewayPage.toastPublicKeyCopied");
+      expect(mocks.toast.error).not.toHaveBeenCalled();
+    } finally {
+      delete document.execCommand;
       if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
       else delete navigator.clipboard;
     }
@@ -266,6 +300,8 @@ describe("GatewayPage connection tab", () => {
     const writeText = vi.fn().mockRejectedValue(new Error("denied"));
     const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    /* 寫入失敗後改走舊式複製，舊式複製也失敗時才提示失敗 */
+    document.execCommand = vi.fn(() => false);
     try {
       await act(async () => { root.render(withQueryClient(<GatewayPage />)); });
       await flush();
@@ -276,6 +312,7 @@ describe("GatewayPage connection tab", () => {
       expect(writeText).toHaveBeenCalledWith("ssh-ed25519 AAAA");
       expect(mocks.toast.error).toHaveBeenCalledWith("GatewayPage.toastCopyFailed");
     } finally {
+      delete document.execCommand;
       if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
       else delete navigator.clipboard;
     }

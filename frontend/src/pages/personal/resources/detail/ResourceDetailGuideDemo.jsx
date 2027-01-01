@@ -34,6 +34,8 @@ import { coreSegments, gbSegments } from "./kpiBar";
 import { formatDate, formatDateTime as formatLocalDateTime } from "./lifecycleFormat";
 import { actionBadgeClass, actionLabel } from "./auditActions";
 import { formatDateTime, formatTime } from "../../../../utils/formatDate";
+import { copyText } from "../../../../utils/copyText";
+import { useToast } from "../../../../hooks/useToast";
 import useDragReorder from "../../../../hooks/useDragReorder";
 
 const GB = 1024 ** 3;
@@ -129,19 +131,21 @@ function signed(delta) {
 }
 
 /** 複製示範值：只有剪貼簿，不打後端；兩秒後把「已複製」換回來 */
-function useDemoCopy() {
+function useDemoCopy(t) {
   const [copied, setCopied] = useState("");
   const timerRef = useRef(null);
+  const toast = useToast();
   useEffect(() => () => clearTimeout(timerRef.current), []);
   const copy = async (text, id) => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      return;
+    /* http 加 IP 等非安全環境沒有 Clipboard API，copyText 會改走舊式複製；
+       兩種方式都失敗才提示，寫法比照 OverviewTab */
+    if (await copyText(text)) {
+      setCopied(id);
+      clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(""), 2000);
+    } else {
+      toast.error(t("OverviewTab.copyFailed"));
     }
-    setCopied(id);
-    clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => setCopied(""), 2000);
   };
   return [copied, copy];
 }
@@ -157,7 +161,7 @@ function CopyButton({ id, text, copied, onCopy, t }) {
 
 /* ── 總覽：身分卡 → 四張指標卡 → 環境資訊／連線與憑證 ── */
 function DemoOverview({ t, lang }) {
-  const [copied, copy] = useDemoCopy();
+  const [copied, copy] = useDemoCopy(t);
   const expiry = useMemo(demoExpiryDate, []);
   const bootedAt = useMemo(
     () => formatLocalDateTime(new Date(Date.now() - (DEMO_UPTIME.days * 24 + DEMO_UPTIME.hours) * 3_600_000), lang),

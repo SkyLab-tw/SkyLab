@@ -1140,7 +1140,7 @@ export default function CourseTemplateEditorPage() {
       toast.success(t("CourseTemplateEditorPage.publishedMsg", { destination }));
       if (returnTo) navigate(returnTo, { state: { createdTemplateId: published.id } });
       else if (isNew) navigate(`/course-template-management/${published.id}`, { replace: true });
-    } catch (reason) { if (mountedRef.current) toast.error(reason?.message ?? t("CourseTemplateEditorPage.publishFailed")); }
+    } catch (reason) { toast.error(reason?.message ?? t("CourseTemplateEditorPage.publishFailed")); }
     finally { publishingRef.current = false; if (mountedRef.current) setSaving(false); }
   }
   if (loading) return <LoadingState fullPage text={t("CourseTemplateEditorPage.loadingTemplateText")} />;
