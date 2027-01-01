@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import SnapshotsTab from "./SnapshotsTab";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { resourceDetailKeys } from "../../../../queries/resourceDetail";
+import { flush } from "../../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getResource: vi.fn(),
@@ -83,14 +84,6 @@ afterEach(async () => {
   toolbar.remove();
   vi.restoreAllMocks();
 });
-
-/* TanStack Query 的通知排在 setTimeout(0)：先等一個 timer tick，再把 microtask 清掉 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderTab(onOperationFailed = vi.fn(), client = createTestQueryClient()) {
   await act(async () => {

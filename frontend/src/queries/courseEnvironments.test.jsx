@@ -12,6 +12,7 @@ import {
   useCourseEnvironmentsQuery,
   usePublishedCourseEnvironmentsQuery,
 } from "./courseEnvironments";
+import { deferred, flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), listPublished: vi.fn(), get: vi.fn() }));
 vi.mock("../services/courseEnvironments", () => ({
@@ -21,19 +22,6 @@ vi.mock("../services/courseEnvironments", () => ({
 let host;
 let root;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
 
 beforeEach(() => {
   vi.resetAllMocks();

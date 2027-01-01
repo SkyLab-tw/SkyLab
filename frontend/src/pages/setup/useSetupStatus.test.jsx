@@ -2,23 +2,10 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { deferred, flush } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({ getStatus: vi.fn() }));
 vi.mock("../../services/setup", () => ({ SetupService: { getStatus: mocks.getStatus } }));
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const INCOMPLETE = { completed: false, steps: { admin: false, proxmox: false, subnet: false } };
 const COMPLETED = { completed: true, steps: { admin: true, proxmox: true, subnet: true } };

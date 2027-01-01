@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import AiMonitoringPage from "./AiMonitoringPage";
+import { advance } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   overview: vi.fn(),
@@ -69,12 +70,6 @@ vi.mock("../../../components/SegmentedControl/SegmentedControl", () => ({
 
 let root;
 let host;
-
-async function advance(ms) {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms);
-  });
-}
 
 beforeEach(() => {
   vi.resetAllMocks();

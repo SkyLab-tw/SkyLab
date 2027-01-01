@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { flush } from "../../../testUtils";
 
 /**
  * 機器名稱要能用鍵盤點進詳情頁；整組開關機只送給狀態對得上的機器，
@@ -66,13 +67,6 @@ vi.mock("./VncDialog", () => ({ default: () => null }));
 let root;
 let host;
 let client;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<ResourcesPage />, client)); });

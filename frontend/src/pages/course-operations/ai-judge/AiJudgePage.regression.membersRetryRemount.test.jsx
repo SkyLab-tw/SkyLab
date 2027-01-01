@@ -22,6 +22,7 @@ import { withQueryClient } from "../../../queries/testing";
 import { TeachingClassesService } from "../../../services/teachingClasses";
 import { ClassroomService } from "../../../services/classroom";
 import "../../../i18n";
+import { advance } from "../../../testUtils";
 
 const panelMounts = vi.hoisted(() => ({ count: 0 }));
 
@@ -50,12 +51,6 @@ const classDetail = {
   weeks: [{ id: 3, week_number: 1, title: "W1" }],
   machine_nodes: [],
 };
-
-async function advance(ms) {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms);
-  });
-}
 
 function mount() {
   const container = document.createElement("div");

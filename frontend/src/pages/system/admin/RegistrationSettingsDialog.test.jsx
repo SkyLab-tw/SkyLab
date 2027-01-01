@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import RegistrationSettingsDialog from "./RegistrationSettingsDialog";
+import { flush, setNativeValue as setInputValue } from "../../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
@@ -15,13 +16,6 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({
 
 let root;
 let host;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function render(policy, onSave) {
   await act(async () => {
@@ -47,11 +41,6 @@ function domainInput() {
 
 function saveButton() {
   return dialog().querySelector("button[type='submit']");
-}
-
-function setInputValue(input, value) {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 beforeEach(() => {

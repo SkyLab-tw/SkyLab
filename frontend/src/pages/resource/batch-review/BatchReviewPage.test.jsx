@@ -7,6 +7,7 @@ import BatchReviewPage from "./BatchReviewPage";
 import { batchProvisionKeys } from "../../../queries/batchProvision";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import i18n from "../../../i18n";
+import { deferred, flushLong as flush } from "../../../testUtils";
 
 // en／ja 語系檔用到才載入
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
@@ -86,21 +87,6 @@ function refreshList() {
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<BatchReviewPage />, client)); });
-}
-
-async function flush() {
-  await act(async () => {
-    /* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 8; i += 1) await Promise.resolve();
-  });
-}
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
 }
 
 function buttonByText(text) {

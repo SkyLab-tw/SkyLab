@@ -20,16 +20,10 @@ import "../../../../i18n";
 import MonitoringTab from "./MonitoringTab";
 import styles from "./ResourceDetailPage.module.scss";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
+import { flush } from "../../../../testUtils";
 
 const GB = 1024 ** 3;
 let host, toolbar, root, client;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderTab() {
   await act(async () => {

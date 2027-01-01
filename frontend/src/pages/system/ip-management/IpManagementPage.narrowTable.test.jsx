@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import { formatDate, formatDateTime } from "../../../utils/formatDate";
+import { flushChain as flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAllocations: vi.fn(),
@@ -38,15 +39,6 @@ const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototyp
 let tableWidth;
 let host;
 let root;
-
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
 
 beforeEach(() => {
   vi.clearAllMocks();

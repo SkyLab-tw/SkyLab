@@ -3,6 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { flush } from "../../../testUtils";
 
 const courses = { listSchedule: vi.fn() };
 const resources = { list: vi.fn(), get: vi.fn(), start: vi.fn(), shutdown: vi.fn() };
@@ -24,14 +25,6 @@ const { default: StudentHomePage } = await import("./StudentHomePage");
 const { sessionDayLabel } = await import("./CourseTicket");
 const { createTestQueryClient, withQueryClient } = await import("../../../queries/testing");
 const { resourceKeys } = await import("../../../queries/resources");
-
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host, root;
 beforeEach(() => {

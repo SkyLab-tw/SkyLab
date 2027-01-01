@@ -8,6 +8,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { flushChain as flush, setNativeValue as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   setDirty: vi.fn(),
@@ -68,21 +69,6 @@ const { default: AccountSettingsPage } = await import("./AccountSettingsPage");
 
 let root;
 let host;
-
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  setter.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-}
 
 const buttonByText = (scope, text) => [...scope.querySelectorAll("button")]
   .find((button) => button.textContent.includes(text));

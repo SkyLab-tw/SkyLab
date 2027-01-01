@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../queries/testing";
 import usePveOverview from "./usePveOverview";
+import { flushChain as flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getOverview: vi.fn() }));
 vi.mock("../services/monitoring", () => ({ MonitoringService: { getOverview: mocks.getOverview } }));
@@ -27,16 +28,6 @@ function Probe() {
   void seen.loading;
   void seen.error;
   return null;
-}
-
-/* TanStack Query 以 macrotask 批次通知：多等幾個 timer tick，確保重試中的 pending 狀態已經 render */
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
 }
 
 beforeEach(() => {

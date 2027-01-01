@@ -2,6 +2,7 @@
 import React, { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { setNativeValue as typeInto } from "../../../testUtils";
 
 const disableTotp = vi.fn();
 const deleteAccount = vi.fn();
@@ -79,12 +80,6 @@ function Harness() {
 const buttonByText = (scope, text) => [...scope.querySelectorAll("button")].find((b) => b.textContent.includes(text));
 const dialog = () => document.body.querySelector("[role='dialog'], [role='alertdialog']");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  setter.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-}
 
 it("opens the delete-account dialog in the shared Modal, gates the button on the confirm word and closes on Escape", async () => {
   await act(async () => root.render(<AccountSettingsPage />));

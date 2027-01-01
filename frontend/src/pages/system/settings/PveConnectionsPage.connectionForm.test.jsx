@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { deferred, flushChain as flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listConnections: vi.fn(),
@@ -81,15 +82,6 @@ const CONN_C = {
 let host;
 let root;
 
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
-
 async function renderPage() {
   await act(async () => {
     root.render(withQueryClient(<PveConnectionsPage />));
@@ -136,14 +128,6 @@ async function submitForm() {
     document.body.querySelector('button[type="submit"]').click();
   });
   await flush();
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
 }
 
 beforeEach(() => {

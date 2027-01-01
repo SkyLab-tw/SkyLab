@@ -12,6 +12,7 @@ import {
   useClassroomSessionsQuery,
   useClassStudentsQuery,
 } from "./classroom";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listClassStudents: vi.fn(), listClassBroadcastSources: vi.fn(), listSessions: vi.fn(), getLive: vi.fn(),
@@ -21,13 +22,6 @@ vi.mock("../services/classroom", () => ({ ClassroomService: mocks }));
 let host;
 let root;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 beforeEach(() => {
   vi.resetAllMocks();

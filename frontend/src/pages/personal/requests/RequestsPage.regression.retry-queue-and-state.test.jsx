@@ -3,6 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { advance, flush } from "../../../testUtils";
 
 const listMock = vi.fn();
 const retryMock = vi.fn();
@@ -63,13 +64,6 @@ function NavProbe() {
 
 let host, root;
 
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 async function renderPage(initialEntries) {
   await act(async () =>
     root.render(
@@ -87,11 +81,6 @@ async function renderPage(initialEntries) {
 async function click(element) {
   await act(async () => element.dispatchEvent(new MouseEvent("click", { bubbles: true })));
   await flush();
-}
-
-/* 假計時器的版本：輪詢與逾時都要靠推進計時器觸發，real timer 的 flush 不適用 */
-async function advance(ms) {
-  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 }
 
 async function renderPageFake(initialEntries) {

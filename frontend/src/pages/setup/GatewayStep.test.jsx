@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import GatewayStep from "./GatewayStep";
 import { setupKeys } from "../../queries/setup";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
+import { deferred, flushChain as flush, typeInto } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getGateway: vi.fn(),
@@ -64,22 +65,6 @@ const INSTALL_IDLE = {
   log: "",
 };
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
-/* 設定讀到之後才讀安裝狀態（兩段請求、兩次通知），所以多等幾輪 */
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
-
 let host;
 let root;
 let client;
@@ -126,14 +111,6 @@ const button = (text) => [...host.querySelectorAll("button")].find((b) => b.text
 async function click(el) {
   await act(async () => { el.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
   await flush();
-}
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  act(() => {
-    setter.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
 }
 
 describe("GatewayStep", () => {

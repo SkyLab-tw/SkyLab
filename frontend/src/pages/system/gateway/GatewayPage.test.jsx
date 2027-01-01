@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { flushChain as flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -53,16 +54,6 @@ const { createQueryClient } = await import("../../../queries/queryClient");
 
 let root;
 let host;
-
-/* TanStack Query 以 macrotask 批次通知；lazy 載入的編輯器替身也要多等幾輪 */
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
 
 function buttonByText(text) {
   return [...host.querySelectorAll("button")].find((b) => b.textContent === text);

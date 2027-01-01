@@ -7,6 +7,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { flushChain as flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -56,15 +57,6 @@ const { withQueryClient } = await import("../../../queries/testing");
 
 let root;
 let host;
-
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
 
 async function openTab(key) {
   await act(async () => { host.querySelector(`[role="tab"][data-guide-tab="gateway-${key}"]`).click(); });

@@ -8,6 +8,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
+import { flushLong as flush, typeIntoAsync as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -65,13 +66,6 @@ afterEach(async () => {
   host.remove();
 });
 
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-  });
-}
-
 async function renderPage() {
   await act(async () => root.render(withQueryClient(<LdapPage />)));
   await flush();
@@ -81,13 +75,6 @@ async function renderPage() {
 function inputByLabel(text) {
   const label = [...host.querySelectorAll("label")].find((el) => el.textContent.includes(text));
   return label?.querySelector("input") ?? null;
-}
-
-async function typeInto(input, value) {
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
 }
 
 async function submit() {

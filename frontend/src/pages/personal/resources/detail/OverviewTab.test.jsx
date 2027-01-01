@@ -31,6 +31,7 @@ import OverviewTab from "./OverviewTab";
 import ov from "./OverviewTab.module.scss";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { resourceDetailKeys } from "../../../../queries/resourceDetail";
+import { flush } from "../../../../testUtils";
 
 const GB = 1024 ** 3;
 
@@ -58,13 +59,6 @@ const stoppedStats = {
 };
 
 let host, root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function render(resourceOverrides = {}, client = createTestQueryClient()) {
   resources.get.mockResolvedValue({ ...baseResource, ...resourceOverrides });

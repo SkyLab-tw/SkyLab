@@ -12,6 +12,7 @@ import {
   usePendingVmRequestsQuery,
   useVmRequestCacheUpdater,
 } from "./vmRequests";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn() }));
 vi.mock("../services/vmRequests", () => ({ VmRequestsService: { list: mocks.list } }));
@@ -53,13 +54,6 @@ function Probe() {
   const updater = useVmRequestCacheUpdater();
   seen = { pending: pending.data, active: active.data, activeError: active.isError, updater };
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 beforeEach(() => {

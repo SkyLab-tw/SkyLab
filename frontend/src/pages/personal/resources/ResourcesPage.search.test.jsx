@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { flush } from "../../../testUtils";
 
 /** 我的資源的搜尋：機器列、群組、建立中的申請一起篩；機器列維持後端給的順序 */
 
@@ -33,14 +34,6 @@ vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ defaul
 let root;
 let host;
 let client;
-
-async function flush() {
-  await act(async () => {
-    /* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<ResourcesPage />, client)); });

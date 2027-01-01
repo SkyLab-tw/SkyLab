@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import AdminPage from "./AdminPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { userKeys } from "../../../queries/users";
+import { setNativeValue as setInputValue } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -67,12 +68,6 @@ function policyCheckbox(key) {
 
 function domainInput() {
   return dialog().querySelector("#admin-student-email-domain");
-}
-
-/* React 只認原生 setter 設的值，再送一個 input 事件 */
-function setInputValue(input, value) {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 async function renderAndOpen() {

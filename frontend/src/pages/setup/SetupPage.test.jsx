@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import SetupPage from "./SetupPage";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
+import { deferred, flushChain as flush, typeInto } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   status: null,
@@ -153,16 +154,6 @@ afterEach(() => {
   client.clear();
 });
 
-/* Gateway 步驟要等連線設定與安裝狀態兩段請求都回來，多等幾輪 */
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
-
 async function renderPage() {
   await act(async () => {
     root.render(withQueryClient(<SetupPage />, client));
@@ -186,22 +177,6 @@ async function click(el) {
 }
 
 const input = (placeholder) => host.querySelector(`input[placeholder='${placeholder}']`);
-
-function typeInto(el, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  act(() => {
-    setter.call(el, value);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
-}
 
 async function submitForm() {
   await act(async () => {

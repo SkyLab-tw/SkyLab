@@ -7,16 +7,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createQueryClient } from "./queryClient";
 import { withQueryClient } from "./testing";
 import { governanceKeys, useGovernanceCacheUpdater, useGovernanceConfigQuery } from "./governance";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getConfig: vi.fn() }));
 vi.mock("../services/governance", () => ({ GovernanceService: { getConfig: mocks.getConfig } }));
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host;
 let root;

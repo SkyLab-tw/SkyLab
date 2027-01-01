@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createQueryClient } from "../../../queries/queryClient";
 import { withQueryClient } from "../../../queries/testing";
 import { proxmoxConfigKeys } from "../../../queries/proxmoxConfig";
+import { flushLong as flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -49,13 +50,6 @@ afterEach(async () => {
   host.remove();
   client.clear();
 });
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-  });
-}
 
 /* 閾值欄位畫面只顯示短名，完整名稱在 aria-label */
 function warnInput() {

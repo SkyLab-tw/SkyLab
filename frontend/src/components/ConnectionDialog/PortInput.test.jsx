@@ -3,6 +3,7 @@ import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import PortInput from "./PortInput";
+import { setNativeValue as setInputValue } from "../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
@@ -46,11 +47,6 @@ async function mount(onChange) {
   await act(async () => {
     root.render(<Harness onChange={onChange} />);
   });
-}
-
-function setInputValue(el, value) {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, value);
-  el.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 async function keyDown(el, key) {

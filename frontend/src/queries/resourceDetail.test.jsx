@@ -25,6 +25,7 @@ import {
   useSpecsQuery,
   useSshKeyQuery,
 } from "./resourceDetail";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -46,13 +47,6 @@ let host;
 let root;
 let client;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function render(ui) {
   await act(async () => { root.render(withQueryClient(ui, client)); });

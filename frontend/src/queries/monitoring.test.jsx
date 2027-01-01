@@ -12,6 +12,7 @@ import {
   usePveOverviewQuery,
   useSystemHealthQuery,
 } from "./monitoring";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getOverview: vi.fn(),
@@ -24,13 +25,6 @@ vi.mock("../services/monitoring", () => ({ MonitoringService: mocks }));
 let host;
 let root;
 const seen = {};
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 beforeEach(() => {
   vi.resetAllMocks();

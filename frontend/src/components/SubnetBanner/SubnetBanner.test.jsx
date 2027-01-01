@@ -12,19 +12,12 @@ vi.mock("../../services/ipManagement", () => ({ IpManagementService: { getStatus
 
 import SubnetBanner, { SUBNET_CHANGED_EVENT } from "./SubnetBanner";
 import { withQueryClient } from "../../queries/testing";
+import { flush } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 let host;
 let root;
-
-/* TanStack Query 以 macrotask 批次通知，先等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 beforeEach(() => {
   getStatus.mockReset();

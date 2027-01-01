@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createQueryClient } from "../queries/queryClient";
 import { createTestQueryClient, withQueryClient } from "../queries/testing";
 import { useLoadFailureMessage, useQueryErrorEffect, useQueryView } from "./useQueryLoadState";
+import { flush } from "../testUtils";
 
 let host;
 let root;
@@ -23,13 +24,6 @@ function Probe({ filter, keepPrevious = false }) {
   const view = useQueryView(query);
   seen = { data: query.data, ...view };
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 async function render(ui) {

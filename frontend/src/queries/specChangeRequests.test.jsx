@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "./testing";
 import { useMySpecChangeRequestsQuery } from "./specChangeRequests";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ listMy: vi.fn() }));
 vi.mock("../services/specChangeRequests", () => ({ SpecChangeRequestsService: { listMy: mocks.listMy } }));
@@ -17,13 +18,6 @@ function Probe() {
   const query = useMySpecChangeRequestsQuery();
   seen = { data: query.data, isError: query.isError };
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 beforeEach(() => {

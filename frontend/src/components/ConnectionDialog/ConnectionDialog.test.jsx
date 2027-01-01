@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import ConnectionDialog from "./ConnectionDialog";
+import { flush, setNativeValue as setInputValue } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getTopology: vi.fn(),
@@ -58,14 +59,6 @@ afterEach(async () => {
   document.body.innerHTML = "";
 });
 
-/* TanStack Query 的通知走 setTimeout(0)：先等一個 timer tick 再清 microtask */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 async function mount(props) {
   await act(async () => {
     root.render(withQueryClient(
@@ -95,11 +88,6 @@ async function mountWithoutSubmit(props) {
     ));
   });
   await flush();
-}
-
-function setInputValue(input, value) {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 function setSelectValue(select, value) {

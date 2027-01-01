@@ -3,6 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import zhTWCommon from "../../../locales/zh-TW/common.json";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   vmRequests: { advise: vi.fn(), create: vi.fn() },
@@ -45,13 +46,6 @@ const layout = {
   },
 };
 
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 /* 沒有正向條件可等的負向斷言（不該發出某種查詢）：等到防抖期限真的過去
    為止再斷言，期限用 vi.waitFor 撐住，慢的環境不會提前結束。 */
 async function waitPastDebounce() {

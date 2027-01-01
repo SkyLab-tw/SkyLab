@@ -6,6 +6,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -57,13 +58,6 @@ const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototyp
 let tableWidth;
 let host;
 let root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage({ requests = [VM_REQUEST], specs = [], width = 325 } = {}) {
   tableWidth = width;

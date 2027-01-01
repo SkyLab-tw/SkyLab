@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import GatewayPlatformEntryTab from "./GatewayPlatformEntryTab";
 import { withQueryClient } from "../../../queries/testing";
+import { deferred, flushLong as flush, setNativeValue as setInputValue } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getPlatformEntry: vi.fn(),
@@ -36,20 +37,6 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 let root;
 let host;
 
-/* TanStack Query 以 macrotask 批次通知，先等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 8; i += 1) await Promise.resolve();
-  });
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
 const config = {
   enabled: false,
   domain: "lab.example.edu",
@@ -73,11 +60,6 @@ const status = (applied, overrides = {}) => ({
 
 function saveButton() {
   return [...host.querySelectorAll("button")].find((b) => b.textContent.includes("GatewayPage.platformSave"));
-}
-
-function setInputValue(input, value) {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 beforeEach(() => {

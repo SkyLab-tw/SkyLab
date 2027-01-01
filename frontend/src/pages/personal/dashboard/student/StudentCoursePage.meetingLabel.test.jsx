@@ -10,6 +10,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { flush } from "../../../../testUtils";
 
 const courses = {
   listClasses: vi.fn(),
@@ -35,13 +36,6 @@ const { createTestQueryClient, withQueryClient } = await import("../../../../que
 const { default: i18n } = await import("../../../../i18n");
 
 let host, root;
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 async function render(path) {
   await act(async () => root.render(withQueryClient(
     <MemoryRouter initialEntries={[path]}>

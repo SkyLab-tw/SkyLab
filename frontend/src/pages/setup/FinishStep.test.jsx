@@ -34,6 +34,7 @@ vi.mock("./useSetupStatus", () => ({
 }));
 
 import { FinishStep } from "./SetupPage";
+import { flush } from "../../testUtils";
 
 let container;
 let root;
@@ -50,13 +51,6 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
 });
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderAndFinish() {
   act(() => {

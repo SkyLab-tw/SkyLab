@@ -7,16 +7,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createQueryClient } from "./queryClient";
 import { withQueryClient } from "./testing";
 import { quotaKeys, useAiModelLimitsQuery, useGlobalQuotaQuery, useQuotaCacheUpdater, useQuotasQuery } from "./quotas";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), getGlobal: vi.fn(), getAiModelLimits: vi.fn() }));
 vi.mock("../services/quotas", () => ({ QuotasService: mocks }));
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host;
 let root;

@@ -7,6 +7,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flush } from "../../../../../testUtils";
 
 const { resources, specs, i18n, auth, toast } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -36,13 +37,6 @@ const REASON = "研究室長期服務，不再設到期日";
 const BROWSER_TZ = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 let host, root;
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();

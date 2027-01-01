@@ -10,6 +10,7 @@ import {
   useRegistrationPolicyQuery,
   useUserCacheUpdater,
 } from "./users";
+import { deferred, flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -17,19 +18,6 @@ const mocks = vi.hoisted(() => ({
   getRegistrationPolicy: vi.fn(),
 }));
 vi.mock("../services/users", () => ({ UsersService: mocks }));
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const user = (id, extra = {}) => ({ id, email: `${id}@example.edu`, ...extra });
 

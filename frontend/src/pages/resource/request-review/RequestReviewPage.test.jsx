@@ -9,6 +9,7 @@ import i18n from "../../../i18n";
 import { vmRequestKeys } from "../../../queries/vmRequests";
 import { specChangeRequestKeys } from "../../../queries/specChangeRequests";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { deferred, flushLong as flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   vmListAll: vi.fn(),
@@ -90,26 +91,12 @@ async function renderPage() {
   await act(async () => { root.render(withQueryClient(<RequestReviewPage />, client)); });
 }
 
-async function flush() {
-  await act(async () => {
-    /* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 8; i += 1) await Promise.resolve();
-  });
-}
-
 function rowButtons() {
   return [...host.querySelectorAll("button")].filter((b) => b.textContent.includes("host-"));
 }
 
 function buttonByText(text) {
   return [...host.querySelectorAll("button")].find((b) => b.textContent === text);
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((r) => { resolve = r; });
-  return { promise, resolve };
 }
 
 async function typeSearch(text) {

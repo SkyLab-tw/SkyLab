@@ -1,21 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { AuthStorage } from "./auth";
 import { AuthSessionStatus, restoreStoredSession } from "./authSession";
-
-function fakeStorage() {
-  const values = new Map();
-  return {
-    getItem: (key) => (values.has(key) ? values.get(key) : null),
-    setItem: (key, value) => values.set(key, String(value)),
-    removeItem: (key) => values.delete(key),
-  };
-}
-
-const jsonRes = (status, body = {}) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  json: async () => body,
-});
+import { fakeStorage, jsonRes } from "../testUtils";
 
 let fetchMock;
 let dispatched;

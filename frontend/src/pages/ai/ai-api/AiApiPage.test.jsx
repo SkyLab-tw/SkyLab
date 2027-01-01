@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { aiApiKeys } from "../../../queries/aiApi";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import AiApiPage from "./AiApiPage";
+import { deferred, flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMyCredentials: vi.fn(),
@@ -67,13 +68,6 @@ vi.mock("../../../components/SegmentedControl/SegmentedControl", () => ({
   ),
 }));
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
 function usage(total) {
   return { total_requests: total, total_input_tokens: 0, total_output_tokens: 0, by_model: {}, daily: [] };
 }
@@ -81,14 +75,6 @@ function usage(total) {
 let root;
 let host;
 let client;
-
-/* TanStack Query 的通知排在 setTimeout(0)：先等一個 timer tick 再等 microtask */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<AiApiPage />, client)); });

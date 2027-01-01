@@ -12,6 +12,7 @@ import {
   usePveStoragesQuery,
   useProxmoxConfigCacheUpdater,
 } from "./proxmoxConfig";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listConnections: vi.fn(),
@@ -20,13 +21,6 @@ const mocks = vi.hoisted(() => ({
   getStorages: vi.fn(),
 }));
 vi.mock("../services/proxmoxConfig", () => ({ ProxmoxConfigService: mocks }));
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host;
 let root;

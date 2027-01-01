@@ -17,27 +17,13 @@ import {
   specRequestChangeLabel,
   specRequestDisplayStatus,
 } from "./specChangeRequests";
+import { fakeStorage, jsonRes } from "../testUtils";
 
 // en／ja 語系檔改為用到才載入；顯卡文字三語都要有譯文
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
 
 /* 真正的 personal 命名空間翻譯（顯卡申請的斷言用實際文字） */
 const personalT = (lng = "zh-TW") => i18n.getFixedT(lng, "personal");
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
-
-const jsonRes = (status, body = {}) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  json: async () => body,
-});
 
 /* 假的 t()：把 key 與參數攤成可比對的字串 */
 const fakeT = (key, params) =>

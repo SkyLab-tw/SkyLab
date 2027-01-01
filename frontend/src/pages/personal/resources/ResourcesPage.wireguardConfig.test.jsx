@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { withQueryClient } from "../../../queries/testing";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -41,13 +42,6 @@ vi.mock("./WireGuardConfigDialog", () => ({
 
 let root;
 let host;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const dialog = () => host.querySelector("[data-testid='wireguard-dialog']");
 const button = (label) => [...host.querySelectorAll("button")].find((el) => el.textContent.includes(label));

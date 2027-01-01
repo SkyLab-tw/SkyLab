@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { gpuKeys, useGpuCacheUpdater, useGpuMappingsQuery, useGpuOptionsQuery } from "./gpu";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ listOptions: vi.fn(), listMappings: vi.fn() }));
 vi.mock("../services/gpu", () => ({
@@ -27,13 +28,6 @@ function MappingsProbe() {
   const updater = useGpuCacheUpdater();
   seen = { data: query.data, isError: query.isError, updater };
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 beforeEach(() => {

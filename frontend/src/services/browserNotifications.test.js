@@ -15,15 +15,7 @@ import {
   showNotification,
   showNotificationAsync,
 } from "./browserNotifications";
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
+import { fakeStorage } from "../testUtils";
 
 /** 可控的 Notification 假物件：記錄建構參數，permission 由測試設定 */
 function fakeNotificationClass({ permission = "default", request } = {}) {

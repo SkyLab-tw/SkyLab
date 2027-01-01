@@ -11,6 +11,7 @@ import en from "../../../locales/en/system.json";
 import ja from "../../../locales/ja/system.json";
 import zhTW from "../../../locales/zh-TW/system.json";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { flushLong as flush, typeIntoAsync as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -89,14 +90,6 @@ afterEach(async () => {
   host.remove();
 });
 
-async function flush() {
-  await act(async () => {
-    /* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-  });
-}
-
 async function renderPage(config) {
   mocks.getConfig.mockResolvedValue(config);
   await act(async () => root.render(withQueryClient(<GovernancePage />, createTestQueryClient())));
@@ -108,14 +101,6 @@ function lateJoinLimitInput() {
   const label = [...host.querySelectorAll("label")]
     .find((el) => el.textContent.includes("GovernanceTab.classLateJoinLimit"));
   return label?.querySelector('input[type="number"]') ?? null;
-}
-
-async function typeInto(input, value) {
-  await act(async () => {
-    /* React 追蹤 value 的 tracker 要先繞過，input 事件才會被當成有變化 */
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
 }
 
 async function submit() {

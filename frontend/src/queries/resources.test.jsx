@@ -10,6 +10,7 @@ import {
   useMyResourcesQuery,
   useResourceCacheUpdater,
 } from "./resources";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -47,13 +48,6 @@ function Probe() {
   const updater = useResourceCacheUpdater();
   seen = { data: query.data, isError: query.isError, fetchStatus: query.fetchStatus, refetch: query.refetch, updater };
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 beforeEach(() => {

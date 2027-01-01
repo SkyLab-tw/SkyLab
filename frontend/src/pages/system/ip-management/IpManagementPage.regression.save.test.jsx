@@ -10,6 +10,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { ipManagementKeys } from "../../../queries/ipManagement";
+import { flushChain as flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAllocations: vi.fn(),
@@ -71,15 +72,6 @@ const SAVED = {
 let root;
 let host;
 let client;
-
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
 
 beforeEach(() => {
   vi.resetAllMocks();

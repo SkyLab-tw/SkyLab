@@ -18,6 +18,7 @@ vi.mock("../../services/setup", () => ({
 vi.mock("../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 
 import { SubnetStep } from "./SetupPage";
+import { typeInto } from "../../testUtils";
 
 let container;
 let root;
@@ -38,14 +39,6 @@ afterEach(() => {
 
 function inputByPlaceholder(key) {
   return container.querySelector(`input[placeholder="${key}"]`);
-}
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  act(() => {
-    setter.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
 }
 
 async function fillAndSubmit(platformIp) {

@@ -10,24 +10,12 @@ import {
   useCloudflareConfigQuery,
   useCloudflareDnsRecordsQuery,
 } from "./cloudflare";
+import { deferred, flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getConfig: vi.fn(), listDnsRecords: vi.fn() }));
 vi.mock("../services/cloudflare", () => ({
   CloudflareService: { getConfig: mocks.getConfig, listDnsRecords: mocks.listDnsRecords },
 }));
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host;
 let root;

@@ -5,19 +5,13 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { useUserGroupCacheUpdater, useUserGroupMembersQuery, useUserGroupsQuery } from "./userGroups";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
   members: vi.fn(),
 }));
 vi.mock("../services/userGroups", () => ({ UserGroupsService: mocks }));
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const group = (id, extra = {}) => ({ id, name: `Group ${id}`, member_count: 2, student_count: 1, ...extra });
 

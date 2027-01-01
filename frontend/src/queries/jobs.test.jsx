@@ -13,6 +13,7 @@ import {
   useJobDetailQuery,
   useJobsQuery,
 } from "./jobs";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn() }));
 vi.mock("../services/jobs", () => ({ JobsService: { list: mocks.list, detail: mocks.detail } }));
@@ -61,13 +62,6 @@ function DetailProbe({ jobId, options }) {
   const query = useJobDetailQuery(jobId, options);
   seen = { data: query.data, fetchStatus: query.fetchStatus };
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 beforeEach(() => {

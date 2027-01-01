@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { withQueryClient } from "../../../queries/testing";
+import { flush } from "../../../testUtils";
 
 /**
  * 刪除機器改成移到資源回收桶：後端回 trashed=true 時提示「已移到資源回收桶」，
@@ -54,13 +55,6 @@ const machine = {
 
 let root;
 let host;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const rowOf = (name) => [...host.querySelectorAll("tbody tr")].find((tr) => tr.textContent.includes(name));
 

@@ -38,15 +38,9 @@ vi.mock("../../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConf
 import SpecificationsTab from "./SpecificationsTab";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { specChangeRequestKeys } from "../../../../queries/specChangeRequests";
+import { flush } from "../../../../testUtils";
 
 let host, root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;

@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
 import AiApiPage from "./AiApiPage";
+import { advance } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMyCredentials: vi.fn(),
@@ -65,12 +66,6 @@ const PENDING_REQUEST = Object.freeze({
 
 let root;
 let host;
-
-async function advance(ms) {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms);
-  });
-}
 
 beforeEach(() => {
   vi.resetAllMocks();

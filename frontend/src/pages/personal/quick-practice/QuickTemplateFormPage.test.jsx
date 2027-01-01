@@ -21,14 +21,7 @@ vi.mock("../../../hooks/useToast", () => ({ useToast: () => toast }));
 import QuickTemplateFormPage from "./QuickTemplateFormPage";
 import { nodeMemoryGb } from "./templateFolder";
 import { withQueryClient } from "../../../queries/testing";
-
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
+import { flush } from "../../../testUtils";
 
 let host, root;
 beforeEach(() => {

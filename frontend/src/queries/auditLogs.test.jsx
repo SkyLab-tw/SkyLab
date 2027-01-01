@@ -5,23 +5,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { useAuditLogsQuery, useAuditStatsQuery } from "./auditLogs";
+import { deferred, flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), stats: vi.fn() }));
 vi.mock("../services/auditLogs", () => ({ AuditLogsService: mocks }));
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host;
 let root;

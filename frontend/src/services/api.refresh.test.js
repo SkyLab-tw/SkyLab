@@ -8,15 +8,7 @@ import {
   apiPostMultipart,
   refreshTokens,
 } from "./api";
-
-function fakeStorage() {
-  const values = new Map();
-  return {
-    getItem: (key) => (values.has(key) ? values.get(key) : null),
-    setItem: (key, value) => values.set(key, String(value)),
-    removeItem: (key) => values.delete(key),
-  };
-}
+import { deferred, fakeStorage } from "../testUtils";
 
 const jsonRes = (status, body = {}) => ({
   ok: status >= 200 && status < 300,
@@ -24,16 +16,6 @@ const jsonRes = (status, body = {}) => ({
   json: async () => body,
   blob: async () => body,
 });
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 let fetchMock;
 let dispatched;

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { withQueryClient } from "../../../queries/testing";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -36,14 +37,6 @@ vi.mock("./VncDialog", () => ({ default: ({ resource }) => <div data-dialog="vnc
 
 let root;
 let host;
-
-async function flush() {
-  await act(async () => {
-    /* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage(resources) {
   mocks.list.mockResolvedValue(resources);

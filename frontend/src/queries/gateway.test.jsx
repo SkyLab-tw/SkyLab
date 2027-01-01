@@ -18,6 +18,7 @@ import {
   useGatewayServiceConfigQuery,
   usePlatformEntryQuery,
 } from "./gateway";
+import { deferred, flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getCertificate: vi.fn(),
@@ -37,19 +38,6 @@ vi.mock("../services/gateway", () => ({
     readServiceConfig: mocks.readServiceConfig,
   },
 }));
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host;
 let root;

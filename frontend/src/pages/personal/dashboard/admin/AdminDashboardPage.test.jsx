@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { aiApiKeys } from "../../../../queries/aiApi";
+import { flush } from "../../../../testUtils";
 
 const listAllRequests = vi.fn();
 const listMining = vi.fn();
@@ -41,13 +42,6 @@ beforeEach(() => {
   root = createRoot(host);
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage(client) {
   await act(async () => root.render(withQueryClient(<MemoryRouter><AdminDashboardPage /></MemoryRouter>, client)));

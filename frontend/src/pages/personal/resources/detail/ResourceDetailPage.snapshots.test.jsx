@@ -9,6 +9,7 @@ import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import ResourceDetailPage from "./ResourceDetailPage";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
+import { flush } from "../../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -71,14 +72,6 @@ vi.mock("./BackupsTab", () => ({
 let host;
 let root;
 let client;
-
-/* TanStack Query 的通知排在 setTimeout(0)：先等一個 timer tick，再把 microtask 清掉 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 /* 點擊後可能觸發重查（invalidate → 重抓），要等兩輪才會畫到結果 */
 async function click(el) {

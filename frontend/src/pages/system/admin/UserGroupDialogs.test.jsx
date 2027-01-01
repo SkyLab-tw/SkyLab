@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { GroupManagerDialog, GroupPickDialog } from "./UserGroupDialogs";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   create: vi.fn(),
@@ -34,13 +35,6 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({
 
 let root;
 let host;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 function group(id, name) {
   return { id, name, member_count: 2, student_count: 2, created_at: "2026-09-01T00:00:00Z" };

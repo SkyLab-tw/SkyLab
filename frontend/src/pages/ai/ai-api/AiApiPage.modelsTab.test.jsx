@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import AiApiPage from "./AiApiPage";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMyCredentials: vi.fn(),
@@ -35,14 +36,6 @@ vi.mock("../../../components/PageHeader/PageHeader", () => ({ default: ({ childr
 let root;
 let host;
 let client;
-
-/* TanStack Query 的通知排在 setTimeout(0)：先等一個 timer tick 再等 microtask */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage() {
   await act(async () => root.render(withQueryClient(<AiApiPage />, client)));

@@ -10,6 +10,7 @@ import TeacherDashboardPage, {
 } from "./TeacherDashboardPage";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { taipeiClock, taipeiDateKey } from "../taipeiDate";
+import { flush } from "../../../../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), toastError: vi.fn() }));
 vi.mock("react-i18next", async (original) => ({ ...await original(),
@@ -21,14 +22,6 @@ vi.mock("../../../../hooks/useToast", () => {
   return { useToast: () => api };
 });
 vi.mock("../../../../services/teachingClasses", () => ({ TeachingClassesService: { list: mocks.list } }));
-
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage(client) {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;

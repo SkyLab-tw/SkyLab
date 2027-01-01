@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   state: { overview: null, loading: false, error: false },
@@ -72,13 +73,6 @@ afterEach(async () => {
   host.remove();
   window.localStorage.removeItem("skylab.monitoringNodesOpen");
 });
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage() {
   await act(async () => root.render(withQueryClient(<MonitoringPage />)));

@@ -26,6 +26,7 @@ import { withQueryClient } from "../../../queries/testing";
 import { TeachingClassesService } from "../../../services/teachingClasses";
 import { CourseEnvironmentsService } from "../../../services/courseEnvironments";
 import i18n from "../../../i18n";
+import { flushPromises as flush, typeInto } from "../../../testUtils";
 
 // en／ja 語系檔用到才載入；這裡要檢查三語都有 key，先全部載入
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
@@ -45,12 +46,6 @@ afterEach(() => {
   vi.restoreAllMocks();
   Object.values(toast).forEach((fn) => fn.mockClear());
 });
-
-/* TanStack Query 的通知走 setTimeout(0)：先等一個 timer tick 再清 microtask */
-async function flush() {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  for (let i = 0; i < 5; i += 1) await Promise.resolve();
-}
 
 function baseClass(overrides = {}) {
   return {
@@ -100,14 +95,6 @@ async function mount(savedClass = baseClass()) {
     container.remove();
   };
   return container;
-}
-
-function typeInto(textarea, value) {
-  const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-  act(() => {
-    setter.call(textarea, value);
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-  });
 }
 
 function findButton(root, label) {

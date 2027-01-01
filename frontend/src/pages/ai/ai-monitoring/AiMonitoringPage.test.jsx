@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import AiMonitoringPage from "./AiMonitoringPage";
+import { deferred, flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   overview: vi.fn(),
@@ -60,12 +61,6 @@ vi.mock("../../../components/SegmentedControl/SegmentedControl", () => ({
   ),
 }));
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((r) => { resolve = r; });
-  return { promise, resolve };
-}
-
 function overviewWith(totalCalls) {
   return {
     summary: { total_calls: totalCalls, total_tokens: 0, error_rate: 0, failed_calls: 0 },
@@ -79,14 +74,6 @@ let host;
 
 /* 明細分頁是共用 Tabs（role="tab"，導覽錨點 data-guide-tab="ai-monitoring-<value>"） */
 const detailTab = (value) => host.querySelector(`[role="tab"][data-guide-tab="ai-monitoring-${value}"]`);
-
-/* TanStack Query 的通知排在 setTimeout(0)：先等一個 timer tick 再等 microtask */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<AiMonitoringPage />)); });

@@ -7,16 +7,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createQueryClient } from "./queryClient";
 import { withQueryClient } from "./testing";
 import { ldapConfigKeys, useLdapConfigCacheUpdater, useLdapConfigQuery } from "./ldapConfig";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ get: vi.fn() }));
 vi.mock("../services/ldapConfig", () => ({ LdapConfigService: { get: mocks.get } }));
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host;
 let root;

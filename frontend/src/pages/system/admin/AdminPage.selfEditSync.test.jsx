@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import AdminPage from "./AdminPage";
 import { withQueryClient } from "../../../queries/testing";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -46,13 +47,6 @@ vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () =>
 
 let root;
 let host;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const ME = {
   id: "me", email: "me@example.edu", full_name: "user-me", role: "admin",

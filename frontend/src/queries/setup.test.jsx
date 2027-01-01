@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { deferred, flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getStatus: vi.fn(),
@@ -17,19 +18,6 @@ vi.mock("../services/setup", () => ({
     getPlatformEntry: mocks.getPlatformEntry,
   },
 }));
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const INCOMPLETE = { completed: false, steps: { admin: true, proxmox: false, subnet: false } };
 

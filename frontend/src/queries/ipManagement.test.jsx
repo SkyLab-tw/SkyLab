@@ -11,16 +11,10 @@ import {
   useIpStatusQuery,
   useSubnetQuery,
 } from "./ipManagement";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getStatus: vi.fn(), getSubnet: vi.fn(), listAllocations: vi.fn() }));
 vi.mock("../services/ipManagement", () => ({ IpManagementService: mocks }));
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host;
 let root;

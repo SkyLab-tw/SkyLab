@@ -6,6 +6,7 @@ import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import LimitField from "./LimitField";
+import { setNativeValue as typeInto } from "../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
@@ -43,11 +44,6 @@ const OVERRIDE = { key: "rpm", label: "每分鐘點數", min: 1, max: 1000, fall
 const input = () => host.querySelector("#t-rpm");
 const checkbox = () => host.querySelector('input[type="checkbox"]');
 const unit = () => host.querySelector('[aria-hidden="true"]');
-
-function typeInto(el, value) {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, value);
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-}
 
 async function blur(el) {
   await act(async () => {

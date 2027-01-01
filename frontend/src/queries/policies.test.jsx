@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { policyKeys, useUsernameRulesQuery } from "./policies";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getUsernameRules: vi.fn() }));
 vi.mock("../services/policies", () => ({ PoliciesService: { getUsernameRules: mocks.getUsernameRules } }));
@@ -17,13 +18,6 @@ function Probe({ enabled }) {
   const rules = useUsernameRulesQuery({ enabled });
   seen = { data: rules.data, isError: rules.isError, isFetching: rules.isFetching };
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 beforeEach(() => {

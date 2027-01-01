@@ -6,6 +6,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   setDirty: vi.fn(),
@@ -49,14 +50,6 @@ const layout = { setCompactFooter: () => {}, registerRequestForm: () => {}, regi
 const onBack = vi.fn();
 let host;
 let root;
-
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 /* React 受控欄位要透過原生 setter 改值再丟事件，onChange 才收得到 */
 async function typeInto(selector, value) {

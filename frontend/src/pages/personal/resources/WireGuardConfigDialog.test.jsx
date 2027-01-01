@@ -40,6 +40,7 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 import WireGuardConfigDialog from "./WireGuardConfigDialog";
 import { withQueryClient } from "../../../queries/testing";
 import { formatShortDateTime } from "../../../utils/formatDate";
+import { flush } from "../../../testUtils";
 
 const PUBLIC_KEY = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 const PRIVATE_KEY = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
@@ -80,13 +81,6 @@ const K = (name) => `WireGuardConfigDialog.${name}`;
 let host;
 let root;
 let onClose;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function open(...statuses) {
   for (const status of statuses.slice(0, -1)) service.getManualConfig.mockResolvedValueOnce(status);

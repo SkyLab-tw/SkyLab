@@ -5,23 +5,7 @@
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { PVE_TASK_TIMEOUT_MS, ResourcesService } from "./resources";
-
-/** 假 localStorage */
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
-
-/** 模擬 fetch Response */
-const jsonRes = (status, body = {}) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  json: async () => body,
-});
+import { fakeStorage, jsonRes } from "../testUtils";
 
 let fetchMock;
 

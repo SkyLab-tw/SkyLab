@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import AuditPage, { todayDateStr } from "./AuditPage";
 import { createQueryClient } from "../../../queries/queryClient";
 import { withQueryClient } from "../../../queries/testing";
+import { deferred, flushLong as flush, typeIntoAsync as setDate } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -39,12 +40,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => ({ t: mocks.t }),
 }));
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((r) => { resolve = r; });
-  return { promise, resolve };
-}
-
 function statsWith(total) {
   return { total, danger: 0, login_failed: 0, active_users: 0 };
 }
@@ -78,21 +73,6 @@ afterEach(async () => {
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   else delete HTMLElement.prototype.clientWidth;
 });
-
-/* TanStack Query 以 macrotask 批次通知，先等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-  });
-}
-
-async function setDate(input, value) {
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
 
 function dateInputs() {
   return [...host.querySelectorAll('input[type="date"]')];

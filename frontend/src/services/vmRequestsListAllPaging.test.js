@@ -6,21 +6,7 @@
 
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { VmRequestsService } from "./vmRequests";
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
-
-const jsonRes = (status, body = {}) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  json: async () => body,
-});
+import { fakeStorage, jsonRes } from "../testUtils";
 
 let fetchMock;
 

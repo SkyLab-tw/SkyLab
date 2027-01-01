@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import AiApiChatTab from "./AiApiChatTab";
 import { loadChatHistory, saveChatHistory } from "./chatHistory";
+import { flushChain as settle } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   userId: "user-a", listModels: vi.fn(), chat: vi.fn(), confirm: vi.fn(), getCredential: vi.fn(),
@@ -37,15 +38,6 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-/* 先取完整金鑰、再用它查模型，兩段查詢各要等一輪 TanStack Query 的通知（setTimeout 0） */
-async function settle() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
 async function render() {
   await act(async () => root.render(withQueryClient(<AiApiChatTab credentials={mocks.credentials} />, client)));
   await settle();

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import FirewallPage from "./FirewallPage";
 import { firewallKeys } from "../../../queries/firewall";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { deferred, flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getTopology: vi.fn(),
@@ -133,21 +134,6 @@ vi.mock("./edges/ConnectionEdge", () => ({ default: () => null }));
 let root;
 let host;
 let client;
-
-/* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
 
 /* 等 debounce（600ms）或離場動畫（220ms）跑完 */
 async function waitMs(ms) {

@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import ResetView from "./ResetView";
 import { AccountService } from "../../../services/account";
+import { typeIntoAsync as setInput } from "../../../testUtils";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key) => key }) }));
 vi.mock("../../../services/account", () => ({
@@ -29,13 +30,6 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
 });
-
-async function setInput(input, value) {
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
 
 async function submitForm(form) {
   await act(async () => {

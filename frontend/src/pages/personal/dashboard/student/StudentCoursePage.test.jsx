@@ -3,6 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { flush } from "../../../../testUtils";
 
 const courses = {
   listClasses: vi.fn(),
@@ -34,13 +35,6 @@ const { courseKeys } = await import("../../../../queries/courses");
 
 let host, root, client;
 function Location() { return <output>{useLocation().pathname}</output>; }
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 async function render(path) {
   client = createTestQueryClient();
   await act(async () => root.render(withQueryClient(

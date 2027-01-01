@@ -22,6 +22,7 @@ vi.mock("./views/PasswordField", () => ({
 }));
 
 import VerifySignupPage from "./VerifySignupPage";
+import { setNativeValue as typeInto } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -39,12 +40,6 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
 });
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  setter.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-}
 
 async function setPasswords(password, confirm) {
   const [first, second] = host.querySelectorAll("input");

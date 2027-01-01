@@ -22,6 +22,7 @@ vi.mock("../../services/setup", () => ({
 vi.mock("../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 
 import { ProxmoxStep } from "./SetupPage";
+import { flush, typeInto } from "../../testUtils";
 
 let container;
 let root;
@@ -38,21 +39,6 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
 });
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  act(() => {
-    setter.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
 
 function selectValue(select, value) {
   const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;

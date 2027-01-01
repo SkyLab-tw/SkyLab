@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { withQueryClient } from "../../../queries/testing";
+import { flushChain as flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getSystemHealth: vi.fn(),
@@ -70,15 +71,6 @@ afterEach(async () => {
   if (originalClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
   else delete HTMLElement.prototype.clientWidth;
 });
-
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
 
 const cardCells = (row) => [...row.children].filter((td) => !td.hasAttribute("data-card-part"));
 

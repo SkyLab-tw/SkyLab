@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createQueryClient } from "../../../queries/queryClient";
 import { withQueryClient } from "../../../queries/testing";
 import { ldapConfigKeys } from "../../../queries/ldapConfig";
+import { flushLong as flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -67,13 +68,6 @@ afterEach(async () => {
   host.remove();
   client.clear();
 });
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 10; i += 1) await Promise.resolve();
-  });
-}
 
 function serverUriInput() {
   const label = [...host.querySelectorAll("label")]

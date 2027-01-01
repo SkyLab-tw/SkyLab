@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import GroupImportDialog from "./GroupImportDialog";
+import { flush } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -20,13 +21,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
 let root;
 let host;
 let client;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function render(props = {}) {
   const onImport = vi.fn();

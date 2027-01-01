@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import ResourcesPage from "./ResourcesPage";
 import { resourceKeys } from "../../../queries/resources";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { flush } from "../../../testUtils";
 
 /** session 端點失敗時機器清單仍顯示，但要提示練習機器可能未正確分組，且持續失敗不重複跳 */
 
@@ -35,13 +36,6 @@ vi.mock("../../../components/MachineKindBadge/MachineKindBadge", () => ({ defaul
 let root;
 let host;
 let client;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderPage() {
   await act(async () => { root.render(withQueryClient(<ResourcesPage />, client)); });

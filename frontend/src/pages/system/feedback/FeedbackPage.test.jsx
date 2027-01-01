@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import FeedbackPage from "./FeedbackPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { feedbackKeys } from "../../../queries/feedback";
+import { deferred } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -67,13 +68,6 @@ vi.mock("../../../components/Pagination/Pagination", () => ({
 }));
 vi.mock("./FeedbackAttachments", () => ({ default: () => null }));
 vi.mock("../../../utils/formatDate", () => ({ formatDateTime: (value) => value ?? "—" }));
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
 
 function feedbackItem(id, content) {
   return {

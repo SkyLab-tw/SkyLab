@@ -15,6 +15,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import AdminPage from "./AdminPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { userKeys } from "../../../queries/users";
+import { flushChain as flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -48,16 +49,6 @@ vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () =>
 let root;
 let host;
 let client;
-
-/* TanStack Query 以 macrotask 批次通知：多等幾個 timer tick，確保重試中的 pending 狀態已經 render */
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
 
 function slowFailure() {
   let reject;

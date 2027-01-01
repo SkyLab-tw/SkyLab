@@ -12,6 +12,7 @@ import { AiJudgeService } from "../../../services/aiJudge";
 import { ConfirmProvider } from "../../../components/ConfirmDialog/ConfirmProvider";
 import { aiJudgeKeys } from "../../../queries/aiJudge";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
+import { typeInto } from "../../../testUtils";
 
 const originalScrollIntoView = Element.prototype.scrollIntoView;
 let queryClient;
@@ -45,14 +46,6 @@ function mount(element) {
     container.remove();
   };
   return { container, cleanup };
-}
-
-function typeInto(textarea, value) {
-  const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-  act(() => {
-    setter.call(textarea, value);
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-  });
 }
 
 async function pressEnter(textarea) {

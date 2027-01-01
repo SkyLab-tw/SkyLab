@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../queries/testing";
 import usePveOverview from "./usePveOverview";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getOverview: vi.fn() }));
 vi.mock("../services/monitoring", () => ({ MonitoringService: { getOverview: mocks.getOverview } }));
@@ -18,13 +19,6 @@ function Probe() {
   seen = usePveOverview();
   history.push({ loading: seen.loading, refreshing: seen.refreshing, error: seen.error });
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 beforeEach(() => {

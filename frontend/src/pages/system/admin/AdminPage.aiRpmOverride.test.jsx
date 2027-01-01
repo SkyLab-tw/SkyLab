@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import AdminPage, { buildUserPayload } from "./AdminPage";
 import { withQueryClient } from "../../../queries/testing";
+import { flush, setNativeValue as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -66,13 +67,6 @@ const DEFAULTS = { ai_rpm_student: 10, ai_rpm_teacher: 30, ai_max_in_progress: 3
 let root;
 let host;
 
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.getRegistrationPolicy.mockResolvedValue({ signup_enabled: true, approval_required: false, google_signup_enabled: true });
@@ -98,12 +92,6 @@ const inProgressInput = () => dialog().querySelector("#admin-user-ai_max_in_prog
 const unlimitedBox = (input) => input.closest("div").querySelector('input[type="checkbox"]');
 const roleSelect = () => dialog().querySelector("select");
 const userRow = (email) => [...host.querySelectorAll("[data-guide='admin-user-row']")].find((tr) => tr.textContent.includes(email));
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  setter.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-}
 
 async function chooseRole(value) {
   await act(async () => {

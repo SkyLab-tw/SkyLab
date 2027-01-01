@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import PlatformEntryStep from "./PlatformEntryStep";
 import { setupKeys } from "../../queries/setup";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
+import { deferred, flush, typeInto } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getPlatformEntry: vi.fn(),
@@ -42,13 +43,6 @@ const ENTRY = {
   gateway_host: "10.0.0.2",
 };
 
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
-
 let host;
 let root;
 let client;
@@ -82,24 +76,6 @@ async function renderStep(gatewayReady) {
 }
 
 const input = (placeholder) => host.querySelector(`input[placeholder='${placeholder}']`);
-
-function typeInto(el, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  act(() => {
-    setter.call(el, value);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 function buttonByText(text) {
   return [...host.querySelectorAll("button")].find((button) => button.textContent.includes(text));

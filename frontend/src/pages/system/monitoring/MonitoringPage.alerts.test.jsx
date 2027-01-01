@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { monitoringKeys } from "../../../queries/monitoring";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAlerts: vi.fn(),
@@ -56,13 +57,6 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
 });
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 test("同號 VM 在不同叢集的告警各自標出叢集名稱", async () => {
   mocks.listAlerts.mockResolvedValue([

@@ -7,6 +7,7 @@ import { withQueryClient } from "../../../queries/testing";
 import { createQueryClient } from "../../../queries/queryClient";
 import { courseEnvironmentKeys } from "../../../queries/courseEnvironments";
 import CourseTemplateEditorPage from "./CourseTemplateEditorPage";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   saveDraft: vi.fn(), publish: vi.fn(), get: vi.fn(), saveBasics: vi.fn(), uploadFile: vi.fn(), removeFile: vi.fn(), confirm: vi.fn(), downloadFile: vi.fn(), downloadBlob: vi.fn(),
@@ -67,14 +68,6 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
 });
-
-/* TanStack Query 的通知走 setTimeout(0)：先等一個 timer tick 再清 microtask */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderNew(draft = initial, tab = "machines") {
   if (draft) sessionStorage.setItem("courseTemplateEditorDraft:test:new", JSON.stringify(draft));

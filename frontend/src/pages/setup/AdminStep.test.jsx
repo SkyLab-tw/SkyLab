@@ -54,6 +54,7 @@ vi.mock("../../components/Turnstile/Turnstile", async () => {
 vi.mock("../../hooks/useToast", () => ({ useToast: () => mocks.toast }));
 
 import { AdminStep } from "./SetupPage";
+import { typeInto } from "../../testUtils";
 
 let container;
 let root;
@@ -81,14 +82,6 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
 });
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  act(() => {
-    setter.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
 
 async function renderStep(props) {
   await act(async () => {

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import AdminPage from "./AdminPage";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { userGroupKeys } from "../../../queries/userGroups";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAll: vi.fn(),
@@ -47,14 +48,6 @@ vi.mock("../../../components/LoadingState/LoadingState", () => ({ default: () =>
 
 let root;
 let host;
-
-/* TanStack Query 以 macrotask 批次通知，先等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const user = (id) => ({
   id, email: `${id}@example.edu`, full_name: `user-${id}`, role: "student", is_active: true, created_at: "2026-09-01T00:00:00Z",

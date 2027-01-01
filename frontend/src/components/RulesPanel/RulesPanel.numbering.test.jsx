@@ -36,15 +36,9 @@ vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => ({ user: { role: "
 
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import RulesPanel from "./RulesPanel";
+import { flush } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const RULES = [
   { pos: 0, type: "in", action: "ACCEPT", enable: 1, comment: "ssh" },

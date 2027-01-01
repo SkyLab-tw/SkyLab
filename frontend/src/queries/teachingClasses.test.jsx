@@ -12,6 +12,7 @@ import {
   useTeachingClassesQuery,
   useTeachingClassQuery,
 } from "./teachingClasses";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), provisionStatus: vi.fn(), reconcile: vi.fn() }));
 vi.mock("../services/teachingClasses", () => ({
@@ -23,13 +24,6 @@ vi.mock("../services/teachingClasses", () => ({
 let host;
 let root;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 beforeEach(() => {
   vi.resetAllMocks();

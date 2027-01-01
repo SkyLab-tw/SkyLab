@@ -38,15 +38,9 @@ import MonitoringTab from "./MonitoringTab";
 import BootOptionsCard from "./advanced/BootOptionsCard";
 import CredentialsCard from "./advanced/CredentialsCard";
 import { withQueryClient } from "../../../../queries/testing";
+import { flush } from "../../../../testUtils";
 
 let host, root;
-/* TanStack Query 的通知排在 setTimeout(0)：先等一個 timer tick，再把 microtask 清掉 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 /* 詳情 → 憑證這類相依的讀取要等兩輪 */
 async function render(element) {
   await act(async () => root.render(withQueryClient(element)));

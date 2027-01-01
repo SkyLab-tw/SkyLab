@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { deferred, flushChain as flush, typeIntoAsync as typeInto } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listConnections: vi.fn(),
@@ -43,15 +44,6 @@ let currentNodes;
 let host;
 let root;
 
-async function flush() {
-  for (let round = 0; round < 3; round += 1) {
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      for (let i = 0; i < 5; i += 1) await Promise.resolve();
-    });
-  }
-}
-
 async function renderPage() {
   await act(async () => {
     root.render(withQueryClient(<PveConnectionsPage />));
@@ -59,26 +51,11 @@ async function renderPage() {
   await flush();
 }
 
-async function typeInto(input, value) {
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
-
 async function submitForm() {
   await act(async () => {
     document.body.querySelector('button[type="submit"]').click();
   });
   await flush();
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
 }
 
 function inputByValue(value) {

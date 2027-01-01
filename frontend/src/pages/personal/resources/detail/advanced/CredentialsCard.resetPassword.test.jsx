@@ -42,16 +42,10 @@ vi.mock("../../../../../components/Modal/Modal", () => ({
 
 import CredentialsCard from "./CredentialsCard";
 import { withQueryClient } from "../../../../../queries/testing";
+import { flush } from "../../../../../testUtils";
 
 let host;
 let root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const CREDENTIALS = {
   vmid: 7, resource_type: "qemu", running: true, username: "student",

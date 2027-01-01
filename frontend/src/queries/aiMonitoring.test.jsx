@@ -13,6 +13,7 @@ import {
   useAiTemplateCallsQuery,
   useAiUsersUsageQuery,
 } from "./aiMonitoring";
+import { deferred, flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   overview: vi.fn(),
@@ -23,23 +24,10 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../services/aiMonitoring", () => ({ AiMonitoringService: mocks }));
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
-
 let host;
 let root;
 let client;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 function render(ui) {
   return act(async () => { root.render(withQueryClient(ui, client)); });

@@ -13,6 +13,7 @@ import { ConfirmProvider } from "../../../components/ConfirmDialog/ConfirmProvid
 import { UnsavedChangesProvider } from "../../../contexts/UnsavedChangesContext";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import i18n from "../../../i18n";
+import { deferred } from "../../../testUtils";
 
 const originalScrollIntoView = Element.prototype.scrollIntoView;
 const mounted = new Map();
@@ -38,12 +39,6 @@ afterEach(async () => {
   queryClient.clear();
   vi.restoreAllMocks();
 });
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((done) => { resolve = done; });
-  return { promise, resolve };
-}
 
 function fixture({ alreadyTyped = false } = {}) {
   vi.spyOn(AiJudgeService, "getSessionProgress").mockResolvedValue({ items: [], students: [] });

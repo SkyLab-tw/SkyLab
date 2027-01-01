@@ -16,6 +16,7 @@ import CourseTemplateManagementPage from "./CourseTemplateManagementPage";
 import { withQueryClient } from "../../../queries/testing";
 import { CourseEnvironmentsService } from "../../../services/courseEnvironments";
 import "../../../i18n";
+import { flush } from "../../../testUtils";
 
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn() } }));
 vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm: () => vi.fn() }));
@@ -29,13 +30,6 @@ const ENVIRONMENT = {
   classes: 2,
   nodes: [{ cpu: 2, memory: 4, disk: 20 }, { cpu: 4, memory: 8, disk: 40 }],
 };
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host;
 let root;

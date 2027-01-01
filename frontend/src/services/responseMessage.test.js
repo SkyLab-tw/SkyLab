@@ -8,21 +8,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { readResponseError, readResponseMessage } from "./responseMessage";
 import { apiPost, apiPostForm } from "./api";
 import { loginLdap } from "./auth";
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
-  };
-}
-
-const jsonRes = (status, body = {}) => ({
-  ok: status >= 200 && status < 300,
-  status,
-  json: async () => body,
-});
+import { fakeStorage, jsonRes } from "../testUtils";
 
 const VALIDATION_ERROR = {
   detail: [{ loc: ["body", "password"], msg: "String should have at most 255 characters", type: "string_too_long" }],

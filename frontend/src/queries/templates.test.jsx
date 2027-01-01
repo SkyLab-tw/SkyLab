@@ -12,6 +12,7 @@ import {
   useTemplateCacheUpdater,
   useTemplatesQuery,
 } from "./templates";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), listAttachments: vi.fn() }));
 vi.mock("../services/templates", () => ({
@@ -35,13 +36,6 @@ function AttachmentsProbe({ templateId }) {
   const updater = useTemplateCacheUpdater();
   seen = { data: query.data, fetchStatus: query.fetchStatus, refetch: query.refetch, updater };
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 beforeEach(() => {

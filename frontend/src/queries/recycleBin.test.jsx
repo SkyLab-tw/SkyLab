@@ -6,18 +6,12 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { recycleBinKeys, useRecycleBinCacheUpdater, useRecycleBinQuery } from "./recycleBin";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
 }));
 vi.mock("../services/recycleBin", () => ({ RecycleBinService: mocks }));
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 const page = (items, extra = {}) => ({ items, retention_days: 30, can_see_all: false, ...extra });
 const item = (kind, id) => ({ kind, id, name: `${kind}-${id}`, detail: null, trashed_at: "2026-12-08T14:20:00Z", expires_at: "2027-01-07T14:20:00Z" });

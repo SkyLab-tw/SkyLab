@@ -25,6 +25,7 @@ import { withQueryClient } from "../../../queries/testing";
 import { TeachingClassesService } from "../../../services/teachingClasses";
 import { CourseEnvironmentsService } from "../../../services/courseEnvironments";
 import i18n from "../../../i18n";
+import { flushPromises as flush } from "../../../testUtils";
 
 // en／ja 語系檔改為用到才載入；這裡要檢查三語都有 key，先全部載入
 beforeAll(() => i18n.loadLanguages(["en", "ja"]));
@@ -54,12 +55,6 @@ afterEach(() => {
   vi.restoreAllMocks();
   Object.values(toast).forEach((fn) => fn.mockClear());
 });
-
-/* TanStack Query 的通知走 setTimeout(0)：先等一個 timer tick 再清 microtask */
-async function flush() {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  for (let i = 0; i < 5; i += 1) await Promise.resolve();
-}
 
 const TUE = { id: "s-tue", weekday: 1, start_time: "13:10:00", end_time: "16:00:00" };
 const THU = { id: "s-thu", weekday: 3, start_time: "09:10:00", end_time: "12:00:00" };

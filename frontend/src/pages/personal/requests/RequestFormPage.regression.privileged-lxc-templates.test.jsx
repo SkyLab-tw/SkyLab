@@ -10,6 +10,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   vmRequests: { advise: vi.fn(), create: vi.fn() },
@@ -34,14 +35,6 @@ vi.mock("../../../components/AvailabilityPanel/AvailabilityPanel", () => ({ defa
 
 const { default: RequestFormPage } = await import("./RequestFormPage");
 const { withQueryClient } = await import("../../../queries/testing");
-
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 let host, root;
 beforeEach(() => {

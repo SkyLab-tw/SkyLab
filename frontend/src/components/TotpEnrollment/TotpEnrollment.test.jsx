@@ -12,6 +12,7 @@ vi.mock("../../hooks/useToast", () => ({ useToast: () => toastMock }));
 vi.mock("qrcode", () => ({ default: { toDataURL: vi.fn(async () => "data:image/png;base64,AA==") } }));
 
 import TotpEnrollment from "./TotpEnrollment";
+import { setNativeValue as typeInto } from "../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -41,12 +42,6 @@ afterEach(async () => {
   await act(async () => root.unmount());
   document.body.innerHTML = "";
 });
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  setter.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-}
 
 test("after a rejected code the cleared input gets focus back", async () => {
   account.confirmTotp.mockRejectedValue(new Error("invalid"));

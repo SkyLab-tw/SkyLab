@@ -15,6 +15,7 @@ import { Students } from "./ClassWorkspacePage";
 import { withQueryClient } from "../../../queries/testing";
 import { TeachingClassesService } from "../../../services/teachingClasses";
 import i18n from "../../../i18n";
+import { typeInto } from "../../../testUtils";
 
 const toast = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() }));
 vi.mock("../../../hooks/useToast", () => ({ useToast: () => toast }));
@@ -71,14 +72,6 @@ async function openAddDialog(container) {
   await act(async () => {
     findButton(container, tt("ClassWorkspacePage.addStudentsBtn")).click();
     await settle();
-  });
-}
-
-function typeInto(textarea, value) {
-  const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-  act(() => {
-    setter.call(textarea, value);
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
 

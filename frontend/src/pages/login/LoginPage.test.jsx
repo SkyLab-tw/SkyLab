@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import LoginPage from "./LoginPage";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
+import { advance } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getLoginMethods: vi.fn(),
@@ -59,10 +60,6 @@ afterEach(() => {
   client.clear();
   vi.useRealTimers();
 });
-
-async function advance(ms) {
-  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-}
 
 async function renderPage() {
   await act(async () => {

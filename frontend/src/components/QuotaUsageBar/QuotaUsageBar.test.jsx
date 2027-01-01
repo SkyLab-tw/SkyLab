@@ -19,6 +19,7 @@ vi.mock("../../services/quotas", () => ({ QuotasService: { getMyUsage: mocks.get
 import QuotaUsageBar from "./QuotaUsageBar";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import { quotaKeys } from "../../queries/quotas";
+import { flush } from "../../testUtils";
 
 const usage = {
   used_cpu_cores: 2, used_memory_mb: 2048, used_disk_gb: 20, used_instances: 1,
@@ -28,13 +29,6 @@ const usage = {
 let host;
 let root;
 let client;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function render() {
   await act(async () => root.render(withQueryClient(<MemoryRouter><QuotaUsageBar /></MemoryRouter>, client)));

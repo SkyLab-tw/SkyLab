@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { CoursesService } from "../../../services/courses";
 import { withQueryClient } from "../../../queries/testing";
 import StudentWeekPage from "./StudentWeekPage";
+import { flush } from "../../../testUtils";
 
 const translation = { t: (key) => key, i18n: { language: "zh-TW" } };
 vi.mock("react-i18next", async (original) => ({ ...await original(),
@@ -19,13 +20,6 @@ const week = (extra) => ({
   id: "week-1", title: "Linux", week_number: 1, session_date: "2026-10-16",
   checkpoints: [], files: [], ...extra,
 });
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 async function render(extra) {
   vi.spyOn(CoursesService, "getWeeklyTasks").mockResolvedValue([week(extra)]);
   await act(async () => {

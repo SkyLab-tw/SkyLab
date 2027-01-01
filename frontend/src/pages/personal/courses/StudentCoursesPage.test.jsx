@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { CoursesService } from "../../../services/courses";
 import { withQueryClient } from "../../../queries/testing";
 import StudentCoursesPage from "./StudentCoursesPage";
+import { flush } from "../../../testUtils";
 
 const translation = { t: (key) => key, i18n: { language: "zh-TW" } };
 vi.mock("react-i18next", async (original) => ({ ...await original(),
@@ -13,14 +14,6 @@ vi.mock("react-i18next", async (original) => ({ ...await original(),
 }));
 
 let host, root;
-
-/* TanStack Query 以 macrotask 批次通知，等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function render() {
   await act(async () => {

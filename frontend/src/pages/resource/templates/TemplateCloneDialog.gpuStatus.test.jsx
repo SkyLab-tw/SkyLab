@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import TemplateCloneDialog from "./TemplateCloneDialog";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { gpuKeys } from "../../../queries/gpu";
+import { flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   clone: vi.fn(),
@@ -33,13 +34,6 @@ const TEMPLATE = Object.freeze({
 let host;
 let root;
 let client;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function open(gpu) {
   mocks.listOptions.mockResolvedValue([gpu]);

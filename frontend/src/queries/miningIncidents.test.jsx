@@ -10,6 +10,7 @@ import {
   useMiningIncidentCacheUpdater,
   useMiningIncidentsQuery,
 } from "./miningIncidents";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn(), listExemptions: vi.fn() }));
 vi.mock("../services/miningIncidents", () => ({
@@ -31,13 +32,6 @@ function ExemptionProbe({ name }) {
   const query = useMiningExemptionsQuery();
   seen[name] = { data: query.data, isError: query.isError };
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 beforeEach(() => {

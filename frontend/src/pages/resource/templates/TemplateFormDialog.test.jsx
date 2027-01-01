@@ -6,6 +6,7 @@ import TemplateFormDialog from "./TemplateFormDialog";
 import { withQueryClient } from "../../../queries/testing";
 import resource from "../../../locales/zh-TW/resource.json";
 import common from "../../../locales/zh-TW/common.json";
+import { deferred } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAttachments: vi.fn(),
@@ -109,14 +110,6 @@ async function drop(files) {
     dropzone().dispatchEvent(event);
     await tick();
   });
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
 }
 
 describe("TemplateFormDialog 附件一次多檔", () => {

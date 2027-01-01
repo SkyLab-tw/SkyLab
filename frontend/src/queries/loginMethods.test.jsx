@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createQueryClient } from "./queryClient";
 import { loginMethodsKeys, useLoginMethodsQuery } from "./loginMethods";
 import { withQueryClient } from "./testing";
+import { advance } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ getLoginMethods: vi.fn() }));
 vi.mock("../services/auth", () => ({ getLoginMethods: mocks.getLoginMethods }));
@@ -41,10 +42,6 @@ afterEach(() => {
   focusManager.setFocused(undefined);
   vi.useRealTimers();
 });
-
-async function advance(ms) {
-  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-}
 
 async function render(props) {
   await act(async () => { root.render(withQueryClient(<Probe {...props} />, client)); });

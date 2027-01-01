@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import ResourcesPage from "./ResourcesPage";
 import { withQueryClient } from "../../../queries/testing";
+import { flush } from "../../../testUtils";
 
 /**
  * 建立中佔位列：立即模式送出時後端把 start_at 設成送出當下，排進 worker 之前
@@ -39,14 +40,6 @@ const NOW = new Date("2026-10-29T03:00:00Z");
 
 let root;
 let host;
-
-async function flush() {
-  await act(async () => {
-    /* TanStack Query 以 macrotask 批次通知，先等一個 timer tick */
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 function approvedRequest(overrides) {
   return {

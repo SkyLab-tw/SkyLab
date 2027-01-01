@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { formatDate, formatDateTime } from "../../../utils/formatDate";
 import AiApiKeysPage from "./AiApiKeysPage";
+import { deferred } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listAllCredentials: vi.fn(),
@@ -33,12 +34,6 @@ vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
   useTranslation: () => ({ t: mocks.t }),
 }));
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((r) => { resolve = r; });
-  return { promise, resolve };
-}
 
 function page(name, status) {
   return { data: [{ id: name, api_key_name: name, status }], count: 1 };

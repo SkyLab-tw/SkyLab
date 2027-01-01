@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { quickPracticeKeys, useQuickPracticeTemplateQuery, useQuickPracticeTemplatesQuery } from "./quickPractice";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ listTemplates: vi.fn(), getTemplate: vi.fn() }));
 vi.mock("../services/quickPractice", () => ({
@@ -24,13 +25,6 @@ function Probe({ templateId }) {
     template: template.data, templatePending: template.isPending, templateFetching: template.isFetching,
   };
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 beforeEach(() => {

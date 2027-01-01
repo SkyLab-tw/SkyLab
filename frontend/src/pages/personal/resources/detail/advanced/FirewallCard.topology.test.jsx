@@ -42,15 +42,9 @@ vi.mock("./MiniTopology", () => ({
 
 import { createTestQueryClient, withQueryClient } from "../../../../../queries/testing";
 import FirewallCard from "./FirewallCard";
+import { flush } from "../../../../../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 /* 這台是 101；201 是自己能管的機器，202 是別人的機器 */
 const TOPOLOGY = {

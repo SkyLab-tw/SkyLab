@@ -6,6 +6,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { flush } from "../../../../../testUtils";
 
 const { specs, auth, i18n } = vi.hoisted(() => ({
   i18n: { t: (key) => key, i18n: { language: "zh-TW" } },
@@ -28,13 +29,6 @@ const isoDate = (offsetDays) => new Date(Date.now() + offsetDays * DAY).toISOStr
 
 let host;
 let root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderCard(resource) {
   await act(async () => root.render(withQueryClient(

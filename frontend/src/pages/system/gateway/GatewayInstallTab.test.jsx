@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import GatewayInstallTab from "./GatewayInstallTab";
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
 import { gatewayKeys, INSTALL_POLL_INTERVAL } from "../../../queries/gateway";
+import { advance, deferred } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getInstallStatus: vi.fn(),
@@ -35,19 +36,8 @@ vi.mock("../../../utils/formatDate", () => ({
 let root;
 let host;
 
-/* 輪詢間隔走真的 refetchInterval：用假計時器推進時間；TanStack Query 以 macrotask 批次通知，flush 推 0 毫秒 */
-async function advance(ms) {
-  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-}
-
 function flush() {
   return advance(0);
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
 }
 
 const status = (state) => ({

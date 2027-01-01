@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import SubnetConfigForm from "./SubnetConfigForm";
+import { typeInto } from "../../../testUtils";
 
 vi.mock("react-i18next", async (importOriginal) => ({
   ...await importOriginal(),
@@ -56,14 +57,6 @@ function render(props) {
 
 function platformInput() {
   return container.querySelector('input[placeholder="SubnetConfigForm.platformIpPlaceholder"]');
-}
-
-function typeInto(input, value) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-  act(() => {
-    setter.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
 }
 
 function submit() {

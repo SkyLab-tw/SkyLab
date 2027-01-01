@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import GatewayCertificateTab from "./GatewayCertificateTab";
 import { withQueryClient } from "../../../queries/testing";
+import { deferred, flushLong as flush } from "../../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   getCertificate: vi.fn(),
@@ -31,20 +32,6 @@ vi.mock("../../../components/ConfirmDialog/ConfirmProvider", () => ({ useConfirm
 
 let root;
 let host;
-
-/* TanStack Query 以 macrotask 批次通知，先等一個 timer tick 再看畫面 */
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 8; i += 1) await Promise.resolve();
-  });
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
-}
 
 function buttonByText(text) {
   return [...host.querySelectorAll("button")].find((b) => b.textContent.includes(text));

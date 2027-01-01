@@ -8,6 +8,7 @@ import { onlineManager } from "@tanstack/react-query";
 import { createQueryClient } from "./queryClient";
 import { preflightKeys, useLoginPreflightQuery } from "./preflight";
 import { createTestQueryClient, withQueryClient } from "./testing";
+import { advance } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ preflight: vi.fn() }));
 vi.mock("../services/account", () => ({ AccountService: { preflight: mocks.preflight } }));
@@ -40,10 +41,6 @@ afterEach(() => {
   onlineManager.setOnline(true);
   vi.useRealTimers();
 });
-
-async function advance(ms) {
-  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-}
 
 async function render(props) {
   await act(async () => { root.render(withQueryClient(<Probe {...props} />, client)); });

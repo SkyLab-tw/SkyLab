@@ -16,6 +16,7 @@ import {
   useMyAiUsageQuery,
   useMyAiUsageRecordsQuery,
 } from "./aiApi";
+import { deferred, flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({
   listMyRequests: vi.fn(),
@@ -28,24 +29,10 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../services/aiApi", () => ({ AiApiService: mocks }));
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
-
 let host;
 let root;
 let client;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 function render(ui) {
   return act(async () => { root.render(withQueryClient(ui, client)); });

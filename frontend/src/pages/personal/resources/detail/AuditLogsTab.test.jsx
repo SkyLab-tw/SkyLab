@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import AuditLogsTab from "./AuditLogsTab";
 import { withQueryClient } from "../../../../queries/testing";
+import { flush } from "../../../../testUtils";
 
 const mocks = vi.hoisted(() => ({ listForResource: vi.fn(), t: (key) => key }));
 vi.mock("../../../../services/auditLogs", () => ({ AuditLogsService: { listForResource: mocks.listForResource } }));
@@ -21,13 +22,6 @@ const LOGS = [
 
 let host;
 let root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;

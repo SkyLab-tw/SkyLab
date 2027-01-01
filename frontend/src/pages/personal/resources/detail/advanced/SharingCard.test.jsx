@@ -54,16 +54,10 @@ vi.mock("../../../../../queries/resources", () => ({
 }));
 
 import SharingCard from "./SharingCard";
+import { flush } from "../../../../../testUtils";
 
 let host;
 let root;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 async function renderCard(accessRole, resourceOverrides = {}) {
   await act(async () => {

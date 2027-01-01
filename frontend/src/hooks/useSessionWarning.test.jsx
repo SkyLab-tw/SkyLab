@@ -13,6 +13,7 @@ vi.mock("../services/resources", () => ({
 import { ResourcesService } from "../services/resources";
 import { createTestQueryClient, withQueryClient } from "../queries/testing";
 import useSessionWarning from "./useSessionWarning";
+import { flush } from "../testUtils";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -39,14 +40,6 @@ function Harness({ userId, onValue }) {
   const value = useSessionWarning(userId);
   useEffect(() => onValue(value), [onValue, value]);
   return null;
-}
-
-// TanStack Query notifies on a zero-delay timer: wait one tick, then drain microtasks.
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 function renderHarness(userId, onValue) {

@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import { createTestQueryClient, withQueryClient } from "../../queries/testing";
 import { jobKeys } from "../../queries/jobs";
 import JobsProvider, { useJobs } from "./JobsProvider";
+import { flush } from "../../testUtils";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -82,13 +83,6 @@ function Probe() {
   ctx = useJobs();
   currentPath = useLocation().pathname;
   return null;
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
 }
 
 async function mount() {

@@ -16,6 +16,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";
 import { miningIncidentKeys } from "../../../../queries/miningIncidents";
+import { flush } from "../../../../testUtils";
 
 const listAllRequests = vi.fn();
 const listMining = vi.fn();
@@ -49,13 +50,6 @@ beforeEach(() => {
   root = createRoot(host);
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 function rowCount(titleKey) {
   const row = [...host.querySelectorAll("button")].find((button) => button.textContent.includes(titleKey));

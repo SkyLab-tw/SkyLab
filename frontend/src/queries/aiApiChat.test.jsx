@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "./testing";
 import { aiApiChatKeys, apiKeyFingerprint, useAiModelsQuery } from "./aiApiChat";
+import { flush } from "../testUtils";
 
 const mocks = vi.hoisted(() => ({ listModels: vi.fn() }));
 vi.mock("../services/aiApiChat", () => ({ AiApiChatService: { listModels: mocks.listModels } }));
@@ -13,13 +14,6 @@ let host;
 let root;
 let client;
 let seen;
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    for (let i = 0; i < 5; i += 1) await Promise.resolve();
-  });
-}
 
 function render(ui) {
   return act(async () => { root.render(withQueryClient(ui, client)); });
