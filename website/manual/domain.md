@@ -31,7 +31,7 @@ To change the settings later, click **Connection Settings** in the header. Leave
 
 ### Reapply the default DNS target after changing it
 
-Changing **Default DNS Target Type** or **Default DNS Target Value** does not update records that SkyLab already created. After saving, if any managed records still point at the old target, a notice appears above the zone list saying **The default DNS target has changed: `<n>` managed record(s) still point to the old target. Please reapply.** (When SkyLab cannot confirm, the notice says it cannot confirm whether existing managed records still point to the old target.) Click **Reapply default DNS target** to point those records at the new target. If some records fail, the notice stays with the failed count and a message reports how many were updated and how many failed.
+Changing **Default DNS Target Type** or **Default DNS Target Value** does not update records that SkyLab already created. After saving, if any managed records still point at the old target, a notice appears above the zone list saying **The default DNS target has changed: `<n>` managed record(s) still point to the old target. Please reapply.** (When SkyLab cannot confirm, the notice says it cannot confirm whether existing managed records still point to the old target.) Click **Reapply default DNS target** to point those records at the new target. If some records fail, the notice stays with the failed count and a message reports how many were updated and how many failed. The notice appears only right after saving and is gone once you leave or reload the page, so reapply right away.
 
 ### Browse the DNS records of a zone
 
@@ -90,7 +90,7 @@ The new record then appears here with the **This system · VM** badge. Deleting 
 | TTL | Time to live in seconds | 1 means Auto |
 | Priority | MX priority | MX only, 0–65535, default 10 |
 | Comment | Free text stored with the record in Cloudflare | Optional |
-| Proxied through Cloudflare (orange cloud) | Serve the record through Cloudflare; the form warns when **Proxied** is ticked and the name is two or more levels under the zone, which Cloudflare's free certificate doesn't cover | Off by default; only for A, AAAA and CNAME records |
+| Proxied through Cloudflare (orange cloud) | Serve the record through Cloudflare; the form warns when **Proxied** is ticked and the name is two or more levels under the zone, which Cloudflare's free certificate doesn't cover | Off by default; only for A, AAAA and CNAME records, and for existing HTTPS and SVCB records |
 
 ## Limits and behaviour to know
 

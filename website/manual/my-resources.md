@@ -65,9 +65,9 @@ If the machine is still not up after about 90 seconds, you are asked to click **
 The console window shows the VM's screen, titled with the machine's name. Its title bar shows **Connecting** or **Connected**. Once connected it offers these buttons:
 
 1. **Ctrl+Alt+Del**: sends the key combination to the VM (for example to reach the Windows sign-in screen).
-2. **Paste text**: types the text on your computer's clipboard into the VM. You can also press Ctrl+Shift+V on the screen.
+2. **Paste text**: types the text on your computer's clipboard into the VM. You can also press Ctrl+Shift+V on the screen (Cmd+V on macOS).
    1. The text is typed in one character at a time, as if from a keyboard. The button shows **Typing xx%** and your keyboard pauses meanwhile; click the button again to stop.
-   2. If the browser won't let the page read the clipboard when you click the button, you are asked to click the screen and press Ctrl+Shift+V instead.
+   2. If the browser won't let the page read the clipboard when you click the button, you are asked to click the screen and press Ctrl+Shift+V instead (Cmd+V on macOS).
    3. Only letters, numbers and symbols are supported; characters such as Chinese are skipped. Switch the VM's input method to English first, and use a US keyboard layout in the VM so symbols come out right.
    4. Editors that auto-indent may mess up the indentation of pasted code; in vim, run `:set paste` first.
    5. Text only goes from your computer into the VM; text copied inside the VM can't be copied out. For copy and paste in both directions, use the [connection app](#download-the-connection-app).

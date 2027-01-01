@@ -62,7 +62,7 @@ docker compose run --rm backend python -m scripts.rotate_secret_key --apply --sk
 | `REDIS_ENABLED`、`REDIS_URL` | 容器內保持 `true` |
 | `VLLM_BASE_URL`、`VLLM_API_KEY`、`VLLM_MODEL_NAME` | 內建 AI 助手（System AI）用的模型 |
 | `AI_API_BASE_URL`、`AI_API_API_KEY`、`AI_API_PUBLIC_BASE_URL`、`LITELLM_RUNTIME_*` | 經 LiteLLM 對外的 AI API；`AI_API_API_KEY` 是受限的 service key，絕不是 master key |
-| `SMTP_*`、`EMAILS_FROM_EMAIL` | 寄信（註冊驗證信、告警信）；會驗證伺服器憑證，見下方 [SMTP over TLS](#smtp-over-tls)；`SMTP_HOST` 或 `EMAILS_FROM_EMAIL` 留空時平台不寄信，信箱註冊與更換信箱都不能用；範本預設只供本機開發的 MailCatcher，`.env` 明寫 `SMTP_HOST=mailcatcher`、`SMTP_PORT=1025`、`SMTP_TLS=False`、`SMTP_SSL=False` 與 `EMAILS_FROM_EMAIL=noreply@example.com`，不是 `local` 時主機是 `mailcatcher` 視同未設定寄信 |
+| `SMTP_*`、`EMAILS_FROM_EMAIL` | 寄信（註冊驗證信、告警信）；會驗證伺服器憑證，見下方 [SMTP over TLS](#smtp-over-tls)；`SMTP_HOST` 或 `EMAILS_FROM_EMAIL` 留空時平台不寄信，信箱註冊與更換信箱都不能用；範本預設把信送到 MailCatcher，只供本機開發，`.env` 明寫 `SMTP_HOST=mailcatcher`、`SMTP_PORT=1025`、`SMTP_TLS=False`、`SMTP_SSL=False` 與 `EMAILS_FROM_EMAIL=noreply@example.com`，不是 `local` 時主機是 `mailcatcher` 視同未設定寄信 |
 | `GOOGLE_CLIENT_ID` | Google OAuth Client ID，建置前端映像時也會帶入；哪些 Google 帳號能登入由 Google Cloud「目標對象」決定，詳見[註冊設定與 Google 登入](/zh-TW/guides/registration-and-google-login) |
 | `TURNSTILE_SITE_KEY`、`TURNSTILE_SECRET_KEY` | 密碼／LDAP 登入與註冊頁的 Cloudflare Turnstile；兩個都填才啟用 |
 | `LDAP_CA_CERT_FILE` | LDAP/AD over TLS 的 CA，見下方 |

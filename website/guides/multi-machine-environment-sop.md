@@ -41,7 +41,7 @@ General research-type machines use the separate resource request flow and are no
 
 | User-facing term | System model | Definition | Visible to students? |
 | --- | --- | --- | --- |
-| Template / base image | `VMTemplate`, or a PVE VM / LXC image not registered as a template | A single source machine with the OS and tools already installed, used as the source of environment machines | Templates are private by default; only those set to "Visible to Everyone" appear in the student request form |
+| Template / base image | `VMTemplate`, or an LXC image not registered as a template | A single source machine with the OS and tools already installed, used as the source of environment machines | Templates are private by default; only those set to "Visible to Everyone" appear in the student request form |
 | Teaching environment | `CourseEnvironment` | A reusable set of one to three fixed machines plus their connections and published services | Name, description and machine roles are visible |
 | Environment version | `CourseEnvironmentVersion` | The machines, specifications and topology locked at publish time | Version number is visible; not modifiable |
 | Quick practice environment | A published environment with `usage_scope = quick_practice` or `both` | A short-lived multi-machine environment any signed-in user can launch | Visible and launchable |
@@ -163,7 +163,7 @@ An environment offered for quick practice is visible to every signed-in user; it
 ### 7.3 Add machines
 
 1. Add one to three VMs / LXCs.
-2. For each machine, choose a ready template the environment's owner can see, or a base image. The machine type must match the template.
+2. For each machine, choose a ready template the environment's owner can see; an LXC can also use an LXC image. The machine type must match the template.
 3. Set the machine name and role, for example "Web", "Database", "Client".
 4. Set CPU, RAM and disk; the disk cannot be smaller than the source.
 5. Confirm that the total resources of the set fit the platform capacity, which is checked when a student launches or a class is set up. The machines do not count towards the students' personal quotas.

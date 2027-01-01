@@ -110,7 +110,7 @@ export default {
         await s.fill(inputs.nth(9), "gw.ntubcloud.tw");
         await s.fill(d.locator("textarea"), "192.168.100.0/24\n140.131.0.0/16");
         await s.shot(4, [
-          field(s, "VLAN ID", "VLAN ID"), field(s, "Main system IP", "主系統 IP"), field(s, "DNS Servers", "DNS Servers"),
+          field(s, "VLAN ID", "VLAN ID"), field(s, "Main system IP", "主系統 IP"), field(s, "DNS Servers", "DNS 伺服器"),
           field(s, "External port pool: start", "對外 port 配號池：起始"), field(s, "External port pool: end", "對外 port 配號池：結束"),
           field(s, "Public entry host", "對外入口主機"), field(s, "Default Blocked Subnets", "預設封鎖網段"),
         ]);
@@ -135,7 +135,7 @@ export default {
         await s.click(edit, { wait: 600 });
         const d = dialog(s);
         await s.fill(d.locator("input").nth(6), "140.131.1.1,1.1.1.1");
-        await s.shot(2, [field(s, "DNS Servers", "DNS Servers"), d.getByRole("button", { name: s.t("Update Config", "更新設定") })]);
+        await s.shot(2, [field(s, "DNS Servers", "DNS 伺服器"), d.getByRole("button", { name: s.t("Update Config", "更新設定") })]);
         await s.shot(3, field(s, "Subnet CIDR", "子網 CIDR"));
         await s.fill(d.locator("textarea"), "192.168.100.0/24\n140.131.0.0/16\n10.99.0.0/16");
         // The long error toast, wider and right of the title, over the stat cards.

@@ -56,7 +56,7 @@ The AI check asks LiteLLM using the restricted runtime key (`LITELLM_RUNTIME_API
 
 The same problem has to show up in **two consecutive rounds** before an alert is opened (this absorbs a worker starting late during deployment or a brief PVE blip); it resolves automatically once the problem disappears, and the cooldown is the same "Cooldown (minutes)" setting as for resource alerts. A round whose status cannot be determined (`unknown` / `pending`) is not recovery: an alert already open stays open until a later round actually shows the problem gone.
 
-**When the database is down, or the whole backend is down, the alert itself can neither be written nor emailed**. When the database is down the "System health" card cannot show it either: `/monitoring/system-health` authenticates by looking the user up in the database, so the card only reports that it could not refresh and the current state cannot be confirmed; while the backend is still running, the Grafana "SkyLab 平台" (platform) dashboard still shows the database outage. If you need one, point any external probing service on another machine at `/api/v1/utils/health-check/ready` (anything other than 200 means unhealthy).
+**When the database is down, or the whole backend is down, the alert itself can neither be written nor emailed**. When the database is down the "System health" card cannot show it either: `/monitoring/system-health` authenticates by looking the user up in the database, so the card only reports that it could not refresh and the current state cannot be confirmed; while the backend is still running, the Grafana "SkyLab 平台" (platform) dashboard still shows the database outage. When the whole backend is down, the same dashboard shows the backend as stopped (its `up{job="skylab-backend"}` panel). No notification is sent in either case; if you need one, point any external probing service on another machine at `/api/v1/utils/health-check/ready` (anything other than 200 means unhealthy).
 
 ### Request ID
 
@@ -174,7 +174,18 @@ SkyLab administrators get the Admin role of Grafana's main organization, which c
    - `INFLUXDB_ADMIN_PASSWORD`: replace with a unique password (not the `changethis-*` example); InfluxDB refuses to start bound to a non-loopback address while it is still the example or empty
    - `INFLUXDB_ADMIN_TOKEN`: replace with a long random string (`openssl rand -hex 32`)
    - `INFLUXDB_BIND_ADDRESS`: the SkyLab host IP reachable from the PVE nodes (or `0.0.0.0`); the default binds only 127.0.0.1
-   If the `influxdb-data` volume was already initialized, editing `.env` does not change the password or token stored in it: InfluxDB only reads the `DOCKER_INFLUXDB_INIT_*` values on first setup. Keep `INFLUXDB_BIND_ADDRESS` at `127.0.0.1`, then use the `influx` CLI inside the container to create a new operator token, delete the old token (`influx auth delete`) and reset the admin password (`influx user password`); only then change `.env` and rebind. Alternatively, delete the `influxdb-data` volume and reinitialize from scratch (existing metrics are lost).
+
+   If the `influxdb-data` volume was already initialized, editing `.env` does not change the password or token stored in it: InfluxDB only reads the `DOCKER_INFLUXDB_INIT_*` values on first setup. Keep `INFLUXDB_BIND_ADDRESS` at `127.0.0.1` and run the following commands in order, noting the old operator token ID from the first command and the new token from the second:
+
+   ```bash
+   docker compose exec influxdb influx auth list
+   docker compose exec influxdb influx auth create --org skylab --operator --description "skylab admin"
+   docker compose exec influxdb influx config set --config-name default --token <new token>
+   docker compose exec influxdb influx user password --name admin
+   docker compose exec influxdb influx auth delete --id <old token id>
+   ```
+
+   The container's CLI authenticates with the old token saved in the `influxdb-config` volume, so switch it to the new token with `influx config set` before deleting the old token; otherwise the remaining commands have no permission. Only after these commands, edit `.env`: set `INFLUXDB_ADMIN_TOKEN` to the new token just created (not a separately generated `openssl` value, because Grafana's data source connects with this variable) and `INFLUXDB_ADMIN_PASSWORD` to the new password, then run `docker compose --profile monitoring up -d influxdb grafana`. Alternatively, delete both the `influxdb-data` and `influxdb-config` volumes and reinitialize from scratch (existing metrics are lost). Deleting only `influxdb-data` leaves the CLI configuration named `default` in `influxdb-config`, and the official entrypoint's `influx setup` then fails with `config name "default" already exists`, leaving the container restarting.
 2. `docker compose --profile monitoring up -d influxdb`
 3. **Create a PVE-only, write-only token** (never put the admin token on PVE):
    ```bash

@@ -90,7 +90,8 @@ src/pages/personal/resources/
 | `--color-text-primary` | 標題、強調文字 |
 | `--color-text-secondary` | 次要文字 |
 | `--color-text-muted` | 輔助說明、placeholder |
-| `--color-text-on-primary` | 主色背景上的文字（白） |
+| `--color-text-on-primary` | 主色背景上的文字（白色，主色偏亮時為深墨色） |
+| `--color-text-on-danger` | 紅色（危險）背景上的文字（固定白色） |
 
 #### 邊框與互動
 | 變數 | 用途 |

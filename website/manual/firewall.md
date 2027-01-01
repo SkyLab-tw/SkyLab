@@ -88,7 +88,7 @@ To change search engine indexing later, click the line from **Internet** to the 
 2. Click the edit button beside one of its ports. The dialog opens with that port's current settings.
 3. Change the URL, the external port, or how the service is published, then save. Only that one port's publication changes; the other ports on the line are untouched.
 
-If applying the new settings fails, the platform tries to restore the original service instead of leaving the port unpublished.
+If applying the new settings fails, the platform tries to restore the original service to avoid leaving the port unpublished.
 
 The same edit button appears in the resource detail page's firewall card for a machine you can manage.
 

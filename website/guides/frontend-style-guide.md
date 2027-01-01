@@ -90,7 +90,8 @@ Always look up and reuse what is already defined in `_variables.scss` (spacing, 
 | `--color-text-primary` | Headings, emphasised text |
 | `--color-text-secondary` | Secondary text |
 | `--color-text-muted` | Helper text, placeholders |
-| `--color-text-on-primary` | Text on a primary-colour background (white) |
+| `--color-text-on-primary` | Text on a primary-colour background (white; dark ink when the primary colour is light) |
+| `--color-text-on-danger` | Text on a danger-colour (red) background (always white) |
 
 #### Borders and interaction
 | Variable | Purpose |

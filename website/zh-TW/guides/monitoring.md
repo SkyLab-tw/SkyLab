@@ -56,7 +56,7 @@ AI 的檢查是後端用受限的 runtime key（`LITELLM_RUNTIME_API_KEY`，不�
 
 同一個問題要**連續兩輪**都出現才開告警（吸收部署時 worker 晚起、PVE 瞬斷）；問題消失就自動解除；冷卻期和資源告警共用同一個「冷卻期（分鐘）」設定。某一輪狀態查不到（unknown／pending）不算恢復：已開啟的告警會保留，直到後續某一輪確認問題消失才解除。
 
-**資料庫掛掉、或整個 backend 掛掉時，告警本身寫不進去也寄不出去**。資料庫掛掉時「系統健康」卡也看不到資料庫中斷：`/monitoring/system-health` 要先查資料庫做登入驗證，取不到資料，卡片只會標示無法更新、無法判斷；後端還在跑時，Grafana 的「SkyLab 平台」儀表板仍看得到資料庫掛掉。需要時可以在另一台機器用任何外部探測服務監看 `/api/v1/utils/health-check/ready`（非 200 即異常）。
+**資料庫掛掉、或整個 backend 掛掉時，告警本身寫不進去也寄不出去**。資料庫掛掉時「系統健康」卡也看不到資料庫中斷：`/monitoring/system-health` 要先查資料庫做登入驗證，取不到資料，卡片只會標示無法更新、無法判斷；後端還在跑時，Grafana 的「SkyLab 平台」儀表板仍看得到資料庫掛掉；整個 backend 掛掉時，同一個儀表板會顯示 backend 停止。這兩種情況都不會主動通知；需要時可以在另一台機器用任何外部探測服務監看 `/api/v1/utils/health-check/ready`（非 200 即異常）。
 
 ### Request ID
 
@@ -172,7 +172,18 @@ SkyLab 管理員在 Grafana 主組織裡的角色是 Admin，儀表板、資料�
    - `INFLUXDB_ADMIN_PASSWORD`：換成唯一的密碼（不要留 `changethis-*` 範例值）；綁到非 loopback 位址時仍是範例值或留空，InfluxDB 會拒絕啟動
    - `INFLUXDB_ADMIN_TOKEN`：換成隨機長字串（`openssl rand -hex 32`）
    - `INFLUXDB_BIND_ADDRESS`：PVE 節點連得到的 SkyLab 主機 IP（或 `0.0.0.0`），預設只綁 127.0.0.1
-   如果 `influxdb-data` volume 已經初始化過，改 `.env` 不會更換裡面存的密碼與 token：InfluxDB 只在第一次啟動時讀 `DOCKER_INFLUXDB_INIT_*`。先讓 `INFLUXDB_BIND_ADDRESS` 維持 `127.0.0.1`，在容器內用 `influx` CLI 建立新的 operator token、刪除舊 token（`influx auth delete`）並重設管理員密碼（`influx user password`），之後才能改 `.env` 並重新綁定位址。也可以刪掉 `influxdb-data` volume 重新初始化（會失去既有指標）。
+
+   如果 `influxdb-data` volume 已經初始化過，改 `.env` 不會更換裡面存的密碼與 token：InfluxDB 只在第一次啟動時讀 `DOCKER_INFLUXDB_INIT_*` 的值。先讓 `INFLUXDB_BIND_ADDRESS` 維持 `127.0.0.1`，依序執行下列指令，並記下第一個指令列出的舊 operator token ID 與第二個指令建立的新 token：
+
+   ```bash
+   docker compose exec influxdb influx auth list
+   docker compose exec influxdb influx auth create --org skylab --operator --description "skylab admin"
+   docker compose exec influxdb influx config set --config-name default --token <new token>
+   docker compose exec influxdb influx user password --name admin
+   docker compose exec influxdb influx auth delete --id <old token id>
+   ```
+
+   容器內的 CLI 用 `influxdb-config` volume 裡存的舊 token 認證，所以要先用 `influx config set` 換成新 token，再刪除舊 token；否則後面的指令都沒有權限。這些指令執行完之後才改 `.env`：把 `INFLUXDB_ADMIN_TOKEN` 填剛建立的新 token（不要另用 `openssl` 產生，因為 Grafana 的資料來源用這個變數連線），`INFLUXDB_ADMIN_PASSWORD` 填新密碼，然後執行 `docker compose --profile monitoring up -d influxdb grafana`。也可以把 `influxdb-data` 與 `influxdb-config` 兩個 volume 都刪掉重新初始化（會失去既有指標）。只刪 `influxdb-data` 會讓 `influxdb-config` 裡留著名為 `default` 的 CLI 設定，官方 entrypoint 的 `influx setup` 會以 `config name "default" already exists` 失敗，容器會一直重啟。
 2. `docker compose --profile monitoring up -d influxdb`
 3. **建立 PVE 專用、只能寫入的 token**（不要把 admin token 放到 PVE）：
    ```bash
