@@ -4,6 +4,7 @@ import styles from "./RequestFormPage.module.scss";
 import i18n from "../../../i18n";
 import { LayoutContext } from "../../../layout/layoutContext";
 import { useAuth } from "../../../contexts/AuthContext";
+import { useUnsavedChangesOptional } from "../../../contexts/UnsavedChangesContext";
 import { useToast } from "../../../hooks/useToast";
 import { useQueryView } from "../../../hooks/useQueryLoadState";
 import { VmRequestsService } from "../../../services/vmRequests";
@@ -1087,9 +1088,27 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
     return () => registerSurface("request-form", null);
   }, [registerSurface]);
 
-  function handleBack() {
+  /* 填了一半就離開會整張丟掉：點側欄、站內連結、返回、取消或重新整理都先問一次。
+     規格會隨配額與範本自動調整，所以只動過規格不算填過。 */
+  const unsaved = useUnsavedChangesOptional();
+  const hasDraft = aiPrefilled || osChosen || Boolean(
+    form.hostname.trim() || form.reason.trim() || form.username || form.password
+    || form.start_at || form.end_at,
+  );
+  useEffect(() => {
+    unsaved?.setDirty(hasDraft);
+    return () => unsaved?.setDirty(false);
+  }, [hasDraft, unsaved]);
+
+  function closeForm() {
+    unsaved?.setDirty(false);
     setClosing(true);
     setTimeout(onBack, 180);
+  }
+
+  async function handleBack() {
+    if (unsaved && !(await unsaved.confirmLeave())) return;
+    closeForm();
   }
 
   /* ── Validation ── */
@@ -1288,7 +1307,7 @@ export default function RequestFormPage({ onBack, className, initialPrefill = nu
       toast.success(t(autoApproved
         ? "RequestFormPage.submitSuccessImmediate"
         : "RequestFormPage.submitSuccess"));
-      handleBack();
+      closeForm();
     } catch (err) {
       toast.error(err?.message ?? t("RequestFormPage.submitFailed"));
     } finally {

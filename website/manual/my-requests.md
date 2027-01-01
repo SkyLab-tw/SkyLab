@@ -24,7 +24,7 @@ Class and course machines are assigned by your teacher; you do not request them 
 
 1. Click **Request Resource** at the top right (or **Request Now** when you have no requests yet). **Request Resource** on My Resources opens the same form.
 2. The **Request VM / Container** form opens, with a summary card on the right that updates as you fill it.
-3. To leave without submitting, click **Back** or **Cancel**.
+3. To leave without submitting, click **Back** or **Cancel**. If you have already filled something in, SkyLab asks before discarding it; leaving through the sidebar or reloading the page asks as well.
 
 ![Open the request form (numbers match the steps above)](/manual-shots/en/my-requests/s01.webp)
 
