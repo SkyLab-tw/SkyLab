@@ -810,7 +810,7 @@ export default function AdminPage() {
     if (res.failed > 0) {
       const lines = res.results
         .filter((r) => !r.ok)
-        .map((r) => `${userDisplayName(r.item)}: ${r.error?.message ?? t("AdminPage.toastDeleteFailed")}`);
+        .map((r) => `${userDisplayName(r.item)}: ${r.error?.message || t("AdminPage.toastDeleteFailed")}`);
       toast.error(t("AdminPage.batchFailedKeptToast", { label, succeeded: res.succeeded, failed: res.failed }) + "\n" + lines.join("\n"));
     }
     selection.replace(res.results.filter((r) => !r.ok).map((r) => r.item.id));

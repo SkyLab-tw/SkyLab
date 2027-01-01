@@ -190,4 +190,52 @@ describe("AdminPage batch delete", () => {
     expect(mocks.toast.error).toHaveBeenCalledTimes(1);
     expect(mocks.toast.error.mock.calls[0][0]).toContain("user-t1: teacher t1 has class records");
   });
+
+  test("多種不同錯誤：仍持有資源與教師班級錯誤同時出現在 toast", async () => {
+    await renderWith([user("me"), user("a"), user("t1", "teacher")]);
+    await act(async () => { checkboxOf("user-a").click(); });
+    await act(async () => { checkboxOf("user-t1").click(); });
+    await flush();
+
+    mocks.confirm.mockResolvedValue(true);
+    deleteWithErrors({
+      a: "still owns resources",
+      t1: "teacher t1 has class records",
+    });
+    await act(async () => { buttonByText("AdminPage.delete").click(); });
+    await flush();
+
+    expect(host.textContent).toContain("user-a");
+    expect(host.textContent).toContain("user-t1");
+    expect(host.textContent).toContain("AdminPage.selectedCount:2");
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+    const errorText = mocks.toast.error.mock.calls[0][0];
+    expect(errorText).toContain("user-a: still owns resources");
+    expect(errorText).toContain("user-t1: teacher t1 has class records");
+  });
+
+  test("錯誤無訊息時顯示 AdminPage.toastDeleteFailed 後援", async () => {
+    await renderWith([user("me"), user("a"), user("b")]);
+    await act(async () => { checkboxOf("user-a").click(); });
+    await act(async () => { checkboxOf("user-b").click(); });
+    await flush();
+
+    mocks.confirm.mockResolvedValue(true);
+    mocks.deleteUser.mockImplementation(async (id) => {
+      if (id === "a") throw new Error("");
+      throw {};
+    });
+    await act(async () => { buttonByText("AdminPage.delete").click(); });
+    await flush();
+
+    expect(host.textContent).toContain("user-a");
+    expect(host.textContent).toContain("user-b");
+    expect(host.textContent).toContain("AdminPage.selectedCount:2");
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+    expect(mocks.toast.error).toHaveBeenCalledTimes(1);
+    const errorText = mocks.toast.error.mock.calls[0][0];
+    expect(errorText).toContain("user-a: AdminPage.toastDeleteFailed");
+    expect(errorText).toContain("user-b: AdminPage.toastDeleteFailed");
+  });
 });
