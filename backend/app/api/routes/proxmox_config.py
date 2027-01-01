@@ -331,6 +331,26 @@ def _failed_node_warnings(failed_nodes: dict[str, str]) -> list[str]:
     ]
 
 
+def _changed_host_warnings(
+    changed_hosts: dict[str, tuple[str, str]],
+) -> list[str]:
+    """把同步改掉的節點位址整理成給管理員看的警告訊息。
+
+    節點名稱排序後輸出，帶上舊位址與新位址；呼叫端把這些放進回應的
+    ``warnings`` 並寫進稽核。位址變動不是 Storage 讀取失敗，不可混進
+    失敗節點的計數裡。
+    """
+    return [
+        t(
+            "proxmoxConfig.syncNodeAddressChanged",
+            node=name,
+            old=old_host,
+            new=new_host,
+        )
+        for name, (old_host, new_host) in sorted(changed_hosts.items())
+    ]
+
+
 def _reuses_stored_password_elsewhere(existing, updates: dict) -> bool:
     """改了連線目標（host／port／user）或弱化 TLS 驗證，卻沒重新輸入密碼。
 
@@ -823,6 +843,7 @@ def sync_connection(
         result = connection_sync_service.sync_connection_inventory(session, conn)
         saved_nodes, storage_count = result
         failed_nodes = getattr(result, "failed_nodes", None) or {}
+        changed_hosts = getattr(result, "changed_hosts", None) or {}
     except ValueError as e:
         return ConnectionSyncResult(
             success=False, connection_id=connection_id, nodes=[],
@@ -836,6 +857,7 @@ def sync_connection(
         )
 
     warnings = _failed_node_warnings(failed_nodes)
+    warnings.extend(_changed_host_warnings(changed_hosts))
     invalidate_proxmox_client()
     audit_service.log_action(
         session=session,
@@ -848,6 +870,15 @@ def sync_connection(
                 f"; {len(failed_nodes)} node(s) with storage errors: "
                 f"{', '.join(sorted(failed_nodes))}"
                 if failed_nodes
+                else ""
+            )
+            + (
+                f"; {len(changed_hosts)} node(s) with address changes: "
+                + ", ".join(
+                    f"{name} {old} -> {new}"
+                    for name, (old, new) in sorted(changed_hosts.items())
+                )
+                if changed_hosts
                 else ""
             )
         ),
@@ -888,6 +919,8 @@ def sync_now(
     total_storages = 0
     errors: list[str] = []
     warnings: list[str] = []
+    storage_error_count = 0
+    changed_host_entries: list[tuple[str, str, str]] = []
     for connection_id, conn_name in connection_refs:
         try:
             conn = proxmox_connection_repo.get_connection(session, connection_id)
@@ -903,8 +936,14 @@ def sync_now(
             total_storages += storage_count
             # 部分失敗（個別節點讀不到 Storage）不算整條連線失敗：
             # 收進 warnings 讓管理員知道哪些節點還沒有 Storage 紀錄
-            warnings.extend(
-                _failed_node_warnings(getattr(result, "failed_nodes", None) or {})
+            failed_nodes = getattr(result, "failed_nodes", None) or {}
+            warnings.extend(_failed_node_warnings(failed_nodes))
+            storage_error_count += len(failed_nodes)
+            changed_hosts = getattr(result, "changed_hosts", None) or {}
+            warnings.extend(_changed_host_warnings(changed_hosts))
+            changed_host_entries.extend(
+                (name, old, new)
+                for name, (old, new) in sorted(changed_hosts.items())
             )
         except ValueError as e:
             session.rollback()
@@ -926,8 +965,17 @@ def sync_now(
             f"Sync-now: {len(all_nodes)} nodes, "
             f"{total_storages} storages, {len(errors)} errors"
             + (
-                f", {len(warnings)} node(s) with storage errors"
-                if warnings
+                f", {storage_error_count} node(s) with storage errors"
+                if storage_error_count
+                else ""
+            )
+            + (
+                f", {len(changed_host_entries)} node(s) with address changes: "
+                + ", ".join(
+                    f"{name} {old} -> {new}"
+                    for name, old, new in changed_host_entries
+                )
+                if changed_host_entries
                 else ""
             )
         ),

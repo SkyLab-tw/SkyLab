@@ -1071,6 +1071,41 @@ def test_sync_connection_reports_failed_nodes_as_warnings(monkeypatch, audits) -
     assert "1 node(s) with storage errors: pve2" in audits.audit[0]["details"]
 
 
+def test_sync_connection_reports_changed_hosts_as_warnings(monkeypatch, audits) -> None:
+    """節點位址變動要進 warnings 並在稽核另外寫一段，不可混進 Storage
+    錯誤的計數裡；位址變動依節點名稱排序。"""
+    from app.services.proxmox.connection_sync_service import SyncInventoryResult
+
+    _connection_repo(monkeypatch, _conn())
+    monkeypatch.setattr(
+        routes.connection_sync_service,
+        "sync_connection_inventory",
+        lambda session, conn: SyncInventoryResult(
+            [_node("a"), _node("b", 2)],
+            3,
+            failed_nodes={"pve2": "595 No route to host"},
+            changed_hosts={
+                "pve2": ("10.0.0.2", "10.0.0.22"),
+                "pve1": ("10.0.0.1", "10.0.0.11"),
+            },
+        ),
+    )
+
+    result = routes.sync_connection(1, SESSION, ADMIN)
+
+    assert result.success is True
+    assert len(result.warnings) == 3
+    assert "pve2" in result.warnings[0] and "595 No route to host" in result.warnings[0]
+    assert "pve1" in result.warnings[1] and "10.0.0.1" in result.warnings[1]
+    assert "10.0.0.11" in result.warnings[1]
+    assert "pve2" in result.warnings[2] and "10.0.0.22" in result.warnings[2]
+    details = audits.audit[0]["details"]
+    assert "1 node(s) with storage errors: pve2" in details
+    assert "2 node(s) with storage errors" not in details
+    assert "address changes" in details
+    assert "pve1" in details and "pve2" in details
+
+
 # ---------------------------------------------------------------------------
 # connection create/update guards
 # ---------------------------------------------------------------------------
@@ -1381,6 +1416,35 @@ def test_sync_now_reports_failed_nodes_as_warnings(monkeypatch, audits) -> None:
     assert "pve2" in result.warnings[0]
     assert "timeout" in result.warnings[0]
     assert "1 node(s) with storage errors" in audits.audit[0]["details"]
+
+
+def test_sync_now_reports_changed_hosts_as_warnings(monkeypatch, audits) -> None:
+    """sync-now 的位址變動也要進 warnings，稽核的 storage 錯誤計數
+    不可把位址變動算進去。"""
+    from app.services.proxmox.connection_sync_service import SyncInventoryResult
+
+    _all_connections(monkeypatch, [_conn(1, name="ok")])
+    monkeypatch.setattr(
+        routes.connection_sync_service,
+        "sync_connection_inventory",
+        lambda session, conn: SyncInventoryResult(
+            [_node("a")],
+            3,
+            failed_nodes={"pve2": "timeout"},
+            changed_hosts={"pve1": ("10.0.0.1", "10.0.0.11")},
+        ),
+    )
+
+    result = routes.sync_now(SESSION, ADMIN)
+
+    assert result.success is True
+    assert len(result.warnings) == 2
+    assert "pve2" in result.warnings[0] and "timeout" in result.warnings[0]
+    assert "pve1" in result.warnings[1] and "10.0.0.11" in result.warnings[1]
+    details = audits.audit[0]["details"]
+    assert "1 node(s) with storage errors" in details
+    assert "2 node(s) with storage errors" not in details
+    assert "address changes" in details
 
 
 def test_sync_now_all_failed(monkeypatch, audits) -> None:

@@ -1014,7 +1014,7 @@
   "SettingsPage.toastStorageUpdated": "{{storage}} updated",
   "SettingsPage.toastStorageUpdatedMultiNode": "{{storage}} updated (applied to {{count}} nodes)",
   "SettingsPage.toastSyncComplete": "Sync complete: nodes: {{nodes}}, storage: {{storage}}",
-  "SettingsPage.toastSyncPartial": "Sync complete: nodes: {{nodes}}, storage: {{storage}}, but storage could not be read for the following nodes:\n{{warnings}}",
+  "SettingsPage.toastSyncPartial": "Sync complete: nodes: {{nodes}}, storage: {{storage}}. Please note:\n{{warnings}}",
   "SettingsPage.toastSyncFailed": "Sync failed",
   "SettingsPage.toastSyncTimeout": "Sync timed out: the backend may still be syncing, so the connection list was refreshed. Please check nodes and storage again shortly.",
   "SettingsPage.resetNodeHostKey": "Reset Host Key",

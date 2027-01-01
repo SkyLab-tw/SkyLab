@@ -1001,7 +1001,7 @@
   "SettingsPage.toastStorageUpdated": "{{storage}} を更新しました",
   "SettingsPage.toastStorageUpdatedMultiNode": "{{storage}} を更新しました（{{count}} ノードに適用）",
   "SettingsPage.toastSyncComplete": "同期完了：ノード {{nodes}}、Storage {{storage}}",
-  "SettingsPage.toastSyncPartial": "同期完了：ノード {{nodes}}、Storage {{storage}}。ただし、次のノードの Storage を読み取れませんでした：\n{{warnings}}",
+  "SettingsPage.toastSyncPartial": "同期完了：ノード {{nodes}}、Storage {{storage}}。ただし、注意すべき事項があります：\n{{warnings}}",
   "SettingsPage.toastSyncFailed": "同期に失敗しました",
   "SettingsPage.toastSyncTimeout": "同期がタイムアウトしました。バックエンドでは同期が続行している可能性があるため、接続一覧を更新しました。しばらくしてからノードと Storage を確認してください。",
   "SettingsPage.resetNodeHostKey": "Host Key をリセット",

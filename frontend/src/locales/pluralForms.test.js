@@ -70,7 +70,7 @@ test("label-style counts given without a count never render a plural noun when t
   expect(i18n.getFixedT("en", "system")("SettingsPage.toastSyncComplete", { nodes: 1, storage: 1 }))
     .toBe("Sync complete: nodes: 1, storage: 1");
   expect(i18n.getFixedT("en", "system")("SettingsPage.toastSyncPartial", { nodes: 1, storage: 1, warnings: "n1" }))
-    .toBe("Sync complete: nodes: 1, storage: 1, but storage could not be read for the following nodes:\nn1");
+    .toBe("Sync complete: nodes: 1, storage: 1. Please note:\nn1");
   expect(i18n.getFixedT("en", "ai")("AiApiPage.recordsPaginationInfo", { total: 1 })).toBe("Records: 1");
   expect(i18n.getFixedT("en", "ai")("AiApiPage.recordsPaginationInfo", { total: 5 })).toBe("Records: 5");
 });

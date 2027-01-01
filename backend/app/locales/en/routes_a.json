@@ -22,6 +22,7 @@
   "proxmoxConfig.connectionFailed": "Connection failed. Please check the settings and credentials.",
   "proxmoxConfig.syncFailed": "Sync failed. Please check the connection settings.",
   "proxmoxConfig.syncNodeStorageFailed": "Failed to read storage for node {node}: {error}",
+  "proxmoxConfig.syncNodeAddressChanged": "Node {node}'s address changed from {old} to {new} (as reported by PVE); if this address is unreachable from SkyLab, the API will fall back to the connection's host, but features that require SSH to the node will be unavailable",
   "proxmoxConfig.nodeHostKeyReset": "Cleared the SSH host key for node {node} ({host}); it will be recorded again on the next connection.",
   "proxmoxConfig.notConfigured": "Proxmox connection has not been configured yet",
   "proxmoxConfig.connectionSyncFailed": "Sync failed for connection \"{name}\"",

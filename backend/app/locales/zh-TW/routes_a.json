@@ -22,6 +22,7 @@
   "proxmoxConfig.connectionFailed": "連線失敗，請檢查設定與憑證",
   "proxmoxConfig.syncFailed": "同步失敗，請確認連線設定",
   "proxmoxConfig.syncNodeStorageFailed": "節點 {node} 的 Storage 讀取失敗：{error}",
+  "proxmoxConfig.syncNodeAddressChanged": "節點 {node} 的位址由 {old} 改為 {new}（以 PVE 回報的為準）；這個位址若從 SkyLab 連不到，API 會改走連線設定的主機，但需要 SSH 到節點的功能無法使用",
   "proxmoxConfig.nodeHostKeyReset": "已清除節點 {node}（{host}）的 SSH host key，下次連線會重新記錄",
   "proxmoxConfig.notConfigured": "尚未設定 Proxmox 連線資訊",
   "proxmoxConfig.connectionSyncFailed": "連線「{name}」同步失敗",

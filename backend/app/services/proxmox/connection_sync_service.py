@@ -117,14 +117,17 @@ class SyncInventoryResult(tuple):
 
     保持 ``(saved_nodes, storage_count)`` 的二元組解包相容；讀不到 storage
     的節點放在 ``failed_nodes``（節點名稱 → 錯誤訊息），呼叫端可以據此把
-    部分失敗回報給管理員，而不是只看到「同步完成」。
+    部分失敗回報給管理員，而不是只看到「同步完成」。位址變動的節點放在
+    ``changed_hosts``（節點名稱 → (舊位址, 新位址)），呼叫端據此提示
+    管理員同步改了節點位址。
     """
 
-    def __new__(cls, saved_nodes, storage_count, failed_nodes=None):
+    def __new__(cls, saved_nodes, storage_count, failed_nodes=None, changed_hosts=None):
         instance = super().__new__(cls, (saved_nodes, storage_count))
         instance.saved_nodes = saved_nodes
         instance.storage_count = storage_count
         instance.failed_nodes = dict(failed_nodes or {})
+        instance.changed_hosts = dict(changed_hosts or {})
         return instance
 
 
@@ -173,9 +176,11 @@ def sync_connection_inventory(
     saved_nodes = proxmox_node_repo.upsert_nodes(
         session, node_dicts, connection_id=conn.id
     )
+    changed_hosts: dict[str, tuple[str, str]] = {}
     for node in saved_nodes:
         previous_host = previous_hosts.get(node.name)
         if previous_host is not None and previous_host != node.host:
+            changed_hosts[node.name] = (previous_host, node.host)
             forget_host_key(previous_host)
 
     client = open_client(
@@ -219,4 +224,6 @@ def sync_connection_inventory(
         scope_node_names=all_node_names - failed_node_names,
         shared_settings_node_names=all_node_names,
     )
-    return SyncInventoryResult(saved_nodes, len(saved_storages), failed_nodes)
+    return SyncInventoryResult(
+        saved_nodes, len(saved_storages), failed_nodes, changed_hosts
+    )

@@ -322,9 +322,51 @@ def _connect_proxmox(connection_id: _ClientKey) -> tuple[ProxmoxAPI, str]:
                 )
                 update_node_online(node.id, False)
 
-        detail = str(last_error) if last_error else (
-            "TCP connection failed for " + ", ".join(unreachable)
-        )
+        # 節點全部失敗的原因只組一次：改走連線主機成功時的 WARNING
+        # 與失敗時的 ERROR 都用同一份，管理員才看得出是連不到、
+        # 還是連得到但登入／TLS 失敗。
+        if last_error is not None and unreachable:
+            node_failure_detail = (
+                "TCP connection failed for "
+                + ", ".join(unreachable)
+                + f"; last error: {last_error}"
+            )
+        elif last_error is not None:
+            node_failure_detail = str(last_error)
+        else:
+            node_failure_detail = (
+                "TCP connection failed for " + ", ".join(unreachable)
+            )
+
+        # 節點位址都連不到時，連線設定的主機（同步就是經它連通的）可能
+        # 仍連得到：cfg.host 不在已試過的節點位址裡時再試一次。節點位址
+        # 全部是叢集內部網路、SkyLab 連不到的情況靠這條路徑補救。
+        fallback_error: Exception | None = None
+        fallback_unreachable = False
+        if cfg.host not in {node.host for node in nodes}:
+            if not _tcp_ping(cfg.host, cfg.port):
+                fallback_unreachable = True
+            else:
+                try:
+                    client = try_connect(cfg.host, cfg)
+                except Exception as exc:
+                    fallback_error = exc
+                else:
+                    logger.warning(
+                        "No Proxmox node address is available for "
+                        "connection %s (%s); falling back to configured host %s",
+                        cfg.connection_name or cfg.host,
+                        node_failure_detail,
+                        cfg.host,
+                    )
+                    _watch_connection_errors(connection_id, client, cfg.api_timeout)
+                    return client, cfg.host
+
+        detail = node_failure_detail
+        if fallback_error is not None:
+            detail = f"{detail}; configured host {cfg.host}: {fallback_error}"
+        elif fallback_unreachable:
+            detail = f"{detail}; configured host {cfg.host} is unreachable"
         # 節點名稱與內網 IP 只寫日誌，對外只回通用訊息。
         logger.error(
             "All Proxmox nodes are unavailable for connection %s: %s",

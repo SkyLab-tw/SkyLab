@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -173,6 +174,230 @@ def test_connect_fails_over_after_api_error_then_reports_last_error(
     assert "10.0.0.12" not in str(exc_info.value)
     assert "401 auth failed" not in str(exc_info.value)
     assert online == [(1, False), (2, False)]
+
+
+def test_connect_falls_back_to_configured_host_when_all_nodes_unreachable(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    ha_nodes = [
+        SimpleNamespace(id=1, name="pve1", host="10.0.0.11", port=8006),
+        SimpleNamespace(id=2, name="pve2", host="10.0.0.12", port=8006),
+    ]
+    pings: list[tuple[str, int]] = []
+    connects: list[str] = []
+    online: list[tuple[int, bool]] = []
+    fake = _FakeProxmoxClient()
+    original_request = fake._store["session"].request
+    monkeypatch.setattr(client, "get_proxmox_settings", lambda _cid=None: _settings())
+    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: ha_nodes)
+
+    def _ping(host: str, port: int) -> bool:
+        pings.append((host, port))
+        return host == "10.0.0.1"
+
+    def _connect(host: str, _cfg: Any) -> Any:
+        connects.append(host)
+        return fake
+
+    monkeypatch.setattr(client, "_tcp_ping", _ping)
+    monkeypatch.setattr(client, "try_connect", _connect)
+    monkeypatch.setattr(
+        client, "update_node_online", lambda nid, ok: online.append((nid, ok))
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.infrastructure.proxmox.client"):
+        result, host = client._connect_proxmox(1)
+
+    assert (result, host) == (fake, "10.0.0.1")
+    assert pings == [("10.0.0.11", 8006), ("10.0.0.12", 8006), ("10.0.0.1", 8006)]
+    assert connects == ["10.0.0.1"]
+    assert online == [(1, False), (2, False)]
+    assert fake._store["session"].request != original_request
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+    ]
+    fallback_warnings = [
+        message for message in warnings if "falling back to configured host" in message
+    ]
+    assert len(fallback_warnings) == 1
+    assert "No Proxmox node address is available" in fallback_warnings[0]
+    assert "pve1 (10.0.0.11)" in fallback_warnings[0]
+    assert "pve2 (10.0.0.12)" in fallback_warnings[0]
+    assert "10.0.0.1" in fallback_warnings[0]
+
+
+def test_connect_fallback_warning_reports_last_error_when_nodes_reachable(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # 節點 TCP 連得到、但登入失敗時，改走連線主機的警告不可說節點
+    # 位址連不到；要把最後一個錯誤記進去，管理員才分得清是登入或
+    # TLS 問題。
+    ha_nodes = [
+        SimpleNamespace(id=1, name="pve1", host="10.0.0.11", port=8006),
+        SimpleNamespace(id=2, name="pve2", host="10.0.0.12", port=8006),
+    ]
+    fake = _FakeProxmoxClient()
+    monkeypatch.setattr(client, "get_proxmox_settings", lambda _cid=None: _settings())
+    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: ha_nodes)
+    monkeypatch.setattr(client, "_tcp_ping", lambda _h, _p: True)
+
+    def _connect(host: str, _cfg: Any) -> Any:
+        if host == "10.0.0.1":
+            return fake
+        raise RuntimeError(f"401 auth failed on {host}")
+
+    monkeypatch.setattr(client, "try_connect", _connect)
+    monkeypatch.setattr(client, "update_node_online", lambda _nid, _ok: None)
+
+    with caplog.at_level(logging.WARNING, logger="app.infrastructure.proxmox.client"):
+        result, host = client._connect_proxmox(1)
+
+    assert (result, host) == (fake, "10.0.0.1")
+    fallback_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+        and "falling back to configured host" in record.getMessage()
+    ]
+    assert len(fallback_warnings) == 1
+    assert "No Proxmox node address is available" in fallback_warnings[0]
+    assert "401 auth failed on 10.0.0.12" in fallback_warnings[0]
+    assert "unreachable" not in fallback_warnings[0]
+
+
+def test_connect_fallback_warning_reports_unreachable_and_last_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # 一台連不到、一台連得到但登入失敗時，警告要同時帶上連不到的
+    # 清單與最後一個錯誤。
+    ha_nodes = [
+        SimpleNamespace(id=1, name="pve1", host="10.0.0.11", port=8006),
+        SimpleNamespace(id=2, name="pve2", host="10.0.0.12", port=8006),
+    ]
+    fake = _FakeProxmoxClient()
+    monkeypatch.setattr(client, "get_proxmox_settings", lambda _cid=None: _settings())
+    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: ha_nodes)
+    monkeypatch.setattr(client, "_tcp_ping", lambda host, _p: host != "10.0.0.11")
+
+    def _connect(host: str, _cfg: Any) -> Any:
+        if host == "10.0.0.1":
+            return fake
+        raise RuntimeError(f"TLS verification failed on {host}")
+
+    monkeypatch.setattr(client, "try_connect", _connect)
+    monkeypatch.setattr(client, "update_node_online", lambda _nid, _ok: None)
+
+    with caplog.at_level(logging.WARNING, logger="app.infrastructure.proxmox.client"):
+        result, host = client._connect_proxmox(1)
+
+    assert (result, host) == (fake, "10.0.0.1")
+    fallback_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+        and "falling back to configured host" in record.getMessage()
+    ]
+    assert len(fallback_warnings) == 1
+    assert "pve1 (10.0.0.11)" in fallback_warnings[0]
+    assert "TLS verification failed on 10.0.0.12" in fallback_warnings[0]
+
+
+def test_connect_does_not_retry_configured_host_already_tried_as_node(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ha_nodes = [
+        SimpleNamespace(id=1, name="pve1", host="10.0.0.1", port=8006),
+    ]
+    pings: list[tuple[str, int]] = []
+    connects: list[str] = []
+    monkeypatch.setattr(client, "get_proxmox_settings", lambda _cid=None: _settings())
+    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: ha_nodes)
+    monkeypatch.setattr(
+        client,
+        "_tcp_ping",
+        lambda host, port: pings.append((host, port)) or True,
+    )
+
+    def _connect(host: str, _cfg: Any) -> Any:
+        connects.append(host)
+        raise RuntimeError(f"auth failed on {host}")
+
+    monkeypatch.setattr(client, "try_connect", _connect)
+    monkeypatch.setattr(client, "update_node_online", lambda _nid, _ok: None)
+
+    with pytest.raises(ProxmoxError):
+        client._connect_proxmox(1)
+
+    assert pings == [("10.0.0.1", 8006)]
+    assert connects == ["10.0.0.1"]
+
+
+def test_connect_fallback_ping_failure_reports_configured_host(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    ha_nodes = [
+        SimpleNamespace(id=1, name="pve1", host="10.0.0.11", port=8006),
+    ]
+    connects: list[str] = []
+    monkeypatch.setattr(
+        client,
+        "get_proxmox_settings",
+        lambda _cid=None: _settings(host="pve-entry.example"),
+    )
+    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: ha_nodes)
+    monkeypatch.setattr(client, "_tcp_ping", lambda _h, _p: False)
+
+    def _connect(host: str, _cfg: Any) -> Any:
+        connects.append(host)
+        return _FakeProxmoxClient()
+
+    monkeypatch.setattr(client, "try_connect", _connect)
+    monkeypatch.setattr(client, "update_node_online", lambda _nid, _ok: None)
+
+    with (
+        caplog.at_level(logging.ERROR, logger="app.infrastructure.proxmox.client"),
+        pytest.raises(ProxmoxError),
+    ):
+        client._connect_proxmox(1)
+
+    assert connects == []
+    errors = [
+        record.getMessage() for record in caplog.records if record.levelname == "ERROR"
+    ]
+    assert any("pve-entry.example" in message for message in errors)
+
+
+def test_connect_fallback_connect_failure_reports_configured_host(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    ha_nodes = [
+        SimpleNamespace(id=1, name="pve1", host="10.0.0.11", port=8006),
+    ]
+    connects: list[str] = []
+    monkeypatch.setattr(client, "get_proxmox_settings", lambda _cid=None: _settings())
+    monkeypatch.setattr(client, "get_nodes_for_ha", lambda _cid=None: ha_nodes)
+    monkeypatch.setattr(client, "_tcp_ping", lambda host, _p: host == "10.0.0.1")
+
+    def _connect(host: str, _cfg: Any) -> Any:
+        connects.append(host)
+        raise RuntimeError(f"auth failed on {host}")
+
+    monkeypatch.setattr(client, "try_connect", _connect)
+    monkeypatch.setattr(client, "update_node_online", lambda _nid, _ok: None)
+
+    with (
+        caplog.at_level(logging.ERROR, logger="app.infrastructure.proxmox.client"),
+        pytest.raises(ProxmoxError),
+    ):
+        client._connect_proxmox(1)
+
+    assert connects == ["10.0.0.1"]
+    errors = [
+        record.getMessage() for record in caplog.records if record.levelname == "ERROR"
+    ]
+    assert any("10.0.0.1" in message for message in errors)
 
 
 def test_connect_probes_connection_port_not_stale_node_port(

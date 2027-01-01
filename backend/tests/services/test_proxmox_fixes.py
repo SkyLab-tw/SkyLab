@@ -443,6 +443,69 @@ def test_sync_connection_inventory_forgets_host_key_when_node_host_changes(
     assert forgotten == ["10.0.0.1"]
 
 
+def test_sync_inventory_result_changed_hosts_defaults_to_empty() -> None:
+    result = connection_sync_service.SyncInventoryResult([], 0)
+    assert result.failed_nodes == {}
+    assert result.changed_hosts == {}
+    assert tuple(result) == ([], 0)
+
+
+def test_sync_connection_inventory_reports_changed_hosts(monkeypatch) -> None:
+    """節點位址變動要記在回傳值的 changed_hosts；第一次出現的節點與
+    位址沒變的節點不算變動。"""
+    nodes = [
+        SimpleNamespace(name="pve1", host="10.0.0.9"),
+        SimpleNamespace(name="pve2", host="10.0.0.2"),
+        SimpleNamespace(name="pve3", host="10.0.0.3"),
+    ]
+    monkeypatch.setattr(
+        connection_sync_service, "forget_host_key", lambda _host: None
+    )
+    monkeypatch.setattr(
+        connection_sync_service, "resolve_verify", lambda *a, **k: True
+    )
+    monkeypatch.setattr(
+        connection_sync_service, "fetch_cluster_nodes", lambda **k: []
+    )
+    monkeypatch.setattr(
+        connection_sync_service.proxmox_connection_repo,
+        "get_decrypted_password", lambda conn: "x",
+    )
+    monkeypatch.setattr(
+        connection_sync_service.proxmox_node_repo,
+        "get_all_nodes",
+        lambda session, **kw: [
+            SimpleNamespace(name="pve1", host="10.0.0.1"),
+            SimpleNamespace(name="pve2", host="10.0.0.2"),
+        ],
+    )
+    monkeypatch.setattr(
+        connection_sync_service.proxmox_node_repo,
+        "upsert_nodes", lambda *a, **k: nodes,
+    )
+    monkeypatch.setattr(
+        connection_sync_service, "list_node_storages", lambda client, name: []
+    )
+    monkeypatch.setattr(
+        connection_sync_service.proxmox_storage_repo,
+        "upsert_storages", lambda *a, **k: [],
+    )
+    conn = SimpleNamespace(
+        id=1, host="pve.example", port=8006, user="root@pam", verify_ssl=True,
+        ca_cert=None, api_timeout=5,
+    )
+
+    with patch.object(connection_sync_service, "open_client", MagicMock()):
+        result = connection_sync_service.sync_connection_inventory(
+            MagicMock(), conn  # type: ignore[arg-type]
+        )
+
+    saved_nodes, count = result
+    assert saved_nodes == nodes
+    assert count == 0
+    assert result.changed_hosts == {"pve1": ("10.0.0.1", "10.0.0.9")}
+
+
 def test_sync_connection_inventory_keeps_nodes_when_cluster_status_fails(
     monkeypatch,
 ) -> None:

@@ -22,6 +22,7 @@
   "proxmoxConfig.connectionFailed": "接続に失敗しました。設定と認証情報を確認してください。",
   "proxmoxConfig.syncFailed": "同期に失敗しました。接続設定を確認してください。",
   "proxmoxConfig.syncNodeStorageFailed": "ノード {node} の Storage 読み取りに失敗しました：{error}",
+  "proxmoxConfig.syncNodeAddressChanged": "ノード {node} のアドレスが {old} から {new} に変更されました（PVE の報告に合わせています）。SkyLab からこのアドレスに接続できない場合、API は接続設定のホストを使いますが、ノードへの SSH が必要な機能は使えません",
   "proxmoxConfig.nodeHostKeyReset": "ノード {node}（{host}）の SSH host key を削除しました。次回接続時に再度記録されます。",
   "proxmoxConfig.notConfigured": "Proxmox 接続がまだ設定されていません",
   "proxmoxConfig.connectionSyncFailed": "接続「{name}」の同期に失敗しました",

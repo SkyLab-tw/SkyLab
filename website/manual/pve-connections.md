@@ -120,7 +120,7 @@ A disabled node shows **Disabled** and "Not accepting new VMs (existing VMs unaf
 | Default Node | Node used preferentially when none is specified | Optional |
 | Enable this connection | Whether the connection is in use | Shown as **Enabled** or **Disabled** in the list. For what happens to its machines while it is disabled, see [Limits and behaviour to know](#limits-and-behaviour-to-know) |
 | Set as default connection | Makes this the default connection | Only one default |
-| Node Host / Port | Node address written by sync from PVE; read-only in the edit window | Only updated by sync; the port follows the parent connection's settings, so changing the connection's port takes effect only after syncing again |
+| Node Host / Port | Node address written by sync from PVE; read-only in the edit window | Only updated by sync; the port follows the parent connection's settings, so changing the connection's port takes effect only after syncing again. When an address changes, the sync result warns about it; if all node addresses are unreachable, the platform falls back to the connection's host, but features that need SSH to a node (those that run commands inside LXC containers, such as resetting a container password) still require the node address to be reachable |
 | Node Priority | Tie-breaker between nodes | A whole number from 1 to 10; lower wins; only used when placement scores are close; default 5 |
 
 Each connection row shows the name (with a **Default** tag for the default connection), `host:port · API user`, the **Enabled** or **Disabled** state and the number of synced nodes. Each node row shows the node name (with a **Primary Node** tag where applicable), `host:port · Priority`, and **Online** or **Offline**.
