@@ -144,6 +144,18 @@ def test_collect_samples_tags_connection_by_node() -> None:
     assert (2, "vm", "100", "cpu") in keyed
 
 
+def test_cooldown_is_per_connection() -> None:
+    recent = ConnAlert(
+        connection_id=1,
+        target="100",
+        metric="cpu",
+        created_at=NOW - timedelta(minutes=10),
+        resolved_at=NOW - timedelta(minutes=5),
+    )
+    decision = evaluate([_vm(95.0, 1), _vm(95.0, 2)], [recent], FakeConfig(), NOW)
+    assert [s.connection_id for s in decision.new_alerts] == [2]
+
+
 def test_legacy_null_alert_still_resolves_once_samples_carry_connection() -> None:
     """升級前對不到連線的告警：樣本帶了連線後仍會解除，也不會再開重複的一筆。"""
     legacy = ConnAlert(
@@ -251,3 +263,20 @@ def test_inactive_node_targets_are_per_connection() -> None:
         complete=True,
         node_connections={"pve1": 1},
     ) == {(2, "pve1")}
+
+
+def test_evaluate_resolves_inactive_node_alert() -> None:
+    alert = ConnAlert(
+        connection_id=None,
+        scope="node",
+        target="pve3",
+        metric="disk",
+        created_at=NOW - timedelta(hours=1),
+    )
+    decision = evaluate(
+        [], [alert], FakeConfig(), NOW, inactive_node_targets={(None, "pve3")}
+    )
+    assert decision.resolved_targets == [(None, "pve3", "disk")]
+
+    # 沒收到 inactive 訊息時樣本缺漏不解除
+    assert evaluate([], [alert], FakeConfig(), NOW).resolved_targets == []

@@ -37,6 +37,7 @@ from app.domain.resource_markers import (
 )
 from app.infrastructure.ai import VLLMRequestProfile
 from app.models.user import UserRole
+from app.services.monitoring import ai_metrics
 from tests.utils.sqlite import sqlite_engine
 
 MODEL = "test-model"
@@ -408,6 +409,27 @@ async def test_a_full_answer_does_not_excuse_a_real_tool_error(use_model: Any) -
     )
     assert len(model.calls) == 2
     assert response.reply == "到「防火牆」頁設定。"
+
+
+async def test_unknown_tools_and_ids_come_back_as_errors_not_exceptions(
+    use_model: Any,
+) -> None:
+    model = use_model(
+        call(
+            ("delete_everything", {"confirm": True}),
+            ("read_help", {"page_ids": ["does-not-exist"]}),
+            ("start_flow", {"flow_id": "open_class"}),
+        ),
+        say("我沒辦法做這件事。"),
+    )
+    response = await service.chat(_request("把我的機器都刪掉"), _user())
+
+    assert response.reply == "我沒辦法做這件事。"
+    assert response.degraded is False
+    results = model.tool_results(1)
+    assert len(results) == 3
+    assert all(set(result) == {"error"} for result in results)
+    assert response.flow is None and response.pages == []
 
 
 async def test_point_at_lights_up_a_step_the_page_reported(use_model: Any) -> None:
@@ -1184,11 +1206,46 @@ async def test_every_model_call_and_the_guard_are_accounted_for(
     assert record.call_request_ids == request_ids
 
 
+def test_usage_types_are_known_to_the_metrics_layer() -> None:
+    """不在白名單裡的類型在 Prometheus 上會被併成 other，用量頁就分不出是助手。"""
+    assert (CALL_AI_ASSISTANT, CALL_AI_ASSISTANT_ADHERENCE) == (
+        "ai_assistant",
+        "ai_assistant_adherence",
+    )
+    assert {"ai_assistant", "ai_assistant_adherence"} <= ai_metrics.REQUEST_TYPES
+    # 2026-11 之前的紀錄仍用這幾個類型
+    assert {
+        "ai_nav",
+        "ai_help",
+        "contextual_help_adherence",
+    } <= ai_metrics.REQUEST_TYPES
+
+
 # ------------------------------------------------------------ 前文
 
 
 def _messages(*turns: tuple[str, str]) -> list[AssistantMessage]:
     return [AssistantMessage(role=role, content=text) for role, text in turns]
+
+
+def test_history_merges_same_role_runs_and_starts_with_the_user() -> None:
+    """有些模型的聊天範本要求 user／assistant 嚴格交替。"""
+    history = service._history(
+        _messages(
+            ("assistant", "歡迎"),
+            ("assistant", "有什麼可以幫忙"),
+            ("user", "我要申請機器"),
+            ("user", "要有 GPU"),
+            ("assistant", "好的"),
+            ("assistant", "申請已送出…"),
+            ("user", "然後呢"),
+        )
+    )
+    assert history == [
+        {"role": "user", "content": "我要申請機器\n\n要有 GPU"},
+        {"role": "assistant", "content": "好的\n\n申請已送出…"},
+        {"role": "user", "content": "然後呢"},
+    ]
 
 
 def test_history_skips_blank_messages() -> None:
@@ -1405,6 +1462,37 @@ def test_teacher_and_admin_turns_widen_step_by_step() -> None:
         id=uuid.uuid4(), role=UserRole.student, is_superuser=True
     )
     assert service._build_turn(_request("嗨"), superuser).role is UserRole.admin
+
+
+def test_claiming_to_be_on_an_admin_page_reveals_nothing() -> None:
+    """學生把管理頁的路徑與 id 送上來：只說這一頁沒有說明，不把說明放進提示詞。"""
+    admin_page = next(
+        (
+            s
+            for s in get_surfaces_for_user(_user(UserRole.admin))
+            if s.id == "pve-connections"
+        ),
+        None,
+    )
+    assert admin_page is not None
+    screen = {
+        "path": "/pve-connections",
+        "surface_id": "pve-connections",
+        "state": {"pve.host": {"value": "10.0.0.1"}},
+        "guide_steps": [{"id": "0", "title": "連線清單"}],
+    }
+    turn = service._build_turn(_request("這頁怎麼用", screen=screen), _user())
+    assert turn.surface is None
+    assert "使用者在 /pve-connections，這一頁沒有登錄說明。" in turn.system_prompt
+    assert admin_page.purpose not in turn.system_prompt
+    assert "10.0.0.1" not in turn.system_prompt
+    assert turn.toolbox.guide_steps == ()
+
+    as_admin = service._build_turn(
+        _request("這頁怎麼用", screen=screen), _user(UserRole.admin)
+    )
+    assert as_admin.surface is admin_page
+    assert admin_page.purpose in as_admin.system_prompt
 
 
 def test_screen_state_enters_the_prompt_without_secrets() -> None:

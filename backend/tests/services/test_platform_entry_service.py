@@ -207,6 +207,12 @@ def test_load_entry_ignores_sessions_that_return_other_objects() -> None:
     assert platform_entry_service.load_entry(SimpleNamespace()) is None
 
 
+def test_platform_domain_stays_reserved_while_disabled() -> None:
+    session = _Session(_config(enabled=False))
+    assert platform_entry_service.is_platform_domain(session, "SkyLab.example.com.") is True
+    assert platform_entry_service.is_platform_domain(session, "other.example.com") is False
+
+
 def test_check_domain_availability_rejects_platform_domain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -615,6 +621,29 @@ def test_save_points_dns_to_gateway_after_nginx_is_ready(harness: _Harness, dns:
     assert result.dns_proxied is False
 
 
+def test_save_leaves_dns_to_admin_when_domain_is_outside_cloudflare(
+    harness: _Harness, dns: _Dns
+) -> None:
+    result = platform_entry_service.save_config(
+        _Session(), _update(domain="skylab.campus.edu.tw")
+    )
+
+    assert dns.events == ["sync"]
+    assert dns.tracked == []
+    assert result.dns_managed is False
+
+
+def test_save_leaves_dns_to_admin_when_cloudflare_is_not_configured(
+    harness: _Harness, dns: _Dns
+) -> None:
+    dns.configured = False
+
+    result = platform_entry_service.save_config(_Session(), _update())
+
+    assert dns.events == ["sync"]
+    assert result.dns_managed is False
+
+
 def test_save_restores_config_and_nginx_when_dns_fails(harness: _Harness, dns: _Dns) -> None:
     dns.upsert_error = BadRequestError("conflicting CNAME")
     session = _Session(_config(domain="old.example.com", upstream_host="192.168.100.9"))
@@ -858,6 +887,23 @@ def test_platform_dns_record_refuses_foreign_record_of_other_type(cf_client: Any
     assert client.created == []
     assert client.updated == []
     assert client.deleted == []
+
+
+def test_platform_dns_record_replaces_own_record_of_other_type(cf_client: Any) -> None:
+    """預設 DNS 目標從 CNAME 改成 A：自己先前建的 CNAME 先刪，否則 Cloudflare 不給建。"""
+    client, existing = cf_client
+    existing.append(_record("rec-1", type_="CNAME", content="gw.example.com"))
+
+    cloudflare_service.upsert_platform_dns_record(
+        session=object(),  # type: ignore[arg-type]
+        zone_id=_ZONE,
+        domain="skylab.example.com",
+        proxied=False,
+        managed_record_id="rec-1",
+    )
+
+    assert client.deleted == ["rec-1"]
+    assert client.created[0]["type"] == "A"
 
 
 def test_platform_dns_record_refuses_duplicate_same_type_records(cf_client: Any) -> None:

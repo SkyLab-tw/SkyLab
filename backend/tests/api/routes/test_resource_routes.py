@@ -321,6 +321,35 @@ def test_vm_request_advise_returns_engine_result(
     assert advisor.advise.call_args.kwargs["memory"] == 2048
 
 
+def test_list_my_vm_requests_passes_admin_viewer_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_service = MagicMock()
+    monkeypatch.setattr(vm_requests_route, "vm_request_service", request_service)
+    session = MagicMock()
+
+    admin = SimpleNamespace(id=uuid.uuid4(), role="admin")
+    assert (
+        vm_requests_route.list_my_vm_requests(
+            session=session, current_user=admin, skip=0, limit=10
+        )
+        is request_service.list_by_user.return_value
+    )
+    assert request_service.list_by_user.call_args.kwargs["is_admin_viewer"] is True
+
+    student = SimpleNamespace(id=uuid.uuid4(), role="student")
+    vm_requests_route.list_my_vm_requests(
+        session=session, current_user=student, skip=0, limit=10
+    )
+    assert request_service.list_by_user.call_args.kwargs["is_admin_viewer"] is False
+
+    teacher = SimpleNamespace(id=uuid.uuid4(), role="teacher")
+    vm_requests_route.list_my_vm_requests(
+        session=session, current_user=teacher, skip=0, limit=10
+    )
+    assert request_service.list_by_user.call_args.kwargs["is_admin_viewer"] is False
+
+
 def test_vm_request_routes_delegate_to_services(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

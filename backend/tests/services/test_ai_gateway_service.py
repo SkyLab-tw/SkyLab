@@ -722,6 +722,51 @@ def test_list_all_requests_preloads_user_and_reviewer() -> None:
         engine.dispose()
 
 
+def test_review_approval_for_deleted_applicant_is_actionable() -> None:
+    engine = _sqlite_engine()
+    try:
+        with Session(engine) as session:
+            applicant = _sqlite_user("deleted-applicant@example.com")
+            reviewer = _sqlite_user("reviewer2@example.com", role=UserRole.admin)
+            session.add_all([applicant, reviewer])
+            session.commit()
+            request = AIAPIRequest(
+                user_id=applicant.id,
+                purpose="已刪除申請人的待審申請說明文字",
+                api_key_name="deleted-key",
+                duration="30d",
+            )
+            session.add(request)
+            session.commit()
+            applicant.deleted_at = datetime.now(UTC)
+            applicant.is_active = False
+            session.add(applicant)
+            session.commit()
+
+            with pytest.raises(BadRequestError):
+                svc.review_request(
+                    session=session,
+                    request_id=request.id,
+                    review_data=AIAPIRequestReview(status=AIAPIRequestStatus.approved),
+                    reviewer=reviewer,
+                )
+            session.rollback()
+            assert (
+                session.get(AIAPIRequest, request.id).status  # type: ignore[union-attr]
+                == AIAPIRequestStatus.pending
+            )
+
+            rejected = svc.review_request(
+                session=session,
+                request_id=request.id,
+                review_data=AIAPIRequestReview(status=AIAPIRequestStatus.rejected),
+                reviewer=reviewer,
+            )
+            assert rejected.status == AIAPIRequestStatus.rejected
+    finally:
+        engine.dispose()
+
+
 def test_list_all_requests_marks_deleted_applicant() -> None:
     """待審清單要標示申請人帳號已刪除的申請：還在清單裡，但看得出只能駁回。"""
     engine = _sqlite_engine()

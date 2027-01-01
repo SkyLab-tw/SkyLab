@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -65,6 +66,16 @@ def test_txt_record_does_not_conflict(env: SimpleNamespace) -> None:
     result = rps.check_domain_availability(None, "app.example.com")
     assert result.available is True
     assert result.reason is None
+
+
+def test_own_record_excluded_on_update(env: SimpleNamespace) -> None:
+    own_id = uuid.uuid4()
+    env.own_rule = SimpleNamespace(id=own_id, cloudflare_record_id="r1")
+    env.records = [_record("r1", "app.example.com", "A")]
+    result = rps.check_domain_availability(
+        None, "app.example.com", exclude_rule_id=own_id
+    )
+    assert result.available is True
 
 
 def test_multi_level_prefix_is_invalid(

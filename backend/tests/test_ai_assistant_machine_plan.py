@@ -36,6 +36,39 @@ def _plan(arguments: dict[str, Any], lang: str = "zh-TW"):
 # ------------------------------------------------------------ 還缺哪一項
 
 
+def test_nothing_known_asks_what_the_machine_is_for() -> None:
+    plan = _plan({})
+    assert (plan.status, plan.answered, plan.total) == ("ask", 0, 4)
+    assert plan.question is not None
+    assert plan.question.key == "purpose"
+    assert plan.question.text == translate("aiAssistant.plan.purpose.question", "zh-TW")
+    assert plan.question.options == [
+        option.strip()
+        for option in translate("aiAssistant.plan.purpose.options", "zh-TW").split("|")
+    ]
+    assert len(plan.question.options) >= 3
+    assert plan.facts.model_dump() == {
+        "purpose": None,
+        "gpu": None,
+        "display": None,
+        "duration": None,
+        "inferred": [],
+    }
+
+
+def test_everything_known_is_ready_without_a_question() -> None:
+    plan = _plan(_FULL)
+    assert (plan.status, plan.answered, plan.total) == ("ready", 4, 4)
+    assert plan.question is None
+    assert plan.facts.model_dump() == {
+        "purpose": "架 Flask 網站做專題",
+        "gpu": "不需要 GPU",
+        "display": "Linux 指令列就好",
+        "duration": "30天",
+        "inferred": [],
+    }
+
+
 def test_plan_keys_cover_every_fact() -> None:
     assert PLAN_KEYS == ("purpose", "gpu", "display", "duration")
     assert _plan({}).total == len(PLAN_KEYS)
@@ -138,6 +171,10 @@ def test_every_question_exists_in_every_language(lang: str, key: str) -> None:
     if lang != "zh-TW":
         assert plan.question.text != chinese.text
         assert plan.question.options != chinese.options
+
+
+def test_unknown_language_falls_back_to_the_default() -> None:
+    assert _plan({}, "fr").question == _plan({}, "zh-TW").question
 
 
 # ------------------------------------------------------------ 推薦規劃讀得懂

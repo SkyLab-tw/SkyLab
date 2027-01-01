@@ -511,6 +511,24 @@ def test_dismiss_reports_a_machine_whose_state_cannot_be_read(
 # ─── 停權：機器要真的停著 ────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize(("rtype", "halted"), [("qemu", "paused"), ("lxc", "stopped")])
+def test_ban_halts_a_machine_that_was_started_again(
+    session: Session, owner: User, admin: User, pve: FakePve, rtype: str, halted: str
+) -> None:
+    """事件寫著已暫停，但管理員在審核前把它開起來過：停權不能讓它繼續跑。"""
+    incident = _suspend(session, pve, rtype)
+    _power(session, pve, "start", admin)
+    assert pve.power == "running"
+
+    result = _ban(session, incident, admin)
+
+    assert pve.power == halted
+    assert pve.config["onboot"] == 0
+    assert result.review_note is None
+    session.refresh(owner)
+    assert owner.is_active is False
+
+
 @pytest.mark.usefixtures("owner")
 @pytest.mark.parametrize(
     ("rtype", "power"), [("qemu", "paused"), ("qemu", "stopped"), ("lxc", "stopped")]

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -274,6 +275,27 @@ def test_machine_from_a_template_without_cloud_init_keeps_its_network(
     # 登記之後從平台開機也不能補上
     firewall_service.ensure_firewall_enabled(NODE, VMID, "qemu")
     assert firewall.ipsets == {}
+
+
+@pytest.mark.parametrize("path", ["create_directly", "create_from_request"])
+@pytest.mark.parametrize(
+    "leftover", [None, True, False], ids=["none", "had", "had-not"]
+)
+def test_unregistered_source_is_reported_as_unknown(
+    lab: Lab, caplog: pytest.LogCaptureFixture, path: str, leftover: bool | None
+) -> None:
+    """一般映像、原生 PVE 範本；已刪除的範本只是 VMID 剛好相同，也不能拿來回答。"""
+    if leftover is not None:
+        lab.register_template(leftover, VMTemplateStatus.deleted)
+    with caplog.at_level(logging.WARNING):
+        getattr(lab, path)()
+
+    assert lab.told == [None]
+    assert lab.firewalls[VMID].ipsets == {}
+    assert any(
+        str(VMID) in record.getMessage() and FILTER in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_template_that_lost_cloud_init_while_the_clone_was_queued(lab: Lab) -> None:

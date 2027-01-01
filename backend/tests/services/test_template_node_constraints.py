@@ -110,6 +110,17 @@ GPU_VOLID = "ISO:vztmpl/ubuntu-22.04-standard-GPU_22.04-1_amd64.tar.zst"
 
 class TestAllowedTemplateNodes:
 
+    def test_lxc_template_restricted_to_visible_nodes(self, monkeypatch):
+        monkeypatch.setattr(
+            placement_support.proxmox_service,
+            "get_lxc_template_node_map",
+            lambda: {VOLID: {"pve202"}},
+        )
+        request = PlacementRequest(resource_type="lxc", ostemplate=VOLID)
+        assert placement_support.allowed_template_nodes_for_request(request) == {
+            "pve202"
+        }
+
 
     def test_vm_template_not_found_returns_empty(self, monkeypatch):
         def _missing(template_id):

@@ -145,6 +145,19 @@ def test_enqueue_exclusive_rejects_machine_being_converted_to_template(
         assert enqueued == []
 
 
+@pytest.mark.parametrize("ok", [True, False])
+def test_audit_task_writes_in_own_session(
+    monkeypatch: pytest.MonkeyPatch, ok: bool
+) -> None:
+    audits: list[dict[str, Any]] = []
+    monkeypatch.setattr(svc, "Session", lambda _engine: _FakeSession())
+    monkeypatch.setattr(svc.audit_service, "log_action", lambda **kw: audits.append(kw))
+    svc._audit_task(150, USER.id, action="backup_create", ok=ok, detail="done")
+    assert audits[0]["action"] == "backup_create"
+    assert audits[0]["details"] == "done"
+    assert audits[0]["user_id"] == USER.id
+
+
 def test_audit_task_swallows_db_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     def _boom(_engine: Any) -> Any:
         raise RuntimeError("db down")

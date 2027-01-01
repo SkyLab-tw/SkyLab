@@ -352,6 +352,25 @@ def test_get_gpu_node_counts_all_connections_down_raises_for_mapping(
     assert gpu_service._gpu_node_counts_cache == {}
 
 
+def test_get_gpu_node_counts_all_connections_down_returns_empty_without_mapping(
+    monkeypatch, caplog
+) -> None:
+    """不指定 mapping 時全部讀不到仍回空字典供選節點用，但要記 ERROR 並不寫快取。"""
+    import logging
+
+    monkeypatch.setattr(gpu_service, "iter_connection_clients", _clients("a"))
+    monkeypatch.setattr(gpu_service, "list_connection_keys", lambda: ["a"])
+
+    def list_maps(_proxmox):
+        raise RuntimeError("no quorum")
+
+    monkeypatch.setattr(gpu_service, "list_pci_mappings", list_maps)
+    with caplog.at_level(logging.ERROR, logger=gpu_service.__name__):
+        assert gpu_service.get_gpu_node_counts() == {}
+    assert any("no quorum" in record.getMessage() for record in caplog.records)
+    assert gpu_service._gpu_node_counts_cache == {}
+
+
 def test_get_gpu_node_counts_unyielded_connections_count_as_failures(monkeypatch) -> None:
     """連不上而被 iter_connection_clients 略過的連線，要算成讀取失敗。"""
     from app.infrastructure.proxmox import operations
@@ -679,6 +698,19 @@ def _install_mapping_admin_world(
     return deleted, created
 
 
+def test_mapping_detail_needs_only_its_own_connection(monkeypatch) -> None:
+    mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
+    _install_mapping_admin_world(
+        monkeypatch,
+        mappings={"client-a": mapping},
+        unavailable={"client-b"},
+    )
+
+    assert gpu_service.get_gpu_mapping("gpu0", node="pve-a").id == "gpu0"
+    with pytest.raises(ProxmoxError):
+        gpu_service.get_gpu_mapping("gpu0", node="pve-b")
+
+
 def test_mapping_create_rejects_cross_connection_entries(monkeypatch) -> None:
     _deleted, created = _install_mapping_admin_world(monkeypatch, mappings={})
 
@@ -692,6 +724,27 @@ def test_mapping_create_rejects_cross_connection_entries(monkeypatch) -> None:
             ],
         )
     assert created == []
+
+
+def test_mapping_delete_rejects_duplicate_ownership(monkeypatch) -> None:
+    mapping = {"id": "gpu0", "map": ["node=pve-a,path=0000:01:00.0"]}
+    deleted, _created = _install_mapping_admin_world(
+        monkeypatch, mappings={"client-a": mapping, "client-b": mapping}
+    )
+
+    with pytest.raises(ConflictError):
+        gpu_service.delete_gpu_mapping("gpu0", node="pve-a")
+    assert deleted == []
+
+
+def test_mapping_delete_uses_the_explicit_owner_scope(monkeypatch) -> None:
+    mapping = {"id": "gpu0", "map": ["node=pve-b,path=0000:02:00.0"]}
+    deleted, _created = _install_mapping_admin_world(
+        monkeypatch, mappings={"client-b": mapping}
+    )
+
+    gpu_service.delete_gpu_mapping("gpu0", node="pve-b")
+    assert deleted == ["client-b"]
 
 
 def test_scan_usage_map_no_qemu_targets(monkeypatch) -> None:
@@ -870,6 +923,21 @@ def test_strict_scan_unlisted_connection_without_node_records_spares_other_conne
 _WITH_UNASSIGNED = {**_CONNECTION_NODES, None: {"old1", "old2"}}
 
 
+def test_strict_scan_unassigned_nodes_are_unknown_when_any_connection_listed_nothing(
+    monkeypatch,
+) -> None:
+    """節點紀錄沒有歸屬連線的舊節點（``connection_id`` 是 NULL）不知道在哪條連線
+    上：有連線列不出機器時，這些節點全部算讀不到；不在紀錄裡的節點連同它們
+    一起算（``free_slots_by_node`` 的候選就是這一組）。"""
+    _two_connections(monkeypatch, failing=("a",), nodes=_WITH_UNASSIGNED)
+
+    assert gpu_service.usage_unreadable_nodes("old1") == frozenset({"old1", "old2"})
+    assert gpu_service.usage_unreadable_nodes("pve9") == frozenset(
+        {"pve9", "old1", "old2"}
+    )
+    assert gpu_service.usage_unreadable_nodes("pve3") == frozenset()
+
+
 def test_strict_scan_unassigned_nodes_are_fine_when_every_connection_listed(
     monkeypatch,
 ) -> None:
@@ -896,6 +964,49 @@ def _unknown_status_scan(monkeypatch, config) -> None:
 
 def _logged(caplog, level: str) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.levelname == level]
+
+
+def test_scan_reads_config_of_unknown_status_vms(monkeypatch, caplog) -> None:
+    """狀態 unknown 的 VM 照樣讀設定：讀得到就計入用量，節點不算讀不到，也不記
+    日誌（非嚴格呼叫端的用量和以前一樣）。"""
+    read: list[int] = []
+
+    def config(proxmox, node, vmid):
+        read.append(vmid)
+        return {"hostpci0": "mapping=gpu0"}
+
+    _unknown_status_scan(monkeypatch, config)
+    with caplog.at_level("WARNING", logger=gpu_service.__name__):
+        scan = gpu_service._scan_usage_map()
+
+    assert sorted(read) == [100, 300, 301]
+    assert sorted(item.vmid for item in scan.usage["gpu0"]) == [100, 300, 301]
+    assert scan.unreadable_nodes == frozenset()
+    assert _logged(caplog, "WARNING") == []
+    assert _logged(caplog, "ERROR") == []
+
+
+def test_scan_unknown_status_read_failure_warns_without_error(
+    monkeypatch, caplog
+) -> None:
+    """狀態 unknown 又讀不到設定（多半是節點離線）：節點算讀不到，整次掃描合併
+    成一則 WARNING，沒有 ERROR。"""
+
+    def config(proxmox, node, vmid):
+        if vmid == 100:
+            return {"hostpci0": "mapping=gpu0"}
+        raise RuntimeError("595 no route to host")
+
+    _unknown_status_scan(monkeypatch, config)
+    with caplog.at_level("WARNING", logger=gpu_service.__name__):
+        scan = gpu_service._scan_usage_map()
+
+    assert scan.unreadable_nodes == frozenset({"pve2"})
+    assert [item.vmid for item in scan.usage["gpu0"]] == [100]
+    warnings = _logged(caplog, "WARNING")
+    assert len(warnings) == 1
+    assert "300@pve2" in warnings[0] and "301@pve2" in warnings[0]
+    assert _logged(caplog, "ERROR") == []
 
 
 def test_scan_read_failures_log_warning_and_error_by_status(

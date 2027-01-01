@@ -201,3 +201,33 @@ def test_get_resource_logs_admin_sees_all_records_unmasked(db: Session) -> None:
     assert result.count == 4
     assert all(log.ip_address is not None for log in result.data)
     assert all(log.user_agent is not None for log in result.data)
+
+
+def test_get_resource_logs_without_transfer_returns_all_masked_for_others(
+    db: Session,
+) -> None:
+    owner = _user(db, "owner@example.com")
+    other = _user(db, "other@example.com")
+    now = datetime(2099, 2, 1, tzinfo=timezone.utc)
+    _resource_log(
+        db,
+        user_id=owner.id,
+        action=AuditAction.resource_start,
+        created_at=now,
+        ip_address="198.51.100.2",
+    )
+    _resource_log(
+        db,
+        user_id=other.id,
+        action=AuditAction.resource_stop,
+        created_at=now + timedelta(minutes=1),
+    )
+
+    result = svc.get_resource_logs(session=db, viewer=owner, vmid=101)
+
+    assert result.count == 2
+    by_ip = {log.ip_address: log for log in result.data}
+    assert by_ip["198.51.100.2"].user_id == owner.id
+    assert result.data[0].user_id == other.id
+    assert result.data[0].ip_address is None
+    assert result.data[0].user_agent is None

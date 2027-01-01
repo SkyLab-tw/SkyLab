@@ -151,6 +151,21 @@ def test_pending_model_neither_degrades_overall_nor_alerts() -> None:
     assert [f.target for f in findings] == ["component:ai_model:chat-a:undetermined"]
 
 
+def test_down_model_degrades_overall_and_raises_its_own_finding() -> None:
+    components = health_policy.ai_components(
+        {
+            "reachable": True,
+            "db": "connected",
+            "models": ["chat-a"],
+            "deployments": {"chat-a": {"healthy": 0, "unhealthy": 1}},
+        }
+    )
+    assert health_policy.overall_status(components, [], []) == "degraded"
+    findings = health_policy.build_findings(components, [], [])
+    assert [f.target for f in findings] == ["component:ai_model:chat-a"]
+    assert findings[0].message.startswith("AI 模型 chat-a 無法使用")
+
+
 # ─── system_health_service._probe_ai / check_ai ───────────────────────────
 
 

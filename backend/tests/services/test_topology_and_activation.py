@@ -98,6 +98,35 @@ def test_stale_rule_is_removed_and_block_rules_survive(fake_pve) -> None:
     ]
 
 
+def test_several_new_rules_never_delete_foreign_rules(fake_pve) -> None:
+    stale = f"{PREFIX}abc12345:101>998:any"
+    wanted = [f"{PREFIX}abc12345:101>102:any", f"{PREFIX}abc12345:101>103:any"]
+    fake = fake_pve(
+        [
+            {"comment": "gateway:default"},
+            {"comment": "proxy:web"},
+            {"comment": stale},
+            {"comment": "campus-cloud:block-extra:10.0.0.0/8"},
+        ]
+    )
+
+    errors = class_network_service.sync_scope_rules(
+        comment_prefix=PREFIX,
+        scope_vmids={101},
+        planned=[_planned(comment) for comment in wanted],
+    )
+
+    assert errors == []
+    remaining = fake.comments()
+    assert stale not in remaining
+    assert set(wanted) <= set(remaining)
+    assert [c for c in remaining if not c.startswith(PREFIX)] == [
+        "gateway:default",
+        "proxy:web",
+        "campus-cloud:block-extra:10.0.0.0/8",
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 課程殼只在第一次上線時自動發布
 # ---------------------------------------------------------------------------

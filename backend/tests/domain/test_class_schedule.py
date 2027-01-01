@@ -132,6 +132,17 @@ def test_during_class_it_is_now():
     assert _session(_local(2026, 9, 8, 16, 0)) == (date(2026, 9, 8), 0, "now")
 
 
+def test_second_class_today_takes_over_once_the_first_is_done():
+    morning = Slot(weekday=TUE, start_time=time(9, 0), end_time=time(11, 0))
+    afternoon = Slot(weekday=TUE, start_time=time(14, 0), end_time=time(16, 0))
+    assert _session(_local(2026, 9, 8, 12), [morning, afternoon]) == (
+        date(2026, 9, 8), 1, "later",
+    )
+    assert _session(_local(2026, 9, 8, 17), [morning, afternoon]) == (
+        date(2026, 9, 8), 1, "ended",
+    )
+
+
 def test_day_without_class_points_at_the_next_meeting():
     # 週三：下一次是週四上午那個時段
     assert _session(_local(2026, 9, 9, 10)) == (date(2026, 9, 10), 1, "available")

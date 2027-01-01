@@ -67,6 +67,29 @@ def test_open_checks_ignore_incident_after_resource_deleted(session: Session) ->
     assert repo.list_open_incident_vmids(session=session) == set()
 
 
+def test_open_checks_still_count_after_ownership_transfer(session: Session) -> None:
+    # 擁有者轉移後還是同一台機器（建立時間早於事件偵測）：事件仍是這台的未結案
+    incident = _incident(session, 100)
+    resource = session.get(Resource, 100)
+    assert resource is not None
+    assert resource.created_at is not None and incident.detected_at is not None
+    # SQLite 讀回來的時間沒有時區：比前先補上 UTC
+    created_at = resource.created_at
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=UTC)
+    detected_at = incident.detected_at
+    if detected_at.tzinfo is None:
+        detected_at = detected_at.replace(tzinfo=UTC)
+    assert created_at < detected_at
+    resource.user_id = uuid.uuid4()
+    assert resource.user_id != incident.user_id
+    session.add(resource)
+    session.flush()
+    assert repo.has_current_open_incident(session=session, vmid=100) is True
+    assert repo.has_open_incident(session=session, vmid=100) is True
+    assert repo.list_open_incident_vmids(session=session) == {100}
+
+
 def test_list_incidents_with_status_filter(session: Session) -> None:
     first = _incident(session, 100, minutes=0)
     second = _incident(session, 101, minutes=10)

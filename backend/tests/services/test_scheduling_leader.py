@@ -246,3 +246,12 @@ def test_release_leader_lease_failure_is_logged_not_raised(monkeypatch, caplog) 
         leader.release_leader_lease(leader.PUSH_NOTIFIER_LEADER_LOCK_KEY)
 
     assert "Failed to release Redis leader lease" in caplog.text
+
+
+def test_release_leader_lease_noop_when_redis_disabled(monkeypatch) -> None:
+    def _no_redis() -> None:
+        raise AssertionError("Redis 停用時不該碰 Redis")
+
+    monkeypatch.setattr(leader.settings, "REDIS_ENABLED", False)
+    monkeypatch.setattr(leader, "get_sync_redis", _no_redis)
+    leader.release_leader_lease(leader.PUSH_NOTIFIER_LEADER_LOCK_KEY)

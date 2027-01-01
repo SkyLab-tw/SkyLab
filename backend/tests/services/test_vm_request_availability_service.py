@@ -369,6 +369,48 @@ def test_assess_request_window_open_ended(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_assess_existing_request_passes_its_own_id_as_exclusion(
+    monkeypatch,
+) -> None:
+    """查詢既有申請時要排除自己，否則已核准未建機的申請會扣掉自己的容量
+    再判斷放不放得下。"""
+    request_id = uuid.uuid4()
+    db_request = SimpleNamespace(
+        id=request_id,
+        user_id=uuid.uuid4(),
+        user=SimpleNamespace(role=svc.UserRole("student")),
+        resource_type="lxc",
+        cores=2,
+        memory=2048,
+        disk_size=None,
+        rootfs_size=8,
+        gpu_mapping_id=None,
+        ostemplate=None,
+        template_id=None,
+        hostname="box",
+    )
+    monkeypatch.setattr(
+        svc.vm_request_repo, "get_vm_request_by_id", lambda **kw: db_request
+    )
+    monkeypatch.setattr(svc, "require_vm_request_access", lambda *a, **k: None)
+    captured = {}
+
+    def fake_build(**kwargs):
+        captured.update(kwargs)
+        return "response"
+
+    monkeypatch.setattr(svc, "_build_availability_response", fake_build)
+    result = svc.assess_existing_request(
+        session=None,
+        request_id=request_id,
+        current_user=SimpleNamespace(),
+        days=7,
+        timezone="Asia/Taipei",
+    )
+    assert result == "response"
+    assert captured["exclude_request_id"] == request_id
+
+
 def test_assess_existing_request_carries_stored_spec(monkeypatch) -> None:
     """既有申請的核數、記憶體與磁碟要原樣帶進可用性計算，不能寫死預設值；
     主機名稱也要當作節點快照的 stack_label。"""
@@ -502,6 +544,46 @@ def test_build_availability_response_excludes_request_from_reservations(
         exclude_request_id=own_id,
     )
     assert captured["reserved_requests"] == [other]
+
+
+# ---------------------------------------------------------------------------
+# reserved capacity timeline
+# ---------------------------------------------------------------------------
+
+
+def _reservation(start, end, node="pve-a") -> VMRequest:
+    return VMRequest(
+        user_id=uuid.uuid4(),
+        reason="test",
+        resource_type="lxc",
+        hostname="box",
+        password="x",
+        cores=2,
+        memory=1024,
+        rootfs_size=8,
+        start_at=start,
+        end_at=end,
+        assigned_node=node,
+    )
+
+
+def test_reserved_timeline_skips_incomplete_out_of_range_and_unknown_nodes() -> None:
+    base = datetime(2026, 9, 2, 0, tzinfo=UTC)
+    starts = [base + timedelta(hours=i) for i in range(4)]
+    reserved = [
+        _reservation(starts[0], starts[2], node=""),  # 沒有指派節點
+        _reservation(base + timedelta(days=5), base + timedelta(days=6)),  # 超出範圍
+        _reservation(starts[2], starts[2]),  # 零長度
+        _reservation(starts[1], starts[3], node="ghost"),  # 不在 baseline 的節點
+    ]
+
+    timeline = svc._build_reserved_capacity_timeline(
+        baseline_capacities=[_capacity()],
+        reserved_requests=reserved,
+        slot_starts=starts,
+    )
+
+    assert all(timeline[s][0].allocatable_cpu_cores == 10.0 for s in starts)
 
 
 # ---------------------------------------------------------------------------
@@ -661,6 +743,58 @@ def test_assess_request_forces_detail_off_for_non_admin(monkeypatch) -> None:
         session=None,  # type: ignore[arg-type]
         current_user=SimpleNamespace(role=svc.UserRole("student")),
         request_in=VMRequestAvailabilityRequest(detail=True),
+    )
+    assert captured["source_request"].detail is False
+
+
+def test_assess_request_keeps_detail_for_admin(monkeypatch) -> None:
+    captured: dict = {}
+
+    def fake_build(**kwargs):
+        captured.update(kwargs)
+        return "response"
+
+    monkeypatch.setattr(svc, "_build_availability_response", fake_build)
+    svc.assess_request(
+        session=None,  # type: ignore[arg-type]
+        current_user=SimpleNamespace(role=svc.UserRole("admin")),
+        request_in=VMRequestAvailabilityRequest(detail=True),
+    )
+    assert captured["source_request"].detail is True
+
+
+def test_assess_existing_request_uses_lite_for_non_admin(monkeypatch) -> None:
+    db_request = SimpleNamespace(
+        id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        user=SimpleNamespace(role=svc.UserRole("student")),
+        resource_type="lxc",
+        cores=2,
+        memory=2048,
+        disk_size=None,
+        rootfs_size=8,
+        gpu_mapping_id=None,
+        ostemplate=None,
+        template_id=None,
+        hostname="box",
+    )
+    monkeypatch.setattr(
+        svc.vm_request_repo, "get_vm_request_by_id", lambda **kw: db_request
+    )
+    monkeypatch.setattr(svc, "require_vm_request_access", lambda *a, **k: None)
+    captured: dict = {}
+
+    def fake_build(**kwargs):
+        captured.update(kwargs)
+        return "response"
+
+    monkeypatch.setattr(svc, "_build_availability_response", fake_build)
+    svc.assess_existing_request(
+        session=None,
+        request_id=db_request.id,
+        current_user=SimpleNamespace(role=svc.UserRole("student")),
+        days=7,
+        timezone="Asia/Taipei",
     )
     assert captured["source_request"].detail is False
 

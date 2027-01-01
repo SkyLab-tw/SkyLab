@@ -19,9 +19,20 @@ from app.models import (
     VMRequestStatus,
 )
 from app.services.resource import quota_service
-from app.services.resource.quota_policy import DEFAULT_QUOTA, QuotaUsage
+from app.services.resource.quota_policy import DEFAULT_QUOTA, NO_QUOTA, QuotaUsage
 
 USER_ID = uuid.uuid4()
+
+
+def _quota_row(**overrides: object) -> SimpleNamespace:
+    values: dict = {
+        "max_cpu_cores": 8,
+        "max_memory_mb": 16384,
+        "max_disk_gb": 100,
+        "max_instances": 5,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
 
 
 class _FakeResult:
@@ -501,6 +512,16 @@ def test_check_quota_for_provision_counts_earlier_approved_over_quota(
         quota_service.check_quota_for_provision(session, self_request)  # type: ignore[arg-type]
 
 
+def test_admin_effective_quota_is_unlimited_even_with_override(stub_quota) -> None:
+    """管理員沒有配額：資料表裡殘留的個人配額與全域預設都不套用。"""
+    stub_quota(
+        user_quota=_quota_row(max_cpu_cores=1),
+        global_quota=_quota_row(max_cpu_cores=2),
+        admin=True,
+    )
+    assert quota_service.get_effective_quota(None, USER_ID) == NO_QUOTA
+
+
 def _record_usage_call(calls: list) -> Callable:
     """管理員提早返回的替身：記下呼叫，之後斷言 calls == []。
 
@@ -515,6 +536,16 @@ def _record_usage_call(calls: list) -> Callable:
     return _get_usage
 
 
+def test_check_quota_skips_admin(monkeypatch: pytest.MonkeyPatch, stub_quota) -> None:
+    stub_quota(admin=True)
+    calls: list = []
+    monkeypatch.setattr(quota_service, "get_usage", _record_usage_call(calls))
+    quota_service.check_quota(
+        None, USER_ID, delta_cores=999, delta_memory_mb=10**7, delta_instances=99
+    )
+    assert calls == []
+
+
 def test_check_quota_for_provision_skips_admin(
     monkeypatch: pytest.MonkeyPatch, stub_quota
 ) -> None:
@@ -523,6 +554,19 @@ def test_check_quota_for_provision_skips_admin(
     monkeypatch.setattr(quota_service, "get_usage", _record_usage_call(calls))
     request = _pending_request(user_id=USER_ID, cores=999, memory=10**7)
     quota_service.check_quota_for_provision(None, request)
+    assert calls == []
+
+
+def test_check_quota_for_existing_resource_skips_admin(
+    monkeypatch: pytest.MonkeyPatch, stub_quota
+) -> None:
+    """轉移擁有權給管理員時不檢查配額。"""
+    stub_quota(admin=True)
+    calls: list = []
+    monkeypatch.setattr(quota_service, "get_usage", _record_usage_call(calls))
+    quota_service.check_quota_for_existing_resource(
+        None, USER_ID, {"maxcpu": 999, "maxmem": 10**15, "maxdisk": 10**15}
+    )
     assert calls == []
 
 

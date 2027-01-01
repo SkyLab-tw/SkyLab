@@ -472,6 +472,20 @@ def test_admin_is_not_limited(
     assert added == 1
 
 
+def test_students_added_by_an_admin_count_toward_the_limit(
+    db: Session, world: SimpleNamespace, stubs: SimpleNamespace
+) -> None:
+    _set_limit(db, 1)
+    s2 = _user(db, "eve")
+    db.commit()
+    svc.add_students(db, item=world.item, users=[world.student], actor=ADMIN)
+
+    with pytest.raises(BadRequestError):
+        svc.add_students(db, item=world.item, users=[s2], actor=TEACHER)
+
+    assert enrollment_of(db, world.item, s2) is None
+
+
 def test_capacity_failure_leaves_no_enrollment_or_job(
     db: Session,
     world: SimpleNamespace,
@@ -992,6 +1006,45 @@ def test_retry_rejects_a_student_whose_registration_is_not_approved(
     joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
     student = db.get(User, world.student.id)
     student.registration_status = registration_status
+    db.add(student)
+    db.commit()
+
+    with pytest.raises(BadRequestError):
+        svc.retry_student(
+            db, item=world.item, enrollment=joined.enrollment, actor=TEACHER
+        )
+
+    db.expire_all()
+    assert len(late_jobs(db, world.item)) == 2
+    assert stubs.enqueued == [] and stubs.topology_calls == []
+
+
+def test_retry_rejects_a_student_whose_account_was_disabled(
+    db: Session, world: SimpleNamespace, stubs: SimpleNamespace
+) -> None:
+    joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
+    student = db.get(User, world.student.id)
+    student.is_active = False
+    db.add(student)
+    db.commit()
+
+    with pytest.raises(BadRequestError):
+        svc.retry_student(
+            db, item=world.item, enrollment=joined.enrollment, actor=TEACHER
+        )
+
+    db.expire_all()
+    assert len(late_jobs(db, world.item)) == 2
+    assert stubs.enqueued == [] and stubs.topology_calls == []
+
+
+def test_retry_rejects_a_student_whose_account_was_deleted(
+    db: Session, world: SimpleNamespace, stubs: SimpleNamespace
+) -> None:
+    joined = _late_joined(db, world, world.student, statuses=(FAILED, COMPLETED))
+    student = db.get(User, world.student.id)
+    student.deleted_at = datetime(2026, 9, 2, tzinfo=UTC)
+    student.is_active = False
     db.add(student)
     db.commit()
 

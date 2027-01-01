@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 
-from app.exceptions import NotFoundError, PveTaskFailedError
+from app.exceptions import NotFoundError, ProxmoxError, PveTaskFailedError
 from app.models import VMProvisioningStatus, VMRequest, VMRequestStatus
 from app.services.scheduling import coordinator, recurrence_scheduler
 from app.services.scheduling import support as scheduling_support
@@ -221,6 +221,20 @@ def test_unowned_machine_without_planned_ip_is_not_adopted(
 
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
+
+
+def test_strict_lookup_all_connections_down_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def all_down(**_: object) -> list:
+        raise ProxmoxError("All Proxmox connections are unavailable.")
+
+    monkeypatch.setattr(scheduling_support.proxmox_service, "_connection_keys", lambda: [1])
+    monkeypatch.setattr(
+        scheduling_support.proxmox_service, "_raw_vms_by_connection", all_down
+    )
+    with pytest.raises(scheduling_support.ProxmoxConnectionUnavailableError):
+        scheduling_support.find_resource_strict(480)
 
 
 class _ScopedSession:

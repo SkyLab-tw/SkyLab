@@ -19,8 +19,10 @@ import app.repositories.nat_rule as nat_repo
 from app.exceptions import BadRequestError, ProxmoxError
 from app.schemas.firewall import (
     ConnectionCreate,
+    ConnectionDelete,
     PortSpec,
     PublishedServiceCreate,
+    TopologyEdge,
 )
 from app.services.network import firewall_service as fw
 from app.services.network import nat_service
@@ -106,6 +108,13 @@ def test_schemas_still_accept_valid_combinations() -> None:
         target_vmid=2,
         ports=[PortSpec(port=0, protocol="icmp"), PortSpec(port=80, protocol="sctp")],
     )
+
+
+def test_existing_bad_records_can_still_be_shown_and_deleted() -> None:
+    """以前留下的 sctp 轉發要看得到、刪得掉，不能因為驗證而卡住。"""
+    spec = PortSpec(port=80, protocol="sctp", external_port=9180)
+    assert TopologyEdge(target_vmid=150, ports=[spec]).ports[0].external_port == 9180
+    assert ConnectionDelete(source_vmid=None, target_vmid=150, ports=[spec]).ports
 
 
 # ─── service ─────────────────────────────────────────────────────────────────

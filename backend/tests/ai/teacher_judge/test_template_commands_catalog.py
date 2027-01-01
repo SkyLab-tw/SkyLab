@@ -356,3 +356,22 @@ def test_validate_check_steps_fills_omitted_template_from_unique_command() -> No
 
 def test_prompt_formatter_handles_empty_catalog() -> None:
     assert "沒有 template command catalog" in format_template_commands_for_prompt([])
+
+
+def test_prompt_formatter_does_not_expose_raw_shell_command() -> None:
+    formatted = format_template_commands_for_prompt(
+        [
+            TeacherJudgeTemplateCommand(
+                template_key="n8n",
+                command_key="n8n.http_check",
+                command_label="n8n HTTP 檢查",
+                category="service",
+                command_template="curl -I --max-time 5 http://127.0.0.1:5678",
+                description="檢查本機 n8n Web 服務是否有 HTTP 回應。",
+            )
+        ]
+    )
+
+    assert "n8n.http_check" in formatted
+    assert "template_key: n8n" in formatted
+    assert "curl -I" not in formatted

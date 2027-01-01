@@ -708,6 +708,48 @@ def test_student_projection_marks_execution_failed_only_without_verdict(
         assert check.items[0].status == "unknown"
 
 
+def test_student_projection_hides_validation_error_in_legacy_judgement_summary() -> (
+    None
+):
+    """舊資料（results v1）的 skipped AI 判讀把驗證錯誤寫進 summary；前端優先顯示 summary，
+    不可原樣回給學生。"""
+    raw_error = (
+        "4 validation errors for ManagedScriptResult\n"
+        "checks.0.raw\n"
+        "  Input should be a valid string [type=string_type, input_value={}, input_type=dict]"
+    )
+    student_id = uuid.uuid4()
+    # 舊資料相容路徑：學生自己發起、只有一個沒帶 user 快照的 target
+    run = TeacherJudgeScriptRun(
+        status=TeacherJudgeScriptRunStatus.completed,
+        started_by=student_id,
+        target_results_json={
+            "schema_version": "teacher_judge_run_results.v1",
+            "targets": [
+                {
+                    "status": "failed",
+                    "reason_code": "invalid_json",
+                    "validation": {"valid": False, "error": raw_error},
+                    "parsed_result": None,
+                    "ai_judgement": {
+                        "status": "skipped",
+                        "summary": raw_error,
+                        "score": None,
+                        "max_score": None,
+                        "item_judgements": [],
+                    },
+                }
+            ],
+        },
+    )
+
+    check = ai_assignment_service._check_to_student(run, user_id=student_id)
+
+    assert check.summary == ""
+    assert check.error == t("course.ai_check_incomplete")
+    assert all("ManagedScriptResult" not in item.comment for item in check.items)
+
+
 def test_student_projection_uses_own_batch_target_and_teacher_review() -> None:
     teaching_class_id = uuid.uuid4()
     student_id = uuid.uuid4()
@@ -866,6 +908,58 @@ def _student_run(
     if created_at is not None:
         run.created_at = created_at
     return run
+
+
+def test_published_week_without_title_hides_the_ai_assignment() -> None:
+    """已發布但主題空白的週次學生看不到：作業、單筆查詢與完成回報都不開放。"""
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    session.add(
+        _machine_script(
+            db=session,
+            teaching_class_id=teaching_class.id,
+            session_id=judge.id,
+            set_id=uuid.uuid4(),
+            node="web",
+            item_id="service",
+        )
+    )
+    session.commit()
+    week = session.get(TeachingClassWeek, judge.teaching_class_week_id)
+    assert week is not None
+    week.title = ""
+    session.add(week)
+    session.commit()
+
+    assert (
+        list_student_ai_assignments(
+            session, user_id=student_id, class_id=teaching_class.id
+        )
+        == []
+    )
+    assert (
+        weekly_task_service.list_student_weekly_tasks(
+            session, user_id=student_id, class_id=teaching_class.id
+        )
+        == []
+    )
+    with pytest.raises(NotFoundError):
+        ai_assignment_service.get_student_ai_assignment(
+            session,
+            user_id=student_id,
+            class_id=teaching_class.id,
+            assignment_id=judge.id,
+        )
+    with pytest.raises(NotFoundError):
+        ai_assignment_service.update_student_completion(
+            session,
+            user_id=student_id,
+            class_id=teaching_class.id,
+            assignment_id=judge.id,
+            item_id=None,
+            completed=True,
+        )
 
 
 def test_every_machine_of_the_week_shows_up_as_one_assignment() -> None:
@@ -1206,6 +1300,55 @@ def test_students_only_see_tasks_after_scripts_are_approved(
     assert row["ready_at"] is not None
 
 
+def test_editing_a_checklist_keeps_only_the_approved_snapshot_visible() -> None:
+    session = _session()
+    student_id, teaching_class = _class_with_student(session)
+    judge = _judge(session, teaching_class_id=teaching_class.id, title="第 3 週")
+    approved = _machine_script(
+        db=session,
+        teaching_class_id=teaching_class.id,
+        session_id=judge.id,
+        set_id=uuid.uuid4(),
+        node="web",
+        item_id="published-service",
+    )
+    draft_file = TeacherJudgeFile(
+        teaching_class_id=teaching_class.id,
+        uploaded_by=teaching_class.owner_id,
+        file_hash="d" * 64,
+        source_type="created",
+        template_key="linux",
+        analysis_json={"items": [{"id": "secret-draft", "title": "尚未完成的任務"}]},
+    )
+    session.add_all([approved, draft_file])
+    session.flush()
+    judge.selected_file_id = draft_file.id
+    session.add(judge)
+    session.add(
+        _machine_script(
+            db=session,
+            teaching_class_id=teaching_class.id,
+            session_id=judge.id,
+            set_id=uuid.uuid4(),
+            node="web",
+            item_id="secret-draft",
+            status=TeacherJudgeScriptStatus.reviewed,
+        )
+    )
+    session.commit()
+
+    [assignment] = list_student_ai_assignments(
+        session, user_id=student_id, class_id=teaching_class.id
+    )
+    assert [item.id for item in assignment.items] == ["published-service"]
+    [student_week] = weekly_task_service.list_student_weekly_tasks(
+        session,
+        user_id=student_id,
+        class_id=teaching_class.id,
+    )
+    assert [item.id for item in student_week.checkpoints] == ["published-service"]
+
+
 def test_teacher_reply_is_per_week_overwritten_and_optional() -> None:
     """回覆對的是「這位學生的這一週」：再回覆覆蓋前一則，學生只看到最新的；空白＝不回覆。"""
     session = _session()
@@ -1460,6 +1603,13 @@ def test_student_target_owner_condition_compiles_for_postgresql() -> None:
     assert "->" in compiled and "->>" in compiled
     assert "teacher_judge_run_targets.student_id" in compiled
     assert "teacher_judge_run_targets.metadata_json" in compiled
+
+
+def test_student_sees_initialized_target_with_current_enrollment_id() -> None:
+    assignment = _initialized_target_assignment("current_enrollment")
+    assert assignment.checkpoint_checks["service"].items[0].status == "pass"
+    assert assignment.checkpoint_checks["service"].items[0].comment == "mine"
+    assert assignment.latest_check is not None
 
 
 @pytest.mark.parametrize("mode", ["stale_enrollment", "no_student_id"])

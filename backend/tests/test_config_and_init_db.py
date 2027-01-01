@@ -149,6 +149,12 @@ def test_smtp_tls_or_ssl_alone_is_accepted(tls: bool, ssl: bool) -> None:
     assert (s.SMTP_TLS, s.SMTP_SSL) == (tls, ssl)
 
 
+def test_smtp_ca_cert_file_defaults_to_system_store() -> None:
+    assert _make_settings().SMTP_CA_CERT_FILE is None
+    s = _make_settings(SMTP_CA_CERT_FILE="/app/certs/smtp-ca.pem")
+    assert s.SMTP_CA_CERT_FILE == "/app/certs/smtp-ca.pem"
+
+
 def test_desktop_download_url_from_env_local_sentinel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -60,6 +60,11 @@ def test_gateway_installer_sets_up_exporters_matching_backend_ports() -> None:
     assert 'ufw allow from "$source" to any port "$port" proto tcp' in script
 
 
+def test_only_nginx_config_is_exposed_for_editing() -> None:
+    assert gateway_service.SERVICE_CONFIG_PATHS == {"nginx": "/etc/nginx/nginx.conf"}
+    assert gateway_service._systemd_unit("nginx") == "nginx"
+
+
 @pytest.mark.skipif(_BASH is None, reason="bash not available")
 def test_forward_port_sync_command_is_valid_bash() -> None:
     command = gateway_service.build_forward_port_sync_command(
@@ -386,6 +391,39 @@ def test_gateway_installer_reserves_forward_port_range() -> None:
     assert 'forward_end="${FORWARD_PORT_RANGE##*:}"' in script
 
 
+def test_privileged_command_uses_sudo_for_non_root() -> None:
+    command = gateway_service.privileged_command("systemctl restart nginx")
+    assert 'if [ "$(id -u)" = 0 ]' in command
+    assert "sudo -n" in command
+    assert "bash -c" in command
+    assert "systemctl restart nginx" in command
+
+
+def test_service_control_uses_privileged_command(monkeypatch) -> None:
+    seen: list[str] = []
+
+    def fake_exec_command(_client, command: str, *, timeout=None):
+        seen.append(command)
+        return 0, "active\n", ""
+
+    class _Client:
+        def close(self) -> None:
+            return None
+
+    config = SimpleNamespace(host="gw", ssh_port=22, ssh_user="debian")
+    monkeypatch.setattr(gateway_service, "exec_command", fake_exec_command)
+    monkeypatch.setattr(
+        gateway_service, "_get_credentials", lambda _session: (config, "key")
+    )
+    monkeypatch.setattr(gateway_service, "make_client", lambda *a, **k: _Client())
+
+    ok, _ = gateway_service.control_service(object(), "nginx", "restart")
+
+    assert ok is True
+    assert any("sudo -n" in command for command in seen)
+    assert any("systemctl stop" in command for command in seen)
+
+
 def test_read_service_config_sets_sftp_channel_timeout(monkeypatch) -> None:
     class _Handle:
         def __enter__(self):
@@ -571,6 +609,13 @@ def test_service_control_allows_slow_systemd_units(monkeypatch, action: str) -> 
     assert control == [gateway_service.GATEWAY_SERVICE_CONTROL_TIMEOUT_SECONDS]
     # systemd 預設啟停各最多等 90 秒，restart 先停再啟
     assert gateway_service.GATEWAY_SERVICE_CONTROL_TIMEOUT_SECONDS > 2 * 90
+
+
+def test_wireguard_uses_wg_quick_systemd_unit_without_exposing_raw_config() -> None:
+    assert gateway_service._systemd_unit("wireguard") == (
+        f"wg-quick@{gateway_service.settings.WIREGUARD_INTERFACE}"
+    )
+    assert "wireguard" not in gateway_service.SERVICE_CONFIG_PATHS
 
 
 def test_parse_wireguard_dump_returns_aggregate_metrics_without_keys() -> None:

@@ -192,6 +192,33 @@ def test_needs_power_cycle(rtype, running, cpu, mem, disk, expected) -> None:
 # ── _run_apply ────────────────────────────────────────────────────────────
 
 
+def test_running_qemu_is_shut_down_applied_and_started(
+    finish_calls: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeProxmox(["running", "stopped"])
+    req = _request()
+
+    _run(fake, req, monkeypatch)
+
+    assert fake.actions() == [
+        "get_status",  # was_running?
+        "control:shutdown",
+        "get_status",  # stopped
+        "update_config",
+        "control:start",
+    ]
+    assert fake.calls[3][1][3] == {"cores": 4, "sockets": 1}
+    assert finish_calls == [
+        {
+            "request_id": req.id,
+            "vmid": 150,
+            "changes": ["CPU: 2 -> 4 cores"],
+            "warning": None,
+            "power_cycled": True,
+        }
+    ]
+
+
 def test_stopped_qemu_is_applied_without_power_actions(
     finish_calls: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -331,6 +358,33 @@ def test_graceful_shutdown_timeout_falls_back_to_force_stop(
                 self._statuses = ["stopped"]
 
     fake = StubbornProxmox(["running"])
+    monkeypatch.setattr(scs, "proxmox_service", fake)
+    monkeypatch.setattr(scs, "SHUTDOWN_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(scs, "STOP_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(scs, "_POLL_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    _ensure_stopped_with_lease("pve1", 150, "qemu")
+
+    control_actions = [a for a in fake.actions() if a.startswith("control:")]
+    assert control_actions == ["control:shutdown", "control:stop"]
+
+
+def test_shutdown_task_failed_falls_back_to_force_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 租約內 control("shutdown") 等任務：任務以非 OK 結束時要先查狀態，
+    # 還沒停就改用強制 stop，而不是直接失敗。
+    class TaskFailedProxmox(FakeProxmox):
+        def control(self, node, vmid, rtype, action):
+            if action == "shutdown":
+                self.calls.append(("control", (node, vmid, rtype, action)))
+                raise PveTaskFailedError("powerdown task failed")
+            super().control(node, vmid, rtype, action)
+            if action == "stop":
+                self._statuses = ["stopped"]
+
+    fake = TaskFailedProxmox(["running"])
     monkeypatch.setattr(scs, "proxmox_service", fake)
     monkeypatch.setattr(scs, "SHUTDOWN_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(scs, "STOP_TIMEOUT_SECONDS", 1.0)

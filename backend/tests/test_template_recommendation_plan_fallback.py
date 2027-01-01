@@ -278,6 +278,16 @@ def test_teacher_with_teaching_words_gets_teaching_context() -> None:
     assert intent.course_context == "teaching"
 
 
+def test_admin_is_not_treated_as_teacher() -> None:
+    from app.models.user import UserRole
+
+    intent = svc.infer_intent_from_chat(
+        _chat("教學用的網站"), actor_role=UserRole.admin
+    )
+    assert intent.role == "student"
+    assert intent.course_context == "coursework"
+
+
 def test_intake_gpu_refusal_sets_gpu_declined_without_chat_mention() -> None:
     # 對話文字完全沒提 GPU 的否定，GPU 題的結構化答案仍要記下明確拒絕
     facts = IntakeFactsContext(purpose="架設網站", gpu="不需要 GPU")

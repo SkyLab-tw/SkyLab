@@ -287,6 +287,29 @@ async def test_finish_refuses_mismatched_resource_even_when_name_matches(
     assert enqueued == []
 
 
+# 範本沒有擁有者時 clone 不會登記 Resource，所以這個 VMID 一有 Resource 就代表被接走
+def test_cancel_task_without_owner_leaves_registered_vmid_alone(
+    db: Session, pve_ops: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    student_id = uuid.uuid4()
+    template = _template(
+        db, owner_id=None, status=VMTemplateStatus.updating, source_vmid=TEMP_VMID
+    )
+    _resource(db, vmid=TEMP_VMID, user_id=student_id, environment_type="Custom")
+    _pve(monkeypatch, {TEMP_VMID: {"name": f"tpl-{OLD_VMID}-edit"}})
+
+    result = template_service.run_update_cancel_task(
+        uuid.uuid4(), _cancel_payload(template)
+    )
+
+    assert pve_ops == []
+    assert result["temp_removed"] is False
+    db.expire_all()
+    remaining = db.get(Resource, TEMP_VMID)
+    assert remaining is not None
+    assert remaining.user_id == student_id
+
+
 def test_convert_task_without_owner_refuses_registered_vmid(
     db: Session, pve_ops: list, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -430,6 +453,24 @@ async def test_retry_refuses_already_template_owned_by_another_user(
         )
     db.expire_all()
     assert db.get(VMTemplate, template.id).status == VMTemplateStatus.failed
+
+
+async def test_retry_still_enqueues_for_own_source_vm(
+    db: Session, enqueued: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    teacher = _user()
+    template = _template(
+        db, owner_id=teacher.id, status=VMTemplateStatus.failed, source_vmid=OLD_VMID
+    )
+    _resource(db, vmid=OLD_VMID, user_id=teacher.id, environment_type="Custom")
+    _pve(monkeypatch, {OLD_VMID: {"name": "my-vm", "template": 0}})
+
+    await template_service.retry_template_conversion(
+        session=db, user=teacher, template_id=template.id
+    )
+
+    assert len(enqueued) == 1
+    assert enqueued[0]["task_type"] == template_service.TASK_CONVERT
 
 
 async def test_retry_shortcut_marks_ready_when_already_converted(

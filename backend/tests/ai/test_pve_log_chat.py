@@ -435,6 +435,19 @@ def test_confirmation_history_rejects_concurrent_consumption(monkeypatch) -> Non
         _validate(_history({**_RESULT, "confirmation_token": "tok"}))
 
 
+def test_confirmation_history_accepts_null_optional_ssh_params(monkeypatch) -> None:
+    # 與 _execute_ssh_tool 共用正規化：null 的選填參數應視為預設值，
+    # 而不是轉成字串 "None" 或拋 TypeError。
+    monkeypatch.setattr(chat_mod, "settings", SimpleNamespace(ssh_default_user="root"))
+    _record()
+    messages = _history(
+        {**_RESULT, "reason": "r", "confirmation_token": "tok"},
+        arguments='{"vmid": 1, "command": "ls", "ssh_user": null, "ssh_port": null}',
+    )
+    _validate(messages)
+    assert ssh_mod._completed_store["tok"]["consumed"] is True
+
+
 def test_confirmation_history_ignores_non_ssh_call_with_colliding_id() -> None:
     # 沒帶 token 的結果只有在對應 assistant tool-call 是 ssh_exec 時
     # 才查共用確認紀錄；get_nodes 的相同 id 不應誤中別人的 SSH 紀錄。

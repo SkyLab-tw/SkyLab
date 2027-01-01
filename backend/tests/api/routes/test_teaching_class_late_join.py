@@ -188,6 +188,20 @@ def test_students_already_on_the_roster_are_not_sent_again(db: Session, spy) -> 
     assert spy.add_calls == []
 
 
+def test_unknown_and_non_student_emails_are_reported_not_built(
+    db: Session, spy
+) -> None:
+    active = _class(db)
+    _user(db, "admin@example.com", role=UserRole.admin)
+
+    result = _add(db, active, ["nobody@example.com", "admin@example.com"])
+
+    assert result["not_found"] == ["nobody@example.com"]
+    assert result["invalid_role"] == ["admin@example.com"]
+    assert result["added"] == 0
+    assert spy.add_calls == []
+
+
 @pytest.fixture()
 def invites_open(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
     """平台開著 Google 首次登入自動建帳：準備中的班級可以邀請未註冊的信箱。"""
@@ -196,6 +210,21 @@ def invites_open(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
     db.commit()
     # 前提：換成準備中的班級，這些信箱是可以邀請的
     assert roster_invite_service.invite_available(db) is True
+
+
+def test_active_class_does_not_invite_unregistered_addresses(
+    db: Session, spy, invites_open
+) -> None:
+    active = _class(db)
+
+    result = _add(db, active, ["new@example.com"])
+
+    assert result["not_found"] == ["new@example.com"]
+    assert result["invited"] == []
+    assert result["invalid_email"] == []
+    assert result["invite_available"] is False
+    assert db.exec(select(User).where(User.email == "new@example.com")).first() is None
+    assert spy.add_calls == []
 
 
 def test_active_class_rejects_the_invite_flag(
@@ -389,6 +418,27 @@ def test_late_add_refuses_a_teacher_who_does_not_own_the_class(
 
 
 # --- 班級回應 -------------------------------------------------------------
+
+
+def test_student_row_flags_late_joiners_and_hides_the_raw_error() -> None:
+    user = User(id=uuid.uuid4(), email="amy@example.com", hashed_password="x")
+    user2 = User(id=uuid.uuid4(), email="bob@example.com", hashed_password="x")
+    class_id = uuid.uuid4()
+    enrollment_with_error = TeachingClassStudent(
+        class_id=class_id, user_id=user.id, late_join_error=RAW_ERROR
+    )
+    plain_enrollment = TeachingClassStudent(class_id=class_id, user_id=user2.id)
+
+    row = routes._student_row(enrollment_with_error, user, [], {user.id})
+
+    assert (row["late_joined"], row["late_join_failed"]) == (True, True)
+    assert "late_join_error" not in row
+    # 現有的名單欄位都保留
+    assert row["email"] == "amy@example.com"
+    assert row["registered"] is True
+    assert row["machines"] == []
+    plain = routes._student_row(plain_enrollment, user2, [], set())
+    assert (plain["late_joined"], plain["late_join_failed"]) == (False, False)
 
 
 def test_class_response_marks_late_joiners_and_counts_them(db: Session) -> None:

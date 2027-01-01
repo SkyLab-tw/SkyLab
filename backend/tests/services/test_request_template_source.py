@@ -70,6 +70,12 @@ def _validate(user: SimpleNamespace, *, resource_type: str = "vm") -> VMTemplate
     )
 
 
+def test_unregistered_pve_template_is_a_plain_base_image(registered) -> None:
+    registered(None)
+
+    assert _validate(make_user("student")) is None
+
+
 def test_unregistered_source_is_rejected_for_lxc(registered) -> None:
     registered(None)
 
@@ -89,6 +95,18 @@ def test_student_can_request_a_globally_visible_template(registered) -> None:
     registered(template)
 
     assert _validate(make_user("student")) is template
+
+
+def test_visible_template_still_has_to_be_ready(registered) -> None:
+    registered(
+        make_template(
+            visibility=VMTemplateVisibility.global_,
+            status=VMTemplateStatus.creating,
+        )
+    )
+
+    with pytest.raises(BadRequestError, match="尚未就緒"):
+        _validate(make_user("student"))
 
 
 def test_template_type_must_match_the_request(registered) -> None:
@@ -112,6 +130,20 @@ def test_teacher_cannot_use_another_teachers_private_template(
 
     with pytest.raises(BadRequestError, match="沒有權限使用"):
         _validate(make_user("teacher"))
+
+
+def test_teacher_uses_visibility_rules_instead(
+    registered, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    template = make_template()
+    registered(template)
+    monkeypatch.setattr(
+        vm_request_service.vm_template_repo,
+        "is_template_visible_to_user",
+        lambda **kwargs: True,
+    )
+
+    assert _validate(make_user("teacher")) is template
 
 
 def _catalog_request(**overrides: Any) -> VMRequestCreate:

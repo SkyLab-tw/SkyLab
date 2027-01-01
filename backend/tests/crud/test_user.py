@@ -21,11 +21,45 @@ def db() -> Iterator[Session]:
         yield session
 
 
+def test_authenticate_user(db: Session) -> None:
+    email = random_email()
+    password = random_lower_string()
+    user_in = UserCreate(email=email, password=password)
+    user = user_repo.create_user(session=db, user_create=user_in)
+    authenticated_user = user_repo.authenticate(session=db, email=email, password=password)
+    assert authenticated_user
+    assert user.email == authenticated_user.email
+
+
 def test_not_authenticate_user(db: Session) -> None:
     email = random_email()
     password = random_lower_string()
     user = user_repo.authenticate(session=db, email=email, password=password)
     assert user is None
+
+
+def test_check_if_user_is_active_inactive(db: Session) -> None:
+    email = random_email()
+    password = random_lower_string()
+    user_in = UserCreate(email=email, password=password, is_active=False)
+    user = user_repo.create_user(session=db, user_create=user_in)
+    assert user.is_active is False
+
+
+def test_check_if_user_is_superuser(db: Session) -> None:
+    email = random_email()
+    password = random_lower_string()
+    user_in = UserCreate(email=email, password=password, role=UserRole.admin)
+    user = user_repo.create_user(session=db, user_create=user_in)
+    assert user.is_superuser is True
+
+
+def test_check_if_user_is_superuser_normal_user(db: Session) -> None:
+    username = random_email()
+    password = random_lower_string()
+    user_in = UserCreate(email=username, password=password)
+    user = user_repo.create_user(session=db, user_create=user_in)
+    assert user.is_superuser is False
 
 
 def test_update_user(db: Session) -> None:

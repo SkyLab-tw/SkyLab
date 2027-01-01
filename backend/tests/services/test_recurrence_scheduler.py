@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from app.exceptions import ProxmoxError
+from app.exceptions import ProxmoxError, PveTaskFailedError
 from app.models import (
     BatchProvisionJob,
     BatchProvisionTask,
@@ -834,6 +834,29 @@ def test_stop_one_gives_up_when_hard_stop_also_fails(stop_env) -> None:
     assert rs._shutdown_requested_at == {}
 
 
+def test_stop_one_shutdown_timeout_is_tracked_not_forced(stop_env, monkeypatch) -> None:
+    """等待上限到了不代表沒送出：登記送出時間，300 秒內不強制斷電。"""
+    stop_env["info"] = {"node": "pve1", "type": "lxc", "status": "running"}
+    stop_env["timeout"] = {"shutdown"}
+
+    rs._stop_one(resource=_resource())
+
+    assert stop_env["actions"] == ["shutdown"]
+    assert stop_env["cleared"] == []
+    assert rs._shutdown_requested_at
+
+    # 寬限期內下一輪只等，不再送一次關機、更不強制斷電
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == ["shutdown"]
+
+    # 滿 300 秒還在跑才升級成強制斷電
+    monkeypatch.setattr(
+        rs.time, "monotonic", lambda: 500.0 + rs.FORCE_STOP_AFTER_SECONDS
+    )
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == ["shutdown", "stop"]
+
+
 def test_chunk_sizes() -> None:
     assert rs._chunk([1, 2, 3], 0) == [[1, 2, 3]]
     assert rs._chunk([1, 2, 3], 2) == [[1, 2], [3]]
@@ -979,6 +1002,35 @@ def test_stop_one_skips_open_mining_incident(stop_env, monkeypatch) -> None:
 
     assert stop_env["actions"] == []
     assert stop_env["cleared"] == []
+
+
+def test_stop_one_shutdown_task_failure_is_tracked_not_forced(
+    stop_env, monkeypatch
+) -> None:
+    """關機任務以失敗結束代表已送出、guest 還在關：只登記送出時間，
+    寬限期內不重送、滿 300 秒才升級成 stop。"""
+    stop_env["info"] = {"node": "pve1", "type": "qemu", "status": "running"}
+
+    def _control(node, vmid, rtype, action):
+        stop_env["actions"].append(action)
+        if action == "shutdown":
+            raise PveTaskFailedError("powerdown failed")
+
+    monkeypatch.setattr(rs.proxmox_service, "control", _control)
+
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == ["shutdown"]
+    assert stop_env["cleared"] == []
+    assert rs._shutdown_requested_at
+
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == ["shutdown"]
+
+    monkeypatch.setattr(
+        rs.time, "monotonic", lambda: 500.0 + rs.FORCE_STOP_AFTER_SECONDS
+    )
+    rs._stop_one(resource=_resource())
+    assert stop_env["actions"] == ["shutdown", "stop"]
 
 
 # ---------------------------------------------------------------------------

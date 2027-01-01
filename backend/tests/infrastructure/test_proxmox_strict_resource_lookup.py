@@ -68,6 +68,21 @@ def test_find_vmid_on_connections_ignores_pool_and_skips_bad_vmids(
     assert operations.find_vmid_on_connections(999, [1, 2]) is None
 
 
+def test_find_vmid_on_connections_hides_underlying_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clients: dict[int, list[dict] | Exception] = {
+        1: [_vm(101, "a")],
+        2: RuntimeError("TCP connection failed for pve1 (192.168.10.11)"),
+    }
+    monkeypatch.setattr(operations, "get_proxmox_api", lambda key: _api(clients[key]))
+
+    with pytest.raises(ProxmoxError) as exc_info:
+        operations.find_vmid_on_connections(999, [1, 2])
+    assert "192.168.10.11" not in exc_info.value.message
+    assert "pve1" not in exc_info.value.message
+
+
 def test_find_vmid_on_connections_refuses_when_the_account_cannot_see_the_vm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -101,6 +116,42 @@ def test_find_vmid_on_connections_accepts_a_free_vmid_the_datacenter_reserves(
 
 
 # --- find_resource(strict=True) ----------------------------------------------
+
+
+def test_find_resource_strict_finds_vm_in_own_pool(
+    monkeypatch: pytest.MonkeyPatch, pool_settings: None
+) -> None:
+    _connections(
+        monkeypatch,
+        {1: [_vm(480, "a")], 2: [_vm(481, "b", pool="other")]},
+    )
+    assert operations.find_resource(480, strict=True)["node"] == "a"
+    # 每個連線都確認沒有這個 VMID，才是真的不在了
+    with pytest.raises(NotFoundError):
+        operations.find_resource(999, strict=True)
+
+
+def test_find_resource_strict_asks_disabled_connections(
+    monkeypatch: pytest.MonkeyPatch, pool_settings: None
+) -> None:
+    _connections(monkeypatch, {1: [_vm(480, "a")]}, disabled={2: [_vm(481, "b")]})
+    with pytest.raises(operations.ProxmoxConnectionUnavailableError, match="disabled"):
+        operations.find_resource(481, strict=True)
+    # 停用的連線也確認沒有，才能說機器不在了
+    with pytest.raises(NotFoundError):
+        operations.find_resource(999, strict=True)
+    assert operations.find_resource(480, strict=True)["node"] == "a"
+
+
+def test_find_resource_strict_refuses_notfound_when_a_disabled_connection_is_down(
+    monkeypatch: pytest.MonkeyPatch, pool_settings: None
+) -> None:
+    _connections(
+        monkeypatch, {1: [_vm(480, "a")]}, disabled={2: RuntimeError("powered off")}
+    )
+    with pytest.raises(operations.ProxmoxConnectionUnavailableError):
+        operations.find_resource(999, strict=True)
+    assert operations.find_resource(480, strict=True)["node"] == "a"
 
 
 def test_find_resource_strict_refuses_notfound_when_connections_are_unreadable(

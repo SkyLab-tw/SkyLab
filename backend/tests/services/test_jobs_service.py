@@ -183,6 +183,21 @@ def test_gpu_apply_job_text_mentions_move_target(
     )
 
 
+def test_direct_gpu_change_job_title_says_admin_adjusted() -> None:
+    direct = jobs_service._spec_change_to_job(
+        _spec(
+            change_type=SpecChangeType.gpu,
+            status=SpecChangeRequestStatus.approved,
+            direct=True,
+        )
+    )
+    assert direct.title == "規格變更：VMID 101（gpu）（管理員直接調整）"
+    requested = jobs_service._spec_change_to_job(
+        _spec(change_type=SpecChangeType.gpu, status=SpecChangeRequestStatus.pending)
+    )
+    assert requested.title == "規格變更：VMID 101（gpu）"
+
+
 # ─── 刪除 ─────────────────────────────────────────────────────────────────
 
 
@@ -985,6 +1000,24 @@ def _failed_provisioning_request() -> VMRequest:
     )
 
 
+def test_non_admin_failed_provisioning_gets_generic_message() -> None:
+    item = jobs_service._vm_request_to_job(_failed_provisioning_request())
+    assert item.status == JobStatus.failed
+    assert item.message == "機器建立失敗，請聯絡管理員"
+    assert "pve1.example.edu" not in (item.message or "")
+    assert "Failed to execute provisioning" not in (item.message or "")
+
+
+def test_admin_failed_provisioning_keeps_raw_error() -> None:
+    item = jobs_service._vm_request_to_job(
+        _failed_provisioning_request(), is_admin=True
+    )
+    assert item.message == (
+        "Failed to execute provisioning: Failed to create VM: "
+        "pve1.example.edu storage local-lvm is full"
+    )
+
+
 def test_non_admin_generic_message_translated_by_lang() -> None:
     assert (
         jobs_service._vm_request_to_job(
@@ -997,6 +1030,27 @@ def test_non_admin_generic_message_translated_by_lang() -> None:
             _failed_provisioning_request(), lang="ja"
         ).message
         == "マシンを作成できませんでした。管理者にお問い合わせください。"
+    )
+
+
+def test_fetch_vm_requests_masks_error_for_student_but_not_admin() -> None:
+    req = _failed_provisioning_request()
+    session = _Session(rows={VMRequest: [req]})
+    student_items = jobs_service._fetch_vm_requests(
+        session,  # type: ignore[arg-type]
+        user=_student(req.user_id),
+        since=T0 - timedelta(days=1),
+    )
+    assert student_items[0].message == "機器建立失敗，請聯絡管理員"
+
+    admin_items = jobs_service._fetch_vm_requests(
+        session,  # type: ignore[arg-type]
+        user=_admin(),
+        since=T0 - timedelta(days=1),
+    )
+    assert admin_items[0].message == (
+        "Failed to execute provisioning: Failed to create VM: "
+        "pve1.example.edu storage local-lvm is full"
     )
 
 
@@ -1500,6 +1554,41 @@ def test_student_detail_hides_vmid_in_restore_volid() -> None:
     assert admin_detail.extra["payload"]["volid"] == (
         "nas1:backup/vzdump-qemu-101-2026_12_01.vma.zst"
     )
+
+
+def test_student_detail_hides_allocated_vmid_in_clone_payload() -> None:
+    # 範本克隆把 allocated_vmid 寫進 payload，學生看不到，管理員看得到
+    owner_id = uuid.uuid4()
+    record = _record(
+        task_type="template.clone",
+        user_id=owner_id,
+        status=TaskRecordStatus.succeeded,
+        payload={
+            "hostname": "web-1",
+            "allocated_vmid": 101,
+            "allocated_node": "pve1",
+        },
+    )
+    session = _Session(
+        objects={
+            (TaskRecord, record.id): record,
+            (User, owner_id): SimpleNamespace(email="o@campus.edu"),
+        }
+    )
+    detail = jobs_service._detail_task_record(
+        session,  # type: ignore[arg-type]
+        str(record.id),
+        _student(owner_id),
+    )
+    assert detail.extra["payload"] == {"hostname": "web-1", "allocated_node": "pve1"}
+    assert "101" not in json.dumps(detail.extra, default=str)
+
+    admin_detail = jobs_service._detail_task_record(
+        session,  # type: ignore[arg-type]
+        str(record.id),
+        _admin(),
+    )
+    assert admin_detail.extra["payload"]["allocated_vmid"] == 101
 
 
 def test_rejected_and_awaiting_apply_are_not_failed_or_blocked(

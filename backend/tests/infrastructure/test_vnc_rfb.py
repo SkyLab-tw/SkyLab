@@ -32,7 +32,16 @@ from app.infrastructure.vnc.messages import (
 
 
 class TestVncDes:
+    def test_known_vector_zero_challenge(self) -> None:
+        # password="test"（不足 8 bytes 補 0），challenge 全零
+        assert vnc_auth_response("test", bytes(16)) == bytes.fromhex(
+            "77dfa81c9fd7b40777dfa81c9fd7b407"
+        )
 
+    def test_known_vector_sequential_challenge(self) -> None:
+        assert vnc_auth_response("test", bytes(range(16))) == bytes.fromhex(
+            "51a89fa0013d72c655019513af52c20c"
+        )
 
     def test_password_truncated_to_eight_bytes(self) -> None:
         # 超過 8 bytes 的 ticket 只取前 8 bytes
@@ -199,6 +208,12 @@ class TestClientMessageSplitter:
         msg = struct.pack(">Bxxxi", 6, -(MAX_CLIENT_CUT_TEXT + 1))
         with pytest.raises(RfbStreamError):
             s.feed(msg)
+
+
+    def test_unknown_type_raises(self) -> None:
+        s = ClientMessageSplitter()
+        with pytest.raises(RfbStreamError):
+            s.feed(b"\x63")
 
 
 # ---------------------------------------------------------------------------

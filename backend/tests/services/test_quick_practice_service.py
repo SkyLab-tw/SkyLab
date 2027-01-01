@@ -291,6 +291,20 @@ def _capture_topology(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     return calls
 
 
+def test_an_environment_without_edges_keeps_the_machines_isolated(
+    quick_db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """沒畫線就是隔離：以前會退回「同網段全通」，老師以為沒連線其實是全開。"""
+    practice, _requests = _session_graph(quick_db, with_edge=False)
+    calls = _capture_topology(monkeypatch)
+
+    result = quick_practice.reconcile_session(quick_db, practice_id=practice.id)
+    quick_db.commit()
+
+    assert result is not None and result.status == "ready"
+    assert calls == []
+
+
 def test_segment_policy_opens_every_port_between_segment_peers(
     quick_db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -26,6 +26,7 @@ from sqlmodel import Session, select
 from app.api.deps import get_current_user, get_db
 from app.api.routes import course_environments as routes
 from app.core.i18n import t
+from app.exceptions import BadRequestError
 from app.models import (
     BatchProvisionJob,
     BatchProvisionJobStatus,
@@ -42,7 +43,9 @@ from app.models import (
     User,
     UserRole,
 )
+from app.schemas.course_environment import EnvironmentDraftIn
 from app.schemas.teaching_class import MachineNodeIn
+from app.services import quick_practice
 from app.services.course_environment import environment_service
 from app.services.proxmox import provisioning_service
 from app.services.resource import reset_service
@@ -173,6 +176,41 @@ def test_update_refuses_a_privileged_container(db: Session, teacher: User) -> No
 
     assert response.status_code == 422
     assert db.exec(select(CourseEnvironmentNode)).one().custom_unprivileged is True
+
+
+@pytest.mark.parametrize("extra", [{}, {"custom_unprivileged": True}])
+def test_unprivileged_containers_are_still_accepted(
+    db: Session, teacher: User, extra: dict[str, Any]
+) -> None:
+    response = _client(db, teacher).post("/course-environments", json=_payload(**extra))
+
+    assert response.status_code == 201
+    assert response.json()["nodes"][0]["custom_unprivileged"] is True
+
+
+def test_publishing_a_draft_that_asks_for_a_privileged_container_is_refused(
+    db: Session, teacher: User
+) -> None:
+    """草稿不驗內容，發布時才擋；訊息要指出是哪一台。"""
+    draft = environment_service.create_draft(
+        db,
+        teacher,
+        EnvironmentDraftIn(
+            configuration=_payload(custom_unprivileged=False), editor={}
+        ),
+    )
+    environment = db.get(CourseEnvironment, draft["id"])
+    assert environment is not None
+
+    with pytest.raises(BadRequestError) as caught:
+        environment_service.publish(db, environment, teacher)
+
+    assert str(caught.value) == t(
+        "course_env.publish_machine_detail",
+        machine=t("course_env.publish_machine_named", name="Box"),
+        detail=t("course_env.node_privileged_not_allowed"),
+    )
+    assert db.exec(select(CourseEnvironmentNode)).all() == []
 
 
 def test_class_machine_schema_refuses_a_privileged_container() -> None:
@@ -370,6 +408,33 @@ def test_class_using_a_stored_privileged_environment_gets_unprivileged_container
     _assert_built_unprivileged(db, pve_creates, student)
 
 
+def test_class_that_already_copied_the_privileged_setting_builds_unprivileged(
+    db: Session, teacher: User, pve_creates: list[dict[str, Any]]
+) -> None:
+    """限制加上之前就選好課的班級：之後送出、重試或補加學生都照非特權建。"""
+    item, student = _class_with_student(db, teacher)
+    node = TeachingClassMachineNode(
+        class_id=item.id,
+        node_key="box",
+        source_type="custom",
+        custom_image_ref=IMAGE,
+        custom_unprivileged=False,
+        name="Box",
+        role="server",
+        resource_type="lxc",
+        cpu=1,
+        memory_mb=512,
+        disk_gb=8,
+        sort_order=0,
+    )
+    db.add(node)
+    db.commit()
+
+    batch_provision_service._run_queue(_submit(db, item, node, student).id)
+
+    _assert_built_unprivileged(db, pve_creates, student)
+
+
 def test_job_submitted_with_the_privileged_setting_builds_unprivileged(
     db: Session, teacher: User, pve_creates: list[dict[str, Any]]
 ) -> None:
@@ -388,3 +453,30 @@ def test_job_submitted_with_the_privileged_setting_builds_unprivileged(
     batch_provision_service._run_queue(job.id)
 
     _assert_built_unprivileged(db, pve_creates, student)
+
+
+def test_quick_practice_ignores_a_stored_privileged_setting(
+    db: Session, teacher: User
+) -> None:
+    from app.repositories import vm_request as vm_request_repo
+
+    environment, _version = _stored_environment(db, teacher)
+    now = datetime.now(UTC)
+    request = quick_practice._machine_request(
+        session=db,
+        node=db.exec(select(CourseEnvironmentNode)).one(),
+        environment=environment,
+        practice_session_id=uuid.uuid4(),
+        now=now,
+        expires_at=now + timedelta(hours=3),
+    )
+
+    stored = vm_request_repo.create_vm_request(
+        session=db,
+        vm_request_in=request,
+        user_id=teacher.id,
+        encrypted_password="x",
+        request_kind="quick_template",
+    )
+
+    assert stored.unprivileged is True

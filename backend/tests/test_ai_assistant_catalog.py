@@ -14,8 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from app.ai.assistant.catalog import all_routes
+from app.ai.assistant.catalog import all_routes, can_access
 from app.ai.assistant.flows import all_flows, flow_text_key
+from app.models.user import UserRole
 
 _APP_JSX = Path(__file__).resolve().parents[2] / "frontend" / "src" / "App.jsx"
 _LOCALES = Path(__file__).resolve().parents[1] / "app" / "locales"
@@ -120,6 +121,20 @@ def test_every_flow_step_points_at_a_catalog_route(flow) -> None:
         assert step.path in catalog_paths, (
             f"流程 {flow.flow_id} 的步驟「{step.title}」指向未登錄的 {step.path}"
         )
+
+
+@pytest.mark.parametrize(
+    ("access", "roles"),
+    [
+        ("all", {UserRole.student, UserRole.teacher, UserRole.admin}),
+        # 學生的課程頁：沒修課的老師側欄沒有這一項，所以不是 all
+        ("learner", {UserRole.student, UserRole.admin}),
+        ("staff", {UserRole.teacher, UserRole.admin}),
+        ("admin", {UserRole.admin}),
+    ],
+)
+def test_access_levels_map_to_the_roles_that_may_enter(access, roles) -> None:
+    assert {role for role in UserRole if can_access(access, role)} == roles
 
 
 def test_every_route_and_flow_uses_a_known_access_level() -> None:

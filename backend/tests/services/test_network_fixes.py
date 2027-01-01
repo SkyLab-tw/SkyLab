@@ -324,6 +324,28 @@ def test_replace_rejects_taken_external_port_before_unpublishing(
     assert replace_env.created == []
 
 
+def test_replace_keeping_own_external_port_skips_port_check(
+    replace_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def taken(*_a: Any) -> None:
+        raise AssertionError("own port must not be re-checked")
+
+    monkeypatch.setattr(nat_service, "check_port_available", taken)
+
+    fw.replace_vm_service(
+        150,
+        PublishedServiceRef(port=22, protocol="tcp"),
+        PublishedServiceCreate(
+            port=2222, protocol="tcp", mode="port_forward", external_port=30001
+        ),
+        session=object(),  # type: ignore[arg-type]
+    )
+
+    assert replace_env.created == [
+        [PortSpec(port=2222, protocol="tcp", external_port=30001)]
+    ]
+
+
 def test_replace_keeping_out_of_pool_port_uses_real_check_with_pool_exempted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -185,6 +185,25 @@ def test_applying_request_lock_minutes_follow_each_request(session: Session) -> 
     assert found is not None and found.id == staying.id
 
 
+def test_applying_request_ignores_requests_of_deleted_machine(session: Session) -> None:
+    """VMID 被新機器拿去：舊機器的申請（resource_vmid 已是 NULL）不算新機器的。"""
+    started = datetime.now(timezone.utc) - timedelta(minutes=5)
+    old = _gpu_request(session, vmid=150, linked=False, apply_started_at=started)
+
+    assert (
+        repo.get_applying_gpu_request_by_vmid(
+            session=session, vmid=150, lock_minutes=lambda _target: 130
+        )
+        is None
+    )
+
+    _update(session, old, resource_vmid=150)
+    found = repo.get_applying_gpu_request_by_vmid(
+        session=session, vmid=150, lock_minutes=lambda _target: 130
+    )
+    assert found is not None and found.id == old.id
+
+
 def test_latest_applied_ignores_requests_of_deleted_machine(session: Session) -> None:
     now = datetime.now(timezone.utc)
     older = _gpu_request(session, vmid=150, applied_at=now - timedelta(hours=2))

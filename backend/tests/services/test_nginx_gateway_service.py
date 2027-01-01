@@ -62,6 +62,25 @@ def test_build_http_config_https_rule_redirects_80_and_uses_admin_certificate() 
     assert "letsencrypt" not in out
 
 
+def test_build_http_config_falls_back_to_self_signed_when_no_certificate() -> None:
+    rule = _ProxyRule(vmid=150, domain="web.example.com", vm_ip="10.10.0.5", internal_port=80, enable_https=True)
+    out = nginx.build_http_config([rule], None)
+
+    assert f"    ssl_certificate {nginx.NGINX_FALLBACK_CERT_PATH};" in out
+    assert f"    ssl_certificate_key {nginx.NGINX_FALLBACK_KEY_PATH};" in out
+    assert "尚未設定 HTTPS 憑證" in out
+
+
+def test_build_http_config_all_https_sites_share_one_certificate() -> None:
+    rules = [
+        _ProxyRule(vmid=1, domain="a.example.com", vm_ip="10.10.0.1", internal_port=80, enable_https=True),
+        _ProxyRule(vmid=2, domain="b.other.org", vm_ip="10.10.0.2", internal_port=80, enable_https=True),
+    ]
+    out = nginx.build_http_config(rules, _CERT, platform=_platform())
+
+    assert out.count("    ssl_certificate /etc/ssl/skylab/fullchain.pem;") == 3
+
+
 def test_build_http_config_vm_site_can_allow_indexing() -> None:
     rules = [
         _ProxyRule(vmid=3, domain="me.example.com", vm_ip="10.10.0.3", internal_port=80, enable_https=True, allow_indexing=True),
@@ -209,6 +228,17 @@ def test_certificate_covers_exact_and_single_level_wildcard() -> None:
 # ─── 憑證檢查 ────────────────────────────────────────────────────────────────
 
 
+def test_certificate_inspect_command_quotes_paths_and_lists_san() -> None:
+    command = nginx.build_certificate_inspect_command(
+        "/etc/ssl/skylab/fullchain.pem", "/etc/ssl/skylab/priv key.pem"
+    )
+    assert "c=/etc/ssl/skylab/fullchain.pem;" in command
+    assert "k='/etc/ssl/skylab/priv key.pem';" in command
+    assert "openssl x509 -noout -enddate" in command
+    assert "Subject Alternative Name" in command
+    assert "certbot" not in command
+
+
 def test_parse_certificate_inspection_good_certificate() -> None:
     output = "\n".join(
         [
@@ -302,6 +332,27 @@ def test_parse_stream_servers_round_trips_generated_config() -> None:
         {"name": "cc-101-30022-tcp", "vmid": 101, "listen": 30022, "protocol": "tcp", "upstream": "10.10.0.5:22"},
         {"name": "cc-7-30053-udp", "vmid": 7, "listen": 30053, "protocol": "udp", "upstream": "10.10.0.9:53"},
     ]
+
+
+def test_parse_certificate_listing_and_version() -> None:
+    listing = "/etc/ssl/skylab/fullchain.pem\tJan  5 12:00:00 2027 GMT\n/etc/ssl/broken.pem\t\n"
+    items = nginx.parse_certificate_listing(listing)
+
+    assert items[0] == {
+        "name": "/etc/ssl/skylab/fullchain.pem",
+        "expires_at": datetime(2027, 1, 5, 12, 0, 0, tzinfo=timezone.utc),
+    }
+    assert items[1] == {"name": "/etc/ssl/broken.pem", "expires_at": None}
+    assert nginx.parse_version("nginx version: nginx/1.26.3") == "1.26.3"
+    assert nginx.parse_version("bash: nginx: command not found") is None
+
+
+def test_health_command_lists_certificates_referenced_by_http_conf() -> None:
+    command = nginx.build_health_command("wg-quick@wg0")
+    assert nginx.NGINX_HTTP_CONF_PATH in command
+    # 自簽備援憑證不列入到期提醒
+    assert nginx.NGINX_FALLBACK_CERT_PATH in command
+    assert "letsencrypt" not in command
 
 
 # ─── 遠端寫入 ────────────────────────────────────────────────────────────────
@@ -574,6 +625,16 @@ def test_port_check_functions_are_valid_bash() -> None:
     assert result.returncode == 0, result.stderr
 
 
+def test_privileged_command_runs_via_sudo_for_non_root() -> None:
+    command = nginx._privileged_command("systemctl reload nginx")
+    assert 'if [ "$(id -u)" = 0 ]' in command
+    assert "sudo -n" in command
+    assert "bash -c" in command
+    assert "systemctl reload nginx" in command
+    # sudo 預設把 HOME 改成 /root，相對家目錄的路徑要繼續指到登入帳號
+    assert 'HOME="$HOME"' in command
+
+
 def test_probe_health_uses_privileged_command_and_keeps_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -595,11 +656,70 @@ def test_probe_health_uses_privileged_command_and_keeps_timeout(
     assert seen[0][1] == 7
 
 
+def test_collect_runtime_uses_privileged_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _FakeClient()
+    _patch_exec(
+        monkeypatch,
+        [
+            (0, "nginx version: nginx/1.26.3\n", ""),
+            (0, "active\n", ""),
+            (0, "", ""),
+            (0, "", ""),
+            (0, "", ""),
+            (0, "", ""),
+        ],
+        client,
+    )
+
+    result = nginx.collect_runtime(client)
+
+    assert result["version"] == "1.26.3"
+    assert result["active"] is True
+    assert result["config_valid"] is True
+    assert len(client.commands) == 6
+    assert all("sudo -n" in command for command in client.commands)
+    assert any("nginx -t" in command for command in client.commands)
+    assert any(nginx.NGINX_HTTP_CONF_PATH in command for command in client.commands)
+    assert any(nginx.NGINX_STREAM_CONF_PATH in command for command in client.commands)
+
+
+def test_inspect_certificate_uses_privileged_command_and_keeps_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _FakeClient()
+    seen: list[tuple[str, Any]] = []
+
+    def fake_exec(_client: Any, command: str, *, timeout: Any = None) -> tuple[int, str, str]:
+        seen.append((command, timeout))
+        return (0, "cert_readable=1\nkey_readable=1\ncert_valid=1\ncert_end=Jan  5 12:00:00 2027 GMT\nkey_valid=1\nkey_match=1\n", "")
+
+    monkeypatch.setattr(nginx, "_exec", fake_exec)
+
+    result = nginx.inspect_certificate(
+        client, "/etc/ssl/skylab/fullchain.pem", "/etc/ssl/skylab/privkey.pem"
+    )
+
+    assert result.usable
+    assert len(seen) == 1
+    assert "sudo -n" in seen[0][0]
+    assert "/etc/ssl/skylab/privkey.pem" in seen[0][0]
+    assert seen[0][1] == nginx._INSPECT_TIMEOUT_SECONDS
+
+
 def test_list_certificates_uses_privileged_command(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _FakeClient()
     _patch_exec(monkeypatch, [(0, "", "")], client)
 
     assert nginx.list_certificates(client) == []
+    assert "sudo -n" in client.commands[0]
+    assert nginx.NGINX_HTTP_CONF_PATH in client.commands[0]
+
+
+def test_read_http_config_uses_privileged_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _FakeClient()
+    _patch_exec(monkeypatch, [(0, "server {}\n", "")], client)
+
+    assert nginx.read_http_config(client) == "server {}\n"
     assert "sudo -n" in client.commands[0]
     assert nginx.NGINX_HTTP_CONF_PATH in client.commands[0]
 
@@ -768,6 +888,23 @@ def test_parse_certificate_listing_skips_blank_lines() -> None:
         "\n/etc/ssl/a.pem\tJan  1 00:00:00 2030 GMT\n   \n"
     )
     assert [item["name"] for item in items] == ["/etc/ssl/a.pem"]
+
+
+def test_list_certificates_runs_listing_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands: list[str] = []
+
+    def fake_exec(client: Any, command: str, *, timeout: int | None = None):
+        commands.append(command)
+        return 0, "/etc/ssl/b.pem\tFeb  2 00:00:00 2031 GMT\n", ""
+
+    monkeypatch.setattr(nginx, "_exec", fake_exec)
+
+    items = nginx.list_certificates(object())
+
+    assert items[0]["name"] == "/etc/ssl/b.pem"
+    assert commands == [nginx._privileged_command(nginx._CERT_LISTING_COMMAND)]
 
 
 def test_collect_runtime_reads_everything_over_one_client(

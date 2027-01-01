@@ -391,6 +391,13 @@ async def test_start_flow_speaks_the_interface_language(
     assert card.steps[-1].path is None
 
 
+async def test_start_flow_falls_back_to_chinese_for_an_unknown_language() -> None:
+    toolbox = _toolbox(lang="ko")
+    await toolbox.run("start_flow", {"flow_id": "request_machine"})
+    definition = next(flow for flow in all_flows() if flow.flow_id == "request_machine")
+    assert toolbox.flow is not None and toolbox.flow.title == definition.title
+
+
 @pytest.mark.parametrize("flow_id", ["open_class", "review_requests", "nope", "", None])
 async def test_start_flow_rejects_flows_the_user_may_not_use(flow_id: Any) -> None:
     toolbox = _toolbox(UserRole.student)

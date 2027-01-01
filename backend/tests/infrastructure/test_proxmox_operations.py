@@ -138,6 +138,17 @@ def test_lock_accepts_connection_without_connect_and_survives_rollback_error() -
 # ---------------------------------------------------------------------------
 
 
+def test_connection_keys_all_disabled_returns_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """有連線資料但全部停用時不可退回 [None]（預設連線可能是已停用的那條）。"""
+    monkeypatch.setattr(ops, "list_enabled_connection_ids", list)
+    monkeypatch.setattr(ops, "_registered_connection_ids", lambda: [1, 2])
+    assert ops._connection_keys() == []
+    # list_connection_keys 對外部呼叫端維持 [None] 哨兵
+    assert ops.list_connection_keys() == [None]
+
+
 def test_connection_keys_no_registered_connections_returns_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -166,6 +177,22 @@ def test_gather_per_connection_no_enabled_connections_raises(
     monkeypatch.setattr(ops, "_connection_keys", list)
     with pytest.raises(ProxmoxError):
         ops._gather_per_connection(lambda _client: [], what="resources")
+
+
+def test_gather_per_connection_all_fail_message_hides_underlying_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _down(_key: int) -> Any:
+        raise RuntimeError(
+            "TCP connection failed for pve1 (192.168.10.11), pve2 (192.168.10.12)"
+        )
+
+    monkeypatch.setattr(ops, "_connection_keys", lambda: [1, 2])
+    monkeypatch.setattr(ops, "get_proxmox_api", _down)
+    with pytest.raises(ProxmoxError) as exc_info:
+        ops._gather_per_connection(lambda _client: [], what="resources")
+    assert "192.168.10.11" not in exc_info.value.message
+    assert "pve1" not in exc_info.value.message
 
 
 def test_remember_listed_vmids_skips_unparseable_entries(
@@ -669,6 +696,16 @@ def test_resolve_target_storage_fallback_skips_managed_disabled_storage(
         ops.resolve_target_storage("pve1", "other", required_content="images")
         == "ceph-vm"
     )
+
+
+def test_resolve_target_storage_fails_when_only_managed_disabled_storage_fits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ops, "list_node_storages", lambda _n: _MANAGED_STORAGES)
+    # 受管紀錄存在但沒有任何啟用的儲存區：不可退回 local-lvm
+    monkeypatch.setattr(ops, "_managed_enabled_storage_names", lambda _n: set())
+    with pytest.raises(BadRequestError):
+        ops.resolve_target_storage("pve1", "other", required_content="images")
 
 
 def test_managed_enabled_storage_names_reads_db_records() -> None:

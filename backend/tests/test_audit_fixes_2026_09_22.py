@@ -34,6 +34,18 @@ def _fatal(monkeypatch: pytest.MonkeyPatch, module, value: bool) -> None:
 
 
 @pytest.mark.asyncio
+async def test_auth_scope_rejects_when_redis_unavailable_outside_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fatal(monkeypatch, rate_limiter, True)
+    with pytest.raises(AppError) as exc_info:
+        await rate_limiter.check_rate_limit_by_key(
+            None, key="ip:login:1.2.3.4", limit=10, window_seconds=60, scope="login"
+        )
+    assert exc_info.value.status_code == 503
+
+
+@pytest.mark.asyncio
 async def test_local_allows_every_scope_without_redis(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

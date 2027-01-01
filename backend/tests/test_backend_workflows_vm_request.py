@@ -190,6 +190,48 @@ def test_windows_vm_request_keeps_the_password_encrypted_until_provisioning(
     assert decrypt_value(saved.password) == "StrongPass123"
 
 
+def test_admin_scheduled_request_stays_pending(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = create_workflow_user(db, role=UserRole.admin)
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(
+        "app.services.vm.vm_request_service.vm_request_availability_service.validate_request_window",
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "app.services.vm.vm_request_service._approve_and_place",
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("should not auto approve")
+        ),
+    )
+
+    request_in = VMRequestCreate(
+        reason="Need a scheduled VM for a reviewed admin request",
+        resource_type="vm",
+        hostname="admin-scheduled-review",
+        cores=2,
+        memory=2048,
+        password="strongpass123",
+        storage="fast-ssd",
+        template_id=9000,
+        disk_size=32,
+        username="labuser",
+        mode="scheduled",
+        start_at=now + timedelta(hours=1),
+        end_at=now + timedelta(hours=3),
+    )
+
+    result = vm_request_service.create(session=db, request_in=request_in, user=admin)
+
+    db.expire_all()
+    saved = db.exec(select(VMRequest).where(VMRequest.id == result.id)).first()
+    assert saved is not None
+    assert saved.status == VMRequestStatus.pending
+    assert saved.reviewer_id is None
+    assert saved.assigned_node is None
+
+
 def test_admin_immediate_request_is_auto_approved(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:

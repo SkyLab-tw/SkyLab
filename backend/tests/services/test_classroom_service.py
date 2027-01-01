@@ -197,6 +197,13 @@ class TestTeachingClassClassroom:
 
         assert [row.email for row in rows] == [student.email]
 
+    def test_teacher_broadcasts_own_vm_to_own_class(self, db: Session) -> None:
+        teacher = _user(db, UserRole.teacher)
+        teaching_class = _class(db, teacher)
+        _resource(db, teacher, 601)
+        classroom_service.require_can_broadcast_class(
+            db, teacher, teaching_class.id, 601
+        )
 
     def test_missing_class_raises_not_found(self, db: Session) -> None:
         teacher = _user(db, UserRole.teacher)

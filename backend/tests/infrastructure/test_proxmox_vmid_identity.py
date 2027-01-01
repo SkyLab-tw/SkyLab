@@ -157,6 +157,20 @@ def test_next_vmid_avoids_last_seen_vmids_when_disabled_connection_unlistable(
     assert operations.next_vmid() == 107
 
 
+def test_next_vmid_avoids_template_vmids_when_disabled_never_listed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _disabled_setup(monkeypatch)
+    monkeypatch.setattr(operations, "_db_template_vmids", lambda: {105})
+
+    def _unlistable(_cid: int) -> list[dict]:
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(operations, "list_connection_vms", _unlistable)
+
+    assert operations.next_vmid() == 106
+
+
 def test_next_vmid_raises_when_registered_connections_unreadable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -382,6 +382,28 @@ def test_list_templates_teacher_sees_any_status(
     assert rbac_repo["only_ready"] is False
 
 
+def test_list_templates_student_sees_only_ready(
+    rbac_repo: dict[str, Any],
+) -> None:
+    template_service.list_templates(session=None, user=make_user("student"))  # type: ignore[arg-type]
+    assert rbac_repo["fn"] == "list_visible"
+    assert rbac_repo["only_ready"] is True
+
+
+def test_private_template_is_visible_only_to_owner() -> None:
+    owner = make_user("teacher")
+    template = make_template(owner_id=owner.id)
+    template.visibility = VMTemplateVisibility.private
+
+    assert template_repo.is_template_visible_to_user(
+        template=template, user_id=owner.id
+    )
+    assert not template_repo.is_template_visible_to_user(
+        template=template,
+        user_id=uuid.uuid4(),
+    )
+
+
 def test_global_template_is_visible_to_other_users() -> None:
     template = make_template(owner_id=uuid.uuid4())
     template.visibility = VMTemplateVisibility.global_

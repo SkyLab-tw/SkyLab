@@ -491,6 +491,21 @@ def test_node_pages_cover_every_node_exactly_once() -> None:
     assert len(seen) == len(set(seen)) == 75
 
 
+def test_node_tool_exposes_paging_and_truncation_follow_up() -> None:
+    tools = {
+        tool["function"]["name"]: tool["function"]
+        for tool in pve_chat_module._TOOLS
+    }
+    nodes = tools["get_nodes"]["parameters"]["properties"]
+
+    assert set(nodes) == {"sort_by", "order", "limit", "offset"}
+    assert nodes["sort_by"]["enum"] == list(collector.NODE_COLUMNS)
+    assert "next_offset" in tools["get_nodes"]["description"]
+    prompt = pve_chat_module._SYSTEM_PROMPT
+    assert "by_node_truncated" in prompt
+    assert "get_nodes" in prompt
+
+
 # ---------------------------------------------------------------------------
 # get_storage
 # ---------------------------------------------------------------------------
@@ -590,6 +605,21 @@ def test_storage_pages_are_stable_across_fresh_reordered_collections() -> None:
     assert len(seen) == len(set(seen)) == 4
 
 
+def test_storage_node_filter_and_unknown_node() -> None:
+    context = _storage_context(nodes=3, storages=2)
+
+    one = context.execute("get_storage", {"node": "pve-node2"})
+    assert one["total"] == 2
+    assert {item["node"] for item in _records(one)} == {"pve-node2"}
+
+    ghost = context.execute("get_storage", {"node": "ghost"})
+    assert ghost["total"] == 0
+    assert ghost["rows"] == []
+    assert ghost["next_offset"] is None
+
+    assert "sort_by" in context.execute("get_storage", {"sort_by": "usage"})["error"]
+
+
 # ---------------------------------------------------------------------------
 # 經過 agent：模型與下一輪 history 拿到的都是完整統計
 # ---------------------------------------------------------------------------
@@ -678,3 +708,40 @@ async def test_agent_and_resumed_history_receive_complete_statistics(
         allowed_tool_names=pve_chat_module._ALLOWED_TOOL_NAMES,
     )
     assert next(m["content"] for m in resumed if m["role"] == "tool") == tool_content
+
+
+def test_list_tools_expose_paging_arguments_and_the_prompt_explains_them() -> None:
+    tools = {
+        tool["function"]["name"]: tool["function"] for tool in pve_chat_module._TOOLS
+    }
+
+    resources = tools["get_resources"]["parameters"]["properties"]
+    assert set(resources) == {
+        "node",
+        "resource_type",
+        "status",
+        "sort_by",
+        "order",
+        "limit",
+        "offset",
+    }
+    # 狀態不再只限 running／stopped，才查得到統計裡出現的其他狀態
+    assert "enum" not in resources["status"]
+    assert resources["sort_by"]["enum"] == list(collector.RESOURCE_COLUMNS)
+    assert resources["order"]["enum"] == ["asc", "desc"]
+
+    storage = tools["get_storage"]["parameters"]["properties"]
+    assert set(storage) == {"node", "sort_by", "order", "limit", "offset"}
+    assert storage["sort_by"]["enum"] == list(collector.STORAGE_COLUMNS)
+
+    for name in ("get_resources", "get_storage"):
+        assert tools[name]["parameters"]["required"] == []
+        assert "next_offset" in tools[name]["description"]
+
+    prompt = pve_chat_module._SYSTEM_PROMPT
+    assert "by_status、by_type、by_node 是全部符合條件資源的統計" in prompt
+    assert "用 sort_by 與 limit 讓工具排序" in prompt
+    # 分頁不是截斷，但也不能只看第一頁就說全部正常
+    assert "next_offset 不是 null）不算截斷，但沒取回的列不能當成已確認" in prompt
+    # 通用的截尾保護還在，規則照舊
+    assert "truncated=true 表示只取得部分內容" in prompt

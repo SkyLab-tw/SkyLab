@@ -881,6 +881,24 @@ def test_create_lxc_with_dns_and_guest_os(
     assert session.commits == 2
 
 
+def test_create_lxc_always_builds_unprivileged(
+    monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
+) -> None:
+    # 請求帶 unprivileged=False（例如舊資料列或直接呼叫 API）也不照做：
+    # 送給 PVE 的永遠是 1
+    monkeypatch.setattr(svc, "_open_lxc_ssh_login", lambda *a: None)
+    stack.pm.create_lxc.return_value = "UPID:lxc"
+    data = LXCCreateRequest(
+        hostname="ct-priv",
+        ostemplate="local:vztmpl/debian.tar.zst",
+        password="Secret123",
+        environment_type="personal",
+        unprivileged=False,
+    )
+    svc.create_lxc(session=_FakeSession(), lxc_data=data, user_id=uuid.uuid4())
+    assert stack.pm.create_lxc.call_args.kwargs["unprivileged"] == 1
+
+
 def test_create_vm_with_gpu_and_guest_os(
     monkeypatch: pytest.MonkeyPatch, stack: SimpleNamespace
 ) -> None:

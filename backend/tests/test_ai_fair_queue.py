@@ -366,6 +366,41 @@ async def test_heavy_user_does_not_delay_light_users() -> None:
 # ─── LiteLLM 429 的暫停與 probe（保留的防線） ─────────────────────────────────
 
 
+async def test_cooldown_single_probe_stale_success_and_probe_failure() -> None:
+    vt = VirtualTime()
+    queue = make_queue(vt, 6_000_000)
+    stale = await queue.acquire(queue.ticket("A"))
+    await vt.advance(1)
+    ticket = queue.ticket("A")
+    rejected = await queue.acquire(ticket)
+    queue.rate_limited(rejected, "5")
+    retry = asyncio.create_task(queue.acquire(ticket))
+    fresh = asyncio.create_task(queue.acquire(queue.ticket("A")))
+    await drain()
+    assert queue.waiting == 2
+    other = await queue.acquire(queue.ticket("B"))
+    queue.accepted(stale)
+    assert queue._models["A"].recovering
+    await vt.advance(5)
+    probe = await retry
+    assert probe.probe and not fresh.done()
+    queue.rate_limited(probe, "10")
+    retried = asyncio.create_task(queue.acquire(ticket))
+    await drain()
+    assert queue._models["A"].cooldown_until == 16
+    await vt.advance(9.9)
+    assert not retried.done() and not fresh.done()
+    await vt.advance(0.1)
+    next_probe = await retried
+    queue.accepted(next_probe)
+    assert not queue._models["A"].recovering
+    await vt.advance(0.001)
+    following = await fresh
+    for lease in (stale, next_probe, following, other):
+        lease.release()
+    assert queue.active == queue.waiting == 0
+
+
 async def test_probe_cancel_returns_the_probe_right() -> None:
     vt = VirtualTime()
     queue = make_queue(vt, 6_000_000)
@@ -430,6 +465,46 @@ async def test_requeued_after_rate_limit_keeps_its_round() -> None:
     await vt.advance(10)
     for task in others:
         task.result().release()
+    assert queue.waiting == queue.active == 0
+
+
+async def test_requeued_after_rate_limit_keeps_its_round_with_sibling_waiting() -> None:
+    """同一使用者另有請求在排隊時，收到 429 重排的請求仍沿用原輪次。
+
+    u0 的第一個請求已放行（輪次 1）、第二個請求在排隊（輪次 2），u1 的
+    請求在排隊（輪次 1）。第一個請求收到 429 後重排時若重算輪次，會排到
+    輪次 2 的請求後面；正確行為是仍是輪次 1，恢復後先當 probe 放行。
+    """
+    vt = VirtualTime()
+    queue = make_queue(vt, 60)
+    ticket = queue.ticket("A", user="u0")
+    first = await queue.acquire(ticket)
+    assert ticket.tag == 1
+    second_ticket = queue.ticket("A", user="u0")
+    second = asyncio.create_task(queue.acquire(second_ticket))
+    other_ticket = queue.ticket("A", user="u1")
+    other = asyncio.create_task(queue.acquire(other_ticket))
+    await drain()
+    assert queue.waiting == 2
+    assert second_ticket.tag == 2 and other_ticket.tag == 1
+    queue.rate_limited(first, "1")
+    retry = asyncio.create_task(queue.acquire(ticket))
+    await drain()
+    assert queue.waiting == 3
+    assert ticket.tag == 1
+    # probe 要同時等冷卻（1 秒）與放行間隔：首筆放行把
+    # next_release_at 推到 60/54≈1.11 秒，只推進冷卻還不放行
+    await vt.advance(2)
+    await drain()
+    assert retry.done()
+    probe = retry.result()
+    assert probe.probe and not second.done() and not other.done()
+    probe.release()
+    await vt.advance(10)
+    await drain()
+    assert second.done() and other.done()
+    second.result().release()
+    other.result().release()
     assert queue.waiting == queue.active == 0
 
 

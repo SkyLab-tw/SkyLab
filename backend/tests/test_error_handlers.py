@@ -173,6 +173,22 @@ def test_greater_than_equal_and_string_too_short_are_localized() -> None:
     assert detail[0]["msg"] == "「name」は1文字以上で入力してください"
 
 
+def test_unknown_parsing_type_falls_back_to_localized_invalid() -> None:
+    """解析失敗的英文訊息不外洩，改成帶欄位名的通用訊息。"""
+    detail = _validation_response(
+        [
+            {
+                "type": "int_parsing",
+                "loc": ("query", "limit"),
+                "msg": "Input should be a valid integer, unable to parse string as an integer",
+                "input": "abc",
+                "ctx": {"error": ValueError("invalid literal")},
+            }
+        ]
+    )
+    assert detail[0]["msg"] == "「limit」的格式不正確"
+
+
 def test_json_invalid_without_field_uses_generic_message() -> None:
     detail = _validation_response(
         [

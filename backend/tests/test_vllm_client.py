@@ -88,6 +88,25 @@ def _text_payload(*, max_tokens: int = 32) -> dict:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("api_key", ["", "   "])
+async def test_vllm_client_omits_auth_header_without_key(
+    monkeypatch: pytest.MonkeyPatch,
+    api_key: str,
+) -> None:
+    # 沒設 --api-key 的 vLLM 不需要認證；送出 "Bearer " 會被 h11 判為非法標頭，
+    # 請求根本發不出去（Illegal header value b'Bearer '）
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    client = VLLMClient(base_url="http://vllm.example/v1", api_key=api_key)
+
+    await client.create_chat_completion(
+        _text_payload(), profile=VLLMRequestProfile.CONFIGURED_TEXT
+    )
+
+    request = _FakeAsyncClient.instances[0].posts[0]
+    assert "Authorization" not in request["headers"]
+
+
+@pytest.mark.asyncio
 async def test_vllm_client_recreates_after_close(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

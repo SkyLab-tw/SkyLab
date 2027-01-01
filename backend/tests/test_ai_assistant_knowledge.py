@@ -28,6 +28,7 @@ from app.ai.assistant.knowledge import (
     related_targets,
     render_help,
     render_page_guide,
+    visible_dialogs,
 )
 from app.ai.assistant.prompt import build_system_prompt
 from app.ai.assistant.specs import (
@@ -242,6 +243,20 @@ def test_no_real_page_points_a_user_somewhere_they_cannot_go(user: Any) -> None:
     allowed = {route.path for route in routes}
     for surface in get_surfaces_for_user(user):
         assert {item.path for item in related_targets(surface, routes)} <= allowed
+
+
+def test_staff_only_dialogs_are_hidden_from_students() -> None:
+    """學生的「更多操作」裡沒有「轉成範本」，說明也不能叫他去找。"""
+    assert [d.id for d in visible_dialogs(_DEMO, UserRole.student)] == ["create"]
+    assert [d.id for d in visible_dialogs(_DEMO, UserRole.teacher)] == [
+        "create",
+        "convert",
+    ]
+    for role, visible in ((UserRole.student, False), (UserRole.teacher, True)):
+        help_text = render_help(_DEMO, role=role, routes=_demo_routes(role))
+        assert ("轉成範本" in help_text) is visible
+        # 模型離線時的固定說明走同一套過濾
+        assert ("轉成範本" in render_page_guide(_DEMO, role=role)) is visible
 
 
 # ------------------------------------------------------------- 白名單
@@ -724,6 +739,12 @@ def test_every_catalog_route_is_reachable_through_some_surface() -> None:
 # ------------------------------------------------------------ 小工具
 
 
+def test_find_element_handles_blank_and_unknown_input() -> None:
+    assert find_element(_DEMO, " ") is None
+    assert find_element(_DEMO, "demo.nope") is None
+    assert find_element(_DEMO, " demo.name ") is _DEMO.elements[0]
+
+
 def test_ai_monitoring_users_tab_states_top_100_token_limit() -> None:
     """使用者用量分頁也只載入 Tokens 用量最多的 100 位，分頁數字是總人數，不能說成完整清單。"""
     surface = _surface("ai-monitoring")
@@ -922,3 +943,17 @@ def test_jobs_status_list_includes_rejected_and_blocked_means_interrupted() -> N
     assert failed is not None
     assert "被拒絕" not in failed.help
     assert "駁回" not in failed.help
+
+
+def test_gpu_mgmt_mentions_vgpu_and_unknown_type() -> None:
+    """GPU mapping 類型不只 SR-IOV 與 Passthrough，還有 vGPU 與類型不明。"""
+    surface = _surface("gpu-mgmt")
+    assert any(
+        "SR-IOV、Passthrough、vGPU 或類型不明" in feature
+        and "不走 SR-IOV 的 mdev 卡" in feature
+        and "mdev 查詢失敗" in feature
+        for feature in surface.features
+    )
+    mapping = find_element(surface, "gpu.col_mapping")
+    assert mapping is not None
+    assert "SR-IOV、Passthrough、vGPU 或類型不明" in mapping.help

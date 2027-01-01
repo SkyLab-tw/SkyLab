@@ -153,6 +153,17 @@ def test_accounts_differing_only_in_case_are_not_picked_silently(db):
     assert len(_accounts(db)) == 2
 
 
+def test_a_deleted_account_with_the_same_address_does_not_hide_the_live_one(db):
+    item = _class(db)
+    _user(db, "S1@school.edu", is_active=False, deleted_at=get_datetime_utc())
+    live = _user(db, "s1@school.edu")
+
+    result = _add(db, item, ["s1@school.edu"])
+
+    assert result["added"] == 1
+    assert _roster(db, item) == [live.id]
+
+
 # ── 誰能進名單：每個入口同一套 ─────────────────────────────────────────────
 
 UNUSABLE = {
@@ -234,6 +245,17 @@ def test_stale_enrolled_read_does_not_duplicate_or_fail(db, monkeypatch):
 
     assert result["added"] == 0
     assert _roster(db, item) == [student.id]
+
+
+def test_disabled_account_that_appears_while_inviting_is_refused(db, monkeypatch):
+    item = _class(db)
+    _account_appears_while_inviting(monkeypatch, db, "x@school.edu", is_active=False)
+
+    result = _add(db, item, ["x@school.edu"], invite=True)
+
+    assert result["unavailable"] == [{"email": "x@school.edu", "reason": "inactive"}]
+    assert _roster(db, item) == []
+    assert _accounts(db) == ["x@school.edu"]
 
 
 def test_locked_planning_class_refuses_service_level_roster_changes(db):

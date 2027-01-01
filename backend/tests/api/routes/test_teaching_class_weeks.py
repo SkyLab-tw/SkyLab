@@ -182,6 +182,36 @@ def test_the_list_must_be_exactly_the_meetings_of_the_class(db, _task_file_root)
     assert [row.title for row in db.exec(select(TeachingClassWeek)).all()] == [""] * 3
 
 
+def test_two_meetings_in_the_same_week_keep_their_own_content(db, _task_file_root):
+    """一週上兩次：同一週的兩次各有自己的主題與教材，日期由課表決定。"""
+    item = _class(db)
+    thursday = _slot(db, item, 3, time(9, 10), time(12, 0))
+    lecture = _week(db, item, 1, date(2026, 9, 1))
+    lab = _week(db, item, 1, date(2026, 9, 3), thursday)
+    handout = _file(db, lab, _task_file_root, "lab1.pdf")
+
+    routes.replace_weeks(
+        item.id,
+        [
+            *_body(lab, files=[handout.id], title="實作"),
+            *_body(lecture, title="講課"),
+        ],
+        db,
+        TEACHER,
+    )
+
+    rows = {row.id: row for row in db.exec(select(TeachingClassWeek)).all()}
+    assert (rows[lecture.id].title, rows[lecture.id].session_date) == (
+        "講課",
+        date(2026, 9, 1),
+    )
+    assert (rows[lab.id].title, rows[lab.id].session_date) == (
+        "實作",
+        date(2026, 9, 3),
+    )
+    assert db.exec(select(TeachingClassTaskFile)).one().week_id == lab.id
+
+
 def test_client_cannot_choose_the_storage_key():
     """WeekFileIn 只認 id；storage_key 連欄位都不存在。"""
     file_in = WeekFileIn.model_validate(

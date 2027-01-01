@@ -15,7 +15,7 @@ from sqlmodel import Session, create_engine, select
 
 from app.core.config import settings
 from app.exceptions import BadRequestError
-from app.models import LdapConfig, User
+from app.models import LdapConfig, User, UserRole
 from app.models.registration_policy import RegistrationPolicy
 from app.services.user import roster_csv
 from app.services.user import roster_invite_service as svc
@@ -82,10 +82,23 @@ def test_available_with_email_signup(db, monkeypatch):
     assert svc.invite_available(db) is True
 
 
+def test_available_with_google_first_login(db, monkeypatch):
+    _open_google(db, monkeypatch)
+
+    assert svc.invite_available(db) is True
+
+
 def test_google_switch_without_client_id_does_not_count(db):
     _policy(db, google_signup_enabled=True)
 
     assert svc.invite_available(db) is False
+
+
+def test_available_with_ldap_auto_create(db):
+    db.add(LdapConfig(id=1, enabled=True, auto_create_users=True))
+    db.commit()
+
+    assert svc.invite_available(db) is True
 
 
 def test_ldap_without_auto_create_does_not_count(db):
@@ -96,6 +109,24 @@ def test_ldap_without_auto_create_does_not_count(db):
 
 
 # ── 留帳號 ─────────────────────────────────────────────────────────────────
+
+
+def test_reserved_account_waits_for_the_student(db, monkeypatch, audits):
+    _open_google(db, monkeypatch)
+
+    users, invalid, wrong_role = _invite(db, ["s1@school.edu.tw"])
+    db.commit()
+
+    (user,) = users
+    assert (invalid, wrong_role) == ([], [])
+    stored = db.exec(select(User).where(User.email == "s1@school.edu.tw")).one()
+    assert stored.id == user.id
+    assert stored.role == UserRole.student
+    # 跟自行註冊「還沒點驗證信」同一個狀態：不能登入，等學生用這個信箱完成註冊
+    assert stored.is_active is False
+    assert stored.registration_status == "pending_email"
+    assert stored.auth_source == "local"
+    assert svc.is_unregistered(stored) is True
 
 
 def test_duplicates_and_blanks_collapse_to_one_account(db, monkeypatch, audits):
@@ -123,6 +154,18 @@ def test_values_that_are_not_emails_are_reported_not_created(db, monkeypatch, au
     assert [user.email for user in users] == ["ok@school.edu.tw"]
     assert invalid == ["11056001", "a@b"]
     assert len(db.exec(select(User)).all()) == 1
+
+
+def test_account_of_any_role_is_handed_back_not_judged_here(db, monkeypatch, audits):
+    """撞到的帳號能不能進名單由名單規則決定（其他老師可以當學生），這裡不另外只收學生。"""
+    _open_google(db, monkeypatch)
+    db.add(User(email="t1@school.edu.tw", hashed_password="x", role=UserRole.teacher))
+    db.commit()
+
+    users, invalid, taken = _invite(db, ["t1@school.edu.tw"])
+
+    assert (users, invalid, taken) == ([], [], ["t1@school.edu.tw"])
+    assert audits == []
 
 
 # ── 信箱的讀法：和名單找帳號同一套 ─────────────────────────────────────────

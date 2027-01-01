@@ -85,6 +85,25 @@ def _week(
     return week
 
 
+def test_list_hides_the_class_without_enrollment_and_skips_draft_weeks(
+    session: Session,
+) -> None:
+    student_id, teaching_class = _linked(session, enrolled=False)
+    with pytest.raises(NotFoundError):
+        weekly_task_service.list_student_weekly_tasks(
+            session, user_id=student_id, class_id=teaching_class.id
+        )
+
+    student_id, teaching_class = _linked(session)
+    _week(session, teaching_class, status="draft")
+    assert (
+        weekly_task_service.list_student_weekly_tasks(
+            session, user_id=student_id, class_id=teaching_class.id
+        )
+        == []
+    )
+
+
 def test_published_week_is_readable_whenever_the_class_runs(
     session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

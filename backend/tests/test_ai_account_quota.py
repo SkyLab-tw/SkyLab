@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse, Response
 
 from app.api.routes import ai_proxy
 from app.core.config import settings as core_settings
+from app.features.ai.config import AIAPIEnvSettings
 from app.models.user import UserRole
 from app.services.llm_gateway import relay_service
 from app.services.llm_gateway.model_capacity import model_capacity
@@ -190,6 +191,22 @@ async def _send(
     return response.status_code
 
 
+# ─── A2：.env 舊變數不生效 ────────────────────────────────────────────────────
+
+
+async def test_legacy_rate_limit_env_is_ignored(
+    quota_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AI_API_RATE_LIMIT_PER_MINUTE", "5")
+    monkeypatch.setenv("AI_API_RATE_LIMIT_WINDOW_SECONDS", "10")
+    loaded = AIAPIEnvSettings()
+    assert not hasattr(loaded, "ai_api_rate_limit_per_minute")
+    assert not hasattr(loaded, "ai_api_rate_limit_window_seconds")
+
+    quota = await ai_proxy._account_quota(_user())
+    assert (quota.source, quota.rpm) == ("role_default", 20)
+
+
 # ─── A8：帳號總額度 ───────────────────────────────────────────────────────────
 
 
@@ -207,6 +224,31 @@ async def test_student_quota_is_shared_by_every_key_of_the_account(
     # 帳號 429 的訊息以點數表達（不再寫「次請求」）
     assert "point" in rejected["message"].lower() or "點" in rejected["message"]
     assert await _send(other, _key()) == 200
+
+
+async def test_teacher_quota_and_admin_exemption(quota_env: Any) -> None:
+    teacher = _user(UserRole.teacher)
+    assert [await _send(teacher, _key()) for _ in range(50)] == [200] * 50
+    rejected = await _send(teacher, _key())
+    assert isinstance(rejected, dict) and rejected["scope"] == "account"
+
+    admin = _user(UserRole.admin)
+    before = quota_env.windows.calls
+    assert [await _send(admin, _key()) for _ in range(200)] == [200] * 200
+    assert quota_env.windows.calls == before
+    assert _points(admin) not in quota_env.windows.used
+
+
+async def test_role_defaults_follow_the_global_settings(quota_env: Any) -> None:
+    quota_env.state.config = AIQuotaConfig(
+        ai_rpm_student=2, ai_rpm_teacher=3, ai_max_in_progress=3
+    )
+    student = _user()
+    assert [await _send(student, _key()) for _ in range(2)] == [200, 200]
+    assert isinstance(await _send(student, _key()), dict)
+    overridden = _user(override=4)
+    assert [await _send(overridden, _key()) for _ in range(4)] == [200] * 4
+    assert isinstance(await _send(overridden, _key()), dict)
 
 
 # ─── 扣點換算（模型 N 次 = 20 點，每次扣 20 ÷ N 點） ─────────────────────────
@@ -498,6 +540,20 @@ async def test_status_without_redis_is_disabled(
     assert [(m.model, m.current, m.remaining) for m in status.model_limits] == [
         ("fable-a", 0, 10)
     ]
+
+
+async def test_status_for_admin_has_no_limit(quota_env: Any) -> None:
+    quota_env.state.model_limits = {"fable-a": 3}
+    status = await ai_proxy.get_rate_limit_status(
+        user_and_credential=(_user(UserRole.admin), _key())
+    )
+    assert (status.limit_per_minute, status.remaining, status.source) == (
+        None,
+        None,
+        "admin",
+    )
+    assert status.max_in_progress is None
+    assert status.model_limits == []
 
 
 # ─── A7：讀不到設定時 ─────────────────────────────────────────────────────────

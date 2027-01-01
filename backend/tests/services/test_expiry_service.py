@@ -257,6 +257,31 @@ def test_admin_removes_the_expiry_of_a_students_machine(db: Session) -> None:
     assert log.details == f"Direct expiry update: {window_end.isoformat()} -> unlimited"
 
 
+def test_admin_sets_a_date_on_the_window_and_on_an_existing_expiry_date(
+    db: Session,
+) -> None:
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    resource, request = _machine(
+        db,
+        owner=teacher,
+        window_end=TODAY + timedelta(days=30),
+        expiry_date=TODAY + timedelta(days=60),
+    )
+    assert request is not None
+    # 可以提前，也不受延期申請的一年上限限制
+    for target in (TODAY + timedelta(days=7), TODAY + timedelta(days=800)):
+        result = expiry_service.set_by_admin(
+            session=db, vmid=resource.vmid, expiry_date=target, admin=admin
+        )
+        assert result.expiry_date == target
+        end_at = _window_end(db, request)
+        assert end_at is not None
+        assert end_at.date() == target
+        assert (end_at.hour, end_at.minute) == (23, 59)
+        assert db.get(Resource, resource.vmid).expiry_date == target
+
+
 def test_admin_gives_an_open_ended_machine_an_expiry(db: Session) -> None:
     teacher = _user(db, UserRole.teacher)
     admin = _user(db, UserRole.admin)
@@ -272,6 +297,20 @@ def test_admin_gives_an_open_ended_machine_an_expiry(db: Session) -> None:
     assert end_at is not None and end_at.date() == target
     # 有核准時段的機器靠時段到期，不補 TTL 到期日（那會把它拉進寬限刪除流程）
     assert db.get(Resource, resource.vmid).expiry_date is None
+
+
+def test_admin_sets_expiry_date_on_a_machine_without_request(db: Session) -> None:
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    resource, _request = _machine(db, owner=teacher, with_request=False)
+    target = TODAY + timedelta(days=14)
+
+    expiry_service.set_by_admin(
+        session=db, vmid=resource.vmid, expiry_date=target, admin=admin
+    )
+
+    db.expire_all()
+    assert db.get(Resource, resource.vmid).expiry_date == target
 
 
 def test_admin_change_supersedes_the_pending_expiry_request(db: Session) -> None:
@@ -710,6 +749,37 @@ def test_moving_an_early_expiry_within_a_later_window_is_checked(
     assert db.exec(select(SpecChangeRequest)).all() == []
 
 
+def test_admin_moving_the_expiry_of_an_open_ended_window_later_is_checked(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """時段沒有結束時間、靠到期日結束：管理員往後延一樣要查（extend 本來就查）。"""
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    original = TODAY + timedelta(days=10)
+    resource, request = _machine(
+        db, owner=teacher, window_end=None, expiry_date=original
+    )
+    assert request is not None
+    _attached(monkeypatch, {resource.vmid: ["gpu0"]})
+    other_start = _taipei_midnight_as_utc(20)
+    _gpu_reservation(db, owner=teacher, mapping_id="gpu0", start_at=other_start)
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.set_by_admin(
+            session=db,
+            vmid=resource.vmid,
+            expiry_date=TODAY + timedelta(days=30),
+            admin=admin,
+            tz="Asia/Taipei",
+        )
+
+    assert raised.value.message == t(
+        "spec_change.expiry_gpu_reserved", date=(TODAY + timedelta(days=20)).isoformat()
+    )
+    assert _expiry_date(db, resource) == original
+    assert _window_end(db, request) is None
+
+
 def test_removing_the_expiry_checks_from_the_earlier_clock(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -800,6 +870,48 @@ def test_extension_refuses_when_the_cards_cannot_be_read(
     with pytest.raises(ProxmoxError):
         expiry_service.extend(db, resource, TODAY + timedelta(days=30))
     assert _window_end(db, request).date() == TODAY + timedelta(days=10)
+
+
+def test_admin_moving_a_ttl_only_machine_later_is_checked(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """管理員直接改到期日，沒有核准時段的機器往後延時也要檢查顯卡預約。"""
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    original = TODAY + timedelta(days=10)
+    resource, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=original
+    )
+    asked = _attached(monkeypatch, {resource.vmid: ["gpu0"]})
+    other_start = _taipei_midnight_as_utc(20)
+    _gpu_reservation(db, owner=teacher, mapping_id="gpu0", start_at=other_start)
+
+    with pytest.raises(BadRequestError) as raised:
+        expiry_service.set_by_admin(
+            session=db,
+            vmid=resource.vmid,
+            expiry_date=TODAY + timedelta(days=30),
+            admin=admin,
+            tz="Asia/Taipei",
+        )
+    assert raised.value.message == t(
+        "spec_change.expiry_gpu_reserved", date=(TODAY + timedelta(days=20)).isoformat()
+    )
+    assert _expiry_date(db, resource) == original
+    assert asked == [resource.vmid]
+
+    # 提前不用查；延到那筆預約開始之前沒問題
+    expiry_service.set_by_admin(
+        session=db, vmid=resource.vmid, expiry_date=TODAY + timedelta(days=5), admin=admin
+    )
+    assert asked == [resource.vmid]
+    expiry_service.set_by_admin(
+        session=db,
+        vmid=resource.vmid,
+        expiry_date=TODAY + timedelta(days=15),
+        admin=admin,
+    )
+    assert _expiry_date(db, resource) == TODAY + timedelta(days=15)
 
 
 # ---------------------------------------------------------------------------
@@ -1061,6 +1173,67 @@ def _write_expired_markers_behind(
         other.commit()
     finally:
         other.close()
+
+
+def test_admin_change_clears_expired_markers_written_after_load(
+    db: Session,
+) -> None:
+    """TTL 在延期載入資源之後才寫四欄的那段時間：記憶體裡還是 None，
+    鎖列重讀要把資料庫的值寫回物件，收回刪除單並清掉四欄。"""
+    teacher = _user(db, UserRole.teacher)
+    admin = _user(db, UserRole.admin)
+    resource, _request = _machine(
+        db, owner=teacher, with_request=False, expiry_date=EXPIRED_ON
+    )
+    ttl_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    queued = DeletionRequest(
+        user_id=teacher.id,
+        vmid=resource.vmid,
+        resource_vmid=resource.vmid,
+        name=f"vm-{resource.vmid}",
+        node="node-a",
+        resource_type="qemu",
+        purge=True,
+        force=True,
+        status=DeletionRequestStatus.pending,
+        created_at=ttl_at + timedelta(seconds=1),
+    )
+    db.add(queued)
+    db.commit()
+
+    loaded = db.get(Resource, resource.vmid)
+    assert loaded is not None
+    assert loaded.scheduled_deletion_at is None
+    assert loaded.auto_stop_reason is None
+
+    _write_expired_markers_behind(
+        db,
+        resource.vmid,
+        scheduled_deletion_at=ttl_at,
+        expiry_notified_at=ttl_at,
+        auto_stop_at=ttl_at,
+        auto_stop_reason="ttl_expired",
+    )
+
+    target = TODAY + timedelta(days=30)
+    expiry_service.set_by_admin(
+        session=db, vmid=resource.vmid, expiry_date=target, admin=admin
+    )
+
+    fresh = Session(db.get_bind())
+    try:
+        row = fresh.get(Resource, resource.vmid)
+        assert row is not None
+        assert row.expiry_date == target
+        assert row.scheduled_deletion_at is None
+        assert row.expiry_notified_at is None
+        assert row.auto_stop_at is None
+        assert row.auto_stop_reason is None
+        deletion = fresh.get(DeletionRequest, queued.id)
+        assert deletion is not None
+        assert deletion.status == DeletionRequestStatus.cancelled
+    finally:
+        fresh.close()
 
 
 def test_admin_change_clears_ttl_auto_stop_written_after_load_without_deletion(

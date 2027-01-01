@@ -69,6 +69,16 @@ def test_valid_zone_name_is_used() -> None:
     assert ai_gateway_service._usage_timezone(_FakeSession(), "UTC") == ZoneInfo("UTC")
 
 
+def test_postgres_known_zone_name_is_used() -> None:
+    session = _FakeSession(
+        dialect_name="postgresql", pg_names=["UTC", "Asia/Taipei", "Asia/Kolkata"]
+    )
+    assert ai_gateway_service._usage_timezone(session, "Asia/Taipei") == ZoneInfo(
+        "Asia/Taipei"
+    )
+    assert session.pg_queries == 1
+
+
 def test_postgres_legacy_zone_name_falls_back_to_utc() -> None:
     # Python 的 tzdata 認得 Asia/Calcutta，但 PostgreSQL 的 pg_timezone_names
     # 只有現代名稱（Asia/Kolkata），送進 timezone() 會被拒絕 → 退回 UTC

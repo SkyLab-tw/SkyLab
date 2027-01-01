@@ -61,6 +61,16 @@ def test_sync_scope_rules_reports_delete_and_create_failures(monkeypatch):
     ]
 
 
+def test_apply_topology_for_unknown_class(session, monkeypatch):
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        svc, "sync_scope_rules", lambda **kw: seen.append(kw) or ["sync"]
+    )
+    assert svc.apply_class_topology(session, class_id=uuid.uuid4()) == ["sync"]
+    assert seen[0]["scope_vmids"] == set()
+    assert seen[0]["planned"] == []
+
+
 def _ip(session, vmid, address):
     session.add(IpAllocation(ip_address=address, purpose="vm", vmid=vmid))
 

@@ -263,6 +263,20 @@ async def test_proxy_generation_endpoints_forward(
     )
 
 
+async def test_proxy_rate_limit_status_when_redis_disabled(
+    monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
+) -> None:
+    monkeypatch.setattr(proxy_route, "get_redis", AsyncMock(return_value=None))
+
+    status = await proxy_route.get_rate_limit_status(
+        user_and_credential=(_AI_USER, _credential())
+    )
+
+    assert status.disabled is True
+    assert (status.limit_per_minute, status.remaining) == (7, 7)
+    assert status.source == "user_override"
+
+
 async def test_proxy_rate_limit_status_when_peek_fails(
     monkeypatch: pytest.MonkeyPatch, no_quota_settings_db: None
 ) -> None:

@@ -194,6 +194,19 @@ def test_incident_found_while_queued_withdraws_the_deletion(db, deletions) -> No
     assert deletion_service._find_active(db, 101) is None
 
 
+def test_incident_known_before_the_request_does_not_withdraw_it(db, deletions) -> None:
+    """送單時已經檢查過（管理員可以明確覆寫），執行時不再擋一次。"""
+    _resource(db, 101)
+    _incident(db, 101)
+    req = _pending(db, 101, created_at=CREATED + timedelta(days=2))
+
+    deletion_service._execute_deletion(db, req)
+
+    db.refresh(req)
+    assert deletions == [101]
+    assert req.status == DeletionRequestStatus.completed
+
+
 def test_reviewed_incident_does_not_withdraw_the_deletion(db, deletions) -> None:
     _resource(db, 101)
     req = _pending(db, 101, created_at=CREATED + timedelta(days=2))

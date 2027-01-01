@@ -294,6 +294,45 @@ def test_gpu_window_conflict_blocks_validation_and_apply(
     assert request.end_at.date() == date.today() - timedelta(days=1)
 
 
+@pytest.mark.parametrize("no_expiry", [False, True])
+def test_expiry_origin_still_excludes_the_machines_own_request(
+    resource: SimpleNamespace,
+    window,
+    monkeypatch: pytest.MonkeyPatch,
+    no_expiry: bool,
+) -> None:
+    """時段沒有結束時間、靠到期日結束：起點是到期日那天的最後一刻，但仍排除這台
+    自己的申請（不論它有沒有結束時間），不會撞到自己建機時的預約。"""
+    own = _window(date.today())
+    own.end_at = None
+    window["request"] = own
+    _card_attached(monkeypatch, "gpu-h200-0")
+    captured: dict[str, object] = {}
+
+    def fake_overlap(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        expiry_service.vm_request_repo,
+        "get_unprovisioned_gpu_requests_overlapping_window",
+        fake_overlap,
+    )
+
+    scs._validate_expiry_request(
+        session=None,
+        vmid=150,
+        request_in=(
+            _no_expiry_request()
+            if no_expiry
+            else _request_in(resource.expiry_date + timedelta(days=20))
+        ),
+    )
+
+    assert captured["exclude_request_id"] == own.id
+    assert captured["window_start"] == expiry_service.end_of_day(resource.expiry_date)
+
+
 def test_window_of_deleted_machine_is_ignored(
     resource: SimpleNamespace, window
 ) -> None:

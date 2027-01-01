@@ -173,6 +173,19 @@ def test_running_resource_is_gracefully_shut_down_then_deleted(
     assert pve.deleted == [150]
 
 
+def test_falls_back_to_hard_stop_when_shutdown_hangs(
+    monkeypatch: pytest.MonkeyPatch, fake_env: dict[str, Any]
+) -> None:
+    # e.g. no guest agent: shutdown is ignored, only hard stop works
+    pve = FakeProxmox(status="running", stops_on={"stop"})
+    monkeypatch.setattr(resource_service, "proxmox_service", pve)
+
+    _delete(fake_env, pve)
+
+    assert pve.actions == ["shutdown", "stop"]
+    assert pve.deleted == [150]
+
+
 def test_aborts_deletion_when_resource_never_stops(
     monkeypatch: pytest.MonkeyPatch, fake_env: dict[str, Any]
 ) -> None:
@@ -194,6 +207,20 @@ def test_force_skips_graceful_shutdown(
     _delete(fake_env, pve, force=True)
 
     assert pve.actions == ["stop"]
+    assert pve.deleted == [150]
+
+
+def test_stale_stopped_snapshot_still_shuts_down_running_resource(
+    monkeypatch: pytest.MonkeyPatch, fake_env: dict[str, Any]
+) -> None:
+    # Snapshot taken at request time says "stopped", but the VM was started
+    # before the queued deletion executed. Live status must win.
+    pve = FakeProxmox(status="running", stops_on={"shutdown"})
+    monkeypatch.setattr(resource_service, "proxmox_service", pve)
+
+    _delete(fake_env, pve, snapshot_status="stopped")
+
+    assert pve.actions == ["shutdown"]
     assert pve.deleted == [150]
 
 

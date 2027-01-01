@@ -7,8 +7,10 @@ import pytest
 
 from app.ai.teacher_judge import (
     chat_assistant,
+    proposal_dispatch,
 )
 from app.ai.teacher_judge import session_chat_service as chat_flow
+from app.ai.teacher_judge.proposal_dispatch import ToolTurnState
 from app.ai.teacher_judge.schemas import (
     TeacherJudgeSessionMessageCreateRequest,
 )
@@ -24,7 +26,19 @@ from tests.ai.teacher_judge.helpers import (
 )
 from tests.ai.teacher_judge.test_finalizer_path_conflicts import (
     file_item,
+    tool_state,
 )
+
+
+@pytest.mark.parametrize("finalizer", [False, True])
+def test_index_never_authorizes_edit(finalizer):
+    item = file_item()
+    state = tool_state(item)
+    state["finalizer"] = finalizer
+    proposal_dispatch.execute_checklist_tool("list_checklist", {}, ToolTurnState(**state))
+    result = proposal_dispatch.execute_checklist_tool("edit_checklist_item", {"id": item["id"], "title": "updated"}, ToolTurnState(**state))
+    assert result["reason_code"] == "checklist_item_not_read"
+    assert result["teacher_input_required"] is False
 
 
 async def test_finalizer_explanation_uses_actual_blocker_not_false_model_path_claim(monkeypatch):

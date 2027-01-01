@@ -298,6 +298,14 @@ def test_capability_unknown_when_snapshot_feature_check_fails(env: dict[str, Any
     }
 
 
+def test_capability_admin_has_no_limit(env: dict[str, Any]) -> None:
+    env["admin"] = True
+    result = backup_service.get_capability(
+        session=_Session(), vmid=101, resource_info=QEMU, user=USER
+    )
+    assert result["max_count"] is None
+
+
 # ─── 清單 ─────────────────────────────────────────────────────────────────────
 
 
@@ -351,6 +359,14 @@ def test_start_backup_rejected_at_limit(env: dict[str, Any]) -> None:
             _Session(), vmid=101, resource_info=LXC, user=USER, description=None
         )
     assert env["enqueued"] == []
+
+
+def test_start_backup_admin_ignores_limit(env: dict[str, Any]) -> None:
+    env["admin"] = True
+    backup_service.start_backup(
+        _Session(), vmid=101, resource_info=LXC, user=USER, description=None
+    )
+    assert len(env["enqueued"]) == 1
 
 
 @contextmanager
@@ -689,6 +705,12 @@ def test_run_restore_running_lxc_stops_restores_to_rootfs_storage_and_restarts(
     assert env["audits"][-1]["ok"] is True
 
 
+def test_run_restore_privileged_lxc_stays_privileged(env: dict[str, Any]) -> None:
+    env["lxc_config"] = {}
+    backup_service.run_restore_task(uuid.uuid4(), _restore_payload("lxc"))
+    assert env["restored"][0]["unprivileged"] is False
+
+
 def test_run_restore_failure_tries_to_power_the_machine_back_on(env: dict[str, Any]) -> None:
     env["restore_error"] = RuntimeError("restore failed")
     with pytest.raises(RuntimeError):
@@ -730,6 +752,23 @@ def test_run_restore_forgets_ssh_host_key_before_start(
         ("host_key", 101),
         ("control", "start"),
     ]
+
+
+def test_run_restore_failure_does_not_forget_ssh_host_key(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PVE 還原任務失敗時磁碟沒有被換掉，不可清掉釘選的 host key。"""
+    forgotten: list[int] = []
+    monkeypatch.setattr(
+        reset_service,
+        "forget_ssh_host_key_after_rollback",
+        lambda vmid: forgotten.append(vmid),
+    )
+    env["restore_error"] = RuntimeError("restore failed")
+    with pytest.raises(RuntimeError):
+        backup_service.run_restore_task(uuid.uuid4(), _restore_payload("qemu"))
+    assert forgotten == []
+    assert env["control"] == ["stop", "start"]
 
 
 def test_run_restore_aborts_when_machine_is_in_recycle_bin(env: dict[str, Any]) -> None:
@@ -791,6 +830,37 @@ def test_run_restore_fails_without_starting_when_spec_writeback_fails(
     # 還原做了，但規格沒寫回：不可開起來
     assert env["control"] == ["stop"]
     assert env["audits"][-1]["ok"] is False
+
+
+# ─── 任務中心顯示 ─────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("task_type", "kind", "title"),
+    [
+        (backup_service.TASK_BACKUP, "resource_backup", "備份：VMID 101"),
+        (backup_service.TASK_RESTORE, "resource_restore", "還原備份：VMID 101"),
+    ],
+)
+def test_backup_tasks_show_up_as_their_own_job_kind(
+    task_type: str, kind: str, title: str
+) -> None:
+    """沒登記種類的 task_type 會被當成範本任務顯示。"""
+    from app.services.jobs import jobs_service
+
+    record = TaskRecord(
+        task_type=task_type,
+        user_id=uuid.uuid4(),
+        payload={"vmid": 101},
+        status=TaskRecordStatus.running,
+        created_at=CREATED_AT,
+    )
+    job = jobs_service._task_record_to_job(record)
+
+    assert job.kind.value == kind
+    assert job.title == title
+    assert set(jobs_service._FETCHERS) == set(jobs_service._DETAIL_FETCHERS)
+    assert job.kind in jobs_service._FETCHERS
 
 
 # ─── 機器刪除時的清理 ─────────────────────────────────────────────────────────
@@ -1035,6 +1105,28 @@ def test_retry_storage_only_failure_filters_by_owner_token(
     assert env["deleted"] == [OWN_OLD["volid"]]
 
 
+def test_retry_storage_only_failure_cleans_previous_owners_but_not_newer(
+    env: dict[str, Any],
+) -> None:
+    """只有 storage 的失敗：標記小於等於被刪機器的才刪，新機器的備份留著。"""
+    new_machine = _backup(
+        f"{STORAGE}:backup/ct/101/2026-12-01T00:00:00Z", "skylab-backup:1999999999", 300
+    )
+    env["backups"] = [PREVIOUS_OWNER, OWN_OLD, new_machine]
+    record = _retry_record(
+        payload={
+            "node": "pve1",
+            "vmid": 101,
+            "failures": [{"storage": STORAGE}],
+            "attempts": 0,
+            "owner_token": TOKEN,
+        }
+    )
+    assert backup_service.retry_pending_backup_purge(_Session(), record) is True
+    assert set(env["deleted"]) == {PREVIOUS_OWNER["volid"], OWN_OLD["volid"]}
+    assert new_machine["volid"] not in env["deleted"]
+
+
 def test_retry_keeps_queued_when_failed_old_storage_still_unlistable(
     env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1096,6 +1188,28 @@ def test_record_pending_backup_purge_returns_none_without_failures() -> None:
         )
         is None
     )
+
+
+def test_retry_rechecks_storage_setting_and_only_deletes_owner_backups(
+    env: dict[str, Any],
+) -> None:
+    """重試時設定讀得到：清相符的舊備份，不碰 VMID 已被新機器沿用的備份。"""
+    new_machine = _backup(
+        f"{STORAGE}:backup/ct/101/2026-12-01T00:00:00Z", "skylab-backup:1999999999", 300
+    )
+    env["backups"] = [OWN_OLD, new_machine]
+    record = _retry_record(
+        payload={
+            "node": "pve1",
+            "vmid": 101,
+            "failures": [{"storage": "", "recheck": "current"}],
+            "attempts": 0,
+            "owner_token": TOKEN,
+        }
+    )
+    assert backup_service.retry_pending_backup_purge(_Session(), record) is True
+    assert env["deleted"] == [OWN_OLD["volid"]]
+    assert record.status == TaskRecordStatus.succeeded
 
 
 def test_retry_keeps_queued_when_storage_setting_still_unreadable(
@@ -1295,6 +1409,22 @@ def test_complete_timed_out_restore_stopped_machine_only_syncs_onboot(
         ("firewall", 101),
         ("host_key", 101),
     ]
+
+
+def test_complete_timed_out_restore_forgets_ssh_host_key_before_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """逾時收尾和正常還原一樣：開機前清掉釘選的舊 host key。"""
+    state = _followup_env(monkeypatch, status="stopped")
+    backup_service.complete_timed_out_restore(
+        node="pve1",
+        vmid=101,
+        rtype="qemu",
+        followup={"was_running": True, "saved_specs": {}, "volid": "v"},
+    )
+    events = state["events"]
+    assert ("host_key", 101) in events
+    assert events.index(("host_key", 101)) < events.index(("control", "start"))
 
 
 def test_run_restore_stopped_machine_syncs_onboot_to_stop(
@@ -1826,6 +1956,34 @@ def test_restore_firewall_snapshot_removes_extra_and_restores_missing_in_order(
     assert [rule["comment"] for rule in state.rules] == ["custom-https", "out-to-lan"]
 
 
+def test_restore_firewall_snapshot_restores_removed_sky_lab_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """備份裡有、還原前已撤掉的入站規則還原後必須被刪掉。"""
+    kept = {
+        "type": "out",
+        "action": "ACCEPT",
+        "dest": "10.0.0.0/8",
+        "enable": 1,
+        "comment": "out-to-lan",
+    }
+    revived = {
+        "type": "in",
+        "action": "ACCEPT",
+        "source": "10.0.0.102",
+        "dest": "10.0.0.101",
+        "proto": "tcp",
+        "dport": "22",
+        "enable": 1,
+        "comment": "SkyLab:102->101:22/tcp",
+    }
+    state = _FakeFirewallState([revived, kept])
+    _patch_firewall_state(monkeypatch, state)
+    # 還原前的規則只有 kept：備份帶回來的 SkyLab 入站規則要刪掉
+    assert backup_service._restore_firewall_snapshot("pve1", 101, "qemu", [kept]) is None
+    assert [rule["comment"] for rule in state.rules] == ["out-to-lan"]
+
+
 def test_capture_then_restore_firewall_snapshot_restores_ip_rules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1909,6 +2067,23 @@ def test_restore_firewall_snapshot_filters_volatile_fields_from_desired(
             "ipversion", "pos", "digest", "errors", "log",
         }}
     ]
+
+
+def test_capture_pre_restore_firewall_rules_warns_when_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """還原前讀不到規則不可猜：回傳警告，呼叫端照舊流程還原。"""
+    from app.services.network import firewall_service
+
+    def _boom(*_args: Any) -> list:
+        raise RuntimeError("PVE down")
+
+    monkeypatch.setattr(firewall_service, "list_vm_firewall_rules_strict", _boom)
+    rules, warning = backup_service._capture_pre_restore_firewall_rules(
+        "pve1", 101, "qemu"
+    )
+    assert rules is None
+    assert warning is not None
 
 
 def test_run_restore_timeout_records_pre_restore_firewall_rules(

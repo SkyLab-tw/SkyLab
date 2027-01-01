@@ -131,6 +131,21 @@ def _window(engine, job_id):
 TWO_SLOTS = [(TUE, time(13, 10), time(16, 0)), (THU, time(9, 10), time(12, 0))]
 
 
+def test_after_a_meeting_the_window_moves_to_the_other_slot_and_its_own_time(
+    engine, scheduler
+):
+    job_id = _job(
+        engine,
+        _class(engine, slots=TWO_SLOTS),
+        next_window_start=_local(9, 8, 13, 0),
+        next_window_end=_local(9, 8, 16, 30),
+    )
+
+    scheduler(_local(9, 8, 17))
+
+    assert _window(engine, job_id) == (_local(9, 10, 9, 0), _local(9, 10, 12, 30))
+
+
 def test_every_job_of_the_class_gets_the_same_window(engine, scheduler):
     class_id = _class(engine, slots=TWO_SLOTS)
     first, second = _job(engine, class_id), _job(engine, class_id)

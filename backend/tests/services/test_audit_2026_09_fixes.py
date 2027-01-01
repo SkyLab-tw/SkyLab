@@ -1,6 +1,7 @@
 """2026-09-22 全系統稽核高嚴重度修復的回歸測試（純單元，不需 DB／Redis）。"""
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -12,8 +13,11 @@ from app.infrastructure.vnc.messages import (
     ClientMessageSplitter,
     RfbStreamError,
 )
+from app.repositories import resource as resource_repo
 from app.schemas.push import PushSubscriptionCreate
 from app.services.course import ai_assignment_service
+from app.services.network import ip_management_service
+from app.services.network.publish_target_policy import assert_publishable_vm_ip
 from app.services.scheduling.policy import (
     PROVISIONING_STALE_MINUTES,
     is_provisioning_stale,
@@ -37,6 +41,11 @@ from app.services.scheduling.policy import (
 )
 def test_ssh_guard_blocks_common_implant_patterns(command: str) -> None:
     assert check_command(command).allowed is False
+
+
+@pytest.mark.parametrize("command", ["ls -la /var/log", "systemctl status nginx", "df -h", "cat /etc/os-release"])
+def test_ssh_guard_allows_diagnostics(command: str) -> None:
+    assert check_command(command).allowed is True
 
 
 # ── Teacher Judge：command collector 是白名單 ─────────────────────────────
@@ -118,6 +127,33 @@ def test_provisioning_stale_policy() -> None:
     )
     # naive 值視為 UTC
     assert is_provisioning_stale(now.replace(tzinfo=None) - timedelta(hours=2), now=now) is True
+
+
+# ── 對外發布：目標 IP 必須是平台配發給這台 VM 的 ─────────────────────────
+
+
+@pytest.fixture
+def publish_env(monkeypatch: pytest.MonkeyPatch) -> dict[int, str]:
+    monkeypatch.setattr(
+        ip_management_service,
+        "get_subnet_config",
+        lambda _: SimpleNamespace(cidr="10.10.0.0/16", gateway="10.10.0.1", gateway_vm_ip="10.10.0.2"),
+    )
+    allocations = {101: "10.10.1.101", 102: "10.10.1.102"}
+    monkeypatch.setattr(
+        resource_repo,
+        "get_allocated_ip_address",
+        lambda *, session, vmid: allocations.get(vmid),
+    )
+    return allocations
+
+
+def _session() -> SimpleNamespace:
+    return SimpleNamespace(exec=lambda _: SimpleNamespace(all=lambda: []))
+
+
+def test_publish_accepts_own_allocated_ip(publish_env: dict[int, str]) -> None:
+    assert_publishable_vm_ip(_session(), "10.10.1.101", vmid=101)
 
 
 # ── 學生看 AI導師檢查結果：target 以 user.id 比對 ────────────────────────────

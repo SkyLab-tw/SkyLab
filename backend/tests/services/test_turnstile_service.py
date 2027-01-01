@@ -45,6 +45,18 @@ def _install(monkeypatch: pytest.MonkeyPatch, fake: _FakeSiteverify) -> None:
 # ── 服務規則 ────────────────────────────────────────────────────────────────
 
 
+async def test_disabled_skips_verification(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "TURNSTILE_SITE_KEY", None)
+    monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", None)
+    fake = _FakeSiteverify()
+    _install(monkeypatch, fake)
+
+    await turnstile_service.verify(None, action="login")
+
+    assert fake.calls == []
+    assert turnstile_service.public_site_key() is None
+
+
 async def test_only_site_key_is_not_enough(monkeypatch: pytest.MonkeyPatch) -> None:
     """只填 site key、沒填 secret 時視為未啟用：前端不顯示驗證框、後端也不擋。"""
     monkeypatch.setattr(settings, "TURNSTILE_SITE_KEY", "site-key")

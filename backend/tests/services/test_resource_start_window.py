@@ -163,6 +163,23 @@ def test_start_window_state_ignores_request_of_deleted_machine(monkeypatch) -> N
     )
 
 
+def test_start_window_state_reports_class_inactive(monkeypatch) -> None:
+    """班級非 active（例如 partial_failed）時卡片也要看到阻擋原因，不能只擋在開機檢查。"""
+    _patch(
+        monkeypatch,
+        now=datetime(2026, 9, 5, tzinfo=UTC),
+        request=_request(),
+        resource=SimpleNamespace(teaching_class_id="class-1"),
+    )
+
+    assert (
+        resource_service.start_window_state(
+            session=_ClassSession(TeachingClassStatus.partial_failed), vmid=478
+        )
+        == ("class_inactive", None, None)
+    )
+
+
 def test_start_window_state_reports_expired(monkeypatch) -> None:
     """到期日已過（00:00 UTC 起）就擋開機，即使核准時段還在進行中。"""
     _patch(

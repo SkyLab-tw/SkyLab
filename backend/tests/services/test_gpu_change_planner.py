@@ -162,6 +162,12 @@ def test_validate_carries_selected_target_storage(world: World) -> None:
     assert result.target_storage == "local-lvm"
 
 
+def test_resolve_skips_disabled_nodes(world: World, blockers) -> None:
+    _set_node(world.session, "pve-c", priority=1, enabled=False)
+    world.gpus.free = {"gpu0": {"pve-b": 1, "pve-c": 1}}
+    assert _resolve(world.session, GpuSpec("gpu0")).node == "pve-b"
+
+
 def test_resolve_stays_on_disabled_current_node(world: World, blockers) -> None:
     _set_node(world.session, "pve-a", enabled=False)
     world.gpus.free = {"gpu0": {"pve-a": 1, "pve-b": 1}}
@@ -176,6 +182,13 @@ def test_resolve_requires_every_card_on_one_node(world: World, blockers) -> None
     assert result.node is None
     assert result.needs_move is False
     assert result.reason == t("gpu_change.no_node_fits")
+
+
+def test_resolve_room_only_on_disabled_node_is_full(world: World, blockers) -> None:
+    _set_node(world.session, "pve-b", enabled=False)
+    world.gpus.free = {"gpu0": {"pve-b": 1}}
+    result = _resolve(world.session, GpuSpec("gpu0"))
+    assert result.reason == t("gpu_change.gpu_full", mapping_id="gpu0")
 
 
 def test_resolve_reports_first_candidates_move_blockers(world: World, blockers) -> None:

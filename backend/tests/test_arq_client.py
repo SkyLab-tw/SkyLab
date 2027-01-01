@@ -17,6 +17,20 @@ def reset_arq_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(arq_client, "_pool", None)
 
 
+async def test_init_arq_pool_skips_connection_when_redis_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    create_pool = AsyncMock()
+    # redis_enabled 已改為代理 core settings 的唯讀 property
+    monkeypatch.setattr(core_settings, "REDIS_ENABLED", False)
+    monkeypatch.setattr(arq_client, "create_pool", create_pool)
+
+    await arq_client.init_arq_pool()
+
+    create_pool.assert_not_awaited()
+    assert arq_client._pool is None
+
+
 async def test_get_arq_pool_does_not_connect_when_redis_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -184,6 +198,51 @@ async def test_job_exists_considers_local_retry_pending(
     monkeypatch.setattr(registry, "is_local_retry_pending", lambda _tid: True)
 
     assert await dispatch._job_exists("job-1") is True
+
+
+async def test_enqueue_uses_local_runner_when_redis_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = SimpleNamespace(id=uuid.uuid4())
+    scheduled: list[object] = []
+    executed: list[tuple[str, str, dict[str, object]]] = []
+
+    monkeypatch.setattr(core_settings, "REDIS_ENABLED", False)
+    monkeypatch.setattr(
+        dispatch.task_record_repo,
+        "create_task_record",
+        lambda **_: record,
+    )
+
+    async def fake_run(
+        name: str,
+        record_id: str,
+        payload: dict[str, object],
+        **_kwargs: object,
+    ) -> None:
+        executed.append((name, record_id, payload))
+
+    def fake_submit(coro: object, **kwargs: object) -> str:
+        scheduled.append(coro)
+        return str(kwargs["task_id"])
+
+    monkeypatch.setattr(registry, "run_registered_task_locally", fake_run)
+    monkeypatch.setattr(worker, "submit", fake_submit)
+
+    result = await dispatch.enqueue_task(
+        session=object(),  # type: ignore[arg-type]
+        task_type="template.convert",
+        user_id=uuid.uuid4(),
+        template_id=uuid.uuid4(),
+        payload={"vmid": 101},
+    )
+
+    assert result is record
+    assert len(scheduled) == 1
+    await asyncio.wait_for(scheduled[0], timeout=5)  # type: ignore[misc]
+    assert executed == [
+        ("template.convert", str(record.id), {"vmid": 101})
+    ]
 
 
 def test_enqueue_task_sync_runs_without_bound_loop(

@@ -1412,6 +1412,27 @@ def test_control_start_unresolved_keeps_auto_stop_even_when_status_stopped(
     assert control_env["auto"] == []
 
 
+def test_control_shutdown_keeps_practice_quota_auto_stop(
+    monkeypatch, control_env
+) -> None:
+    monkeypatch.setattr(
+        resource_service.resource_repo,
+        "get_resource_by_vmid",
+        lambda **kw: SimpleNamespace(auto_stop_reason="practice_quota"),
+    )
+
+    resource_service.control(
+        session=FakeSession(),
+        vmid=7,
+        action="shutdown",
+        resource_info={"node": "n", "type": "qemu"},
+        user_id=uuid.uuid4(),
+    )
+
+    # guest 可能忽略 ACPI，送出關機不等於已停止，期限不可提早清掉
+    assert control_env["auto"] == []
+
+
 def test_control_shutdown_timeout_is_treated_as_submitted(
     monkeypatch, control_env
 ) -> None:

@@ -105,6 +105,13 @@ def _plan(prefill: dict) -> dict:
     )["final_plan"]["form_prefill"]
 
 
+def test_an_unknown_template_id_falls_back_to_a_base_image() -> None:
+    prefill = _plan({"resource_type": "lxc", "lxc_template_id": 4242})
+
+    assert prefill["lxc_template_id"] == 0
+    assert prefill["lxc_os_image"] == "local:vztmpl/debian-12.tar.zst"
+
+
 def test_a_container_template_cannot_be_used_as_a_vm_source() -> None:
     prefill = _plan({"resource_type": "vm", "vm_template_id": 9100})
 
@@ -202,6 +209,18 @@ def test_normalizer_unknown_model_image_keeps_form_lxc_template() -> None:
 
     assert prefill["lxc_template_id"] == 9100
     assert prefill["lxc_os_image"] == ""
+
+
+def test_normalizer_unknown_form_lxc_template_falls_back_to_base_image() -> None:
+    prefill = _plan_with_form(
+        {"resource_type": "lxc"},
+        RecommendationFormContext(
+            resource_type="lxc", lxc_os_image=None, lxc_template_id=4242
+        ),
+    )
+
+    assert prefill["lxc_template_id"] == 0
+    assert prefill["lxc_os_image"] == "local:vztmpl/debian-12.tar.zst"
 
 
 def test_rule_based_keeps_form_lxc_template_when_goal_names_no_template() -> None:

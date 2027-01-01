@@ -183,6 +183,22 @@ def test_get_boot_options_cloudinit_named_iso_is_mounted_cdrom(pve: _FakePve) ->
     assert opts.boot_order == ["scsi0", "ide2", "net0"]
 
 
+# ── boot_order 與 boot_devices 必須用同一套清單 ─────────────────────────────
+
+
+def test_get_boot_options_filters_boot_order_to_known_devices(pve: _FakePve) -> None:
+    pve.config = {
+        "boot": "order=scsi0;ide2;net0;scsi9",
+        "scsi0": "local-lvm:vm-150-disk-0,size=32G",
+        # ide2 已改成 cloud-init 磁碟，不在 boot_devices 裡。
+        "ide2": "local-lvm:vm-150-cloudinit,media=cdrom",
+        "net0": "virtio=AA:BB,bridge=vmbr1",
+    }
+    opts = svc.get_boot_options(vmid=150, resource_info=_info())
+    assert {d.key for d in opts.boot_devices} == {"scsi0", "net0"}
+    assert opts.boot_order == ["scsi0", "net0"]
+
+
 # ── list_iso_images ────────────────────────────────────────────────────────
 
 

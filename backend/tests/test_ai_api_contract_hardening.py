@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import ANY
 
 import pytest
-from fastapi import Response
+from fastapi import HTTPException, Response
 
 from app.api.routes import ai_api, ai_proxy
 from app.services.llm_gateway import ai_gateway_service
@@ -87,3 +88,28 @@ async def test_public_usage_aggregation_runs_in_db_worker(
             "end_date": None,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_ai_proxy_rate_limit_sets_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def get_redis() -> None:
+        return None
+
+    async def reject(_redis: object, **_kwargs: object) -> tuple[bool, dict[str, object]]:
+        return False, {
+            "limit": 20,
+            "current": 21,
+            "window_seconds": 60,
+            "reset_at": datetime.now(timezone.utc),
+        }
+
+    monkeypatch.setattr(ai_proxy, "get_redis", get_redis)
+    monkeypatch.setattr(ai_proxy, "check_weighted_rate_limit_by_key", reject)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await ai_proxy._consume_points(user_key=str(uuid.uuid4()), points=20, cost=1000)
+
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.headers == {"Retry-After": "60"}

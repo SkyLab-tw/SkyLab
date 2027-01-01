@@ -7,8 +7,11 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
+from app.api.deps import get_current_user, get_db
+from app.api.deps import rate_limit as rate_limit_deps
 from app.api.routes import reverse_proxy as routes
 from app.exceptions import (
     AppError,
@@ -392,6 +395,31 @@ def test_domain_availability_cache_normalizes_domain_and_evicts(monkeypatch) -> 
     assert len(routes._domain_availability_cache) == 3
     cached_domains = {key[1] for key in routes._domain_availability_cache}
     assert cached_domains == {"d2.example.com", "d3.example.com", "d4.example.com"}
+
+
+def test_setup_context_and_domain_availability_are_rate_limited(monkeypatch) -> None:
+    async def deny(_redis, *, key, limit, window_seconds, scope=""):
+        return False, {"window_seconds": window_seconds}
+
+    async def fake_get_redis():
+        return object()
+
+    monkeypatch.setattr(rate_limit_deps, "check_rate_limit_by_key", deny)
+    monkeypatch.setattr(rate_limit_deps, "get_redis", fake_get_redis)
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[get_current_user] = lambda: STUDENT
+    app.dependency_overrides[get_db] = lambda: object()
+
+    with TestClient(app) as client:
+        assert client.get("/reverse-proxy/setup-context").status_code == 429
+        assert (
+            client.get(
+                "/reverse-proxy/domain-availability?domain=a.example.com"
+            ).status_code
+            == 429
+        )
 
 
 # ---------------------------------------------------------------------------

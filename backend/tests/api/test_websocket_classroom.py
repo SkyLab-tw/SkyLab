@@ -251,6 +251,31 @@ def _db_user(**overrides: Any) -> SimpleNamespace:
     return SimpleNamespace(**data)
 
 
+def test_watch_still_authorized_rejects_removed_member(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """握手後被移出班級：重驗證查不到班級身分就回 False。"""
+    class_id = uuid.uuid4()
+    session = SimpleNamespace(
+        mode=classroom_ws.SessionMode.broadcast,
+        started_by=uuid.uuid4(),
+        class_id=class_id,
+        vmid=300,
+    )
+    monkeypatch.setattr(
+        classroom_ws.vnc_session_manager, "get_session", lambda session_id: session
+    )
+    monkeypatch.setattr(
+        classroom_ws.classroom_service,
+        "get_class_ids_of_user",
+        lambda db, user_id: set(),
+    )
+    monkeypatch.setattr(
+        classroom_ws, "Session", lambda engine: _FakeDbSession(_db_user())
+    )
+    assert classroom_ws._watch_still_authorized(USER_ID, 2, "sess-x") is False
+
+
 def test_watch_still_authorized_accepts_current_member(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -118,3 +118,9 @@ def test_same_port_cannot_be_published_twice() -> None:
 def test_publication_pointing_at_an_unknown_node_is_rejected() -> None:
     with pytest.raises(BadRequestError):
         _validate([], [_publication("cache")])
+
+
+def test_firewall_only_is_no_longer_a_publication_mode() -> None:
+    """無 source 限制的入站 ACCEPT 會對整個實驗室子網開洞，不再提供。"""
+    with pytest.raises(ValueError):
+        EnvironmentPublicationIn(node_key="web", mode="firewall_only", port=80)

@@ -275,6 +275,18 @@ def test_finished_request_is_shut_down_once_the_machine_is_back(
     assert platform.power_actions == ["shutdown"]
 
 
+def test_finished_request_of_a_deleted_machine_is_marked_failed(
+    platform: Platform,
+) -> None:
+    _add_machine(platform)
+    _add_request(platform, end_at=datetime.now(UTC) - timedelta(hours=1))
+    platform.pve[platform.b] = FakeClusterApi([])
+    platform.forget_caches()
+
+    assert coordinator.process_due_request_stops() == 0
+    assert platform.request().provisioning_status == VMProvisioningStatus.failed
+
+
 @every_situation
 def test_auto_stop_schedule_survives(
     platform: Platform, make_unreachable: Callable[[Platform], None]

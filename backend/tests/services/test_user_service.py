@@ -227,6 +227,17 @@ def test_update_user_refuses_self_email_change(db: Session) -> None:
     assert str(updated.email).lower() == original_email.lower()
 
 
+def test_update_user_allows_admin_to_change_other_local_email(db: Session) -> None:
+    target = _user(db)
+    updated = svc.update_user(
+        session=db,
+        user_id=target.id,
+        user_in=UserUpdate(email="other-local-moved@example.com"),
+        current_user_id=uuid.uuid4(),
+    )
+    assert str(updated.email) == "other-local-moved@example.com"
+
+
 def test_update_user_refuses_password_for_ldap_account(db: Session) -> None:
     target = _user(db, auth_source="ldap")
     with pytest.raises(BadRequestError):

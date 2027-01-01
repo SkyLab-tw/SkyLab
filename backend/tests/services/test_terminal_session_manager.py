@@ -429,6 +429,19 @@ class TestInputAndSize:
 
 
 class TestSlowViewers:
+    async def test_stalled_viewer_slows_output_down_instead_of_losing_it(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(module, "_SUBSCRIBER_QUEUE_SIZE", 2)
+        client, _task = await h.attach()
+        client.freeze()
+        for number in range(6):
+            h.upstreams[0].feed(b"%d" % number)
+        await asyncio.sleep(0.05)
+
+        client.unfreeze()
+
+        await eventually(lambda: client.output == b"OK012345")
 
     async def test_viewer_that_never_catches_up_is_dropped_and_the_rest_carry_on(
         self, h: Harness, monkeypatch: pytest.MonkeyPatch

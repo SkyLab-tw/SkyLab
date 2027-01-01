@@ -194,6 +194,46 @@ def test_ensure_init_snapshot_skips_without_retry_when_unsupported(
 # ---------------------------------------------------------------------------
 
 
+def test_run_reset_restores_credentials_before_start(
+    pve: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list = []
+    monkeypatch.setattr(
+        reset_service.proxmox_service,
+        "control",
+        lambda node, vmid, rtype, action: events.append(("control", action)),
+    )
+    monkeypatch.setattr(
+        reset_service,
+        "_restore_recorded_credentials",
+        lambda node, vmid, rtype, was_running: (
+            events.append(("credentials", node, vmid, rtype, was_running)),
+            "credential-warning",
+        )[1],
+    )
+    monkeypatch.setattr(
+        reset_service,
+        "forget_ssh_host_key_after_rollback",
+        lambda vmid: events.append(("host_key", vmid)),
+    )
+    monkeypatch.setattr(
+        reset_service,
+        "_sync_lxc_platform_key_after_start",
+        lambda node, vmid, rtype: events.append(("sync", node, vmid, rtype)),
+    )
+
+    warning = reset_service._run_reset(101, "pve1", "qemu", USER.id)
+
+    assert warning == "credential-warning"
+    assert events == [
+        ("control", "stop"),
+        ("credentials", "pve1", 101, "qemu", True),
+        ("host_key", 101),
+        ("control", "start"),
+        ("sync", "pve1", 101, "qemu"),
+    ]
+
+
 def test_run_reset_stopped_vm_restores_credentials_without_starting(
     pve: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -462,6 +502,33 @@ def test_forget_ssh_host_key_after_rollback_uses_allocated_ip(
 
     reset_service.forget_ssh_host_key_after_rollback(101)
     assert forgotten == ["10.10.0.50"]
+
+
+def test_forget_ssh_host_key_after_rollback_without_ip_is_noop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    forgotten: list[str] = []
+    monkeypatch.setattr(
+        reset_service,
+        "_open_lease_session",
+        lambda: _FakeSessionCtx(_FakeSession()),
+    )
+    monkeypatch.setattr(
+        reset_service.resource_repo,
+        "get_allocated_ip_address",
+        lambda session, vmid: None,
+    )
+    monkeypatch.setattr(
+        reset_service.resource_repo,
+        "get_cached_ip_address",
+        lambda session, vmid: None,
+    )
+    monkeypatch.setattr(
+        reset_service, "forget_host_key", lambda ip: forgotten.append(ip)
+    )
+
+    reset_service.forget_ssh_host_key_after_rollback(101)
+    assert forgotten == []
 
 
 # ---------------------------------------------------------------------------

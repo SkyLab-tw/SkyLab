@@ -179,6 +179,16 @@ def test_is_q35_machine(machine: object, expected: bool) -> None:
     assert gas.is_q35_machine(machine) is expected
 
 
+def test_first_free_slot_counts_foreign_entries_as_taken() -> None:
+    assert (
+        gas.first_free_slot({"hostpci0": "mapping=gpu0", "hostpci1": "0000:01:00.0"})
+        == 2
+    )
+    assert gas.first_free_slot({"hostpci0": "mapping=gpu0", "hostpci2": "x"}) == 1
+    full = {f"hostpci{slot}": "mapping=gpu0" for slot in range(gas.HOSTPCI_SLOTS)}
+    assert gas.first_free_slot(full) is None
+
+
 def test_same_gpus_ignores_slot_and_order() -> None:
     attached = [
         VmGpu(0, "gpu0", None, "mapping=gpu0"),
@@ -1317,6 +1327,19 @@ def test_free_slots_for_requested_groups_reads_detail_once_per_node(
     assert detail_calls == ["pve-a", "pve-b"]
 
 
+def test_free_slots_ignores_this_vms_own_cards(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    _slots_env(
+        monkeypatch,
+        capacity={"pve-a": 1, "pve-b": 2, "other-x": 4},
+        used={"pve-a": 1, "pve-b": 1},
+        attached={150: ["gpu0", "gpu1"], 151: ["gpu0"]},
+    )
+
+    assert _free(session) == {"pve-a": 1, "pve-b": 1}
+
+
 def test_free_slots_subtracts_unbuilt_requests_and_pending_changes(
     monkeypatch: pytest.MonkeyPatch, session: Session
 ) -> None:
@@ -1368,6 +1391,62 @@ def test_free_slots_zero_on_nodes_with_unreadable_machines(
     )
 
     assert _free(session) == {"pve-a": 2, "pve-b": 0}
+
+
+def test_free_slots_on_disabled_current_node_uses_real_capacity(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    """機器所在的節點被停用：容量仍要照實算，不可因 enabled 檢查變成 -1。"""
+    _slots_env(
+        monkeypatch,
+        capacity={"pve-a": 1, "pve-b": 2},
+        used={},
+    )
+
+    def get_gpu_mapping(mapping_id: str, node: str | None = None) -> GPUMappingDetail:
+        if node == "pve-a":
+            raise BadRequestError(f"Unknown or disabled Proxmox node '{node}'")
+        return GPUMappingDetail(
+            id="gpu0",
+            maps=[
+                GPUDeviceMap(node="pve-b", path="0000:01:00.0"),
+                GPUDeviceMap(node="pve-b", path="0000:02:00.0"),
+            ],
+            physical_gpu_count=2,
+            device_count=2,
+            has_mdev=False,
+            mdev_status="passthrough",
+            total_vram_mb=2048,
+            used_vram_known=True,
+        )
+
+    monkeypatch.setattr(gpu_service, "get_gpu_mapping", get_gpu_mapping)
+    monkeypatch.setattr(gas, "get_proxmox_api_for_node", lambda node: f"client-{node}")
+    monkeypatch.setattr(
+        gpu_service,
+        "_mapping_node_records",
+        lambda: [
+            SimpleNamespace(name="pve-a", enabled=False, connection_id=7),
+            SimpleNamespace(name="pve-b", enabled=True, connection_id=7),
+        ],
+    )
+    monkeypatch.setattr(
+        gpu_service,
+        "_read_pci_mappings",
+        lambda _client: [
+            {
+                "id": "gpu0",
+                "description": "",
+                "map": ["node=pve-a,path=0000:01:00.0"],
+            }
+        ],
+    )
+    monkeypatch.setattr(gpu_service, "_build_usage_map", lambda: {})
+    monkeypatch.setattr(gpu_service, "_get_managed_vmids", lambda: set())
+    monkeypatch.setattr(gpu_service, "_get_mdev_types", lambda _node, _path: {})
+
+    # 帶 requested 走逐節點明細路徑：pve-a 放得下一張，餘數 0 而不是 -1
+    assert _free(session, requested=[GpuSpec("gpu0")]) == {"pve-a": 0, "pve-b": 1}
 
 
 def test_mapping_detail_on_disabled_node_keeps_mdev_flag(

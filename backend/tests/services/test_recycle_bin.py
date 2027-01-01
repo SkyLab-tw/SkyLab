@@ -189,6 +189,42 @@ def test_every_kind_has_a_handler() -> None:
     assert all(kind is handler.kind for kind, handler in HANDLERS.items())
 
 
+def test_trashed_rows_are_invisible_to_ordinary_queries(
+    db: Session, admin: User
+) -> None:
+    live = UserGroup(name="live")
+    gone = UserGroup(name="gone", trashed_at=NOW, trashed_by_id=admin.id)
+    db.add_all([live, gone])
+    db.commit()
+    db.add_all(
+        [
+            UserGroupMember(group_id=live.id, user_id=admin.id),
+            UserGroupMember(group_id=gone.id, user_id=admin.id),
+        ]
+    )
+    db.commit()
+    live_id, gone_id = live.id, gone.id
+    _next_request(db)
+
+    assert [g.name for g in db.exec(select(UserGroup))] == ["live"]
+    assert list(db.exec(select(UserGroup.name))) == ["live"]
+    assert db.exec(select(func.count()).select_from(UserGroup)).one() == 1
+    assert db.get(UserGroup, gone_id) is None
+    # join 到回收桶裡的上層：子列跟著查不到
+    joined = db.exec(
+        select(UserGroupMember.group_id).join(
+            UserGroup, col(UserGroup.id) == col(UserGroupMember.group_id)
+        )
+    ).all()
+    assert joined == [live_id]
+    # 明講才看得到
+    assert {g.name for g in db.exec(with_trashed(select(UserGroup)))} == {
+        "live",
+        "gone",
+    }
+    assert get_with_trashed(db, UserGroup, gone_id).name == "gone"
+
+
 def test_migrations_run_without_the_filter(db: Session, admin: User) -> None:
     # 比 trash01 早的 migration 有用現行模型查資料的（tjsrc01，全新資料庫也會查
     # 一次）：那時資料表還沒有 trashed_at，條件一加上去查詢就失敗
@@ -689,6 +725,24 @@ def test_restoring_just_before_expiry_still_leaves_time_when_grace_is_zero(
     assert len(db.exec(select(DeletionRequest)).all()) == 1
 
 
+def test_restored_expired_machine_is_still_shut_down_when_started(
+    db: Session, student: User, pve: dict[str, Any], ttl: dict[str, Any]
+) -> None:
+    _trash_until_expired(db, student, pve, expired_days=15)
+    resource = _restore(db, student)
+    held = aware(resource.scheduled_deletion_at)
+    pve["machines"][132]["status"] = "running"
+
+    ttl["tick"]()
+    db.refresh(resource)
+    assert resource.auto_stop_reason == "ttl_expired"
+    assert db.exec(select(DeletionRequest)).all() == []
+    # 只有關機那一封，裡面也寫了最快哪時會刪
+    [email] = ttl["emails"]
+    assert "將自動關機" in email["subject"]
+    assert held.strftime("%Y-%m-%d %H:%M UTC") in email["html_content"]
+
+
 def test_restored_class_machine_is_left_to_the_class_lifecycle(
     db: Session, student: User, pve: dict[str, Any]
 ) -> None:
@@ -750,6 +804,22 @@ def test_owner_cannot_permanently_delete_a_held_machine(
     assert trashed is not None and trashed.trashed_at is not None
     assert db.exec(select(DeletionRequest)).all() == []
     assert pve["enqueued"] == []
+
+
+def test_admin_can_permanently_delete_a_held_machine(
+    db: Session, admin: User, student: User, pve: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _trash_until_expired(db, student, pve, expired_days=15)
+    _hold_machine(monkeypatch)
+
+    recycle_bin.purge_item(
+        session=db, viewer=admin, kind=TrashKind.resource, item_id="132"
+    )
+
+    assert db.exec(select(DeletionRequest)).one().status == (
+        DeletionRequestStatus.pending
+    )
+    assert pve["enqueued"] == [132]
 
 
 def test_expired_held_machine_is_deferred_by_the_sweep(

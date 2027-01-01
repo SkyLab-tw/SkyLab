@@ -240,6 +240,30 @@ def test_collect_interleaved_enforces_total_deadline() -> None:
     assert channel.closed is True
 
 
+def test_ssh_exec_sync_raises_timeout_on_continuous_output(monkeypatch) -> None:
+    class _Client:
+        def __init__(self) -> None:
+            self.channel = _EndlessChannel()
+            self.closed = False
+
+        def exec_command(self, *_args, **_kwargs):
+            return (
+                None,
+                SimpleNamespace(channel=self.channel),
+                SimpleNamespace(channel=self.channel),
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    client = _Client()
+    monkeypatch.setattr(ssh_mod, "create_key_client", lambda *_a, **_k: client)
+    with pytest.raises(ssh_mod._SSHCommandTimeoutError):
+        ssh_mod._ssh_exec_sync("10.0.0.1", 22, "root", "key", "ping 8.8.8.8", 1)
+    assert client.channel.closed is True
+    assert client.closed is True
+
+
 def test_probe_root_login_refusal_is_error_not_partial(monkeypatch) -> None:
     client = _Client(
         {
@@ -619,6 +643,31 @@ async def test_ssh_exec_guard_block_and_direct_execution(monkeypatch) -> None:
     assert outcomes[-1] == "host=10.0.0.7 exit_code=0"
 
 
+async def test_do_exec_writes_started_before_ssh(monkeypatch) -> None:
+    outcomes = _patch_exec(monkeypatch, {"ls": ([b"ok"], [], 0)})
+    events: list[str] = []
+
+    def _client(*_a, **_k):
+        events.append("ssh_connect")
+        return _Client({"ls": ([b"ok"], [], 0)})
+
+    monkeypatch.setattr(ssh_mod, "create_key_client", _client)
+    # 把稽核與連線建立的順序記在同一條時間軸上。
+    original_audit = ssh_mod._log_ssh_audit
+
+    def _audit(**kwargs):
+        outcomes.append(kwargs["outcome"])
+        if kwargs["outcome"].endswith("started"):
+            events.append("audit_started")
+
+    monkeypatch.setattr(ssh_mod, "_log_ssh_audit", _audit)
+    del original_audit
+    result = await ssh_mod._do_exec(SSHExecRequest(vmid=1, command="ls"))
+    assert result.exit_code == 0
+    assert events == ["audit_started", "ssh_connect"]
+    assert outcomes == ["host=10.0.0.7 started", "host=10.0.0.7 exit_code=0"]
+
+
 async def test_do_exec_rejects_out_of_scope_vmid(monkeypatch) -> None:
     outcomes = _patch_exec(monkeypatch, {})
     result = await ssh_mod._do_exec(
@@ -737,6 +786,28 @@ def _patch_ssh_exec_sync_with_real_session(
         return 0, "ok\n", ""
 
     monkeypatch.setattr(ssh_mod, "_ssh_exec_sync", fake_ssh_exec_sync)
+
+
+async def test_do_exec_releases_session_during_ssh_with_real_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _real_session_for_ssh()
+    try:
+        monkeypatch.setattr(ssh_mod, "decrypt_value", lambda _value: "PRIVATE_KEY")
+        observed: dict[str, Any] = {}
+        _patch_ssh_exec_sync_with_real_session(monkeypatch, session, observed)
+        result = await ssh_mod._do_exec(
+            SSHExecRequest(vmid=101, command="ls", ssh_user="student"),
+            session=session,
+        )
+        assert result.exit_code == 0
+        assert result.host == "10.0.0.7"
+        # started 稽核寫入後交易必須結束，SSH 執行期間連線不該 idle in transaction；
+        # 而且 started 那筆此時就已提交、查得到。
+        assert observed["in_transaction"] is False
+        assert observed["started_visible"] is True
+    finally:
+        session.close()
 
 
 async def test_confirm_exec_approved_releases_session_during_ssh(

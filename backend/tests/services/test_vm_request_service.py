@@ -217,6 +217,36 @@ def test_approve_rebuild_requires_selection(
         svc._approve_and_place(session=db, db_request=current, reviewer_id=ADMIN.id)
 
 
+def test_approve_validates_own_gpu_profile_node(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 正在核准的申請自己選到的節點沒有它的規格，仍要回 400。
+    start = _now() + timedelta(hours=1)
+    end = start + timedelta(hours=2)
+    current = _vm_request(
+        db,
+        start_at=start,
+        end_at=end,
+        gpu_mapping_id="gpu-a",
+        gpu_mdev_profile="nvidia-1436",
+    )
+    monkeypatch.setattr(
+        svc.vm_request_placement_service,
+        "rebuild_reserved_assignments",
+        lambda **_k: {current.id: _selection("pve-a")},
+    )
+    monkeypatch.setattr(
+        svc,
+        "_validate_gpu_profile_for_request",
+        lambda request, _node: (_ for _ in ()).throw(
+            BadRequestError("profile unsupported on selected node")
+        ),
+    )
+
+    with pytest.raises(BadRequestError):
+        svc._approve_and_place(session=db, db_request=current, reviewer_id=ADMIN.id)
+
+
 def test_approve_validates_moved_existing_request_gpu_profile(
     db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -835,6 +865,39 @@ def test_list_get_and_not_found(db: Session) -> None:
     assert svc.get(session=db, request_id=other.id, current_user=ADMIN).id == other.id
     with pytest.raises(NotFoundError):
         svc.get(session=db, request_id=uuid.uuid4(), current_user=ADMIN)
+
+
+def test_to_public_masks_provisioning_error_for_non_admin() -> None:
+    request = _vm_request(
+        provisioning_error=(
+            "Failed to execute provisioning: Failed to create VM: "
+            "pve1.example.edu storage local-lvm is full"
+        )
+    )
+    assert svc._to_public(request).provisioning_error is None
+    assert svc._to_public(request, is_admin_viewer=True).provisioning_error == (
+        "Failed to execute provisioning: Failed to create VM: "
+        "pve1.example.edu storage local-lvm is full"
+    )
+
+
+def test_list_by_user_masks_provisioning_error_unless_admin_viewer(db: Session) -> None:
+    raw_error = "Failed to execute provisioning: storage full"
+    request = _vm_request(db, provisioning_error=raw_error)
+
+    admin_view = svc.list_by_user(
+        session=db, user_id=STUDENT.id, is_admin_viewer=True
+    )
+    assert [item.id for item in admin_view.data] == [request.id]
+    assert admin_view.data[0].provisioning_error == raw_error
+
+    student_view = svc.list_by_user(session=db, user_id=STUDENT.id)
+    assert student_view.data[0].provisioning_error is None
+
+    teacher_view = svc.list_by_user(
+        session=db, user_id=STUDENT.id, is_admin_viewer=False
+    )
+    assert teacher_view.data[0].provisioning_error is None
 
 
 def test_to_public_translates_gpu_wait_marker_and_legacy_text() -> None:

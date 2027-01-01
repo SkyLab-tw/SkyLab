@@ -127,6 +127,14 @@ def test_unnamed_machine_is_identified_by_position() -> None:
     )
 
 
+def test_machine_without_role_is_identified_by_name() -> None:
+    assert _message(_configuration(nodes=[_node(role="")])) == tr(
+        "course_env.publish_machine_field_blank",
+        machine=tr("course_env.publish_machine_named", name="Web"),
+        field=tr("course_env.field_role"),
+    )
+
+
 def test_machine_role_too_long() -> None:
     assert _message(_configuration(nodes=[_node(role="r" * 121)])) == tr(
         "course_env.publish_machine_field_too_long",

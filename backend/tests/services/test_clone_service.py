@@ -8,7 +8,7 @@ import subprocess
 import sys
 import uuid
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -335,6 +335,17 @@ def test_exec_lxc_with_retry_logs_string_vmid(
     assert "Failed to set root password for CT 4321: boom" in caplog.text
 
 
+def test_lxc_platform_key_script_guards_trailing_newline_and_exit_code() -> None:
+    # 附加前要補檔尾換行；寫入失敗不能被後面的 chmod 蓋過去
+    script = cs._lxc_platform_key_script(
+        "ssh-ed25519 AAAA platform", login_script="true"
+    )
+    assert 'tail -c 1 /root/.ssh/authorized_keys' in script
+    assert "} && chmod 600 /root/.ssh/authorized_keys" in script
+    assert "; chmod" not in script
+    assert script.index("grep -qxF") < script.index("chmod 600")
+
+
 _SH = shutil.which("sh")
 needs_sh = pytest.mark.skipif(_SH is None, reason="needs a POSIX sh")
 
@@ -596,6 +607,21 @@ def test_run_clone_task_rejects_inactive_owner(
     assert stubs["create_resource"] == []
 
 
+def test_run_clone_task_rejects_deleted_owner(
+    eng: Engine, stubs: dict[str, list]
+) -> None:
+    template = _template(eng)
+    # 刪除帳號時 is_active 一定同時改成 False（資料表約束）
+    _set_owner(
+        eng,
+        deleted_at=datetime(2026, 12, 31, tzinfo=timezone.utc),
+        is_active=False,
+    )
+    with pytest.raises(NotFoundError):
+        cs.run_clone_task(uuid.uuid4(), _payload(template))
+    assert stubs["create_resource"] == []
+
+
 def test_run_clone_task_rechecks_owner_before_writing_resource(
     eng: Engine, stubs: dict[str, list], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -623,6 +649,72 @@ def test_run_clone_task_allows_unregistered_owner(
     result = cs.run_clone_task(uuid.uuid4(), _payload(template))
     assert result["vmid"] == NEW_VMID
     assert len(stubs["create_resource"]) == 1
+
+
+def test_run_clone_task_rejects_inactive_approved_owner(
+    eng: Engine, stubs: dict[str, list]
+) -> None:
+    # 停用的正式帳號不是待註冊例外，克隆仍要擋下
+    template = _template(eng)
+    _set_owner(eng, is_active=False, registration_status="approved")
+    with pytest.raises(NotFoundError):
+        cs.run_clone_task(uuid.uuid4(), _payload(template))
+    assert stubs["reconfigure_qemu"] == []
+    assert stubs["create_resource"] == []
+
+
+def test_run_clone_task_rejects_deleted_unregistered_owner(
+    eng: Engine, stubs: dict[str, list]
+) -> None:
+    # 待註冊狀態的帳號一旦被刪除就不再是例外
+    template = _template(eng)
+    _set_owner(
+        eng,
+        is_active=False,
+        registration_status="pending_email",
+        deleted_at=datetime(2026, 12, 31, tzinfo=timezone.utc),
+    )
+    with pytest.raises(NotFoundError):
+        cs.run_clone_task(uuid.uuid4(), _payload(template))
+    assert stubs["create_resource"] == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "raises"),
+    [
+        ({}, False),
+        ({"is_active": False}, True),
+        (
+            {
+                "deleted_at": datetime(2026, 12, 31, tzinfo=timezone.utc),
+                "is_active": False,
+            },
+            True,
+        ),
+        # 待註冊帳號停用中但還沒被刪除，放行
+        ({"is_active": False, "registration_status": "pending_email"}, False),
+        # 待註冊狀態的帳號被刪除後不再放行
+        (
+            {
+                "is_active": False,
+                "registration_status": "pending_email",
+                "deleted_at": datetime(2026, 12, 31, tzinfo=timezone.utc),
+            },
+            True,
+        ),
+    ],
+)
+def test_ensure_clone_owner_active(
+    eng: Engine, changes: dict[str, Any], raises: bool
+) -> None:
+    if changes:
+        _set_owner(eng, **changes)
+    with Session(eng) as session:
+        if raises:
+            with pytest.raises(NotFoundError):
+                cs._ensure_clone_owner_active(session, OWNER_ID)
+        else:
+            cs._ensure_clone_owner_active(session, OWNER_ID)
 
 
 def test_ensure_clone_owner_active_rejects_missing_owner(eng: Engine) -> None:

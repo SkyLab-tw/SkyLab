@@ -385,6 +385,17 @@ def _patch_alert_tick(
     return session
 
 
+def test_process_alerts_disabled_returns_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_alert_tick(
+        monkeypatch,
+        config=_gov_config(alerts_enabled=False),
+        components=[],
+        open_alerts=[],
+        recent=[],
+    )
+    assert shs.process_system_health_alerts() == 0
+
+
 def test_process_alerts_disabled_still_resolves_open_alert(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

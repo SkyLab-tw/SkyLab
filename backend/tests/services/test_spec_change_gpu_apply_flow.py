@@ -17,7 +17,7 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import Session
 
 from app.core.i18n import t
-from app.exceptions import BadRequestError, ConflictError, NotFoundError
+from app.exceptions import BadRequestError, ConflictError, NotFoundError, ProxmoxError
 from app.models import (
     AuditAction,
     Resource,
@@ -534,6 +534,28 @@ def test_run_gpu_apply_failure_restart_failure_is_reported(
     ) + t("spec_change.restart_failed_after_failure", error="start boom")
 
 
+def test_run_gpu_apply_start_failure_with_database_error_hides_sql(
+    env: Env, runner: FakeRunner
+) -> None:
+    """套用成功但開機失敗時，警告只寫錯誤類別，不寫資料庫錯誤原文。"""
+    request = _applying(env)
+    env.pve.statuses = ["running", "stopped"]
+    env.pve.start_error = OperationalError(
+        "UPDATE operation_leases SET ...",
+        {},
+        Exception("host=db.internal:5432 server closed the connection"),
+    )
+
+    _run(env, request)
+
+    stored = reload(env.session, request.id)
+    assert stored.applied_at is not None
+    assert stored.apply_error == t(
+        "spec_change.applied_but_start_failed", error="OperationalError"
+    )
+    assert "db.internal" not in stored.apply_error
+
+
 def test_run_gpu_apply_database_error_text_stays_in_the_log(
     env: Env, runner: FakeRunner, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -550,6 +572,27 @@ def test_run_gpu_apply_database_error_text_stays_in_the_log(
 
     assert reload(env.session, request.id).apply_error == "OperationalError"
     assert "server closed the connection" in caplog.text
+
+
+def test_run_gpu_apply_shutdown_failure_does_not_start(
+    env: Env, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _applying(env)
+    env.pve.statuses = ["running"]
+
+    def stuck(node: str, vmid: int, resource_type: str) -> None:
+        raise ProxmoxError(t("spec_change.stop_timeout", vmid=vmid))
+
+    monkeypatch.setattr(svc, "_ensure_stopped", stuck)
+
+    with pytest.raises(ProxmoxError):
+        _run(env, request)
+
+    assert runner.calls == []
+    assert not any(call.startswith("control:") for call in env.pve.calls)
+    assert reload(env.session, request.id).apply_error == t(
+        "spec_change.stop_timeout", vmid=VMID
+    )
 
 
 # ---------------------------------------------------------------------------

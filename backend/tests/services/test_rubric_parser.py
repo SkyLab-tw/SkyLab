@@ -111,6 +111,11 @@ def _docx_bytes_with_hyperlink() -> bytes:
 # ── zip guard ──────────────────────────────────────────────
 
 
+def test_guard_zip_rejects_corrupted_document() -> None:
+    with pytest.raises(ValueError):
+        _guard_zip_document(b"definitely not a zip")
+
+
 def test_guard_zip_rejects_total_size_over_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -168,6 +173,14 @@ def test_guard_zip_does_not_trust_declared_member_sizes(
         assert len(archive.read("word/document.xml")) == 1024
     with pytest.raises(ValueError, match="document_too_large|MB"):
         _guard_zip_document(bomb)
+
+
+def test_guard_zip_accepts_small_deflated_member() -> None:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", b"<Types/>")
+        archive.writestr("word/document.xml", b"<w:document>hello</w:document>" * 20)
+    _guard_zip_document(buffer.getvalue())
 
 
 def test_guard_zip_rejects_unsupported_compression_method() -> None:

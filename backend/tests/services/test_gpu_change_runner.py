@@ -413,6 +413,28 @@ def test_lease_takeover_during_power_check_prevents_hostpci_write(
             operation_leases.release(session, VMID, "snapshot", "new-owner")
 
 
+def test_admin_adds_second_card_keeps_first(world: World) -> None:
+    world.pve.config = {"hostpci0": "mapping=gpu0"}
+
+    result = _apply([GpuSpec("gpu0"), GpuSpec("gpu1")])
+
+    assert world.pve.updates() == [("pve-a", {"hostpci1": "mapping=gpu1"})]
+    assert [gpu.mapping_id for gpu in result.gpus] == ["gpu0", "gpu1"]
+
+
+def test_foreign_passthrough_slot_untouched(world: World) -> None:
+    world.pve.config = {"hostpci0": "0000:01:00.0", "hostpci2": "mapping=gpu0"}
+
+    _apply([GpuSpec("gpu1")])
+
+    updates = world.pve.updates()
+    assert ("pve-a", {"hostpci1": "mapping=gpu1"}) in updates
+    deletes = [params["delete"] for _node, params in updates if "delete" in params]
+    assert deletes == ["hostpci2"]
+    assert all("hostpci0" not in value.split(",") for value in deletes)
+    assert world.pve.config["hostpci0"] == "0000:01:00.0"
+
+
 def test_gpu_cache_cleared_after_attach_without_move(world: World) -> None:
     _apply([GpuSpec("gpu1")])
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.ai.teacher_judge import proposal_tools
 from app.ai.teacher_judge.automation_support import (
     get_script_generation_blockers,
 )
@@ -82,6 +83,21 @@ def test_machine_context_is_logical_and_target_collection_unions_snapshot_keys()
         }
     ) == {"web", "db"}
     assert target_node_keys_from_snapshot(None) == set()
+
+
+def test_finalizer_tools_expose_only_typed_check_steps() -> None:
+    tools = proposal_tools.build_proposal_tools()
+
+    for tool in tools:
+        if tool["function"]["name"] not in {
+            "create_checklist_item",
+            "edit_checklist_item",
+        }:
+            continue
+        step_schema = tool["function"]["parameters"]["properties"]["check_steps"]["items"]
+        assert set(step_schema["properties"]) == {"id", "title", "collector", "assertion"}
+        assert "argv" not in step_schema["properties"]
+        assert step_schema["required"] == ["id", "title", "collector"]
 
 
 def test_finalizer_rejects_a_malformed_step_without_dropping_it() -> None:

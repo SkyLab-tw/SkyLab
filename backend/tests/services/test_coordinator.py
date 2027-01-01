@@ -318,6 +318,51 @@ def test_machine_fully_configured_requires_allocation(monkeypatch) -> None:
     )
 
 
+def test_machine_fully_configured_requires_firewall_rules(monkeypatch) -> None:
+    from app.services.network import firewall_service
+
+    monkeypatch.setattr(
+        coordinator.resource_repo,
+        "get_allocated_ip_address",
+        lambda **kw: "10.0.0.9",
+    )
+    monkeypatch.setattr(
+        coordinator.proxmox_service,
+        "get_config",
+        lambda node, vmid, rtype: _complete_config(),
+    )
+    monkeypatch.setattr(
+        firewall_service,
+        "list_vm_firewall_rules_strict",
+        lambda *a, **k: [],
+    )
+    assert (
+        coordinator._machine_fully_configured(
+            session=_FakeSession(),
+            request=_request(),
+            node="pve1",
+            vmid=321,
+            resource_type="qemu",
+        )
+        is False
+    )
+    monkeypatch.setattr(
+        firewall_service,
+        "list_vm_firewall_rules_strict",
+        lambda *a, **k: [{"type": "out", "action": "ACCEPT"}],
+    )
+    assert (
+        coordinator._machine_fully_configured(
+            session=_FakeSession(),
+            request=_request(),
+            node="pve1",
+            vmid=321,
+            resource_type="qemu",
+        )
+        is True
+    )
+
+
 def test_adopt_fully_configured_lxc_without_ssh_public_keys(
     monkeypatch, noop_audit, blocked_subnets
 ) -> None:

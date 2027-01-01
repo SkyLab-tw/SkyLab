@@ -215,6 +215,19 @@ def test_separately_valid_commands_do_not_trigger_cross_step_deny_pattern():
     assert "to-delete.txt" in script
 
 
+def test_module_package_query_does_not_ask_for_student_directory() -> None:
+    # Authorization of module execution is a separate command policy concern.
+    assert (
+        missing_execution_location(
+            {
+                "type": "command",
+                "argv": ["python3", "-m", "pip", "show", "torch"],
+            }
+        )
+        == []
+    )
+
+
 @pytest.mark.parametrize(
     "argv",
     [

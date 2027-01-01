@@ -212,6 +212,29 @@ def test_marker_is_restored_when_proxmox_destroy_fails(
     assert ("audit", None) not in session.events
 
 
+def test_marker_is_restored_when_shutdown_aborts_deletion(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
+) -> None:
+    session: RecordingSession = env["session"]
+    pve = RecordingProxmox(events=session.events, status="running")
+    monkeypatch.setattr(resource_service, "proxmox_service", pve)
+
+    def _never_stops(node: str, vmid: int, rtype: str, *, force: bool) -> None:
+        raise ProxmoxError("still running")
+
+    monkeypatch.setattr(
+        resource_service, "_ensure_stopped_before_delete", _never_stops
+    )
+
+    with pytest.raises(ProxmoxError):
+        _delete(env, pve)
+
+    request: VMRequest = env["request"]
+    assert request.provisioning_status == VMProvisioningStatus.completed
+    assert request.review_comment == "ok by reviewer"
+    assert ("pve.delete", 480) not in session.events
+
+
 def test_marker_is_kept_when_delete_task_times_out(
     monkeypatch: pytest.MonkeyPatch, env: dict[str, Any]
 ) -> None:

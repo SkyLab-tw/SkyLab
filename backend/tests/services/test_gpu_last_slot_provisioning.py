@@ -153,6 +153,25 @@ def _hostpci_for(request: VMRequest) -> str:
     )
 
 
+# ---------------------------------------------------------------- 自己那張申請
+
+
+def test_slot_promised_to_a_request_is_not_given_to_others(
+    monkeypatch: pytest.MonkeyPatch, session: Session
+) -> None:
+    """排除的只有自己：別人的申請、沒有申請單的克隆都還是看得到這個預約。"""
+    install_connections(monkeypatch, _h200_node(max_instances=1))
+    first = _request(session)
+    second = _request(session)
+
+    for request in (first, second):
+        with pytest.raises(ProxmoxError, match=NO_SLOT):
+            _hostpci_for(request)
+    # 直接建立與範本克隆不帶申請單
+    with pytest.raises(ProxmoxError, match=NO_SLOT):
+        svc.build_gpu_hostpci_for_vm("a1", VMID, "h200", PROFILE)
+
+
 # ---------------------------------------------------------------- 佔用時段
 
 

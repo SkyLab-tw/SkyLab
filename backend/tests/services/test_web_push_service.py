@@ -476,6 +476,27 @@ def test_send_messages_one_subscription_exception_does_not_block_others(
     )
 
 
+def test_send_messages_update_for_deleted_row_is_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_repo(monkeypatch)
+    monkeypatch.setattr(web_push_service, "_send_one", lambda *a, **kw: (False, 500))
+
+    class _ZeroRowSession(_FakeSession):
+        def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+            super().execute(statement, *args, **kwargs)
+            return SimpleNamespace(rowcount=0)
+
+    session = _ZeroRowSession()
+    report = web_push_service.send_messages(
+        session=session,
+        subscriptions=[_subscription()],
+        message_for_language=_message(),
+    )
+    assert report.sent == 0 and report.removed == 0
+    assert len(session.updates) == 1
+
+
 def test_send_messages_defers_failure_count_updates_until_after_sending(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

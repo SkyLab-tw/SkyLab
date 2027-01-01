@@ -279,6 +279,15 @@ class _FakeKV:
         self.data.pop(key, None)
 
 
+def test_desktop_approve_unknown_code_is_404(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(desktop_route, "_device_codes", _FakeKV())
+    with pytest.raises(HTTPException) as exc_info:
+        desktop_route.approve_device_code(
+            body=SimpleNamespace(device_code="missing"), current_user=_USER
+        )
+    assert exc_info.value.status_code == 404
+
+
 def test_desktop_approve_expired_code_is_410(monkeypatch: pytest.MonkeyPatch) -> None:
     kv = _FakeKV()
     kv.data["old"] = {"token": None, "created_at": time.time() - 3600}
@@ -494,6 +503,28 @@ async def test_logout_revokes_tokens_and_clears_grafana_cookie(
     cookie = response.headers["set-cookie"]
     assert login_route.grafana_service.SESSION_COOKIE in cookie
     assert "Max-Age=0" in cookie
+
+
+async def test_logout_does_not_require_a_validated_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """access token 已過期時登出不能先被 CurrentUser 擋下。
+
+    路由只把 token 字串交給 auth_service.logout（只驗簽、不驗效期），
+    不需要先解出使用者；refresh token 照樣要撤銷。
+    """
+    logout = AsyncMock()
+    monkeypatch.setattr(login_route.auth_service, "logout", logout)
+    response = Response()
+
+    result = await login_route.logout(
+        token="expired-access-token",
+        response=response,
+        body=SimpleNamespace(refresh_token="expired-refresh-token"),
+    )
+
+    assert result.message == "Logged out"
+    logout.assert_awaited_once_with("expired-access-token", "expired-refresh-token")
 
 
 # ─── users ───────────────────────────────────────────────────────────────────

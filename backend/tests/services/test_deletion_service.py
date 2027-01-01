@@ -366,6 +366,29 @@ def test_request_deletion_denied_before_taking_a_lease(
     assert lease_calls == []
 
 
+def test_request_deletion_unknown_vmid_before_taking_a_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 非管理員查不到的 VMID 回 404，不該先佔用那台機器的租約
+    _patch_request_deps(
+        monkeypatch, db_resource=None, is_admin=False, find={"vmid": 150}
+    )
+    lease_calls: list[Any] = []
+
+    def _lease(*_args: Any, **_kwargs: Any) -> Any:
+        lease_calls.append(_args)
+        raise AssertionError("lease must not be taken for an unknown vmid")
+
+    monkeypatch.setattr(deletion_service.operation_lease_service, "lease", _lease)
+    with pytest.raises(NotFoundError):
+        deletion_service.request_deletion(
+            session=_FakeSession(),  # type: ignore[arg-type]
+            user=_USER,  # type: ignore[arg-type]
+            vmid=150,
+        )
+    assert lease_calls == []
+
+
 def test_request_deletion_refuses_machine_being_converted_to_template(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -975,6 +998,51 @@ def test_tick_finalize_failure_is_logged(monkeypatch: pytest.MonkeyPatch) -> Non
 # ── 認領與重試分開─────────────────────────────────────────────────
 
 
+def test_execute_deletion_running_without_own_retry_skips_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """別人認領的 running 單第一次進入時不往下刪，也不標失敗。"""
+    req = _request(status=DeletionRequestStatus.running)
+    session = _FakeSession(exec_results=[None], get_map={})
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        deletion_service.resource_service, "delete", lambda **kw: seen.append(kw)
+    )
+
+    deletion_service._execute_deletion(session, req)  # type: ignore[arg-type]
+
+    assert seen == []
+    assert session.commits == 0
+    assert req.status == DeletionRequestStatus.running
+
+
+def test_process_one_request_retries_only_pass_own_retry_after_first_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第一次認領後失敗的重試才帶 own_retry；第一次不帶。"""
+    req = _request()
+    _patch_sessions(
+        monkeypatch,
+        [
+            _FakeSession(get_map={req.id: req}),
+            _FakeSession(get_map={req.id: req}),
+        ],
+    )
+    flags: list[bool | None] = []
+
+    def _flaky(_s: Any, _r: Any, **kw: Any) -> None:
+        flags.append(kw.get("own_retry"))
+        if len(flags) == 1:
+            raise RuntimeError("transient")
+
+    monkeypatch.setattr(deletion_service, "_execute_deletion", _flaky)
+    monkeypatch.setattr("time.sleep", lambda _d: None)
+
+    deletion_service.process_one_request(req.id, max_retries=1, retry_delay=0.0)
+
+    assert flags == [False, True]
+
+
 def test_process_one_request_does_not_finalize_when_taken_over(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1051,6 +1119,51 @@ def test_execute_deletion_takeover_loses_when_started_at_changed(
 
     assert seen == []
     assert session.commits == 1  # only the (lost) takeover attempt
+
+
+def test_execute_deletion_takeover_with_matching_started_at_proceeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    req = _request(status=DeletionRequestStatus.running)
+    req.started_at = _NOW - timedelta(hours=2)
+    fresh = _request(status=DeletionRequestStatus.running)
+    fresh.id = req.id
+    session = _FakeSession(rowcount=1, exec_results=[None], get_map={req.id: fresh})
+    _patch_proxmox_status(monkeypatch, {"status": "stopped"})
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        deletion_service.resource_service, "delete", lambda **kw: seen.append(kw)
+    )
+
+    deletion_service._execute_deletion(
+        session,
+        req,
+        takeover_started_at=req.started_at,  # type: ignore[arg-type]
+    )
+
+    assert len(seen) == 1
+    assert fresh.status == DeletionRequestStatus.completed
+
+
+def test_tick_passes_snapshot_started_at_for_stale_takeover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """排程接手殭屍單時帶撈出來的 started_at 做比對。"""
+    stale = _request(status=DeletionRequestStatus.running)
+    stale.started_at = _NOW - timedelta(hours=2)
+    session = _FakeSession(exec_results=[[], [stale]], get_map={stale.id: stale})
+    recorded: list[tuple[Any, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        deletion_service,
+        "_execute_deletion",
+        lambda _s, r, **kw: recorded.append((r, kw)),
+    )
+
+    deletion_service.process_pending_deletions(session)  # type: ignore[arg-type]
+
+    assert len(recorded) == 1
+    assert recorded[0][0] is stale
+    assert recorded[0][1]["takeover_started_at"] == stale.started_at
 
 
 def test_tick_conflict_error_returns_to_pending(

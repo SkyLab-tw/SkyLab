@@ -134,6 +134,20 @@ def test_attention_escalating_to_down_opens_a_new_alert() -> None:
     assert decision.resolved_targets == ["component:gateway:attention"]
 
 
+def test_unconfirmed_down_keeps_attention_alert_open() -> None:
+    """down 還沒連續兩輪確認時，attention 告警不能收掉，否則恢復後會重開重寄。"""
+    decision = health_policy.evaluate_system_alerts(
+        [],
+        open_targets=["component:gateway:attention"],
+        last_created={},
+        cooldown_seconds=1800,
+        now=NOW,
+        current_targets=["component:gateway"],
+    )
+    assert decision.new_findings == []
+    assert decision.resolved_targets == []
+
+
 def test_down_in_cooldown_keeps_attention_alert_open() -> None:
     """down 已出現但還在冷卻期、沒有新開告警時，attention 告警要保留。"""
     down = health_policy.SystemFinding("component:gateway", 0, 1, "nginx 掛了")

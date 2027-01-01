@@ -105,6 +105,14 @@ def test_service_headers_replace_the_client_authorization(monkeypatch) -> None:
     ]
 
 
+def test_model_is_forwarded_without_a_campus_allowlist() -> None:
+    assert ai_proxy._request_model({"model": "gpt-oss-20B"}) == "gpt-oss-20B"
+    assert ai_proxy._request_model({"model": "not-public"}) == "not-public"
+    assert relay_service.usage_details(
+        {"usage": {"input_tokens": 11, "output_tokens": 7}}
+    )[:2] == (11, 7)
+
+
 @pytest.mark.parametrize(
     "model",
     [

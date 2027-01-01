@@ -1349,6 +1349,23 @@ def test_ensure_stopped_shutdown_task_failed_falls_back_to_force_stop(
     assert actions == ["shutdown", "stop"]
 
 
+def test_ensure_stopped_shutdown_task_failed_but_already_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    actions: list[str] = []
+
+    def control(node: str, vmid: int, rtype: str, action: str) -> None:
+        actions.append(action)
+        raise PveTaskFailedError("powerdown task failed")
+
+    monkeypatch.setattr(ts.proxmox_ops, "get_status", lambda *a: {"status": "running"})
+    monkeypatch.setattr(ts.proxmox_ops, "control", control)
+    monkeypatch.setattr(ts, "_wait_until_stopped", lambda *a: True)
+
+    ts._ensure_stopped("pve1", PVE_VMID, "qemu")
+    assert actions == ["shutdown"]
+
+
 def test_ensure_stopped_shutdown_timeout_waits_without_force_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

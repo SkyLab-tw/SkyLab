@@ -88,6 +88,31 @@ async def test_successful_redis_log_uses_redacted_connection_label(
     assert "query-secret" not in caplog.text
 
 
+async def test_fatal_redis_error_does_not_expose_dsn_or_driver_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dsn = "redis://alice:super-secret@redis.internal:6380/4?token=query-secret"
+
+    class _BoomPool:
+        @staticmethod
+        def from_url(*_args: object, **_kwargs: object) -> None:
+            raise ConnectionError(f"driver echoed {dsn}")
+
+    monkeypatch.setattr(client.core_settings, "REDIS_URL", dsn)
+    monkeypatch.setattr(client, "BlockingConnectionPool", _BoomPool)
+    monkeypatch.setattr(client, "redis_failures_are_fatal", lambda: True)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await client.init_redis()
+
+    message = str(exc_info.value)
+    assert "redis://redis.internal:6380/4" in message
+    assert "ConnectionError" in message
+    assert "alice" not in message
+    assert "super-secret" not in message
+    assert "query-secret" not in message
+
+
 async def test_nonfatal_redis_log_does_not_expose_driver_secrets(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -123,6 +148,15 @@ async def test_init_disabled_redis_nonlocal_raises(
 
     with pytest.raises(RuntimeError, match="REDIS_ENABLED=false is not allowed"):
         await client.init_redis()
+
+
+async def test_init_disabled_redis_local_is_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client, "_redis_enabled", False)
+    monkeypatch.setattr(client, "redis_failures_are_fatal", lambda: False)
+
+    await client.init_redis()
 
 
 async def test_fatal_connection_error_message_does_not_suggest_disabling(

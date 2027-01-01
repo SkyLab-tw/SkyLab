@@ -228,6 +228,18 @@ def _vm(vmid: int, status: str = "running") -> dict[str, Any]:
     return {"vmid": vmid, "type": "qemu", "node": "pve1", "name": f"vm{vmid}", "status": status}
 
 
+def test_admin_list_batches_db_lookups(env) -> None:
+    vmids = list(range(100, 150))
+    calls = env([_vm(v) for v in vmids])
+
+    result = resource_service.list_all(session=_session())  # type: ignore[arg-type]
+
+    assert [r.vmid for r in result] == vmids
+    assert calls["by_vmids"] == [vmids]
+    assert calls["windows"] == [vmids]
+    assert sorted(calls["ip"]) == vmids
+
+
 def test_admin_list_hides_template_source_machines(
     env, monkeypatch: pytest.MonkeyPatch
 ) -> None:

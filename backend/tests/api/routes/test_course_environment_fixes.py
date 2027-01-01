@@ -87,6 +87,20 @@ def test_other_teachers_private_template_is_rejected(db: Session) -> None:
         validate_configuration(db, [_template_node(template)], [], owner=TEACHER_B)
 
 
+@pytest.mark.parametrize(
+    ("owner", "visibility"),
+    [
+        (TEACHER_A, VMTemplateVisibility.private),  # 自己的私有範本
+        (TEACHER_B, VMTemplateVisibility.global_),  # 全域範本
+        (ADMIN, VMTemplateVisibility.private),  # 管理員不受限
+    ],
+)
+def test_visible_templates_are_accepted(db: Session, owner, visibility) -> None:
+    template = _template(db, owner_id=TEACHER_A.id, visibility=visibility)
+
+    validate_configuration(db, [_template_node(template)], [], owner=owner)
+
+
 def test_admin_edits_are_checked_against_the_environment_owner() -> None:
     environment = SimpleNamespace(owner_id=TEACHER_A.id)
     stored_owner = SimpleNamespace(id=TEACHER_A.id, role="teacher")

@@ -351,6 +351,41 @@ def test_get_service_status(monkeypatch, configured) -> None:
     )
 
 
+def test_get_service_status_inactive_returns_false(monkeypatch, configured) -> None:
+    _patch_client(monkeypatch, _Client())
+    results = iter([(3, "inactive\n", ""), (0, "ActiveState=inactive\n", "")])
+    monkeypatch.setattr(gateway_service, "_exec", lambda *_a, **_k: next(results))
+    assert gateway_service.get_service_status(object(), "nginx") == (
+        False,
+        "ActiveState=inactive",
+    )
+
+
+def test_get_service_status_queries_without_privilege_escalation(
+    monkeypatch, configured
+) -> None:
+    # is-active／show 不需要 root：直接執行，不包 privileged_command，
+    # 否則沒有免密碼 sudo 時 exit 3 會和 inactive 混淆，查不到狀態
+    # 卻被回報成「已停止」
+    _patch_client(monkeypatch, _Client())
+    seen: list[str] = []
+    results = iter([(0, "active\n", ""), (0, "ActiveState=active\n", "")])
+
+    def fake_exec(_client, command, **_k):
+        seen.append(command)
+        return next(results)
+
+    monkeypatch.setattr(gateway_service, "_exec", fake_exec)
+    assert gateway_service.get_service_status(object(), "nginx") == (
+        True,
+        "ActiveState=active",
+    )
+    assert seen == [
+        "systemctl is-active nginx",
+        "systemctl show nginx --no-page -p ActiveState,SubState,MainPID 2>&1 | head -5",
+    ]
+
+
 def test_get_service_status_unreachable_raises(monkeypatch, configured, caplog) -> None:
     def boom(*_a, **_k):
         raise OSError("down")

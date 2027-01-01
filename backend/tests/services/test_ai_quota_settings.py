@@ -11,10 +11,13 @@ from typing import Any
 import pytest
 
 from app.core import metrics
+from app.models import UserRole
 from app.services.resource import quota_service
 from app.services.resource.quota_policy import (
+    DEFAULT_AI_QUOTA_CONFIG,
     AIQuotaConfig,
     ai_call_cost,
+    resolve_ai_account_quota,
 )
 from app.services.resource.quota_service import AISettingsCache
 
@@ -32,6 +35,70 @@ def _failures(setting: str) -> float:
 
 
 # ── 解析（A4） ───────────────────────────────────────────────────────────────
+
+
+def test_role_defaults_and_admin_exemption() -> None:
+    student = resolve_ai_account_quota(
+        role=UserRole.student,
+        admin=False,
+        override=None,
+        config=DEFAULT_AI_QUOTA_CONFIG,
+    )
+    teacher = resolve_ai_account_quota(
+        role="teacher", admin=False, override=None, config=DEFAULT_AI_QUOTA_CONFIG
+    )
+    admin = resolve_ai_account_quota(
+        role=UserRole.admin, admin=True, override=80, config=DEFAULT_AI_QUOTA_CONFIG
+    )
+    assert (student.source, student.rpm, student.max_in_progress) == (
+        "role_default",
+        20,
+        3,
+    )
+    assert (teacher.rpm, teacher.max_in_progress) == (50, 3)
+    assert admin.exempt and admin.rpm is None and admin.max_in_progress is None
+    assert admin.source == "admin"
+
+
+def test_global_values_and_role_change_apply() -> None:
+    config = AIQuotaConfig(ai_rpm_student=25, ai_rpm_teacher=50, ai_max_in_progress=5)
+    assert (
+        resolve_ai_account_quota(
+            role=UserRole.student, admin=False, override=None, config=config
+        ).rpm
+        == 25
+    )
+    promoted = resolve_ai_account_quota(
+        role=UserRole.teacher, admin=False, override=None, config=config
+    )
+    assert (promoted.rpm, promoted.max_in_progress) == (50, 5)
+
+
+def test_unlimited_values_resolve_to_none_but_are_not_admin() -> None:
+    """帳號層 0 = 無限（None）；無限不是管理員，仍受模型下線限制（exempt 為 False）。"""
+    config = AIQuotaConfig(ai_rpm_student=0, ai_rpm_teacher=50, ai_max_in_progress=0)
+    student = resolve_ai_account_quota(
+        role=UserRole.student, admin=False, override=None, config=config
+    )
+    assert (student.source, student.rpm, student.max_in_progress) == (
+        "role_default",
+        None,
+        None,
+    )
+    assert not student.exempt
+    override = resolve_ai_account_quota(
+        role=UserRole.teacher,
+        admin=False,
+        override=0,
+        config=DEFAULT_AI_QUOTA_CONFIG,
+        in_progress_override=0,
+    )
+    assert (override.source, override.rpm, override.max_in_progress) == (
+        "user_override",
+        None,
+        None,
+    )
+    assert not override.exempt
 
 
 def test_call_cost_rejects_offline_model() -> None:

@@ -204,6 +204,23 @@ def _statements_as_postgresql(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[
 # ─── 快速練習 ──────────────────────────────────────────────────────────────
 
 
+def test_practice_is_marked_reclaimed_before_its_reservations_are_deleted(
+    db: Session,
+) -> None:
+    """先寫下已回收（這一列從此鎖著）才刪預留，釋放 IP 的那一邊才分得出先後。"""
+    practice = _practice(db)
+    _unused_reservation(db, quick_practice._ip_reservation_key(practice.id, "web"))
+
+    with _recorded_sql(db) as statements:
+        quick_practice._mark_reclaimed(db, practice)
+        db.commit()
+
+    assert _position(statements, r"^UPDATE quick_practice_sessions ") < _position(
+        statements, r"\bip_allocation\b"
+    )
+    assert db.exec(select(IpAllocation)).all() == []
+
+
 def test_reservation_of_a_practice_that_no_longer_exists_is_not_restored(
     db: Session, caplog: pytest.LogCaptureFixture
 ) -> None:

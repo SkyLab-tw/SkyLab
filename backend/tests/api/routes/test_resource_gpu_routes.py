@@ -107,6 +107,33 @@ def test_put_gpus_requires_admin(env: Env) -> None:
     assert env.pve.calls == []
 
 
+def test_put_gpus_by_admin_is_accepted(env: Env) -> None:
+    body = {
+        "gpus": [
+            {"mapping_id": "gpu0", "mdev_profile": None},
+            {"mapping_id": "gpu1", "mdev_profile": ""},
+        ]
+    }
+    response = _client(env, env.admin).put(f"{BASE}/gpus", json=body)
+
+    assert response.status_code == 202, response.text
+    payload = response.json()
+    assert payload["task_id"] == f"spec-apply-{payload['request']['id']}"
+    request = payload["request"]
+    assert request["change_type"] == "gpu"
+    assert request["direct"] is True
+    assert request["user_id"] == str(env.owner.id)
+    assert request["reviewer_name"] == "Admin A"
+    assert request["apply_started_at"] is not None
+    assert [item["label"] for item in request["requested_gpus"]] == [
+        "RTX 4090",
+        "NVIDIA A100 80GB · A100-4C",
+    ]
+    assert [item["mapping_id"] for item in request["current_gpus"]] == ["gpu0"]
+    assert request["current_node"] == "pve-a"
+    assert len(env.submitted) == 1
+
+
 def test_put_gpus_validates_body(env: Env) -> None:
     client = _client(env, env.admin)
     too_many = {"gpus": [{"mapping_id": "gpu0"}] * 17}

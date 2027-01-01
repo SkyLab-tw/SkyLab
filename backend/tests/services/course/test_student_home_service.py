@@ -9,6 +9,7 @@ from sqlmodel import Session, select
 from app.models import (
     Resource,
     TeachingClass,
+    TeachingClassScheduleSlot,
     TeachingClassStatus,
     TeachingClassStudent,
     TeachingClassTaskFile,
@@ -18,6 +19,7 @@ from app.models import (
     VMRequest,
     VMRequestStatus,
 )
+from app.models.teacher_judge_file import TeacherJudgeFile
 from app.models.teacher_judge_script_artifact import (
     TeacherJudgeScriptArtifact,
     TeacherJudgeScriptStatus,
@@ -106,6 +108,40 @@ def test_schedule_uses_real_class_time_teacher_and_location() -> None:
     assert rows[0].teacher == "陳老師"
     assert rows[0].location == "電腦教室 A"
     assert rows[0].start_at.hour == 9
+
+
+def test_schedule_keeps_active_course_visible_outside_its_class_day() -> None:
+    session = _session()
+    teacher = _user("teacher@example.edu", UserRole.teacher)
+    student = _user("student@example.edu", UserRole.student)
+    monday = date(2026, 8, 24)
+    teaching_class = _linked_class(
+        session,
+        teacher=teacher,
+        student=student,
+        session_date=monday,
+    )
+    # 改成每週四上課：週一不是上課日
+    slot = session.exec(
+        select(TeachingClassScheduleSlot).where(
+            TeachingClassScheduleSlot.class_id == teaching_class.id
+        )
+    ).one()
+    slot.weekday = 3
+    session.add(slot)
+    session.commit()
+
+    rows = list_student_schedule(
+        session,
+        user_id=student.id,
+        now=datetime(2026, 8, 24, 2, 0, tzinfo=UTC),
+    )
+
+    assert len(rows) == 1
+    assert rows[0].id == teaching_class.id
+    assert rows[0].state == "available"
+    assert rows[0].label == "可課後練習"
+    assert rows[0].session_date == date(2026, 8, 27)
 
 
 @pytest.mark.parametrize("active", [True, False], ids=["active-set", "no-active-set"])
@@ -214,6 +250,65 @@ def test_weekly_tasks_only_show_published_content_and_pdf(
         assert item.machine_node_key == "main"
     assert stored_path == tmp_path / "permissions.task"
     assert filename == "permissions.pdf"
+
+
+def test_weekly_tasks_hide_ai_extracted_items_before_script_is_approved() -> None:
+    session = _session()
+    teacher = _user("teacher@example.edu", UserRole.teacher)
+    student = _user("student@example.edu", UserRole.student)
+    teaching_class = _linked_class(
+        session,
+        teacher=teacher,
+        student=student,
+        session_date=date(2026, 8, 25),
+    )
+    week = TeachingClassWeek(
+        class_id=teaching_class.id,
+        slot_id=any_slot_id(session, teaching_class.id),
+        week_number=1,
+        session_date=date(2026, 8, 25),
+        title="Week one task",
+        status="published",
+    )
+    source = TeacherJudgeFile(
+        teaching_class_id=teaching_class.id,
+        uploaded_by=teacher.id,
+        original_filename="week-one.pdf",
+        display_name="Week one AI task",
+        template_key="linux",
+        analysis_json={
+            "items": [
+                {
+                    "id": "boot",
+                    "title": "Boot the machine",
+                    "description": "Start the assigned Linux machine.",
+                    "detectable": "auto",
+                }
+            ]
+        },
+    )
+    session.add(week)
+    session.add(source)
+    session.commit()
+    judge = TeacherJudgeSession(
+        teaching_class_id=teaching_class.id,
+        teaching_class_week_id=week.id,
+        selected_file_id=source.id,
+        created_by=teacher.id,
+        title="Week one AI check",
+    )
+    session.add(judge)
+    session.commit()
+
+    rows = weekly_task_service.list_student_weekly_tasks(
+        session,
+        user_id=student.id,
+        class_id=teaching_class.id,
+    )
+
+    assert len(rows) == 1
+    assert rows[0].checkpoints == []
+    assert rows[0].source_documents == []
 
 
 def test_reminders_derive_expiry_review_and_class_task() -> None:

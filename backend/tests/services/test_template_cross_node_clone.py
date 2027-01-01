@@ -198,6 +198,21 @@ def test_without_shared_storage_rejects_disabled_template_node(pve, monkeypatch)
     assert pve["clone_vm"] == [] and pve["clone_lxc"] == []
 
 
+def test_fallback_to_template_node_when_it_is_not_disabled(pve, monkeypatch):
+    # 範本節點沒被停用時，跨節點失敗與沒有共享儲存都照舊退回範本節點
+    monkeypatch.setattr(
+        provisioning_service.proxmox_service,
+        "admin_disabled_node_names",
+        lambda: set(),
+    )
+    pve["fail"] = "storage 'ceph' is not available on node 'pve2'"
+    assert _clone_to() == ("full", "pve1")
+    assert pve["cleanup"] == [501]
+    assert pve["fallback"][0]["node"] == "pve1"
+    assert _clone_to(target_storage=None) == ("full", "pve1")
+    assert pve["fallback"][1]["node"] == "pve1"
+
+
 # ------------------------------------------------ select_best_storage_name
 
 

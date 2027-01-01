@@ -20,6 +20,11 @@ def _session() -> Session:
     return sqlite_session()
 
 
+def test_parse_document_supports_markdown_and_text() -> None:
+    assert parse_document("notes.md", b"# Title\n\ncontent") == "# Title\n\ncontent"
+    assert parse_document("notes.txt", b"\xef\xbb\xbfplain text") == "plain text"
+
+
 def test_create_attachment_is_persisted_and_reintroduced_in_history(
     tmp_path: Path,
     monkeypatch,

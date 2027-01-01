@@ -230,6 +230,40 @@ def test_legacy_pending_request_cannot_be_approved_but_can_be_rejected(
     assert isolated_session.exec(select(AIAPICredential)).all() == []
 
 
+@pytest.mark.parametrize(
+    ("initial_role", "current_role", "duration"),
+    [
+        (UserRole.teacher, UserRole.student, "never"),
+        (UserRole.student, UserRole.teacher, "90d"),
+    ],
+)
+def test_approval_uses_current_applicant_role_instead_of_reviewer_role(
+    isolated_session: Session,
+    api_client: tuple[TestClient, User],
+    initial_role: UserRole,
+    current_role: UserRole,
+    duration: str,
+) -> None:
+    client, applicant = api_client
+    applicant.role = initial_role
+    isolated_session.commit()
+    response = client.post(
+        "/ai-api/requests",
+        json={
+            "purpose": "Check the applicant role again at approval",
+            "duration": duration,
+        },
+    )
+    assert response.status_code == 200
+    applicant.role = current_role
+    isolated_session.commit()
+    response = client.post(
+        f"/ai-api/requests/{response.json()['id']}/review", json={"status": "approved"}
+    )
+    assert response.status_code == 400
+    assert isolated_session.exec(select(AIAPICredential)).all() == []
+
+
 def test_user_cannot_accumulate_more_than_three_pending_requests(
     isolated_session: Session,
 ) -> None:

@@ -62,6 +62,21 @@ def test_update_user_role_only_demotes_admin(new_role: UserRole) -> None:
     assert user.token_version == 4
 
 
+def test_update_user_without_role_keeps_admin() -> None:
+    user = _admin()
+
+    user_repo.update_user(
+        session=_FlushSession(),  # type: ignore[arg-type]
+        db_user=user,
+        user_in=UserUpdate(full_name="x"),
+    )
+
+    assert user.role == UserRole.admin
+    assert user.is_superuser is True
+    assert user.token_version == 3
+    assert user.full_name == "x"
+
+
 def test_update_user_explicit_null_role_keeps_admin() -> None:
     user = _admin()
 
@@ -104,6 +119,23 @@ def test_update_user_explicit_null_non_nullable_fields_are_ignored() -> None:
     assert user.token_version == 3
 
 
+def test_update_user_promote_to_admin_sets_superuser() -> None:
+    user = User(
+        email="t@example.com", hashed_password="x", role=UserRole.teacher,
+        token_version=0,
+    )
+
+    user_repo.update_user(
+        session=_FlushSession(),  # type: ignore[arg-type]
+        db_user=user,
+        user_in=UserUpdate(role=UserRole.admin),
+    )
+
+    assert user.role == UserRole.admin
+    assert user.is_superuser is True
+    assert user.token_version == 0
+
+
 # ─── LDAP 群組 DN 可以清空 ───────────────────────────────────────────
 
 
@@ -132,6 +164,20 @@ def _ldap_config() -> LdapConfig:
         teacher_group_dn="cn=teachers,dc=example,dc=com",
         admin_group_dn="cn=admins,dc=example,dc=com",
     )
+
+
+@pytest.mark.parametrize("cleared", [None, ""])
+def test_update_ldap_config_clears_group_dn(cleared: str | None) -> None:
+    config = _ldap_config()
+
+    ldap_config_repo.update_ldap_config(
+        session=_LdapSession(config),  # type: ignore[arg-type]
+        data={"admin_group_dn": cleared},
+    )
+
+    assert config.admin_group_dn is None
+    # 沒送的欄位維持原值
+    assert config.teacher_group_dn == "cn=teachers,dc=example,dc=com"
 
 
 def test_update_ldap_config_none_still_means_unchanged_for_other_fields() -> None:

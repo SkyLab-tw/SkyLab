@@ -89,6 +89,19 @@ def _where_sql(stmt: Any) -> str:
     return str(stmt.whereclause)
 
 
+def test_admin_sees_all_jobs_by_default() -> None:
+    admin = SimpleNamespace(id=uuid.uuid4(), is_superuser=True, role="admin")
+    session = _CaptureSession()
+
+    jobs_service._fetch_vm_requests(
+        session,  # type: ignore[arg-type]
+        user=admin,  # type: ignore[arg-type]
+        since=datetime.now(timezone.utc),
+    )
+
+    assert "user_id" not in _where_sql(session.statements[0])
+
+
 def test_own_only_filters_admin_to_own_jobs_in_sql() -> None:
     admin = SimpleNamespace(id=uuid.uuid4(), is_superuser=True, role="admin")
     since = datetime.now(timezone.utc)
@@ -259,6 +272,29 @@ def test_transfer_blocked_when_target_over_quota(
 
     assert resource.user_id == owner_id
     assert session.commits == 0
+
+
+def test_admin_transfer_skips_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner_id, target_id = uuid.uuid4(), uuid.uuid4()
+    resource = _patch_transfer(monkeypatch, owner_id=owner_id, target_id=target_id)
+
+    def _fail(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("admin transfer must not check quota")
+
+    monkeypatch.setattr(quota_service, "check_quota", _fail)
+    admin = SimpleNamespace(id=uuid.uuid4(), email="root@campus.edu", role="admin",
+                            is_superuser=True)
+
+    sharing_service.transfer_ownership(
+        session=_TransferSession(),  # type: ignore[arg-type]
+        vmid=300,
+        actor=admin,
+        email="target@campus.edu",
+        keep_access=False,
+        resource_info=_LIVE_INFO,
+    )
+
+    assert resource.user_id == target_id
 
 
 class _EntitySession:
@@ -503,3 +539,18 @@ def test_add_key_does_not_overwrite_when_lxc_read_fails(
 
     assert len(commands) == 1
     assert commands[0].startswith("cat ")
+
+
+def test_get_credentials_reader_raises_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 讀不到 authorized_keys 必須往上拋，不能回空清單冒充「真的沒有金鑰」
+    def fake_exec(node: str, vmid: int, command: str, **kw: Any):
+        raise RuntimeError("ssh timeout")
+
+    monkeypatch.setattr(credentials_service.guest, "exec_lxc", fake_exec)
+
+    with pytest.raises(ProxmoxError):
+        credentials_service._lxc_authorized_keys(
+            {"node": "pve1", "type": "lxc", "status": "running"}, 120
+        )

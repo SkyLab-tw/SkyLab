@@ -261,6 +261,22 @@ def test_console_still_authorized_propagates_non_permission_errors() -> None:
 # ── console_revalidation_watchdog ──────────────────────────────────
 
 
+async def test_console_revalidation_watchdog_closes_when_check_fails() -> None:
+    ws = FakeClientWs()
+    await utils.console_revalidation_watchdog(
+        cast(WebSocket, ws),
+        user_id=uuid.uuid4(),
+        token_version=2,
+        vmid=101,
+        check=lambda *args: False,
+        interval_seconds=0.001,
+        log=logging.getLogger("test.console_revalidation_watchdog"),
+        failure_message="revalidation failed for VM %s",
+        closed_message="connection for VM %s closed: user is no longer authorized",
+    )
+    assert ws.close_calls == [(1008, "Permission denied")]
+
+
 async def test_console_revalidation_watchdog_retries_after_check_error() -> None:
     calls = 0
 

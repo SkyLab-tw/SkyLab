@@ -52,6 +52,7 @@ from app.schemas.gpu import GPUDeviceMap, GPUMappingDetail, GPUProfileOption, GP
 from app.services.proxmox import gpu_assignment_service as gas
 from app.services.proxmox import gpu_service
 from app.services.proxmox.gpu_assignment_service import GpuSpec, MachineFootprint, VmGpu
+from app.services.resource import operation_lease_service as operation_leases
 from app.services.resource import reset_service, resource_service
 from app.services.template import template_service
 from app.services.vm import gpu_change_guard, gpu_move_check, pending_capacity
@@ -420,6 +421,46 @@ def test_concurrent_create_has_single_winner(tmp_path, monkeypatch: pytest.Monke
         assert len(check.exec(select(SpecChangeRequest)).all()) == 1
     setup.close()
     engine.dispose()
+
+
+def test_create_gpu_request_rejects_second_card_for_non_admin(env: Env) -> None:
+    env.world.gpus.free = {"gpu0": {"pve-a": 1}, "gpu1": {"pve-a": 1}}
+    with pytest.raises(BadRequestError) as excinfo:
+        _create(env, "gpu0", "gpu1")
+    assert excinfo.value.message == t("gpu_change.single_gpu_only")
+    assert _request_count(env.session) == 0
+
+
+def test_create_gpu_request_admin_may_ask_for_several_cards(env: Env) -> None:
+    env.world.gpus.free = {"gpu0": {"pve-a": 1}, "gpu1": {"pve-a": 1}}
+    result = _create(env, "gpu0", "gpu1", user=env.admin)
+    assert [item.mapping_id for item in result.requested_gpus] == ["gpu0", "gpu1"]
+
+
+@pytest.mark.parametrize("actor", ["admin", "owner"])
+def test_admin_created_request_can_complete_background_apply(
+    env: Env, monkeypatch: pytest.MonkeyPatch, actor: str
+) -> None:
+    created = _create(env, "gpu0", user=env.admin)
+    _approve(env, created.id)
+    acting_user = env.admin if actor == "admin" else env.owner
+    svc.apply(session=env.session, request_id=created.id, user=acting_user)
+    [task] = env.submitted
+
+    def fake_apply(**kwargs: Any) -> svc.GpuApplyResult:
+        return svc.GpuApplyResult(
+            node=kwargs["node"],
+            gpus=[gpu(0, "gpu0")],
+            changes=[],
+            moved_from=None,
+        )
+
+    monkeypatch.setattr(svc.gpu_change_runner, "apply_gpu_change", fake_apply)
+    task["func"](*task["args"])
+
+    stored = reload(env.session, created.id)
+    assert stored.applied_at is not None
+    assert stored.apply_error is None
 
 
 def test_create_gpu_request_rejected_for_class_machine(env: Env) -> None:
@@ -1018,6 +1059,30 @@ def test_cancel_clears_restart_pending(env: Env) -> None:
     assert stored.apply_restart_pending is False
 
 
+def test_cancel_deleted_request_does_not_lease_reused_vmid(env: Env) -> None:
+    request = _approved(env)
+    _unregister(env)
+    request.resource_vmid = None
+    env.session.add(request)
+    env.session.commit()
+    env.session.add(
+        Resource(
+            vmid=VMID,
+            user_id=env.stranger.id,
+            environment_type="reused VM",
+            created_at=datetime.now(UTC),
+        )
+    )
+    env.session.commit()
+    assert operation_leases.acquire(env.session, VMID, "snapshot", "new-owner", 60)
+    try:
+        result = _cancel(env, request.id)
+        assert result.status == SpecChangeRequestStatus.cancelled
+        assert operation_leases.is_held(env.session, VMID)
+    finally:
+        operation_leases.release(env.session, VMID, "snapshot", "new-owner")
+
+
 @pytest.mark.parametrize(
     ("minutes_ago", "apply_error"),
     [
@@ -1084,6 +1149,17 @@ def test_cancel_direct_request_refused_for_owner(env: Env) -> None:
     assert stored.status == SpecChangeRequestStatus.approved
     assert stored.reviewer_id == env.admin.id
     assert audits(env.session, AuditAction.spec_change_request) == []
+
+
+def test_cancel_direct_request_allowed_for_admin(env: Env) -> None:
+    request = _approved(env, direct=True)
+
+    assert (
+        _cancel(env, request.id, env.admin).status == SpecChangeRequestStatus.cancelled
+    )
+    stored = reload(env.session, request.id)
+    assert stored.status == SpecChangeRequestStatus.cancelled
+    assert stored.review_comment == "Cancelled by admin"
 
 
 def test_cancel_direct_request_preserves_original_reviewer_and_records_canceller(
@@ -1168,6 +1244,18 @@ def test_public_actions_are_available_for_ready_request(env: Env) -> None:
     assert public.apply_status == "ready"
     assert public.can_apply is True
     assert public.can_cancel is True
+
+
+def test_cancel_own_gpu_request_still_allowed_for_owner(env: Env) -> None:
+    """一般的顯卡申請（不是直接調整）照舊由申請人撤銷。"""
+    request = gpu_request(env.session, user_id=env.owner.id)
+
+    assert (
+        _cancel(env, request.id, env.owner).status == SpecChangeRequestStatus.cancelled
+    )
+    stored = reload(env.session, request.id)
+    assert stored.status == SpecChangeRequestStatus.cancelled
+    assert stored.review_comment == "Cancelled by requester"
 
 
 def test_automatic_cancel_failure_aborts_cleanup_and_rolls_back(

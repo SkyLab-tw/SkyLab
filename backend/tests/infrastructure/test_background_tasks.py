@@ -163,6 +163,35 @@ async def test_submit_sync_cancelled_while_waiting_for_semaphore_does_not_run_sy
     runner._tasks["blocker"].cancel()
 
 
+async def test_submit_sync_shutdown_while_waiting_does_not_run_sync_function() -> None:
+    """shutdown 取消排隊中的 submit_sync 時，同步函式不可被執行緒啟動。
+
+    submit_sync 經 submit_factory 丟進執行緒池，執行緒一旦啟動就取消
+    不掉；排隊中的規格或顯卡調整若在關機途中開始，會在關機途中真的
+    動機器。shutdown 逾時後取消等待中的任務，同樣不可呼叫工廠。
+    """
+    runner = BackgroundTaskRunner(max_concurrency=1)
+    blocker_started = asyncio.Event()
+
+    async def blocker() -> None:
+        blocker_started.set()
+        await asyncio.Event().wait()
+
+    runner.submit(blocker(), name="blocker", task_id="blocker")
+    await blocker_started.wait()
+
+    calls: list[int] = []
+
+    def work() -> None:
+        calls.append(1)
+
+    runner.submit_sync(work, name="queued", task_id="queued")
+    await asyncio.sleep(0.1)
+    await runner.shutdown(timeout=0.05)
+    await asyncio.sleep(0.1)
+    assert calls == []
+
+
 async def test_submit_failure_is_logged(caplog) -> None:
     runner = BackgroundTaskRunner()
 

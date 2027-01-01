@@ -180,6 +180,18 @@ def test_sees_all_jobs_follows_permission_rules(user: Any, expected: bool) -> No
     assert jobs_service._sees_all_jobs(user, own_only=True) is False
 
 
+def test_ensure_owner_or_admin() -> None:
+    owner = uuid.uuid4()
+    admin = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="admin")
+    student = SimpleNamespace(id=owner, is_superuser=False, role="student")
+    other = SimpleNamespace(id=uuid.uuid4(), is_superuser=False, role="student")
+
+    jobs_service._ensure_owner_or_admin(admin, owner)  # type: ignore[arg-type]
+    jobs_service._ensure_owner_or_admin(student, owner)  # type: ignore[arg-type]
+    with pytest.raises(jobs_service.JobAccessDeniedError):
+        jobs_service._ensure_owner_or_admin(other, owner)  # type: ignore[arg-type]
+
+
 _OLD = "ssh-ed25519 AAAAOLDPLATFORMKEY skylab-old"
 _USER = "ssh-ed25519 AAAAUSERKEY me@laptop"
 
@@ -359,6 +371,20 @@ def test_require_resource_use_falls_back_to_share(
     )
     with pytest.raises(NotFoundError):
         access.require_resource_use(session=Mock(), user=user, vmid=7)
+
+
+def test_require_resource_ownership_lets_owner_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = _student()
+    row = SimpleNamespace(
+        teaching_class_id=None, allocation_scope="personal", user_id=user.id
+    )
+    monkeypatch.setattr(
+        access.resource_repo, "get_resource_by_vmid", lambda *, session, vmid: row
+    )
+
+    access.require_resource_ownership(session=Mock(), user=user, vmid=7)
 
 
 def test_batch_power_action_uses_service_use_rule(

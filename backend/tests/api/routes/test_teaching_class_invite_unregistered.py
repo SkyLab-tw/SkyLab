@@ -142,6 +142,17 @@ def test_student_who_started_signing_up_counts_as_not_registered(db):
     assert result["class"]["students"][0]["registered"] is False
 
 
+def test_adding_the_same_unregistered_student_twice_keeps_one_row(db):
+    item = _class(db)
+
+    _add(db, item, ["new@school.edu.tw"], invite=True)
+    result = _add(db, item, ["new@school.edu.tw"], invite=True)
+
+    assert result["added"] == 0
+    assert len(_roster(db, item)) == 1
+    assert len(db.exec(select(User)).all()) == 1
+
+
 def test_refused_when_the_platform_has_no_open_registration(db):
     """帳號只能由管理員建立的平台：留下來的帳號沒有人能啟用，所以不留。"""
     policy = db.get(RegistrationPolicy, 1)
@@ -182,6 +193,23 @@ def test_accounts_that_cannot_join_are_never_reserved_as_students(db):
     assert result["invited"] == []
     assert _roster(db, item) == []
     assert len(db.exec(select(User)).all()) == 2
+
+
+def test_other_teachers_join_with_their_own_account(db):
+    """其他老師可以當這個班的學生：用他原本的帳號加入，不是替信箱留一個待註冊的學生帳號。"""
+    item = _class(db)
+    teacher = _student(db, "t1@school.edu.tw", role=UserRole.teacher)
+
+    result = _add(db, item, ["t1@school.edu.tw"], invite=True)
+
+    assert result["added"] == 1
+    assert result["invalid_role"] == []
+    assert result["invited"] == []
+    assert [row.user_id for row in _roster(db, item)] == [teacher.id]
+    db.refresh(teacher)
+    assert teacher.role == UserRole.teacher
+    assert teacher.registration_status != "pending_email"
+    assert len(db.exec(select(User)).all()) == 1
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,9 @@ Redis Rate Limiter 測試
 
 import asyncio
 import os
+import time
 import uuid
+from datetime import datetime
 from urllib.parse import urlparse, urlunparse
 
 import pytest
@@ -73,6 +75,22 @@ async def redis_client():
 
 
 @pytest.mark.asyncio
+async def test_rate_limit_allows_within_limit(redis_client: Redis):
+    """測試：在限制內應該允許"""
+    user_id = f"test-user-1-{redis_client.test_run_id}"
+
+    # 發送 19 個請求（限制 20）
+    for i in range(19):
+        allowed, info = await check_account_window(
+            redis_client, user_id, limit=20, window_seconds=60
+        )
+        assert allowed is True
+        assert info["remaining"] == 20 - i - 1
+        assert info["limit"] == 20
+        assert info["current"] == i + 1
+
+
+@pytest.mark.asyncio
 async def test_rate_limit_blocks_over_limit(redis_client: Redis):
     """測試：超過限制應該拒絕"""
     user_id = f"test-user-2-{redis_client.test_run_id}"
@@ -92,6 +110,96 @@ async def test_rate_limit_blocks_over_limit(redis_client: Redis):
     assert allowed is False
     assert info["remaining"] == 0
     assert info["current"] == 20
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_different_users(redis_client: Redis):
+    """測試：不同用戶的限制是獨立的"""
+    user1 = f"test-user-4-{redis_client.test_run_id}"
+    user2 = f"test-user-5-{redis_client.test_run_id}"
+
+    # 用戶 1 發送 20 個請求
+    for _ in range(20):
+        allowed, _ = await check_account_window(
+            redis_client, user1, limit=20, window_seconds=60
+        )
+        assert allowed is True
+
+    # 用戶 1 應該被拒絕
+    allowed, _ = await check_account_window(
+        redis_client, user1, limit=20, window_seconds=60
+    )
+    assert allowed is False
+
+    # 用戶 2 應該仍然可以發送
+    allowed, info = await check_account_window(
+        redis_client, user2, limit=20, window_seconds=60
+    )
+    assert allowed is True
+    assert info["current"] == 1
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_info_structure(redis_client: Redis):
+    """測試：返回的資訊結構正確"""
+    user_id = f"test-user-7-{redis_client.test_run_id}"
+
+    allowed, info = await check_account_window(
+        redis_client, user_id, limit=20, window_seconds=60
+    )
+
+    assert allowed is True
+    assert "limit" in info
+    assert "current" in info
+    assert "remaining" in info
+    assert "reset_at" in info
+    assert "window_seconds" in info
+
+    assert info["limit"] == 20
+    assert info["current"] == 1
+    assert info["remaining"] == 19
+    assert info["window_seconds"] == 60
+    assert isinstance(info["reset_at"], datetime)
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_partial_window(redis_client: Redis):
+    """測試：部分窗口過期後恢復配額"""
+    user_id = f"test-user-8-{redis_client.test_run_id}"
+
+    # T0: 發送 10 個請求
+    for _ in range(10):
+        await check_account_window(
+            redis_client, user_id, limit=20, window_seconds=3
+        )
+
+    # 等待 1.5 秒後再發送第二批：兩批相差 1.5 秒，剛好能分開過期。
+    time.sleep(1.5)
+
+    # T+1.5s: 再發送 10 個請求
+    for i in range(10):
+        allowed, info = await check_account_window(
+            redis_client, user_id, limit=20, window_seconds=3
+        )
+        assert allowed is True
+        assert info["current"] == 10 + i + 1
+
+    # T+1.5s: 應該被拒絕（20 個請求都在窗口內）
+    allowed, _ = await check_account_window(
+        redis_client, user_id, limit=20, window_seconds=3
+    )
+    assert allowed is False
+
+    # 只等 1.8 秒：第一批已超過 3 秒視窗，第二批還在視窗內。
+    time.sleep(1.8)
+
+    # T+3.3s: 第一批 10 個請求已經移出，第二批 10 個還在，應該可以發送
+    allowed, info = await check_account_window(
+        redis_client, user_id, limit=20, window_seconds=3
+    )
+    assert allowed is True
+    # 窗口內只剩下第二批 10 個請求，加上這一個剛好 11 個
+    assert info["current"] == 11
 
 
 # ─── 加權滑動視窗（AI API 扣點） ───────────────────────────────────────────────
