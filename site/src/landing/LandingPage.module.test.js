@@ -23,7 +23,7 @@ function keyframeOffset(name) {
   return Number(match[1]);
 }
 
-describe("段落圖層淡出(L-909)", () => {
+describe("段落圖層淡出", () => {
   test("同時帶 data-b 的 lcLayer／aiLayer 有高於 [data-b] 的 transition 並保留 visibility 延遲", () => {
     const dataBIndex = scss.indexOf(".sceneSvg [data-b]");
     const layerIndex = scss.indexOf(".sceneSvg .lcLayer");
@@ -38,7 +38,7 @@ describe("段落圖層淡出(L-909)", () => {
   });
 });
 
-describe("虛線循環位移是週期整數倍(L-022)", () => {
+describe("虛線循環位移是週期整數倍", () => {
   test.each([
     ["flowLines path", "\\.flowLines path", "flow-dash"],
     ["wfTrack", "\\.wfTrack", "flow-dash"],
@@ -56,7 +56,7 @@ describe("虛線循環位移是週期整數倍(L-022)", () => {
   });
 });
 
-describe("network 段矮視窗不溢出頂列(L-910)", () => {
+describe("network 段矮視窗不溢出頂列", () => {
   test(".valignBottom 讓開固定頂列,矮視窗時 network 兩張卡改並排", () => {
     const bottom = ruleBody(scss, "\\.valignBottom");
     const paddingTop = Number(bottom.match(/padding-top:\s*(\d+)px/)[1]);
@@ -73,7 +73,7 @@ describe("network 段矮視窗不溢出頂列(L-910)", () => {
   });
 });
 
-describe("日間模式防火牆拓撲換色(L-911)", () => {
+describe("日間模式防火牆拓撲換色", () => {
   const dayStart = scss.indexOf('.landing[data-mode="day"] {');
   const day = scss.slice(dayStart, scss.indexOf("/* ── 行動版", dayStart));
 
@@ -95,7 +95,7 @@ describe("日間模式防火牆拓撲換色(L-911)", () => {
   });
 });
 
-describe("影片展示區矮視窗寬度下限(L-023)", () => {
+describe("影片展示區矮視窗寬度下限", () => {
   test(".demo 依高度計算的寬度有 480px 下限,橫放手機不會縮到 100px 甚至 0", () => {
     const body = ruleBody(scss, "\\.demo");
     const width = body.match(
@@ -136,7 +136,7 @@ describe("影片展示區矮視窗寬度下限(L-023)", () => {
   });
 });
 
-describe("日間道具頂面與框線不被通用規則蓋掉(L-024)", () => {
+describe("日間道具頂面與框線不被通用規則蓋掉", () => {
   const dayStart = scss.indexOf('.landing[data-mode="day"] {');
   const day = scss.slice(dayStart, scss.indexOf("/* ── 行動版", dayStart));
   const genericFaceTop = day.indexOf(".faceTop {");
@@ -187,7 +187,7 @@ describe("日間道具頂面與框線不被通用規則蓋掉(L-024)", () => {
   });
 });
 
-describe("日間座位與 network 光幕的狀態覆寫(L-025)", () => {
+describe("日間座位與 network 光幕的狀態覆寫", () => {
   test("日間＋運鏡關閉時座位亮滿,規則排在日間 .seat 之後", () => {
     const combined = '.landing[data-mode="day"].noMotion .seat';
     const index = scss.indexOf(combined);
@@ -205,7 +205,7 @@ describe("日間座位與 network 光幕的狀態覆寫(L-025)", () => {
   });
 });
 
-describe("日文頂列在 360px 寬塞得下(L-912)", () => {
+describe("日文頂列在 360px 寬塞得下", () => {
   test("400px 以下再收緊品牌、按鈕與間距,並排在行動版規則之後", () => {
     const narrowIndex = scss.indexOf("@media (max-width: 400px)");
     expect(narrowIndex).toBeGreaterThan(scss.indexOf("@include respond-below(md)"));

@@ -5,7 +5,7 @@ import { describe, expect, test } from "vitest";
 const scss = readFileSync(new URL("./Room.module.scss", import.meta.url), "utf8");
 const jsx = readFileSync(new URL("./RoomScene.jsx", import.meta.url), "utf8");
 
-describe("泡泡說明文字與身分列分開(L-028)", () => {
+describe("泡泡說明文字與身分列分開", () => {
   test("說明段落用專屬的 .text，.bubble 不再用 p 蓋到 RoleKicker 的 .kicker", () => {
     // 說明段落給專屬 class，RoomScene 也要真的用上
     expect(jsx).toContain("<p className={styles.text}");
@@ -25,7 +25,7 @@ describe("泡泡說明文字與身分列分開(L-028)", () => {
   });
 });
 
-describe("roomScroll 殘留已移除(L-029)", () => {
+describe("roomScroll 殘留已移除", () => {
   test("RoomScene 不再用未定義的 styles.roomScroll，橫向捲動由 .roomWrap 負責", () => {
     expect(jsx).not.toContain("roomScroll");
     expect(scss).not.toContain(".roomScroll");

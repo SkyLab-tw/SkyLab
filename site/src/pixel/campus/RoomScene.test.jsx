@@ -105,7 +105,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-test("滑過房間物件停留夠久才換步驟，掃過去不會立刻換(L-916)", () => {
+test("滑過房間物件停留夠久才換步驟，掃過去不會立刻換", () => {
   render();
   expect(pressed("pool")).toBe(true);
 
@@ -118,7 +118,7 @@ test("滑過房間物件停留夠久才換步驟，掃過去不會立刻換(L-91
   expect(pressed("firewall")).toBe(true);
 });
 
-test("滑過後離開就取消，步驟不換(L-916)", () => {
+test("滑過後離開就取消，步驟不換", () => {
   render();
 
   hover("firewall");
@@ -130,14 +130,14 @@ test("滑過後離開就取消，步驟不換(L-916)", () => {
   expect(pressed("pool")).toBe(true);
 });
 
-test("點房間物件仍是立刻換步驟，不等滑過延遲(L-916)", () => {
+test("點房間物件仍是立刻換步驟，不等滑過延遲", () => {
   render();
 
   act(() => item("vms").click());
   expect(pressed("vms")).toBe(true);
 });
 
-test("overlayOpen 為 true 時即使在畫面內也不自動換步驟(L-915)", () => {
+test("overlayOpen 為 true 時即使在畫面內也不自動換步驟", () => {
   installIntersectingObserver();
   render({ overlayOpen: true });
 
@@ -146,7 +146,7 @@ test("overlayOpen 為 true 時即使在畫面內也不自動換步驟(L-915)", (
   expect(pressed("pool")).toBe(true);
 });
 
-test("overlayOpen 為 false 時在畫面內會自動換步驟(L-915)", () => {
+test("overlayOpen 為 false 時在畫面內會自動換步驟", () => {
   installIntersectingObserver();
   render({ overlayOpen: false });
 
@@ -154,7 +154,7 @@ test("overlayOpen 為 false 時在畫面內會自動換步驟(L-915)", () => {
   expect(pressed("vms")).toBe(true);
 });
 
-test("overlayOpen 開著時停住、關掉後恢復輪播(L-915)", () => {
+test("overlayOpen 開著時停住、關掉後恢復輪播", () => {
   installIntersectingObserver();
   const { rerender } = render({ overlayOpen: false });
 

@@ -1045,14 +1045,24 @@ $night-stars: ();
     cursor: default;
 
     // 換成 aria-disabled 後還能聚焦，:hover／:active 的 :not(:disabled) 仍會命中，
-    // 滑過與按下要維持靜止樣式（底色不變、也不下沉）
+    // 滑過與按下要維持靜止樣式（底色不變、也不下沉）；box-shadow 不放進這裡，
+    // 否則鍵盤聚焦又滑鼠停在上面時會蓋掉 pixel-button 的焦點框
     &:hover,
     &:active {
       background: var(--color-surface);
       transform: none;
+    }
+
+    &:active:not(:focus-visible) {
       box-shadow:
         inset 0 0 0 2px var(--px-card-line),
         inset 0 -4px 0 var(--px-card-line);
+    }
+
+    &:active:focus-visible {
+      box-shadow:
+        inset 0 -4px 0 var(--px-card-line),
+        inset 0 0 0 3px var(--px-focus, #f7c442);
     }
   }
 }

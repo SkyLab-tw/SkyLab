@@ -10,7 +10,7 @@ function ruleBody(text, pattern) {
   return match[1];
 }
 
-describe("證件按鈕日文可換行(L-921)", () => {
+describe("證件按鈕日文可換行", () => {
   test(".badgeInfo em 不用 keep-all，改可按詞折行並可任意處斷行", () => {
     const emStart = scss.indexOf(".badgeInfo");
     const em = ruleBody(scss.slice(emStart), "em");
@@ -20,7 +20,7 @@ describe("證件按鈕日文可換行(L-921)", () => {
   });
 });
 
-describe("邊界箭頭用 aria-disabled(L-922)", () => {
+describe("邊界箭頭用 aria-disabled", () => {
   test(".slideArrow 對 aria-disabled 與 disabled 用同一種淡出樣式", () => {
     expect(scss).toMatch(/\.slideArrow \{[\s\S]*?&:disabled,\s*&\[aria-disabled="true"\] \{[^}]*opacity: 0\.35/);
   });
@@ -33,5 +33,18 @@ describe("邊界箭頭用 aria-disabled(L-922)", () => {
     expect(disabled).toContain("&:active");
     expect(disabled).toContain("background: var(--color-surface)");
     expect(disabled).toContain("transform: none");
+    // 滑過／按下的靜止樣式不能重設 box-shadow，否則會蓋掉鍵盤聚焦的焦點框
+    const hoverStart = disabled.indexOf("&:hover");
+    const hoverBody = disabled.slice(hoverStart, disabled.indexOf("}", hoverStart));
+    expect(hoverBody).not.toContain("box-shadow");
+    // 按下的 box-shadow 只能套在非鍵盤聚焦時，鍵盤聚焦時另外保留焦點框
+    const activeStart = disabled.indexOf("&:active:not(:focus-visible)");
+    expect(activeStart).toBeGreaterThan(-1);
+    const activeBody = disabled.slice(activeStart, disabled.indexOf("}", activeStart));
+    expect(activeBody).toContain("box-shadow");
+    const focusStart = disabled.indexOf("&:active:focus-visible");
+    expect(focusStart).toBeGreaterThan(-1);
+    const focusBody = disabled.slice(focusStart, disabled.indexOf("}", focusStart));
+    expect(focusBody).toContain("inset 0 0 0 3px var(--px-focus, #f7c442)");
   });
 });

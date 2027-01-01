@@ -106,7 +106,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-test("L-922 焦點在房間內容時按左右鍵連續換頁，焦點移到穩定的容器", () => {
+test("焦點在房間內容時按左右鍵連續換頁，焦點移到穩定的容器", () => {
   render();
   expect(currentRoom()).toBe("serverRoom");
 
@@ -123,7 +123,7 @@ test("L-922 焦點在房間內容時按左右鍵連續換頁，焦點移到穩�
   expect(currentRoom()).toBe("classroom");
 });
 
-test("L-922 邊界箭頭用 aria-disabled，仍可聚焦，點了也不換頁", () => {
+test("邊界箭頭用 aria-disabled，仍可聚焦，點了也不換頁", () => {
   render();
   const prevBtn = host.querySelector('[aria-label="上一個"]');
   const nextBtn = host.querySelector('[aria-label="下一個"]');
@@ -139,7 +139,7 @@ test("L-922 邊界箭頭用 aria-disabled，仍可聚焦，點了也不換頁", 
   expect(currentRoom()).toBe("serverRoom");
 });
 
-test("L-042 彈窗開著時按左右鍵不換背景頁", () => {
+test("彈窗開著時按左右鍵不換背景頁", () => {
   render();
   expect(currentRoom()).toBe("serverRoom");
   act(() => byTestId("room-watch").click());
@@ -150,7 +150,7 @@ test("L-042 彈窗開著時按左右鍵不換背景頁", () => {
   expect(currentRoom()).toBe("serverRoom");
 });
 
-test("L-041 影片子元素的 click 冒泡不關彈窗，點遮罩本身才關", () => {
+test("影片子元素的 click 冒泡不關彈窗，點遮罩本身才關", () => {
   render();
   act(() => byTestId("room-watch").click());
   const dialog = host.querySelector("dialog");
@@ -170,7 +170,7 @@ test("L-041 影片子元素的 click 冒泡不關彈窗，點遮罩本身才關"
   expect(dialogClose).toHaveBeenCalled();
 });
 
-test("L-923 同一套導覽換起點時重掛，Tour 讀到新的 startAt", () => {
+test("同一套導覽換起點時重掛，Tour 讀到新的 startAt", () => {
   render();
   // 點老師證件：general 從 classroom 開始
   const teacher = host.querySelector('[data-role="teacher"]');
@@ -184,7 +184,7 @@ test("L-923 同一套導覽換起點時重掛，Tour 讀到新的 startAt", () =
   expect(byTestId("tour")?.dataset.start).toBe("intro");
 });
 
-test("L-915 彈窗開著時房間步驟停住，關閉後原按鈕仍在", () => {
+test("彈窗開著時房間步驟停住，關閉後原按鈕仍在", () => {
   vi.useFakeTimers();
   try {
     render();
