@@ -96,8 +96,8 @@ describe("isAnchorOffscreen", () => {
 });
 
 describe("computeFittedPosition", () => {
-  /* 換週那種長清單：觸發鈕寬、清單最高 420 */
-  const LIST_HEIGHT = 420;
+  /* 換週那種長清單：觸發鈕寬、清單最高 480 */
+  const LIST_HEIGHT = 480;
   const wideAnchor = (top) => ({ top, bottom: top + 68, left: 400, right: 1300 });
 
   test("下方放得下就照完整高度往下展開", () => {

@@ -242,6 +242,28 @@ describe("ResourceDetailGuideDemo", () => {
       expect(details.childNodes).toHaveLength(0);
     });
 
+    test("防火牆規則：筆電寬度備註欄換行顯示全文，不用截斷的 detailCell", async () => {
+      tableWidth = 897;
+      await render("advanced");
+      const card = host.querySelector('[data-guide="resource-setting-firewall"]');
+      expect(card.querySelector("table").dataset.layout).toBeUndefined();
+      const rows = [...card.querySelectorAll("tbody tr")];
+      expect(rows).toHaveLength(3);
+      /* 一般備註用換行的文字樣式，內容不變 */
+      const userNote = rows[0].cells[6];
+      expect(userNote.className).toContain("noteCell");
+      expect(userNote.className).not.toContain("detailCell");
+      expect(userNote.textContent).toBe("SSH");
+      expect(userNote.querySelector("[class*='noteText']")).not.toBeNull();
+      /* 鎖定規則用換行的提示樣式：鎖頭與文字在同一列 */
+      const managedNote = rows[2].cells[6];
+      expect(managedNote.className).toContain("noteCell");
+      expect(managedNote.className).not.toContain("detailCell");
+      expect(managedNote.textContent).toContain("FirewallCard.managedByService");
+      expect(managedNote.querySelector("[class*='noteHint']")).not.toBeNull();
+      expect(managedNote.querySelector("[class*='noteHintText']")).not.toBeNull();
+    });
+
     test("防火牆規則：手機寬度是卡片，啟用開關照樣能切換，導覽錨點還在", async () => {
       tableWidth = 278;
       await render("advanced");

@@ -145,7 +145,7 @@
   "lease.operation.spec_direct_update": "Direct spec update",
   "lease.operation.cancel": "Cancelling a spec change",
   "lease.operation.transfer": "Transferring ownership",
-  "lease.operation.trash_shutdown": "Moving to the recycle bin",
+  "lease.operation.trash_shutdown": "Moving to the Recycle Bin",
   "lease.operation.trash_keep_stopped": "Keeping a trashed machine stopped",
   "lease.operation.trash_onboot_sync": "Turning off start at boot for a trashed machine",
   "lease.operation.boot_options": "Boot options",

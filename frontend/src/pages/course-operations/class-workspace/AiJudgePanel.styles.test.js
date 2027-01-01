@@ -28,6 +28,23 @@ describe("AiJudgePanel 檢查表卡片版操作欄", () => {
     );
   });
 
+  test("檢查表上方的提案阻擋提示有自己的間距 class，不貼著面板邊緣或表頭", () => {
+    const jsx = readFileSync(
+      fileURLToPath(new URL("./AiJudgePanel.jsx", import.meta.url)),
+      "utf8",
+    );
+    expect(jsx).toMatch(/proposalBlockerHint[\s\S]*?AiJudgePanel\.blockerProposal/);
+    expect(aiJudgeScss).toMatch(
+      /\.proposalBlockerHint\s*\{[^}]*margin:\s*0;[^}]*padding:\s*\$spacing-8 \$spacing-16;/,
+    );
+    const { css } = compile(fileURLToPath(new URL("./AiJudgePanel.module.scss", import.meta.url)));
+    expect(css).toMatch(/\.proposalBlockerHint\s*\{[^}]*padding:\s*8px 16px;/);
+    // .actionHint 仍供提案卡片內的提示使用，不應被這次改動連帶改到間距
+    expect(aiJudgeScss).toMatch(
+      /\.actionHint\s*\{[^}]*color:\s*var\(--color-text-muted\);[^}]*font-size:\s*\$font-size-12;/,
+    );
+  });
+
   test("未被 AiJudgePanel 使用的類別定義已移除", () => {
     expect(aiJudgeScss).not.toMatch(/^\.field\s*\{/m);
     expect(aiJudgeScss).not.toContain(".fieldInvalid");

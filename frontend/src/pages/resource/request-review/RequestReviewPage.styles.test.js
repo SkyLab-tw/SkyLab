@@ -136,4 +136,15 @@ describe("RequestReviewPage 內容寬版面", () => {
 
     expect(css).toMatch(/\.infoGrid\s*\{[^}]*grid-template-columns:\s*1fr;/);
   });
+
+  test("申請人信箱另起一行：.rowEmail 與 .rowMeta 同字級、顏色與單行截斷", () => {
+    const css = compiledCss();
+    const emailBlock = css.slice(css.indexOf(".rowEmail"), css.indexOf("}", css.indexOf(".rowEmail")));
+
+    expect(emailBlock).toMatch(/font-size:\s*\$font-size-12|font-size:\s*12px/);
+    expect(emailBlock).toContain("color: var(--color-text-muted)");
+    expect(emailBlock).toContain("overflow: hidden");
+    expect(emailBlock).toContain("text-overflow: ellipsis");
+    expect(emailBlock).toContain("white-space: nowrap");
+  });
 });

@@ -711,7 +711,7 @@
   "MiningIncidentsPanel.statusSuspended": "Suspended",
   "MiningIncidentsPanel.toastBanFailed": "Ban failed: {{message}}",
   "MiningIncidentsPanel.toastBanSuccess": "Account banned; VM remains suspended",
-  "MiningIncidentsPanel.toastBanSuccessStillRunning": "Account banned, but no machine was stopped this time (it may have been deleted, moved to the recycle bin, or the VMID may have been reused by a new machine); please check in Resource Management",
+  "MiningIncidentsPanel.toastBanSuccessStillRunning": "Account banned, but no machine was stopped this time (it may have been deleted, moved to the Recycle Bin, or the VMID may have been reused by a new machine); please check in Resource Management",
   "MiningIncidentsPanel.toastBanSuccessWithWarnings": "Account banned, but some actions failed: {{message}}",
   "MiningIncidentsPanel.toastDismissFailed": "Dismiss failed: {{message}}",
   "MiningIncidentsPanel.toastDismissed": "Incident dismissed",

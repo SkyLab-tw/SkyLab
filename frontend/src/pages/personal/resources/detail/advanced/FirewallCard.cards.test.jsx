@@ -91,6 +91,19 @@ test("筆電寬度八欄都在，Port 欄只寫 Port", async () => {
   expect(rows()[1].cells[3].textContent).toBe("80, 443");
 });
 
+test("筆電寬度備註欄換行顯示全文：受管規則用換行的提示樣式、一般備註用換行的文字樣式", async () => {
+  await renderAt(897);
+  const managedNote = rows()[0].cells[6];
+  const userNote = rows()[1].cells[6];
+  expect(managedNote.className).toContain("noteCell");
+  expect(managedNote.className).not.toContain("detailCell");
+  expect(managedNote.textContent).toContain("FirewallCard.managedByService");
+  expect(managedNote.querySelector("[class*='noteHint']")).not.toBeNull();
+  expect(userNote.className).toContain("noteCell");
+  expect(userNote.textContent).toBe("校內網路");
+  expect(userNote.querySelector("[class*='noteText']")).not.toBeNull();
+});
+
 test("開著 AI 助手時只留方向、Port、動作、操作；協定、來源／目的、備註寫進 Port 欄，不橫捲", async () => {
   await renderAt(520);
   expect(headers()).toEqual([

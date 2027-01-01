@@ -20,7 +20,7 @@
   "template.noExtension": "(no extension)",
   "template.attachmentTooLarge": "File size must not exceed 50MB",
   "template.attachmentLimitReached": "The maximum number of attachments ({limit}) has been reached",
-  "template.attachmentLimitReachedWithTrash": "The attachment count, including files in the recycle bin, has reached the limit ({limit}). Permanently delete unneeded attachments from the recycle bin first",
+  "template.attachmentLimitReachedWithTrash": "The attachment count, including files in the Recycle Bin, has reached the limit ({limit}). Permanently delete unneeded attachments from the Recycle Bin first",
   "template.creatingInProgress": "Template is still being created; wait until conversion finishes before deleting it",
   "template.deleteInProgress": "A permanent deletion for this template is already in progress; wait until it finishes",
   "template.updateTaskRunning": "An update-cycle task for this template is already running; wait until it finishes",

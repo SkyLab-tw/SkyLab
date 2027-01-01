@@ -810,15 +810,34 @@ function DemoRuleActionCell({ rowState }) {
   );
 }
 
-function DemoRuleNoteCell({ row }) {
+function DemoRuleNoteCell({ row, wrapped = false }) {
   const { t } = useTranslation("personal");
   const rule = row.original;
-  return rule.managed ? (
-    <span className={styles.hintLine}>
-      <MIcon name="lock" size={12} />
-      {t("FirewallCard.managedByService")}
-    </span>
-  ) : rule.comment;
+  if (rule.managed) {
+    /* 備註欄是固定 150px：換行顯示全文，不用會被截斷的 .hintLine；
+       收進 Port 欄時仍用 .hintLine，樣子不變 */
+    return wrapped ? (
+      <span className={styles.noteHint} title={rule.comment ?? ""}>
+        <MIcon name="lock" size={12} />
+        <span className={styles.noteHintText}>{t("FirewallCard.managedByService")}</span>
+      </span>
+    ) : (
+      <span className={styles.hintLine} title={rule.comment ?? ""}>
+        <MIcon name="lock" size={12} />
+        {t("FirewallCard.managedByService")}
+      </span>
+    );
+  }
+  return wrapped ? (
+    <span className={styles.noteText}>{rule.comment ?? "—"}</span>
+  ) : (
+    rule.comment ?? "—"
+  );
+}
+
+/* 備註欄的儲存格：換行顯示全文，不截斷 */
+function DemoRuleNoteColumnCell({ row }) {
+  return <DemoRuleNoteCell row={row} wrapped />;
 }
 
 function DemoRuleActionsCell({ row, rowState }) {
@@ -877,8 +896,8 @@ const DEMO_RULE_COLUMNS = columnHelper.columns([
   columnHelper.display({
     id: "note",
     header: DemoHeader,
-    cell: DemoRuleNoteCell,
-    meta: { labelKey: "FirewallCard.noteCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.detailCell}` },
+    cell: DemoRuleNoteColumnCell,
+    meta: { labelKey: "FirewallCard.noteCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.noteCell}` },
   }),
   columnHelper.display({
     id: "actions",

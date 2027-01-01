@@ -31,6 +31,16 @@ describe("common 語系不再保留沒有程式引用的 key", () => {
   });
 });
 
+/* 英文介面回收桶一律寫 Recycle Bin，刪除後的提示不要寫小寫 */
+describe("英文 TrashToast 的回收桶名稱大小寫", () => {
+  it("moved 與 movedCount 都寫 Recycle Bin", () => {
+    for (const key of ["TrashToast.moved", "TrashToast.movedCount_one", "TrashToast.movedCount"]) {
+      expect(en[key]).toContain("Recycle Bin");
+      expect(en[key]).not.toContain("recycle bin");
+    }
+  });
+});
+
 /* 到期警告要指出擁有者能自己送出的延期申請入口，不要只叫使用者找管理員 */
 describe("到期警告的延長說明", () => {
   it("Traditional Chinese points to the lifecycle tab and warns about deletion", () => {

@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import RequestReviewPage from "./RequestReviewPage";
+import styles from "./RequestReviewPage.module.scss";
 import i18n from "../../../i18n";
 import { vmRequestKeys } from "../../../queries/vmRequests";
 import { specChangeRequestKeys } from "../../../queries/specChangeRequests";
@@ -587,6 +588,71 @@ describe("RequestReviewPage", () => {
     } finally {
       mocks.t = keyT;
     }
+  });
+
+  test("the list row keeps the email on its own line, below the type and name", async () => {
+    const named = {
+      ...vmRequest("named", "pending"),
+      user_full_name: "Alex Wan",
+      user_email: "alex.wan@example.edu",
+    };
+    const direct = {
+      id: "d1",
+      vmid: 201,
+      resource_name: "direct-vm",
+      resource_exists: true,
+      user_id: "owner-id",
+      user_email: "owner@example.com",
+      user_full_name: "Owner O",
+      change_type: "cpu",
+      reason: "Direct change by admin",
+      status: "pending",
+      reviewer_name: "Admin A",
+      created_at: "2026-09-02T00:00:00Z",
+      current_cpu: 2,
+      requested_cpu: 4,
+      direct: true,
+    };
+    /* 只有信箱、沒有全名時 user 與 userSubtext 相同，信箱不另外顯示 */
+    const emailOnly = vmRequest("plain", "pending", "2026-09-01T00:00:00Z");
+    mocks.vmListAll.mockImplementation(async (status) => (
+      status === "pending" ? { data: [named, emailOnly], count: 2 } : { data: [], count: 0 }
+    ));
+    mocks.specListAll.mockImplementation(async ({ status }) => (
+      status === "pending" ? { data: [direct], count: 1 } : { data: [], count: 0 }
+    ));
+
+    await renderPage();
+    await flush();
+
+    const findByClass = (row, className) => [...row.querySelectorAll("span")]
+      .find((el) => el.classList.contains(className));
+
+    const namedRow = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("host-named"));
+    const meta = findByClass(namedRow, styles.rowMeta);
+    const email = findByClass(namedRow, styles.rowEmail);
+    /* 第一行只有類型與姓名，不含信箱；信箱在自己的元素裡，完整文字放 title */
+    expect(meta.textContent).toContain("Alex Wan");
+    expect(meta.textContent).not.toContain("alex.wan@example.edu");
+    expect(email).toBeDefined();
+    expect(email.textContent).toBe("alex.wan@example.edu");
+    expect(email.getAttribute("title")).toBe("alex.wan@example.edu");
+    expect(email.parentElement).toBe(meta.parentElement);
+    expect(meta.nextElementSibling).toBe(email);
+
+    /* 管理員直接調整的單：第一行仍接在後面的 directText，信箱同樣另起一行 */
+    /* 標題是翻譯 key（mocks.t 只回 key），用 key 找這列 */
+    const directRow = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("RequestReviewPage.specChangeTitleNamed"));
+    const directMeta = findByClass(directRow, styles.rowMeta);
+    const directEmail = findByClass(directRow, styles.rowEmail);
+    expect(directMeta.textContent).toContain("Owner O");
+    expect(directMeta.textContent).toContain("RequestReviewPage.directByAdmin");
+    expect(directMeta.textContent).not.toContain("owner@example.com");
+    expect(directEmail.textContent).toBe("owner@example.com");
+
+    /* 沒有可顯示的信箱時不留空行 */
+    const plainRow = [...host.querySelectorAll("button")].find((b) => b.textContent.includes("host-plain"));
+    expect(findByClass(plainRow, styles.rowEmail)).toBeUndefined();
   });
 
   test("a cancelled VM request shows a cancellation block, not the English marker as a review note", async () => {

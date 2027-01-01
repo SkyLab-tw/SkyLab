@@ -804,9 +804,13 @@ export default function RequestReviewPage() {
                         <span className={styles.rowName}>{request.title}</span>
                         <span className={styles.rowMeta}>
                           {sourceLabel(request.source, t)}・{request.user}
-                          {applicantSubtext(request) && `・${applicantSubtext(request)}`}
                           {request.directText && `・${request.directText}`}
                         </span>
+                        {applicantSubtext(request) && (
+                          <span className={styles.rowEmail} title={applicantSubtext(request)}>
+                            {applicantSubtext(request)}
+                          </span>
+                        )}
                         {request.reviewStatus === "pending" && batchErrors[request.id] && (
                           <span className={styles.rowError}>
                             <MIcon name="error_outline" size={14} />

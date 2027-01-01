@@ -176,17 +176,34 @@ function RuleActionCell({ row }) {
   );
 }
 
-function RuleNoteCell({ row }) {
+function RuleNoteCell({ row, wrapped = false }) {
   const { t } = useTranslation("personal");
   const rule = row.original;
-  return rule.is_managed ? (
-    <span className={styles.hintLine} title={rule.comment ?? ""}>
-      <MIcon name="lock" size={12} />
-      {t("FirewallCard.managedByService")}
-    </span>
+  if (rule.is_managed) {
+    /* 備註欄是固定 150px：換行顯示全文，不用會被截斷的 .hintLine；
+       收進 Port 欄時仍用 .hintLine，樣子不變 */
+    return wrapped ? (
+      <span className={styles.noteHint} title={rule.comment ?? ""}>
+        <MIcon name="lock" size={12} />
+        <span className={styles.noteHintText}>{t("FirewallCard.managedByService")}</span>
+      </span>
+    ) : (
+      <span className={styles.hintLine} title={rule.comment ?? ""}>
+        <MIcon name="lock" size={12} />
+        {t("FirewallCard.managedByService")}
+      </span>
+    );
+  }
+  return wrapped ? (
+    <span className={styles.noteText}>{rule.comment ?? "—"}</span>
   ) : (
     rule.comment ?? "—"
   );
+}
+
+/* 備註欄的儲存格：換行顯示全文，不截斷 */
+function RuleNoteColumnCell({ row }) {
+  return <RuleNoteCell row={row} wrapped />;
 }
 
 /* 操作中狀態與處理函式是卡片層級的，經 RuleRow 的 rowState 傳進來 */
@@ -259,8 +276,8 @@ const RULE_COLUMNS = columnHelper.columns([
   columnHelper.display({
     id: "note",
     header: RuleHeader,
-    cell: RuleNoteCell,
-    meta: { labelKey: "FirewallCard.noteCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.detailCell}` },
+    cell: RuleNoteColumnCell,
+    meta: { labelKey: "FirewallCard.noteCol", thClassName: styles.th, tdClassName: `${styles.td} ${styles.noteCell}` },
   }),
 ]);
 /* 全部規則都是服務管理的鎖定規則時操作欄整欄不顯示：兩份欄位定義都放模組層級，依情況挑一份 */

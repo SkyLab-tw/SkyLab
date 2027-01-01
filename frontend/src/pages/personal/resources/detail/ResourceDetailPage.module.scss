@@ -572,6 +572,41 @@
   @include text-truncate;
 }
 
+/* 防火牆備註欄（固定 150px）：換行顯示全文，不截斷；長字串沒有空白時也能斷開，不蓋到隔壁欄 */
+.noteCell {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.noteText {
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+/* 備註欄裡的受管提示：跟 .hintLine 同款，但文字可換行，鎖頭維持在第一行文字旁 */
+.noteHint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: $font-size-12;
+  color: var(--color-text-muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+
+  > span[aria-hidden="true"] {
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+}
+
+.noteHintText {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 /* 名稱太長就折行（欄寬固定，不折會蓋到隔壁欄）；徽章自己不斷行，放不下時整顆換到下一行 */
 .snapName {
   display: inline-flex;

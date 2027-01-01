@@ -2974,7 +2974,7 @@ export function RubricsTab({
                   disabled={isChatting || isClearingMessages || isApplyingProposal}
                 />}
                 {pendingProposal && items.length > 0 && (
-                  <p className={styles.actionHint}>{t("AiJudgePanel.blockerProposal")}</p>
+                  <p className={`${styles.actionHint} ${styles.proposalBlockerHint}`}>{t("AiJudgePanel.blockerProposal")}</p>
                 )}
                 {items.length > 0 && (
                   <RubricTable

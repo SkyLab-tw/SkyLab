@@ -4,7 +4,10 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestQueryClient, withQueryClient } from "../../../queries/testing";
-import RecycleBinPage from "./RecycleBinPage";
+import RecycleBinPage, { ADMIN_FIT_COLUMNS, FIT_COLUMNS } from "./RecycleBinPage";
+import zhTW from "../../../locales/zh-TW/personal.json";
+import en from "../../../locales/en/personal.json";
+import ja from "../../../locales/ja/personal.json";
 
 const mocks = vi.hoisted(() => ({
   list: vi.fn(),
@@ -515,5 +518,44 @@ describe("RecycleBinPage", () => {
     await act(async () => { selectAll.click(); });
     await act(settle);
     expect(host.textContent).toContain('RecycleBinPage.selectedCount {"count":50}');
+  });
+});
+
+describe("RecycleBinPage source column width", () => {
+  /* 不量 DOM：依徽章的實際樣式估算來源文字需要的欄寬。徽章字級約 13px，
+     CJK 字（含平假名、片假名）一字約 13px，拉丁大寫 8px、小寫與數字 7px、空白 4px；
+     徽章左右內距各 10px，再加儲存格左內距 16px。 */
+  function estimatedKindWidth(text) {
+    let textWidth = 0;
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      /* 平假名、片假名（含長音符 ー）與漢字、韓文一律按全形寬算 */
+      const isCjk = (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x31f0 && cp <= 0x31ff)
+        || (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7a3)
+        || (cp >= 0xf900 && cp <= 0xfaff) || cp >= 0xff00;
+      if (isCjk) {
+        textWidth += 13;
+      } else if (ch === " ") {
+        textWidth += 4;
+      } else if (ch >= "A" && ch <= "Z") {
+        textWidth += 8;
+      } else {
+        textWidth += 7;
+      }
+    }
+    return textWidth + 20 + 16;
+  }
+
+  test("the kind column fits the longest source label in every locale", () => {
+    const labels = [zhTW, en, ja].flatMap((locale) => Object.entries(locale)
+      .filter(([key]) => key.startsWith("RecycleBinPage.kind."))
+      .map(([, value]) => value));
+    expect(labels.length).toBeGreaterThan(0);
+    const widest = Math.max(...labels.map(estimatedKindWidth));
+    /* 舊的 140px 放不下最長的來源文字，徽章會蓋到右邊的刪除者 */
+    expect(widest).toBeGreaterThan(140);
+    for (const columns of [FIT_COLUMNS, ADMIN_FIT_COLUMNS]) {
+      expect(columns.find((column) => column.id === "kind").width).toBeGreaterThanOrEqual(widest);
+    }
   });
 });

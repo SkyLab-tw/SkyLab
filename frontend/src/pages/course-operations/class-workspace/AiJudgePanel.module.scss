@@ -1978,6 +1978,13 @@ strong.reviewStatValue { font-size: $font-size-14; }
   line-height: 1.5;
 }
 
+/* 檢查表上方的提案阻擋提示：左右內距與上面提案卡片的外距對齊，上下留 8px，
+   不貼著面板左緣或下方表頭 */
+.proposalBlockerHint {
+  margin: 0;
+  padding: $spacing-8 $spacing-16;
+}
+
 .sessionItem:hover {
   background: var(--color-hover);
 }

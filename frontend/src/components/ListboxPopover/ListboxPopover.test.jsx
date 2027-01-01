@@ -2,7 +2,7 @@
 import { act, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import ListboxPopover from "./ListboxPopover";
+import ListboxPopover, { LISTBOX_MAX_HEIGHT } from "./ListboxPopover";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -57,6 +57,10 @@ const press = (key) => {
   act(() => { document.activeElement.dispatchEvent(event); });
   return event;
 };
+
+test("高度上限是 480px，讓長清單的最後一項看得到", () => {
+  expect(LISTBOX_MAX_HEIGHT).toBe(480);
+});
 
 test("portal 到 body、標出目前選中的那項，並把焦點放在它上面", () => {
   act(() => { root.render(<Harness />); });

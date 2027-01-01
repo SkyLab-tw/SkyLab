@@ -42,6 +42,15 @@ describe("system 語系不再保留沒有程式引用的 key", () => {
   });
 });
 
+/* 英文介面回收桶一律寫 Recycle Bin，停權提示不要寫小寫 */
+describe("英文挖礦停權提示的回收桶名稱大小寫", () => {
+  it("toastBanSuccessStillRunning 寫 Recycle Bin", () => {
+    const text = en["MiningIncidentsPanel.toastBanSuccessStillRunning"];
+    expect(text).toContain("Recycle Bin");
+    expect(text).not.toContain("recycle bin");
+  });
+});
+
 /* 只填學號時是否補網域取決於註冊設定有沒有填學號信箱網域；
    沒設時整份名單會被退回，說明不能保證一定會補 */
 describe("群組 CSV 的學號說明寫明補網域的條件", () => {

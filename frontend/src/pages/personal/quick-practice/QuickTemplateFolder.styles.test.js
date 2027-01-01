@@ -11,17 +11,32 @@ function ruleBody(selector) {
 }
 
 describe("QuickTemplateFolder 前蓋內容", () => {
-  test("名稱與說明都有限行數且不被 flex 壓縮，避免長名稱把說明切成半截", () => {
+  test("名稱最多兩行且不被 flex 壓縮，避免長名稱把說明切成半截", () => {
     expect(ruleBody("name")).toMatch(/-webkit-line-clamp:\s*2/);
     expect(ruleBody("name")).toMatch(/flex-shrink:\s*0/);
     expect(ruleBody("name")).toMatch(/overflow:\s*hidden/);
-    /* 名稱兩行已佔去大半前蓋，說明只留一行才放得下，否則會被壓到一行以下 */
+  });
+
+  test("說明吃名稱與規格列之間剩下的高度，剩餘高度夠兩行時才放兩行", () => {
+    /* 外層吃剩餘高度並作為高度容器，說明本身只負責截斷，間距由外層算進去 */
+    expect(ruleBody("descriptionBox")).toMatch(/flex:\s*1 1 0/);
+    expect(ruleBody("descriptionBox")).toMatch(/min-height:\s*0/);
+    expect(ruleBody("descriptionBox")).toMatch(/container-type:\s*size/);
+    expect(ruleBody("descriptionBox")).toMatch(/margin-top:\s*2px/);
     expect(ruleBody("description")).toMatch(/-webkit-line-clamp:\s*1/);
-    expect(ruleBody("description")).toMatch(/flex-shrink:\s*0/);
+    expect(ruleBody("description")).toMatch(/overflow:\s*hidden/);
+    expect(ruleBody("description")).not.toMatch(/margin-top/);
+    expect(ruleBody("description")).not.toMatch(/flex-shrink/);
+    /* 說明字級 12px、行高 1.5，一行 18px、兩行 36px；名稱兩行時剩約 21px
+       只留一行，名稱一行時剩約 45px 才放第二行 */
+    expect(ruleBody("description")).toMatch(/font-size:\s*\$font-size-12/);
+    expect(ruleBody("description")).toMatch(/line-height:\s*1\.5/);
+    expect(scss).toMatch(/@container\s*\(min-height:\s*36px\)\s*\{\s*\.description\s*\{[^}]*-webkit-line-clamp:\s*2/);
   });
 
   test("規格列不被壓縮，超出前蓋的內容截在前蓋內", () => {
     expect(ruleBody("meta")).toMatch(/flex-shrink:\s*0/);
+    expect(ruleBody("meta")).toMatch(/margin-top:\s*auto/);
     expect(ruleBody("label")).toMatch(/overflow:\s*hidden/);
   });
 
