@@ -65,7 +65,7 @@ If the cluster does not have enough capacity, the environment is full, you alrea
 ### End the practice early
 
 1. In **My Resources**, open the group's power menu and choose **End Practice**.
-2. Confirm in **End this practice session?** All machines in the group are reclaimed immediately and unsaved content is lost.
+2. Confirm in **End this practice session?** All machines in the group are reclaimed immediately and unsaved content is lost. A machine with an open mining incident is kept until an administrator has reviewed it.
 
 Ending early lets you launch another environment, but the launch still counts toward the 24-hour limit.
 

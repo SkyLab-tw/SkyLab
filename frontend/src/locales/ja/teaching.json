@@ -630,6 +630,7 @@
   "ClassWorkspacePage.archiveConfirmTitle": "クラスをアーカイブして回収",
   "ClassWorkspacePage.archiveConfirmMessage": "これにより今後のスケジュールが停止し、未完了のマシン構築がキャンセルされ、クラス全体のマシンが回収されます。クラスとコースの記録は保持されます。続行しますか？",
   "ClassWorkspacePage.archivedWithFailuresMsg": "クラスをアーカイブしましたが、{{count}} 台のリソースの回収送信に失敗しました。「回収を再試行」をクリックできます。",
+  "ClassWorkspacePage.reclaimHeldForReviewMsg": "{{count}} 台のマシンにはまだ審査されていないマイニング検出があるため、削除せずに残しています。管理者の審査が終わると自動的に回収されます。",
   "ClassWorkspacePage.archivedSuccessMsg": "クラスをアーカイブし、リソース回収を送信しました。",
   "ClassWorkspacePage.archiveFailedMsg": "クラスをアーカイブできません",
   "ClassWorkspacePage.reclaimStillFailedMsg": "まだ {{count}} 台のリソースを回収できません。管理者に機器の状態を確認してもらってください。",

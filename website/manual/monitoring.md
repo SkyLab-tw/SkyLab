@@ -63,6 +63,8 @@ While an incident is **Suspended**, the machine is held for review and only an a
 - restoring a snapshot or a backup;
 - applying an approved spec or GPU change.
 
+Machines the platform would otherwise delete by itself also wait for the review, so the evidence is still there when you look at it. This covers machines whose expiry grace period has run out, and machines being reclaimed because a class was archived, a student was removed or a quick practice ended. They wait while any incident is open, **Detected** or **Suspended**, and are deleted automatically within about 15 minutes of the last incident being closed.
+
 Turning the machine into a template (creating it or retrying the conversion) is stricter: while any incident is still open, **Detected** or **Suspended**, it is refused with 409 for everyone, including administrators. Close the incident first, then convert.
 
 Spec and GPU change requests for the machine can still be approved; that does not affect the review. While a VM is still paused, though, not even an administrator can apply a change that needs a shutdown, and the request shows why. Apply the change once the machine is running again, that is, after the incident has been dismissed or an administrator has started the machine.

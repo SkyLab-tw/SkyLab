@@ -34,6 +34,7 @@ from app.models import (
 )
 from app.models.base import get_datetime_utc
 from app.models.trash import with_trashed
+from app.repositories import mining as mining_repo
 from app.repositories import resource as resource_repo
 from app.schemas.teaching_class import ScheduleSlotIn
 from app.services.course import weekly_task_service
@@ -596,12 +597,17 @@ def queue_reclaim(
 
     資源回收桶裡的班級機器也一起回收（回收班級資源是系統刪除，不留 30 天）：
     先移出回收桶，後面就和其他機器走同一條刪除路。
+
+    有未結案挖礦事件的機器這一輪不動（回收桶裡的也留在回收桶）：刪掉會連存證快照
+    一起消失，管理員就無從審核。不看是誰封存的，封存是對整個班級的決定，不代表
+    看過這台的事件。班級因此還沒清空，排程會再回來收，結案後就刪得掉。
     """
     resources = resource_repo.get_resources_by_teaching_class(
         session=session, teaching_class_id=item.id, include_trashed=True
     )
+    under_review = mining_repo.list_open_incident_vmids(session=session)
     for resource in resources:
-        if resource.trashed_at is not None:
+        if resource.trashed_at is not None and resource.vmid not in under_review:
             machine_trash.restore_machine(session=session, resource=resource)
     active = deletion_service.list_active_for_vmids(
         session=session,
@@ -610,6 +616,7 @@ def queue_reclaim(
     queued: list[int] = []
     in_progress: list[int] = []
     cleaned: list[int] = []
+    held: list[int] = []
     failed: list[dict] = []
     item.reclaim_requested_at = get_datetime_utc()
     if resources:
@@ -625,6 +632,9 @@ def queue_reclaim(
         vmid = resource.vmid
         if vmid in active:
             in_progress.append(vmid)
+            continue
+        if vmid in under_review:
+            held.append(vmid)
             continue
         try:
             resource_info = _find_or_confirm_gone(session, vmid)
@@ -680,6 +690,12 @@ def queue_reclaim(
         deletion_service.enqueue_processing(session=session, req=request)
         queued.append(vmid)
 
+    if held:
+        logger.info(
+            "Class reclaim keeps machines under mining review class_id=%s vmids=%s",
+            item.id,
+            held,
+        )
 
     if not resource_repo.get_resources_by_teaching_class(
         session=session, teaching_class_id=item.id, include_trashed=True
@@ -701,6 +717,7 @@ def queue_reclaim(
         "queued_vmids": queued,
         "in_progress_vmids": in_progress,
         "cleaned_vmids": cleaned,
+        "mining_review_vmids": held,
         "failed": failed,
     }
 

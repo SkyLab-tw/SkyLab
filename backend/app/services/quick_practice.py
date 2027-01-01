@@ -31,6 +31,7 @@ from app.models import (
     VMTemplateStatus,
 )
 from app.models.trash import get_with_trashed, with_trashed
+from app.repositories import mining as mining_repo
 from app.repositories import resource as resource_repo
 from app.schemas import VMRequestCreate
 from app.services.scheduling.recurrence import get_schedule_policy
@@ -624,8 +625,11 @@ def _queue_session_reclaim(
     resources = _resources_for_session(
         session, practice_id=practice.id, include_trashed=True
     )
+    # 有未結案挖礦事件的機器先不刪（回收桶裡的也留在回收桶）：刪掉會連存證快照一起
+    # 消失，管理員就無從審核。這組停在 reclaiming，結案後由 process_lifecycle 收掉
+    under_review = mining_repo.list_open_incident_vmids(session=session)
     for resource in resources:
-        if resource.trashed_at is not None:
+        if resource.trashed_at is not None and resource.vmid not in under_review:
             machine_trash.restore_machine(session=session, resource=resource)
     if not resources:
         if in_flight:
@@ -653,6 +657,9 @@ def _queue_session_reclaim(
         # rollback 會讓 ORM 物件過期，進迴圈就先把 vmid 取出來
         vmid = resource.vmid
         if vmid in active:
+            continue
+        if vmid in under_review:
+            errors.append(f"VMID {vmid} 有待審核的挖礦事件，審核完才會回收")
             continue
         failed_count, retry_at = _failed_deletion_backoff(
             session,

@@ -6,8 +6,9 @@
 使用者按刪除（``request_deletion``）的機器不進這個佇列，而是移到資源回收桶
 （``machine_trash``）；回收桶的永久刪除與到期清除由 ``purge_trashed_machine`` 送進來，
 系統自己發起的刪除（到期、封存回收、結束練習）照舊直接進佇列。
-進度與結果由 Jobs 顯示；``cancelled`` 只有一個寫入端：到期往後推或拿掉時，把 TTL
-排進去、還沒開始的單收回來（``cancel_pending``，由 ``expiry_service`` 呼叫）。
+進度與結果由 Jobs 顯示；``cancelled`` 有兩個寫入端：到期往後推或拿掉時，把 TTL
+排進去、還沒開始的單收回來（``cancel_pending``，由 ``expiry_service`` 呼叫）；以及
+送單之後才偵測到疑似挖礦，執行前把單收回來等管理員審核。
 """
 
 from __future__ import annotations
@@ -63,6 +64,11 @@ from app.services.vm import gpu_change_guard
 logger = logging.getLogger(__name__)
 
 TASK_DELETE = "resource.delete"
+
+_HELD_FOR_MINING_REVIEW = (
+    "Cancelled: suspected mining was detected after the deletion was requested; "
+    "the machine is kept until an admin reviews it"
+)
 
 # 仍在處理中的刪除單；同一 vmid 同時只能有一張（partial unique index 把關）
 _ACTIVE_STATUSES = (DeletionRequestStatus.pending, DeletionRequestStatus.running)
@@ -835,6 +841,24 @@ def _execute_deletion(
         logger.warning(
             "Deletion request %s aborted: vmid=%s was reassigned to user %s",
             req.id, req.vmid, resource.user_id,
+        )
+        return
+
+    if mining_repo.has_current_open_incident(
+        session=session, vmid=req.vmid, since=req.created_at
+    ):
+        # 單排在佇列裡時才偵測到的事件，送單的人（包含管理員）不可能看過：刪掉會連
+        # 存證快照一起消失。收回這張單，結案後由原本的流程（到期、班級與練習回收）
+        # 再送一次；送單之前就有的事件在送單時已經檢查過，這裡不重複擋。
+        req.status = DeletionRequestStatus.cancelled
+        req.error_message = _HELD_FOR_MINING_REVIEW
+        req.completed_at = _utc_now()
+        session.add(req)
+        session.commit()
+        logger.warning(
+            "Deletion request %s cancelled: vmid=%s has a mining incident detected "
+            "after the request",
+            req.id, req.vmid,
         )
         return
 

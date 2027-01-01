@@ -1637,7 +1637,9 @@ export default function ClassWorkspacePage() {
       const result = await TeachingClassesService.archive(classId);
       refresh(result.class);
       const failed = result.reclaim?.failed?.length ?? 0;
+      const held = result.reclaim?.mining_review_vmids?.length ?? 0;
       if (failed) toast.error(t("ClassWorkspacePage.archivedWithFailuresMsg", { count: failed }));
+      else if (held) toast.info(t("ClassWorkspacePage.reclaimHeldForReviewMsg", { count: held }));
       else toast.success(t("ClassWorkspacePage.archivedSuccessMsg"));
     } catch (reason) { toast.error(reason?.message ?? t("ClassWorkspacePage.archiveFailedMsg")); }
     finally { setLifecycleBusy(false); }
@@ -1650,7 +1652,9 @@ export default function ClassWorkspacePage() {
       /* 回收結果不帶班級：重抓這個班（重抓失敗沿用目前畫面，不當成回收失敗） */
       await classCache.invalidate(classId);
       const failed = result.failed?.length ?? 0;
+      const held = result.mining_review_vmids?.length ?? 0;
       if (failed) toast.error(t("ClassWorkspacePage.reclaimStillFailedMsg", { count: failed }));
+      else if (held) toast.info(t("ClassWorkspacePage.reclaimHeldForReviewMsg", { count: held }));
       else toast.success(t("ClassWorkspacePage.reclaimSuccessMsg"));
     } catch (reason) { toast.error(reason?.message ?? t("ClassWorkspacePage.reclaimFailedMsg")); }
     finally { setLifecycleBusy(false); }

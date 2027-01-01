@@ -415,6 +415,7 @@ def test_queue_reclaim_does_not_mark_reclaimed_while_provisioning_in_flight(
         "queued_vmids": [],
         "in_progress_vmids": [],
         "cleaned_vmids": [],
+        "mining_review_vmids": [],
         "failed": [],
     }
     assert item.resources_reclaimed_at is None

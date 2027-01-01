@@ -667,6 +667,8 @@
   "ClassWorkspacePage.archiveConfirmMessage": "This will stop future scheduling, cancel any unfinished provisioning, and reclaim machines for the whole class. The class and course records will be kept. Continue?",
   "ClassWorkspacePage.archivedWithFailuresMsg_one": "The class has been archived, but {{count}} resource wasn't successfully submitted for reclamation. You can click \"Retry reclamation.\"",
   "ClassWorkspacePage.archivedWithFailuresMsg": "The class has been archived, but {{count}} resources weren't successfully submitted for reclamation. You can click \"Retry reclamation.\"",
+  "ClassWorkspacePage.reclaimHeldForReviewMsg_one": "{{count}} machine has a mining incident awaiting review, so it is kept for now. It is reclaimed automatically once an administrator has reviewed it.",
+  "ClassWorkspacePage.reclaimHeldForReviewMsg": "{{count}} machines have mining incidents awaiting review, so they are kept for now. They are reclaimed automatically once an administrator has reviewed them.",
   "ClassWorkspacePage.archivedSuccessMsg": "The class has been archived and resource reclamation has been submitted.",
   "ClassWorkspacePage.archiveFailedMsg": "Unable to archive the class",
   "ClassWorkspacePage.reclaimStillFailedMsg_one": "{{count}} resource still can't be reclaimed; please have an administrator check the equipment status.",

@@ -85,9 +85,15 @@ def get_incident(
 
 
 def has_current_open_incident(
-    *, session: Session, vmid: int, resource: Any = None
+    *,
+    session: Session,
+    vmid: int,
+    resource: Any = None,
+    since: datetime | None = None,
 ) -> bool:
     """這台機器本身有未結案挖礦事件（detected／suspended）。
+
+    ``since``：只看在這之後偵測到的事件。
 
     屬於 VMID 之前一台機器的舊事件（資源列已刪除或機器建於事件之後）
     不算；``resource`` 沒傳時依 VMID 重讀（回收桶裡的也算同一台）。
@@ -98,6 +104,8 @@ def has_current_open_incident(
             col(MiningIncident.status).in_(OPEN_STATUSES),
         )
     ).all()
+    if since is not None:
+        rows = [row for row in rows if _as_utc(row.detected_at) > _as_utc(since)]
     if not rows:
         return False
     if resource is None:

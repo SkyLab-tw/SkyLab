@@ -630,6 +630,7 @@
   "ClassWorkspacePage.archiveConfirmTitle": "封存並回收班級",
   "ClassWorkspacePage.archiveConfirmMessage": "這會停止後續排程、取消未完成建機，並回收全班機器。班級與課程紀錄會保留。確定繼續嗎？",
   "ClassWorkspacePage.archivedWithFailuresMsg": "班級已封存，但有 {{count}} 台資源未成功送出回收，可按「重試回收」。",
+  "ClassWorkspacePage.reclaimHeldForReviewMsg": "有 {{count}} 台機器的挖礦事件還沒審核，先保留不刪除；管理員審核完後會自動回收。",
   "ClassWorkspacePage.archivedSuccessMsg": "班級已封存，資源回收已送出。",
   "ClassWorkspacePage.archiveFailedMsg": "無法封存班級",
   "ClassWorkspacePage.reclaimStillFailedMsg": "仍有 {{count}} 台資源無法回收，請交由管理者檢查設備狀態。",

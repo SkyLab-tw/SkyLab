@@ -206,7 +206,7 @@ If a machine failed partway through (for example, creating it timed out or the c
 
 1. Click **⋯** → **Archive and reclaim**.
 2. Confirm. Future scheduling stops, unfinished provisioning is cancelled and every machine in the class is reclaimed; reclaimed machines are deleted right away and skip the Recycle Bin. The class and course records are kept.
-3. If some resources could not be submitted for reclamation, the status card shows **Retry reclamation**. Click it to resubmit the remaining resources.
+3. If some resources could not be submitted for reclamation, the status card shows **Retry reclamation**. Click it to resubmit the remaining resources. Machines with an open mining incident are kept until an administrator has reviewed it, then reclaimed automatically; a notice tells you how many.
 
 After archiving, the **⋯** menu disappears and the schedule, roster and machines can no longer be changed; **Weekly Content** stays editable (add topics, upload or delete files, switch publishing), and students see the updates.
 
