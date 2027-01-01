@@ -13,6 +13,7 @@ from app.api.deps.auth import get_ws_current_user
 from app.api.websocket.utils import apply_ws_language as _apply_ws_language
 from app.api.websocket.utils import fetch_valid_user as _user_still_valid
 from app.api.websocket.utils import safe_close_websocket
+from app.core import access_changes
 from app.core.authorizers import require_classroom_monitor
 from app.core.db import engine, run_db_in_threadpool
 from app.core.i18n import t
@@ -28,9 +29,18 @@ from app.services.classroom.vnc_session_manager import (
 
 logger = logging.getLogger(__name__)
 
-# 長連線定期重驗證的間隔：帳號停用、token 撤銷或觀看權限被移除後，
-# 最多這麼久就會關閉已開著的教室連線，不用等使用者自己離開。
-_REVALIDATION_INTERVAL_SECONDS = 30.0
+# 帳號停用、token 撤銷或觀看權限被移除時，同一個行程的異動會馬上叫醒已開著的教室
+# 連線重查（見 access_changes）；別的行程改的靠定期重查，最多隔這麼久。
+_REVALIDATION_INTERVAL_SECONDS = 10.0
+# 被叫醒後先等一下再查：一次操作常連續寫好幾筆（整班移出名單），合成一次查完
+_REVALIDATION_SETTLE_SECONDS = 0.5
+
+
+async def _wait_until_recheck(changed: asyncio.Event) -> None:
+    await access_changes.wait_for_change(changed, _REVALIDATION_INTERVAL_SECONDS)
+    await asyncio.sleep(
+        min(_REVALIDATION_SETTLE_SECONDS, _REVALIDATION_INTERVAL_SECONDS)
+    )
 
 
 def _presence_still_authorized(user_id: UUID, token_version: int | None) -> bool:
@@ -55,37 +65,40 @@ def _refresh_presence_class_ids(user_id: UUID) -> set[UUID]:
 async def _presence_watchdog(
     websocket: WebSocket, *, user_id: UUID, token_version: int | None
 ) -> None:
-    while True:
-        await asyncio.sleep(_REVALIDATION_INTERVAL_SECONDS)
-        try:
-            authorized = await asyncio.to_thread(
-                _presence_still_authorized, user_id, token_version
-            )
-        except Exception:
-            logger.exception(
-                "Classroom presence revalidation failed for user %s", user_id
-            )
-            continue
-        if not authorized:
-            logger.info(
-                "Classroom presence connection for user %s closed: "
-                "user is no longer authorized",
-                user_id,
-            )
-            await safe_close_websocket(websocket, code=1008, reason="Permission denied")
-            return
-        # 帳號還有效時順便刷新班級快照：班級稍後轉成 active、學生加入或
-        # 移出時，登記時的快照不會自己更新，推播與上線名單會一直用舊名單
-        try:
-            fresh_class_ids = await asyncio.to_thread(
-                _refresh_presence_class_ids, user_id
-            )
-        except Exception:
-            logger.exception(
-                "Classroom presence class refresh failed for user %s", user_id
-            )
-            continue
-        classroom_presence_hub.update_class_ids(user_id, fresh_class_ids)
+    with access_changes.subscribe() as changed:
+        while True:
+            await _wait_until_recheck(changed)
+            try:
+                authorized = await asyncio.to_thread(
+                    _presence_still_authorized, user_id, token_version
+                )
+            except Exception:
+                logger.exception(
+                    "Classroom presence revalidation failed for user %s", user_id
+                )
+                continue
+            if not authorized:
+                logger.info(
+                    "Classroom presence connection for user %s closed: "
+                    "user is no longer authorized",
+                    user_id,
+                )
+                await safe_close_websocket(
+                    websocket, code=1008, reason="Permission denied"
+                )
+                return
+            # 帳號還有效時順便刷新班級快照：班級稍後轉成 active、學生加入或
+            # 移出時，登記時的快照不會自己更新，推播與上線名單會一直用舊名單
+            try:
+                fresh_class_ids = await asyncio.to_thread(
+                    _refresh_presence_class_ids, user_id
+                )
+            except Exception:
+                logger.exception(
+                    "Classroom presence class refresh failed for user %s", user_id
+                )
+                continue
+            classroom_presence_hub.update_class_ids(user_id, fresh_class_ids)
 
 
 def _watch_access_reason(session: Any, user: User, db: Session) -> str | None:
@@ -131,25 +144,28 @@ def _watch_still_authorized(
 async def _watch_watchdog(
     websocket: WebSocket, *, user_id: UUID, token_version: int | None, session_id: str
 ) -> None:
-    while True:
-        await asyncio.sleep(_REVALIDATION_INTERVAL_SECONDS)
-        try:
-            authorized = await asyncio.to_thread(
-                _watch_still_authorized, user_id, token_version, session_id
-            )
-        except Exception:
-            logger.exception(
-                "Classroom watch revalidation failed for session %s", session_id
-            )
-            continue
-        if not authorized:
-            logger.info(
-                "Classroom watch connection for session %s closed: "
-                "user is no longer authorized",
-                session_id,
-            )
-            await safe_close_websocket(websocket, code=1008, reason="Permission denied")
-            return
+    with access_changes.subscribe() as changed:
+        while True:
+            await _wait_until_recheck(changed)
+            try:
+                authorized = await asyncio.to_thread(
+                    _watch_still_authorized, user_id, token_version, session_id
+                )
+            except Exception:
+                logger.exception(
+                    "Classroom watch revalidation failed for session %s", session_id
+                )
+                continue
+            if not authorized:
+                logger.info(
+                    "Classroom watch connection for session %s closed: "
+                    "user is no longer authorized",
+                    session_id,
+                )
+                await safe_close_websocket(
+                    websocket, code=1008, reason="Permission denied"
+                )
+                return
 
 
 async def classroom_presence_proxy(websocket: WebSocket, token: str) -> None:

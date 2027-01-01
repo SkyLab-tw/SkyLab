@@ -17,6 +17,10 @@ Notes:
 - Proxies between the browser and the backend must allow long-lived connections; the bundled nginx configuration already does.
 - Inside the backend the VNC proxy runs two pump tasks that share an `asyncio.Event` to signal disconnects. Contributors adding a WebSocket endpoint that forwards one browser to one upstream connection should follow the same pattern; see [Backend](/guides/backend#api-overview).
 
+## Classroom connections
+
+`/ws/classroom` and `/ws/classroom/{session_id}/watch` keep checking access while they are open. When an account is disabled, its role or sign-in state changes, or a class or its roster changes, the backend checks the open connections again within about a second and closes the ones that are no longer allowed with code 1008 and the reason `Permission denied`. Changes made by another backend process or by the worker are picked up by a periodic check every 10 seconds.
+
 ## VNC console
 
 `GET /api/v1/vm/{vmid}/console` returns a VNC ticket, and the client passes it to `/ws/vnc/{vmid}` in the `vnc_ticket` query parameter:

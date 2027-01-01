@@ -17,6 +17,10 @@
 - 瀏覽器與後端之間的代理必須允許長連線；隨附的 nginx 設定已經處理。
 - 後端裡 VNC 代理跑兩個 pump 任務，共用一個 `asyncio.Event` 通知斷線。新增「一個瀏覽器對一條上游連線」這類轉發端點的貢獻者請沿用同一模式，見[後端](/zh-TW/guides/backend#api-概覽)。
 
+## 教室連線
+
+`/ws/classroom` 與 `/ws/classroom/{session_id}/watch` 開著的期間會持續檢查權限。帳號被停用、角色或登入狀態改變，或班級與名單有異動時，後端約一秒內就會重查開著的連線，不再有權限的以代碼 1008、原因 `Permission denied` 關閉。別的後端行程或 worker 造成的異動，由每 10 秒一次的定期檢查處理。
+
 ## VNC 主控台
 
 `GET /api/v1/vm/{vmid}/console` 會回傳一張 VNC 票證，用戶端連 `/ws/vnc/{vmid}` 時放在 `vnc_ticket` 查詢參數：

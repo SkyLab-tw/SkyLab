@@ -208,6 +208,45 @@ async def test_revoked_watch_is_disconnected_by_revalidation(
     assert ws.close_calls[0] == (1008, "Permission denied")
 
 
+async def test_access_change_rechecks_the_watch_without_waiting_for_the_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """權限一有異動就重查，不必等到下一次定期重查；查了還能看就繼續看。"""
+    import asyncio
+
+    from app.core import access_changes
+
+    monkeypatch.setattr(classroom_ws, "_REVALIDATION_INTERVAL_SECONDS", 3600.0)
+    monkeypatch.setattr(classroom_ws, "_REVALIDATION_SETTLE_SECONDS", 0.0)
+    answers = [True, False]
+    checked = asyncio.Semaphore(0)
+    loop = asyncio.get_running_loop()
+
+    def still_authorized(*_args: Any, **_kwargs: Any) -> bool:
+        loop.call_soon_threadsafe(checked.release)
+        return answers.pop(0)
+
+    monkeypatch.setattr(classroom_ws, "_watch_still_authorized", still_authorized)
+    ws = FakeWs()
+    watchdog = asyncio.create_task(
+        classroom_ws._watch_watchdog(
+            cast(WebSocket, ws),
+            user_id=USER_ID,
+            token_version=1,
+            session_id="s1",
+        )
+    )
+    await asyncio.sleep(0)
+
+    access_changes._waiters.wake_all()
+    await asyncio.wait_for(checked.acquire(), 2)
+    assert ws.close_calls == []
+
+    access_changes._waiters.wake_all()
+    await asyncio.wait_for(watchdog, 2)
+    assert ws.close_calls == [(1008, "Permission denied")]
+
+
 class _FakeDbSession:
     """_watch_still_authorized 的假 DB session。"""
 
