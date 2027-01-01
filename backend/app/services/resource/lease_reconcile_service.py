@@ -283,11 +283,20 @@ def _is_unfinished_creation(guest: dict, item: dict, creates: dict) -> bool:
         and str(guest.get("name") or "") == name
         and guest.get("type") == creates.get("resource_type")
         and not guest.get("template")
-        # 平台要等設定都套完才會開機。沒人交代過的機器開著，不是別台，就是只差登記的
-        # 那一台，可能已經有人在用，留給管理員決定。
-        # 建機流程自己交出來的（可能死在開機那一步）則不看電源狀態
-        and (guest.get("status") == "stopped" or bool(item.get("abandoned")))
+        and (guest.get("status") == "stopped" or may_be_running(item))
     )
+
+
+def may_be_running(item: dict) -> bool:
+    """這筆建立紀錄的機器開著時，是不是仍然看得出是平台自己建的那台。
+
+    * ``started``：PVE 確認建好之後，平台送出開機前寫下的。建機行程在登記之前被砍掉
+      就會留下這種機器：沒有人看得到它，申請單會另建一台，所以舊的要刪。
+    * ``abandoned``：建機流程自己交出來的，可能死在開機那一步。
+
+    兩者都沒有的機器開著，就不是平台開的，留給管理員決定。
+    """
+    return bool(item.get("started") or item.get("abandoned"))
 
 
 def failed_creation_left_guest(
@@ -407,5 +416,6 @@ __all__ = [
     "failed_creation_left_guest",
     "has_leftover_ip",
     "inspect_fence",
+    "may_be_running",
     "release_leftover_ip",
 ]

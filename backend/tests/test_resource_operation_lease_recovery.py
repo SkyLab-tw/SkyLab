@@ -1850,24 +1850,92 @@ def test_machine_nobody_registered_before_the_kill_is_reclaimed(
     assert _row(engine) is None
 
 
-def test_running_machine_nobody_registered_before_the_kill_keeps_its_ip(
+def test_running_machine_nobody_registered_before_the_kill_is_reclaimed(
     engine: Engine,
     pve: FakePve,
     direct_creation: Callable[[], object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """已經開機的不自動刪，留給管理員；它還在用的 IP 不能配給別人。"""
+    """平台自己開的機、還沒登記就被砍：先關機再刪，機器不在了才放 IP。"""
     with monkeypatch.context() as killing:
         _kill_at(killing, provisioning_service.resource_repo, "create_resource")
         with pytest.raises(_Killed):
             direct_creation()
     assert pve.guests[VMID]["status"] == "running"
 
-    _elapse(engine, leases.GPU_APPLY_TTL_SECONDS + leases.CONTEXT_GRACE_SECONDS)
+    # 租約還沒過期時，原本的行程可能還活著
     _settle(engine)
     assert pve.guests[VMID]["status"] == "running"
+
+    _elapse(engine, leases.GPU_APPLY_TTL_SECONDS + leases.CONTEXT_GRACE_SECONDS)
+    _settle(engine)
+    assert pve.guests[VMID]["status"] == "stopped"
+    assert _ip_vmid(engine) == VMID
+    _elapse(engine, leases.CONTEXT_GRACE_SECONDS)
+    _settle(engine)
+    assert VMID not in pve.guests
+    _settle(engine)
+    assert _ip_vmid(engine) is None
+    assert _row(engine) is None
+
+
+def test_running_machine_registered_before_the_kill_is_kept(
+    engine: Engine,
+    pve: FakePve,
+    direct_creation: Callable[[], object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """登記完、租約還沒收掉就被砍：機器已經是使用者的了。"""
+    with monkeypatch.context() as killing:
+        _kill_at(killing, provisioning_service.resource_repo, "create_resource")
+        with pytest.raises(_Killed):
+            direct_creation()
+    with Session(engine) as session:
+        owner_id = _user(session).id
+    _register(engine, VMID, owner_id)
+
+    _elapse(engine, leases.GPU_APPLY_TTL_SECONDS + leases.CONTEXT_GRACE_SECONDS)
+    _settle(engine)
+    _settle(engine)
+    assert pve.guests[VMID]["status"] == "running"
+    assert pve.called("qmstop") == []
     assert _ip_vmid(engine) == VMID
     assert _row(engine) is None
+
+
+def test_creation_that_was_declared_dead_does_not_register_its_machine(
+    engine: Engine,
+    pve: FakePve,
+    direct_creation: Callable[[], object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """行程沒死、只是停頓太久：機器已經被對帳刪掉，醒來不能再登記一台空的。"""
+
+    def stall(*_args: object) -> None:
+        for _ in range(3):
+            _elapse(engine, leases.GPU_APPLY_TTL_SECONDS + leases.CONTEXT_GRACE_SECONDS)
+            _settle(engine)
+        assert VMID not in pve.guests
+        assert _row(engine) is None
+
+    monkeypatch.setattr(
+        provisioning_service.guest_ssh_login, "schedule_after_start", stall
+    )
+    with pytest.raises(ProxmoxError):
+        direct_creation()
+    with Session(engine) as session:
+        assert session.get(Resource, VMID) is None
+
+
+def test_only_a_machine_the_platform_powers_on_is_recorded_as_started(
+    engine: Engine, pve: FakePve
+) -> None:
+    with Session(engine) as session:
+        with leases.lease(session, VMID, "provision"):
+            _clone()
+            assert [bool(fence.get("started")) for fence in _fences(engine)] == [False]
+            operations.control(NODE, VMID, "qemu", "start")
+            assert [bool(fence.get("started")) for fence in _fences(engine)] == [True]
 
 
 def test_creation_record_lasts_exactly_as_long_as_its_context(

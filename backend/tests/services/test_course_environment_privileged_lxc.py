@@ -305,6 +305,9 @@ def pve_creates(db: Session, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, 
     monkeypatch.setattr(
         ps.operation_lease_service, "lease", lambda *_a, **_k: nullcontext()
     )
+    monkeypatch.setattr(
+        ps.operation_lease_service, "ensure_current_owner", lambda *_a, **_k: None
+    )
     ip = ps.ip_management_service
     monkeypatch.setattr(
         ip,

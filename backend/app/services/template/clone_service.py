@@ -1024,6 +1024,8 @@ def run_clone_task(task_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any
             else:
                 custom_hash = hash_login_password(login_password)
 
+        # 停頓太久、租約已經過期時，對帳可能已經把這台當成沒人登記的機器刪掉
+        operation_lease_service.ensure_current_owner(lease_session, new_vmid)
         with Session(engine) as session:
             # 建機期間帳號也可能被刪除：寫入 Resource 前再確認一次，
             # 這裡擋下會走上面的失敗清理，把剛建好的機器刪掉

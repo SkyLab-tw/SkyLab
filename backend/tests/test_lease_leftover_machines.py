@@ -9,25 +9,26 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import ExitStack
-from datetime import UTC, datetime
+from contextlib import ExitStack, nullcontext
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from proxmoxer.core import ResourceException
 from sqlalchemy import Engine
-from sqlmodel import Session
+from sqlmodel import Session, col, select
 
 from app.exceptions import PveTaskFailedError
 from app.infrastructure.proxmox import operations
-from app.models import VMRequest
-from app.services.resource import deletion_service
+from app.models import IpAllocation, Resource, VMProvisioningStatus, VMRequest
+from app.services.resource import deletion_service, quota_service, reset_service
 from app.services.resource import operation_lease_service as leases
 from app.services.scheduling import coordinator
 from app.services.scheduling import support as scheduling_support
 from tests.test_resource_operation_lease_recovery import (  # noqa: F401
     NODE,
+    TEMPLATE,
     VMID,
     FakePve,
     _acquire,
@@ -36,6 +37,7 @@ from tests.test_resource_operation_lease_recovery import (  # noqa: F401
     _fences,
     _insert_lease,
     _ip_vmid,
+    _Killed,
     _left_behind,
     _register,
     _reserve_ip,
@@ -499,12 +501,108 @@ def test_machine_is_not_adopted_between_the_verdict_and_the_deletion(
 def test_machine_can_be_adopted_once_its_record_is_settled(
     engine: Engine, pve: FakePve, adoptable: Callable[[], int | None]
 ) -> None:
-    """開著的機器對帳不刪、只解除圍欄：之後申請單可以把它認回去。"""
+    """不是平台開的機器對帳不刪、只解除圍欄：之後申請單可以把它認回去。"""
     _left_behind(engine, pve, status="running")
     assert adoptable() is None
     _settle(engine)
     assert _row(engine) is None
     assert adoptable() == VMID
+
+
+@pytest.mark.parametrize("settled_first", [True, False], ids=["settled", "unsettled"])
+def test_interrupted_request_ends_up_with_exactly_one_machine(
+    engine: Engine,
+    pve: FakePve,
+    monkeypatch: pytest.MonkeyPatch,
+    settled_first: bool,
+) -> None:
+    """開機後、登記前被砍：排程另建一台，舊的那台和它的 IP 不留下。
+
+    兩種順序都要對：接手時舊的已經收掉，或舊的還在、之後才收掉。
+    """
+    request_id = _running_request(engine)
+    vmids = iter([VMID, VMID + 1])
+    killing = pytest.MonkeyPatch()
+
+    def plan(*, session: Session, db_request: VMRequest) -> dict[str, Any]:
+        vmid = next(vmids)
+        session.add(IpAllocation(ip_address=f"10.0.0.{vmid}", purpose="vm", vmid=vmid))
+        return {
+            "vmid": vmid,
+            "resource_type": "qemu",
+            "hostname": db_request.hostname,
+            "placement_strategy": "test",
+        }
+
+    def execute(plan: dict[str, Any]) -> tuple[int, str]:
+        _clone(plan["vmid"])
+        operations.control(NODE, plan["vmid"], "qemu", "start")
+        if plan["vmid"] == VMID:
+            # 測試裡的 finally 照樣會跑，讓它寫不到資料庫，留下和被砍時一樣的紀錄
+            killing.setattr(leases, "_update_pending_for_vmid", lambda *_, **__: True)
+            killing.setattr(leases, "release", lambda *_, **__: None)
+            raise _Killed
+        return plan["vmid"], NODE
+
+    monkeypatch.setattr(coordinator, "engine", engine)
+    monkeypatch.setattr(coordinator, "get_connection_id_for_node", lambda _node: None)
+    monkeypatch.setattr(
+        coordinator.proxmox_service,
+        "vmid_allocation_lock",
+        lambda db_engine: nullcontext(),
+    )
+    monkeypatch.setattr(
+        scheduling_support.proxmox_service,
+        "list_all_resources",
+        lambda **_: [dict(guest) for guest in pve.guests.values()],
+    )
+    monkeypatch.setattr(coordinator.provisioning_service, "plan_provision", plan)
+    monkeypatch.setattr(coordinator.provisioning_service, "execute_provision", execute)
+    monkeypatch.setattr(quota_service, "check_quota_for_provision", lambda *_: None)
+    monkeypatch.setattr(reset_service, "ensure_init_snapshot", lambda _vmid: None)
+
+    with Session(engine) as session:
+        request = session.get(VMRequest, request_id)
+        assert request is not None
+        try:
+            with pytest.raises(_Killed):
+                coordinator._provision_new_resource(session=session, request=request)
+        finally:
+            killing.undo()
+    assert pve.guests[VMID]["status"] == "running"
+
+    def settle() -> None:
+        # 關機、刪除、確認機器不在了再放 IP，各一輪
+        for _ in range(3):
+            _elapse(engine, DAY)
+            _settle(engine)
+
+    with Session(engine) as session:
+        request = session.get(VMRequest, request_id)
+        assert request is not None and request.vmid is None
+        assert request.provisioning_status == VMProvisioningStatus.running
+        request.provisioning_started_at = datetime.now(UTC) - timedelta(minutes=31)
+        session.add(request)
+        session.commit()
+        if settled_first:
+            settle()
+        built = coordinator._adopt_or_provision_due_request(
+            session=session, request=request
+        )
+    assert built is not None and built[0] == VMID + 1
+    if not settled_first:
+        assert pve.guests[VMID]["status"] == "running"
+        settle()
+
+    assert set(pve.guests) == {TEMPLATE, VMID + 1}
+    assert pve.guests[VMID + 1]["status"] == "running"
+    with Session(engine) as session:
+        in_use = select(IpAllocation.vmid).where(col(IpAllocation.vmid).is_not(None))
+        assert session.exec(in_use).all() == [VMID + 1]
+        assert session.exec(select(Resource.vmid)).all() == [VMID + 1]
+        request = session.get(VMRequest, request_id)
+        assert request is not None and request.vmid == VMID + 1
+        assert request.provisioning_status == VMProvisioningStatus.completed
 
 
 def test_machine_under_an_active_operation_is_not_adopted(

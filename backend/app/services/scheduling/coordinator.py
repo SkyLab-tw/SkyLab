@@ -515,6 +515,8 @@ def _provision_new_resource(
                 ttl_seconds=operation_lease_service.GPU_APPLY_TTL_SECONDS,
             ):
                 new_vmid, actual_node = provisioning_service.execute_provision(plan)
+                # 停頓太久、租約已經過期時，對帳可能已經把這台當成沒人登記的機器刪掉
+                operation_lease_service.ensure_current_owner(lease_session, new_vmid)
     except Exception as provision_exc:
         # Clone failed — release the allocated IP and mark provisioning failed.
         with Session(engine) as rollback_session:
@@ -774,8 +776,7 @@ def _adopt_or_provision_due_request(
         # running 超過上限：多半是 clone 中容器重啟或寫回 DB 失敗。先試著
         # 認領 PVE 上可能已建好的機器，認不到再重新 provision。
         # 中斷的那次租約還沒結清時也認不到（見 find_existing_resource_for_request），
-        # 會另建一台。原本那台關著的由租約對帳刪掉；已經開機的對帳不刪，只記 WARNING，
-        # 要由管理員處理。
+        # 會另建一台。原本那台不論有沒有開機，都由租約對帳刪掉並放掉它的 IP。
         logger.warning(
             "Request %s stuck in provisioning since %s; taking over",
             locked.id, locked.provisioning_started_at,

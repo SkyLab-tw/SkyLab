@@ -1176,6 +1176,8 @@ def create_lxc(
                 # 開機失敗走下方 except 整台回滾，與範本克隆路徑一致
                 proxmox_service.control(target_node, vmid, "lxc", "start")
                 _open_lxc_ssh_login(target_node, vmid, public_key)
+            # 停頓太久、租約已經過期時，對帳可能已經把這台當成沒人登記的機器刪掉
+            operation_lease_service.ensure_current_owner(session, vmid)
 
         db_lxc_resource = resource_repo.create_resource(
             session=session,
@@ -1483,6 +1485,8 @@ def create_vm(
             if vm_data.start:
                 proxmox_service.control(target_node, new_vmid, "qemu", "start")
                 guest_ssh_login.schedule_after_start(target_node, new_vmid, "qemu")
+            # 理由見 create_lxc
+            operation_lease_service.ensure_current_owner(session, new_vmid)
 
         db_vm_resource = resource_repo.create_resource(
             session=session,

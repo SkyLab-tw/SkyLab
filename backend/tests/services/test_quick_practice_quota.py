@@ -283,6 +283,11 @@ def provision(lab: _Lab, monkeypatch: pytest.MonkeyPatch) -> Any:
         coordinator.operation_lease_service, "lease", lambda *a, **k: nullcontext()
     )
     monkeypatch.setattr(
+        coordinator.operation_lease_service,
+        "ensure_current_owner",
+        lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
         coordinator.ip_management_service, "link_ip_to_resource", lambda *a, **k: None
     )
     monkeypatch.setattr(coordinator.audit_service, "log_action", lambda **kw: None)

@@ -247,6 +247,7 @@ def _change_pending_tasks(
     add: dict | None = None,
     remove: set[tuple[str, str, bool]] | None = None,
     abandon: set[tuple[str, str, bool]] | None = None,
+    started: set[tuple[str, str, bool]] | None = None,
     deactivate_owner: str | None = None,
     owner: str | None = None,
     operation: str | None = None,
@@ -255,6 +256,7 @@ def _change_pending_tasks(
     """Compare-and-swap pending tasks without holding a transaction during PVE I/O.
 
     ``abandon`` marks fences whose machine nobody will take care of any more.
+    ``started`` marks fences whose machine the platform itself is about to power on.
     ``expire`` ends the lease in the same transaction and leaves only its fences.
     """
     for _attempt in range(4):
@@ -286,6 +288,10 @@ def _change_pending_tasks(
             for item in items:
                 if _pending_key(item) in abandon:
                     item["abandoned"] = True
+        if started:
+            for item in items:
+                if _pending_key(item) in started:
+                    item["started"] = True
         if deactivate_owner is not None:
             for item in items:
                 if item.get("owner") == deactivate_owner:
@@ -336,6 +342,7 @@ def _update_pending_for_vmid(
     add: dict | None = None,
     remove: set[tuple[str, str, bool]] | None = None,
     abandon: set[tuple[str, str, bool]] | None = None,
+    started: set[tuple[str, str, bool]] | None = None,
     deactivate_owner: str | None = None,
     owner: str | None = None,
     operation: str | None = None,
@@ -349,6 +356,7 @@ def _update_pending_for_vmid(
             add=add,
             remove=remove,
             abandon=abandon,
+            started=started,
             deactivate_owner=deactivate_owner,
             owner=owner,
             operation=operation,
@@ -583,8 +591,11 @@ def _reconcile_pending_tasks(
     # Every entry describes the one machine of this lease, so a single removal
     # answers all of them; it has to wait while any of them is still open.
     if abandoned and len(completed) + len(abandoned) == len(pending):
-        # Prefer the explicit record: only that one allows a running machine.
-        item, guest = max(abandoned, key=lambda found: bool(found[0].get("abandoned")))
+        # Prefer a record that allows a running machine: the removal keeps only one
+        # of them, and the machine may be running again at the next attempt.
+        item, guest = max(
+            abandoned, key=lambda found: reconcile.may_be_running(found[0])
+        )
         _reclaim_abandoned_guest(
             lease_session,
             vmid=vmid,
@@ -1698,6 +1709,13 @@ def lease(
                 "name": creates.name,
                 "source_vmid": creates.source_vmid,
             }
+        started: set[tuple[str, str, bool]] = set()
+        if action == "start":
+            # When the process is killed before it registers the machine, this is
+            # what tells reconciliation that the running machine is the one created
+            # here, and not somebody else's under the same VMID.
+            with unresolved_lock:
+                started = finished_creations - failed_creations - absent_creations
 
         def fence_ready() -> TaskFence:
             with unresolved_lock:
@@ -1729,6 +1747,7 @@ def lease(
                 session,
                 vmid,
                 add=entry,
+                started=started,
                 owner=owner,
                 operation=operation,
             )
