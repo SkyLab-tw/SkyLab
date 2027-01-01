@@ -230,9 +230,10 @@ def test_create_artifact_set_writes_one_child_per_executor_node(
     capsys.readouterr()
     runpy.run_path(str(tmp_path / "script.py"), run_name="__main__")
     payload = json.loads(capsys.readouterr().out)
-    assert len(calls) == 1
-    assert calls[0][0] == "ping"
-    assert calls[0][-1] == "192.0.2.10"
+    # Python 3.11's platform module goes through subprocess.run as well
+    pings = [call for call in calls if call[0] == "ping"]
+    assert len(pings) == 1
+    assert pings[0][-1] == "192.0.2.10"
     assert len(payload["checks"]) == 1
     check = payload["checks"][0]
     assert check["id"] == "db-to-web.check"

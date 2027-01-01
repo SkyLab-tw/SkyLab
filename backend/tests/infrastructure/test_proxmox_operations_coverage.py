@@ -1872,7 +1872,8 @@ def test_lxc_template_contents_keeps_registered_node_missing_this_round(
 
     # pve2 暫時斷線：這輪節點清單沒有它
     nodes[:] = [{"node": "pve1"}]
-    ops._lxc_template_cache.refreshed_at = 0.0
+    # monotonic() counts from boot, so 0.0 is not expired yet on a fresh CI runner
+    ops._lxc_template_cache.refreshed_at = float("-inf")
 
     second = ops._lxc_template_contents()
     assert second["pve2"] == [{"volid": "iso:vztmpl/pve2", "content": "vztmpl"}]
@@ -1895,7 +1896,8 @@ def test_lxc_template_contents_drops_node_no_longer_registered(
     assert set(ops._lxc_template_contents()) == {"pve1", "pve2"}
 
     nodes[:] = [{"node": "pve1"}]
-    ops._lxc_template_cache.refreshed_at = 0.0
+    # monotonic() counts from boot, so 0.0 is not expired yet on a fresh CI runner
+    ops._lxc_template_cache.refreshed_at = float("-inf")
 
     assert set(ops._lxc_template_contents()) == {"pve1"}
 

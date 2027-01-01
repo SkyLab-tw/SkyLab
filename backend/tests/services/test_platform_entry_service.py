@@ -782,9 +782,9 @@ def test_save_old_record_cleanup_failure_does_not_undo_the_new_entry(
     # 新入口照常套用、追蹤改記新紀錄，但舊紀錄刪不掉時要把失敗帶回畫面，
     # 否則管理員會以為舊網域已經刪乾淨
     assert dns.tracked == [(_ZONE, "rec-new")]
-    assert result.dns_cleanup_warning
-    assert "old.example.com" in result.dns_cleanup_warning
-    assert "rec-old" in result.dns_cleanup_warning
+    assert result.dns_cleanup_warning == platform_entry_service.t(
+        "gateway.platformEntryDnsCleanupFailed", domain="old.example.com", record_id="rec-old"
+    )
 
 
 def test_save_disabling_keeps_dns_tracking_when_old_record_delete_fails(
@@ -804,9 +804,9 @@ def test_save_disabling_keeps_dns_tracking_when_old_record_delete_fails(
     assert session.config is not None
     assert session.config.dns_record_id == "rec-1"
     assert result.dns_managed is True
-    assert result.dns_cleanup_warning
-    assert "skylab.example.com" in result.dns_cleanup_warning
-    assert "rec-1" in result.dns_cleanup_warning
+    assert result.dns_cleanup_warning == platform_entry_service.t(
+        "gateway.platformEntryDnsCleanupFailed", domain="skylab.example.com", record_id="rec-1"
+    )
 
     # 再存一次（這次刪除成功）就把舊紀錄刪掉並清掉追蹤
     def working_delete(*, session: _Session, zone_id: str, record_id: str) -> None:

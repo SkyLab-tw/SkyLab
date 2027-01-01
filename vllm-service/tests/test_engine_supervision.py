@@ -785,16 +785,16 @@ def test_start_passes_api_key_via_env_not_command_line(monkeypatch, capsys) -> N
     assert "secret-key" not in capsys.readouterr().out
 
 
-def test_without_api_key_arg_removes_both_forms() -> None:
-    assert engine_module._without_api_key_arg(["--api-key=secret", "--port", "1"]) == [
+def test_public_serve_args_removes_both_forms() -> None:
+    assert engine_module._public_serve_args(["--api-key=secret", "--port", "1"]) == [
         "--port",
         "1",
     ]
-    assert engine_module._without_api_key_arg(["--port", "1", "--api-key", "secret"]) == [
+    assert engine_module._public_serve_args(["--port", "1", "--api-key", "secret"]) == [
         "--port",
         "1",
     ]
-    assert engine_module._without_api_key_arg(["--port", "1"]) == ["--port", "1"]
+    assert engine_module._public_serve_args(["--port", "1"]) == ["--port", "1"]
 
 
 class _InterruptibleProcess:

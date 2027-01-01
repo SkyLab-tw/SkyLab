@@ -297,7 +297,7 @@ def _restore_recorded_credentials(
             if resource is None:
                 return None
             if rtype == "lxc":
-                return _queue_lxc_recorded_password(session, resource, vmid)
+                return _queue_lxc_recorded_login(session, resource, vmid)
             return _restore_qemu_recorded_credentials(node, vmid, resource)
     except Exception:
         logger.error(
@@ -309,7 +309,7 @@ def _restore_recorded_credentials(
         return t("reset.credentials_not_restored")
 
 
-def _queue_lxc_recorded_password(
+def _queue_lxc_recorded_login(
     session: Session, resource: Any, vmid: int
 ) -> str | None:
     """關機中的 LXC 重置後：把已記錄的密碼複製到待套用欄位，下次開機補寫。"""

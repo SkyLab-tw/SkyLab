@@ -30,7 +30,7 @@ LOGS_DIR = Path(__file__).resolve().parent.parent / "logs"
 _LEFTOVER_GRACE_SECONDS = 10.0
 
 
-def _without_api_key_arg(args: list[str]) -> list[str]:
+def _public_serve_args(args: list[str]) -> list[str]:
     """移除 ``--api-key`` 及其值（或 ``--api-key=...`` 形式）。
 
     金鑰改由子程序環境變數 ``VLLM_API_KEY`` 傳入：放進命令列參數會讓
@@ -91,8 +91,8 @@ class VLLMEngine:
             return
 
         self.settings.inject_env_vars()
-        # 金鑰不進命令列參數（見 _without_api_key_arg），改由環境變數傳入。
-        args = _without_api_key_arg(self.settings.build_vllm_serve_args())
+        # 金鑰不進命令列參數（見 _public_serve_args），改由環境變數傳入。
+        args = _public_serve_args(self.settings.build_vllm_serve_args())
         cmd = [sys.executable, "-m", "vllm.entrypoints.openai.api_server"] + args
 
         print(f"[Engine] 啟動指令: {' '.join(cmd)}")

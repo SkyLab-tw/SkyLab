@@ -1,5 +1,6 @@
 import os
 from collections.abc import Generator
+from typing import Any
 
 # Disable background jobs that reach external systems (Proxmox API, etc.)
 # before any app module is imported — otherwise settings caches the default.
@@ -29,6 +30,14 @@ settings.SENTRY_DSN = None
 # 測試預設關閉；要測驗證本身的案例自己用 monkeypatch 開（test_turnstile_service）。
 settings.TURNSTILE_SITE_KEY = None
 settings.TURNSTILE_SECRET_KEY = None
+
+from app.features.ai.config import settings as ai_api_settings
+
+# AI API 的對外網址沒有預設值，沒填就不能核准金鑰申請。CI 沒有 .env，測試自己帶一個；
+# 不寫進環境變數，否則讀同一個變數的實測腳本（ai_api_live）的測試會跟著變。
+if not ai_api_settings.resolved_public_base_url:
+    ai_api_settings.ai_api_public_base_url = "https://ai-api.example.com"
+
 from app.core.db import engine, ensure_first_superuser, init_db
 from app.main import app
 from app.models import (
@@ -260,12 +269,24 @@ def _no_mining_guard_db_lookup(
     很多單元測試傳假的 session，重置與還原的任務本體則自己開應用程式 DB。預設
     當成沒有；要測這項檢查的測試在模組載入時先取得原函式
     （``mining_guard.hold_status``），再換回去、自己準備資料。
+
+    刪除佇列認領之後也會查「送單後有沒有新的挖礦事件」。只換掉傳假 session 的：
+    真的 SQLite session 照常查，相關測試不必另外還原。
     """
     if _uses_application_db(request.node):
         return
+    from app.repositories import mining as mining_repo
     from app.services.security import mining_guard
 
     monkeypatch.setattr(mining_guard, "hold_status", lambda *_args, **_kwargs: None)
+    real_check = mining_repo.has_current_open_incident
+
+    def check_unless_fake(*, session: object, **kwargs: Any) -> bool:
+        if not isinstance(session, Session):
+            return False
+        return real_check(session=session, **kwargs)
+
+    monkeypatch.setattr(mining_repo, "has_current_open_incident", check_unless_fake)
 
 
 @pytest.fixture(autouse=True)

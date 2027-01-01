@@ -1118,7 +1118,10 @@ def test_fetch_vm_requests_masks_error_for_student_but_not_admin() -> None:
         user=_admin(),
         since=T0 - timedelta(days=1),
     )
-    assert "pve1.example.edu" in (admin_items[0].message or "")
+    assert admin_items[0].message == (
+        "Failed to execute provisioning: Failed to create VM: "
+        "pve1.example.edu storage local-lvm is full"
+    )
 
 
 # ─── 開機申請的完成時間────────────────────────────────────────────

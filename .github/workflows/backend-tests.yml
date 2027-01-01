@@ -65,7 +65,8 @@ jobs:
   pytest:
     name: pytest (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The suite runs serially against one database and takes about 25 minutes
+    timeout-minutes: 45
 
     strategy:
       fail-fast: false

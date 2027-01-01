@@ -570,9 +570,11 @@ def _cron_file_access_blocked(command: str) -> bool:
 # bash／sh -c 的內層指令也要檢查：外層是安全的 shell 呼叫，內層仍可能是
 # reboot、passwd、crontab 寫入等危險指令。只抽取 -c 後的第一個引號或
 # 未引號參數，再遞迴檢查；深度上限避免巢狀引號無限遞迴。
+# 帶路徑的寫法（/usr/bin/bash）不必另外比對：名稱前面是 / 也會命中。多比對一段路徑
+# 只會讓很長的 /-/-/-… 反覆回溯，把檢查拖慢。
 _SHELL_C_PATTERN = re.compile(
-    r"(?<![\w.-])(?:/(?:[A-Za-z0-9_.\-]+/)+)?(?:bash|sh|dash|ash|zsh|ksh)\b"
-    r"(?:\s+(?:--[\w-]+(?:=\S+)?|-[A-Za-z]+))*?\s+-[A-Za-z]*c[A-Za-z]*\s+"
+    r"(?<![\w.-])(?:bash|sh|dash|ash|zsh|ksh)\b"
+    r"(?:\s+(?:--[\w-]+(?:=\S+)?|-[A-Za-z]+))*?\s+-(?=[A-Za-z]*c)[A-Za-z]+\s+"
     r"(?:'([^']*)'|\"([^\"]*)\"|(\S+))"
 )
 

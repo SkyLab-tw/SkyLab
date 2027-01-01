@@ -63,7 +63,7 @@ def _clear_closed_passwords_statement() -> sa.Update:
     )
 
 
-def _clear_closed_passwords() -> int:
+def _clear_closed_rows() -> int:
     """把終態申請單上還留著的密碼兩欄清成 NULL，回傳清掉的筆數。
 
     條件同時要求任一欄非 NULL，重跑時不會再動到已清過的列。
@@ -80,7 +80,7 @@ def upgrade() -> None:
             "AND (password IS NOT NULL OR password_hash IS NOT NULL)"
         )
         return
-    cleared = _clear_closed_passwords()
+    cleared = _clear_closed_rows()
     logger.info(
         "vmreqpw03: cleared stored login passwords from %s closed vm_requests",
         cleared,

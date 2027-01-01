@@ -427,7 +427,7 @@ def test_domain_availability_cache_is_per_language(monkeypatch) -> None:
 
     assert calls == ["zh-TW", "en"]
     assert zh_message != en_message
-    assert "a.example.com" in (en_message or "")
+    assert en_message == "Domain a.example.com is already used by another VM"
 
 
 def test_domain_availability_cache_normalizes_domain_and_evicts(monkeypatch) -> None:
@@ -537,8 +537,10 @@ def test_create_rule_audits_success(access_calls, firewall, monkeypatch) -> None
     assert len(audits) == 1
     assert audits[0]["vmid"] == 101
     assert audits[0]["action"] == routes.AuditAction.reverse_proxy_rule_update
-    assert "app.example.com" in audits[0]["details"]
-    assert "8080/tcp" in audits[0]["details"]
+    assert audits[0]["details"].startswith(
+        "Created reverse proxy rule (vmid=101 domain=app.example.com zone=zone-1 "
+        "port=8080/tcp "
+    )
 
 
 @pytest.mark.parametrize(

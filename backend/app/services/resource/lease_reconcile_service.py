@@ -191,7 +191,7 @@ def _has_related_task(node: str, vmid: int, item: dict) -> bool:
 
 def _mentions(task_target: str, vmid: int) -> bool:
     """任務的 id 通常就是 VMID，也有 ``150@local-lvm`` 這種。"""
-    return re.search(rf"(?<!\d){vmid}(?!\d)", task_target) is not None
+    return str(vmid) in re.findall(r"\d+", task_target)
 
 
 # ─── 建立到一半的機器 ───────────────────────────────────────────────────────
