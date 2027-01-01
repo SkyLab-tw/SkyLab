@@ -43,6 +43,7 @@ from .env import load_credentials, load_local_values, public_proxy_url
 from .http import _positive_float, _positive_int
 from .settings import (
     CAPACITY_ENV,
+    DEFAULT_LONG_TOKENS_CAP,
     KEEPALIVE_AFTER_SECONDS,
     KEEPALIVE_INTERVAL_SECONDS,
     SEATS_ENV,
@@ -172,8 +173,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--long-tokens-cap",
         type=_positive_int,
-        default=4096,
-        help="保活檢查 max_tokens 的上限，預設 4096",
+        default=DEFAULT_LONG_TOKENS_CAP,
+        help=f"保活檢查 max_tokens 的上限，預設 {DEFAULT_LONG_TOKENS_CAP}",
     )
     parser.add_argument(
         "--prompt-tokens",

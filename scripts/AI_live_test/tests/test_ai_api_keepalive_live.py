@@ -6,6 +6,7 @@ import json
 import time
 
 import httpx
+from ai_api_live import health_cli
 from ai_api_live import keepalive_checks as kc
 from ai_api_live.checks import FAIL, PASS, SKIP
 from ai_api_live.core import Credential
@@ -577,6 +578,19 @@ def test_default_keepalive_thresholds_match_backend_relay_service():
     options = HealthOptions()
     assert after == KEEPALIVE_AFTER_SECONDS == options.keepalive_after
     assert interval == KEEPALIVE_INTERVAL_SECONDS == options.keepalive_interval
+
+
+def test_default_long_tokens_cap_covers_full_duration_at_30_tokens_per_second():
+    assert HealthOptions().long_tokens_cap == 16384
+    assert (
+        kc.estimate_max_tokens(30, health_cli.FULL_LONG_SECONDS)
+        <= HealthOptions().long_tokens_cap
+    )
+
+
+def test_cli_long_tokens_cap_default_matches_health_options():
+    args = health_cli.build_parser().parse_args([])
+    assert args.long_tokens_cap == HealthOptions().long_tokens_cap
 
 
 async def test_timed_request_separates_header_time_from_chunk_times():

@@ -54,7 +54,7 @@ A machine held because of suspected mining can only be converted by an administr
 3. Upload or remove attachments. In this dialog uploads and removals take effect immediately; a removed attachment moves to the [Recycle Bin](/manual/recycle-bin), and a message reads **Moved “`<filename>`” to the Recycle Bin** with an **Undo** button.
 4. Click **Save Changes**.
 
-Setting the visibility to **Private** removes the template from the request form; machines already made from it are not affected.
+Setting the visibility to **Private** removes the template from the request form; other teachers can no longer clone it or select it for new drafts or new publications. Already-published teaching environments can still use it to run classes, add students to a class and run quick practice, and machines already made from it are not affected.
 
 ![Edit a template or change its visibility (numbers match the steps above)](/manual-shots/en/templates/s03.webp)
 

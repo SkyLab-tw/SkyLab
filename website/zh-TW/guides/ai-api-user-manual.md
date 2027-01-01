@@ -549,7 +549,7 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # 合�
 | `--only P`／`--skip P` | 依檢查 ID 選取／排除，支援 `*`，可重複；`--only` 優先於 profile；打錯 ID 會報錯（退出碼 2） |
 | `--model`、`--long-model`、`--queue-model` | 一般／保活／排隊檢查用的模型；`--model` 預設為有限模型中每人上限 N 最小者；`--long-model` 預設同 `--model`，兩者都沒給時取實測最慢的有限模型；`--queue-model` 預設同 `--model` |
 | `--unlimited-model M` | `queue.unlimited-model` 要測的平台不限速模型（`litellm.rpm: false`）；必須明確給，沒給就 SKIP。每人不限不等於平台不限速 |
-| `--long-seconds`、`--long-tokens-cap`、`--prompt-tokens` | 保活：生成秒數（quick 45、full 330）、`max_tokens` 上限（4096）、長 prompt 的 token 數 |
+| `--long-seconds`、`--long-tokens-cap`、`--prompt-tokens` | 保活：生成秒數（quick 45、full 330）、`max_tokens` 上限（16384）、長 prompt 的 token 數；模型的 `max_model_len` 較小、回 400 時請自己調低上限 |
 | `--keepalive-after`、`--keepalive-interval` | 後端保活時間點，預設 30／15 秒（對應 `relay_service.py`），改了後端才需要動 |
 | `--duration`、`--queue-slack` | `queue.retry-storm` 持續秒數（60）、`queue.burst` 耗時門檻的餘裕（30 秒） |
 | `--per-key` | 每把 key 同時送幾個請求，取代預設的保守值 3；只在確定帳號同時數不受限（例如管理員）時使用，讓 `queue.burst`／`queue.overflow` 用少量 key 就能送滿 |

@@ -552,7 +552,7 @@ python scripts/AI_live_test/ai_api_health_live.py --strict --model M      # firs
 | `--only P` / `--skip P` | Select / exclude by check ID, `*` allowed, repeatable; `--only` beats the profile; a mistyped ID is an error (exit 2) |
 | `--model`, `--long-model`, `--queue-model` | Model for general / keepalive / queue checks; `--model` defaults to the limited model with the smallest per-user limit N; `--long-model` defaults to `--model`, and when neither is given to the slowest limited model as measured; `--queue-model` defaults to `--model` |
 | `--unlimited-model M` | Platform-unlimited model (`litellm.rpm: false`) for `queue.unlimited-model`; required, otherwise that check SKIPs. A per-user unlimited limit is not the same as platform unlimited |
-| `--long-seconds`, `--long-tokens-cap`, `--prompt-tokens` | Keepalive: seconds to generate (quick 45, full 330), `max_tokens` cap (4096), prompt size for the long-prompt check |
+| `--long-seconds`, `--long-tokens-cap`, `--prompt-tokens` | Keepalive: seconds to generate (quick 45, full 330), `max_tokens` cap (16384), prompt size for the long-prompt check; if a model's `max_model_len` is smaller and the request returns 400, lower the cap yourself |
 | `--keepalive-after`, `--keepalive-interval` | Backend keepalive timing, default 30 / 15 s (matches `relay_service.py`); change only if the backend changed |
 | `--duration`, `--queue-slack` | `queue.retry-storm` duration (60) and the allowance added to the `queue.burst` time limit (30 s) |
 | `--per-key` | Requests in flight per key, replacing the conservative default of 3; use only when the account's concurrency is known to be unlimited (e.g. admins), so `queue.burst` and `queue.overflow` can be filled with few keys |
