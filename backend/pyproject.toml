@@ -124,7 +124,10 @@ keep-runtime-typing = true
 
 [tool.coverage.run]
 source = ["app"]
-dynamic_context = "test_function"
+# Python's own monitoring costs far less than the C tracer. It cannot record
+# which test ran a line, so leave ``dynamic_context`` unset: with it, coverage
+# goes back to the tracer and the suite takes much longer.
+core = "sysmon"
 # pytest-xdist workers are subprocesses: COVERAGE_PROCESS_START (set in
 # backend-tests.yml and scripts/test.sh) makes each worker start coverage
 # with its own data file, and ``coverage combine`` merges them. Serial runs
@@ -141,6 +144,3 @@ exclude_also = [
     "if __name__ == .__main__.:",
     '^\s*\.\.\.$',
 ]
-
-[tool.coverage.html]
-show_contexts = true

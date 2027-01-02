@@ -1,10 +1,26 @@
-"""測試用的記憶體 SQLite：不需要真的資料庫就能跑用到資料表的測試。"""
+"""測試用的 SQLite：不需要真的資料庫就能跑用到資料表的測試。"""
 
+import sqlite3
 from collections.abc import Sequence
+from typing import Any
 
-from sqlalchemy import Engine, Table
+from sqlalchemy import Engine, Table, event
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
+
+
+@event.listens_for(Engine, "connect")
+def _skip_disk_sync(connection: Any, _record: Any) -> None:
+    """測試用的 SQLite 檔案不等磁碟真的寫完（conftest 匯入本模組就對所有 engine 生效）。
+
+    SQLite 每建一張表就等一次寫入，建好全部資料表要好幾秒，測試卻用完就丟；
+    只有當機或斷電會遺失資料，交易與鎖定的行為不變。自己選了 WAL 的測試不動它。
+    """
+    if not isinstance(connection, sqlite3.Connection):
+        return
+    connection.execute("PRAGMA synchronous=OFF")
+    if connection.execute("PRAGMA journal_mode").fetchone()[0] == "delete":
+        connection.execute("PRAGMA journal_mode=MEMORY")
 
 
 def sqlite_engine(tables: Sequence[Table] | None = None) -> Engine:

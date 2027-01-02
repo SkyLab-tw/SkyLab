@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -109,6 +110,20 @@ def test_each_worker_gets_its_own_local_redis_database() -> None:
     with pytest.raises(RuntimeError, match="At most 14"):
         _worker_redis_url(url, "gw14")
     assert _worker_redis_url("redis://redis:6379/0", "gw14") == "redis://redis:6379/0"
+
+
+def test_sqlite_files_do_not_wait_for_the_disk(tmp_path: Path) -> None:
+    """等磁碟的話，每個自己建資料庫檔的測試都要多花好幾秒。"""
+    engine = create_engine(f"sqlite:///{tmp_path / 'plain.db'}")
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("PRAGMA synchronous").scalar() == 0
+        assert connection.exec_driver_sql("PRAGMA journal_mode").scalar() == "memory"
+        connection.exec_driver_sql("PRAGMA journal_mode=WAL")
+    engine.dispose()
+    # 自己選了 WAL 的測試，之後的連線不會被換回來
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("PRAGMA journal_mode").scalar() == "wal"
+    engine.dispose()
 
 
 def test_random_email_is_recognized_by_cleanup() -> None:

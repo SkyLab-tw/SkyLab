@@ -797,7 +797,10 @@ def test_port_check_functions_with_fake_ss(tmp_path: Any) -> None:
     def run_check(scenario: str, function_name: str) -> subprocess.CompletedProcess[str]:
         counter.write_text("0", encoding="utf-8")
         script_path = tmp_path / f"check-{scenario}-{function_name.strip('_')}.sh"
-        script_path.write_text(base + f"\n{function_name}\n", encoding="utf-8")
+        # 重試之間不必真的等；Git Bash 會把自己的 sleep 排在 bin_dir 前面，所以用函式換掉
+        script_path.write_text(
+            f"sleep() {{ :; }}\n{base}\n{function_name}\n", encoding="utf-8"
+        )
         env = dict(os.environ)
         env["PATH"] = bin_dir.as_posix() + ":" + env.get("PATH", "")
         env["SS_SCENARIO"] = scenario
