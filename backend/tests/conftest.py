@@ -1,6 +1,72 @@
 import os
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from typing import Any
+from urllib.parse import urlparse, urlunparse
+
+# pytest-xdist worker isolation — must run before any app module is imported,
+# because ``app.core.config.settings`` and ``app.core.db.engine`` are built
+# from the environment at import time. Each worker gets its own PostgreSQL
+# database (``gw0_app_test`` for the ``gw0`` worker, …) cloned from the
+# migrated base database by the ``_worker_database`` fixture below, so the
+# session-scoped ``db`` fixture keeps its serial, shared-session semantics
+# inside one worker while workers run in parallel. A shared database would
+# race on the same test users, and the single shared ``Session`` would mix
+# transactions between workers. Localhost Redis gets a per-worker DB index
+# for the same reason; non-localhost Redis is left untouched.
+_XDIST_WORKER = os.environ.get("PYTEST_XDIST_WORKER", "")
+_WORKER_TEMPLATE_DB = ""
+# Redis has 16 databases by default: 0 belongs to the application and 15 to
+# the Redis tests that pick their own (test_redis_rate_limiter.py and
+# test_token_blacklist.py), which leaves 1-14 for the workers.
+_MAX_REDIS_WORKERS = 14
+
+
+def _worker_redis_url(url: str, worker: str) -> str:
+    """Give a worker its own database on a localhost Redis."""
+    parsed = urlparse(url)
+    if parsed.hostname not in {"localhost", "127.0.0.1", "::1"} or not parsed.path:
+        return url
+    number = int(worker.removeprefix("gw")) + 1
+    if number > _MAX_REDIS_WORKERS:
+        raise RuntimeError(
+            f"At most {_MAX_REDIS_WORKERS} pytest workers can share a local Redis "
+            "(one database each); use a smaller -n, or -n auto --maxprocesses=8"
+        )
+    return urlunparse(parsed._replace(path=f"/{number}"))
+
+
+def _read_dotenv_value(name: str) -> str:
+    from pathlib import Path
+
+    env_file = Path(__file__).resolve().parents[2] / ".env"
+    try:
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            if line.startswith(f"{name}="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+if _XDIST_WORKER:
+    _WORKER_TEMPLATE_DB = os.environ.get("POSTGRES_DB") or _read_dotenv_value(
+        "POSTGRES_DB"
+    )
+    if _WORKER_TEMPLATE_DB:
+        os.environ["POSTGRES_DB"] = f"{_XDIST_WORKER}_{_WORKER_TEMPLATE_DB}"
+    # The teacher-judge migration tests read this URL directly and assert
+    # the database name ends in ``_test``; prefixing with the worker id
+    # keeps that invariant while isolating the worker.
+    _tj_url = os.environ.get("TEACHER_JUDGE_TEST_DATABASE_URL", "")
+    if _tj_url:
+        parsed = urlparse(_tj_url)
+        if parsed.path:
+            os.environ["TEACHER_JUDGE_TEST_DATABASE_URL"] = urlunparse(
+                parsed._replace(path=f"/{_XDIST_WORKER}_{parsed.path.lstrip('/')}")
+            )
+    _redis_url = os.environ.get("REDIS_URL", "")
+    if _redis_url:
+        os.environ["REDIS_URL"] = _worker_redis_url(_redis_url, _XDIST_WORKER)
 
 # Disable background jobs that reach external systems (Proxmox API, etc.)
 # before any app module is imported — otherwise settings caches the default.
@@ -57,6 +123,80 @@ from tests.utils.user import authentication_token_from_email
 from tests.utils.utils import get_superuser_token_headers
 
 _APPLICATION_ENGINE_CONNECT = engine.connect
+
+
+def _needs_worker_database(items: Iterable[Any]) -> bool:
+    """Whether the selected tests reach PostgreSQL: through the ``db``
+    fixture, or through the URL the teacher-judge migration tests read."""
+    return bool(os.environ.get("TEACHER_JUDGE_TEST_DATABASE_URL")) or any(
+        _uses_application_db(item) for item in items
+    )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _worker_database(request: pytest.FixtureRequest) -> None:
+    """Give each xdist worker its own migrated database (see the bootstrap
+    at the top of this file). ``db`` and ``_seed_first_superuser`` depend on
+    it, so they see a ready database. Runs without xdist, and runs whose tests
+    never reach PostgreSQL, must not connect to a server at all.
+    """
+    if not _XDIST_WORKER or not _needs_worker_database(request.session.items):
+        return
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import psycopg
+    from psycopg import sql
+
+    worker_db = settings.POSTGRES_DB
+    # Only ever drop a database this bootstrap itself would have named.
+    if not worker_db.startswith(f"{_XDIST_WORKER}_"):
+        raise RuntimeError(
+            f"Refusing to prepare unexpected worker database {worker_db!r}"
+        )
+    _assert_safe_pytest_database_target()
+    with psycopg.connect(
+        host=settings.POSTGRES_SERVER,
+        port=settings.POSTGRES_PORT,
+        user=settings.POSTGRES_USER,
+        password=settings.POSTGRES_PASSWORD or None,
+        dbname="postgres",
+        autocommit=True,
+    ) as admin:
+        with admin.cursor() as cursor:
+            cursor.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s",
+                (_WORKER_TEMPLATE_DB,),
+            )
+            template_exists = cursor.fetchone() is not None
+            cursor.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                    sql.Identifier(worker_db)
+                )
+            )
+            if template_exists:
+                cursor.execute(
+                    sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
+                        sql.Identifier(worker_db),
+                        sql.Identifier(_WORKER_TEMPLATE_DB),
+                    )
+                )
+            else:
+                cursor.execute(
+                    sql.SQL("CREATE DATABASE {}").format(sql.Identifier(worker_db))
+                )
+    if not template_exists:
+        # No migrated base database (e.g. a first local ``pytest -n`` run
+        # without prestart): migrate this worker's database itself, the
+        # same way prestart does. Workers migrate concurrently, each on
+        # its own database, so this only costs wall time once per worker.
+        subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", "head"],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "POSTGRES_DB": worker_db},
+            check=True,
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -651,7 +791,7 @@ def session() -> Generator[Session, None, None]:
 
 
 @pytest.fixture(scope="session")
-def db() -> Generator[Session, None, None]:
+def db(_worker_database: None) -> Generator[Session, None, None]:
     """
     Session-scoped DB fixture that connects to the real PostgreSQL.
 
@@ -750,7 +890,9 @@ def _cleanup_test_data(session: Session) -> None:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _seed_first_superuser(request: pytest.FixtureRequest) -> None:
+def _seed_first_superuser(
+    request: pytest.FixtureRequest, _worker_database: None
+) -> None:
     """Ensure FIRST_SUPERUSER exists and its password matches settings.
 
     Runs only when a collected test resolves the guarded application DB fixture.

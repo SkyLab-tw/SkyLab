@@ -125,6 +125,11 @@ keep-runtime-typing = true
 [tool.coverage.run]
 source = ["app"]
 dynamic_context = "test_function"
+# pytest-xdist workers are subprocesses: COVERAGE_PROCESS_START (set in
+# backend-tests.yml and scripts/test.sh) makes each worker start coverage
+# with its own data file, and ``coverage combine`` merges them. Serial runs
+# go through the same combine step.
+parallel = true
 
 [tool.coverage.report]
 show_missing = true

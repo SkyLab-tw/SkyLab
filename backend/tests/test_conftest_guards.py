@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
@@ -26,6 +27,9 @@ from tests.conftest import (
     _assert_safe_pytest_database_target,
     _cleanup_test_data,
     _is_test_user_email,
+    _needs_worker_database,
+    _worker_redis_url,
+    db,
 )
 from tests.utils.utils import random_email
 
@@ -75,6 +79,36 @@ def test_safe_database_target_override_allows_any_db_name(
     monkeypatch.setattr(settings, "POSTGRES_SERVER", "pgbouncer")
     monkeypatch.setattr(settings, "POSTGRES_DB", "app")
     _assert_safe_pytest_database_target()
+
+
+def _collected_item(**fixtures: object) -> SimpleNamespace:
+    definitions = {
+        name: [SimpleNamespace(func=func)] for name, func in fixtures.items()
+    }
+    return SimpleNamespace(_fixtureinfo=SimpleNamespace(name2fixturedefs=definitions))
+
+
+def test_worker_database_is_only_prepared_for_tests_that_reach_postgresql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 本機沒有 PostgreSQL 時，不碰資料庫的測試仍要能用 pytest -n 平行跑
+    monkeypatch.delenv("TEACHER_JUDGE_TEST_DATABASE_URL", raising=False)
+    unit_test = _collected_item(session=object())
+    assert not _needs_worker_database([unit_test])
+    assert _needs_worker_database([unit_test, _collected_item(db=db.__wrapped__)])
+
+    monkeypatch.setenv("TEACHER_JUDGE_TEST_DATABASE_URL", "postgresql://x/app_test")
+    assert _needs_worker_database([unit_test])
+
+
+def test_each_worker_gets_its_own_local_redis_database() -> None:
+    url = "redis://localhost:6379/0"
+    assert _worker_redis_url(url, "gw0") == "redis://localhost:6379/1"
+    assert _worker_redis_url(url, "gw13") == "redis://localhost:6379/14"
+    # 15 是 Redis 測試自己用的，16 以後 Redis 預設沒有
+    with pytest.raises(RuntimeError, match="At most 14"):
+        _worker_redis_url(url, "gw14")
+    assert _worker_redis_url("redis://redis:6379/0", "gw14") == "redis://redis:6379/0"
 
 
 def test_random_email_is_recognized_by_cleanup() -> None:
