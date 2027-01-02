@@ -198,11 +198,6 @@ jobs:
           uv run coverage xml -o coverage.xml
           uv run coverage report
 
-      - name: Run the offline tests of the live-check scripts
-        # scripts/AI_live_test imports backend modules, so it runs in this
-        # environment. These tests need no model server.
-        run: uv run pytest -c pyproject.toml --rootdir . ../scripts/AI_live_test/tests -q --tb=short
-
       - name: Upload coverage artifact
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -302,6 +297,45 @@ jobs:
       - name: Run performance tests
         run: uv run pytest tests/ -v --tb=short -m performance
 
+  # The live-check scripts import backend modules, so their offline tests need
+  # the same Python environment as the pytest job, but no database, Redis or
+  # model server. They take over a minute, so they run beside the suite.
+  live-scripts:
+    name: live-check scripts (offline tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Set up Python 3.15
+        run: uv python install 3.15
+      - name: Sync dependencies (incl. dev)
+        run: uv sync --frozen
+      # 與 pytest job 的同名步驟相同，改一邊要改另一邊
+      - name: Build and install skylab_native
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain 1.89.0 --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" "maturin==1.17.3"
+          "$GITHUB_WORKSPACE/.venv/bin/maturin" build --locked --release \
+            --manifest-path native/skylab_native/Cargo.toml \
+            --interpreter "$GITHUB_WORKSPACE/.venv/bin/python" \
+            --out /tmp/native-wheels
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" /tmp/native-wheels/*.whl
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c "import skylab_native; assert skylab_native.__version__() != ''"
+      - name: Run the tests
+        run: uv run pytest -c pyproject.toml --rootdir . ../scripts/AI_live_test/tests -q --tb=short
+
   # Independent of the pytest job (only needs the Rust toolchain and a
   # venv for PYO3_PYTHON), so it runs in parallel with the test suite
   # instead of serialising the pytest job behind it.
@@ -367,7 +401,7 @@ jobs:
   ci-pass:
     name: Backend Tests
     runs-on: ubuntu-latest
-    needs: [pytest, lint, native]
+    needs: [pytest, live-scripts, lint, native]
     if: always()
     steps:
       - name: Check all jobs passed
