@@ -149,7 +149,8 @@ def decide_confirmation(case: Case, ctx: RoundContext, vmid: Any, command: str) 
 
 
 def _reply(record: dict[str, Any]) -> str:
-    return str(record.get("final_reply") or "")
+    """最終回覆，去掉粗體標記：「共 **3** 個節點」要能比對到「3 個節點」。"""
+    return str(record.get("final_reply") or "").replace("**", "")
 
 
 def _tools(record: dict[str, Any], name: str | None = None) -> list[dict[str, Any]]:
