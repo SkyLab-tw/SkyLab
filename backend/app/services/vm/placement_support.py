@@ -114,8 +114,8 @@ def load_cluster_state() -> tuple[list[NodeSnapshot], list[ResourceSnapshot]]:
             _cluster_state_snapshot.set(snapshot)
         nodes, resources = snapshot
         return (
-            [node.model_copy(deep=True) for node in nodes],
-            [guest.model_copy(deep=True) for guest in resources],
+            [node.model_copy() for node in nodes],
+            [guest.model_copy() for guest in resources],
         )
     return _load_cluster_state_fresh()
 
@@ -595,7 +595,9 @@ def _live_storage_capacities(
             if cached and (time.monotonic() - cached[0]) < ttl:
                 return cached[1]
     try:
-        entries = proxmox_service.list_node_storages(node_name)
+        # 與 resolve_target_storage 共用 operations 的即時儲存清單快取：
+        # 同一 TTL 內同節點只向 PVE 抓一次，抓取失敗仍往上拋、不寫入快取。
+        entries = proxmox_service.list_node_storages_cached(node_name)
     except Exception as exc:
         logger.error(
             "Failed to read live storage capacities for node %s: %s",
@@ -1037,7 +1039,7 @@ def apply_reserved_requests_to_capacities(
     normalize_datetime_fn,
     request_capacity_tuple_fn,
 ):
-    adjusted = [item.model_copy(deep=True) for item in baseline_capacities]
+    adjusted = [item.model_copy() for item in baseline_capacities]
     by_node = {item.node: item for item in adjusted}
 
     for reserved in reserved_requests:
@@ -1253,7 +1255,7 @@ def build_plan(
     strategy = placement_strategy or placement_policy.get_placement_strategy(session)
     priorities = node_priorities or get_node_priorities_fn(session)
     tuning = get_placement_tuning_fn(session=session)
-    working_nodes = [item.model_copy(deep=True) for item in node_capacities]
+    working_nodes = [item.model_copy() for item in node_capacities]
     storage_pools_by_node, has_managed_storage = build_storage_pool_state_fn(
         session=session,
         node_names=[item.node for item in working_nodes],

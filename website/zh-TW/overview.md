@@ -33,7 +33,7 @@ flowchart LR
 | 子系統 | 路徑 | 角色 |
 | --- | --- | --- |
 | Backend | `backend/` | FastAPI + SQLModel + PostgreSQL + Redis，串接 Proxmox API，提供 REST 與 WebSocket |
-| Frontend | `frontend/` | React 19（JSX）+ Vite + react-router-dom 7 + SCSS Modules，手寫 API services |
+| Frontend | `frontend/` | React 19（JSX）+ Vite + React Router 8 + SCSS Modules，手寫 API services |
 | nginx | `nginx/` | 單一入口（預設 `:8082`）：`/api`、`/ws` → backend，其餘 → frontend |
 | Gateway 安裝腳本 | `gateway/` | 校園出口閘道 VM 的 `install.sh`：nginx（Port 轉發、網域反向代理）、WireGuard、nftables ACL |
 | 桌面端 | [SkyLab-Connect](https://github.com/SkyLab-tw/SkyLab-Connect)（獨立 repo） | SkyLab Connect（Electron）：裝置登入與到閘道的 WireGuard 隧道 |
@@ -45,7 +45,7 @@ flowchart LR
 ## 技術棧
 
 - **後端**：FastAPI、SQLModel、Alembic、PostgreSQL（經 PgBouncer）、Redis、arq worker、proxmoxer、Paramiko、PyJWT、cryptography、httpx、websockets、Sentry
-- **前端**：React 19（React Compiler）、Vite、react-router-dom 7、TanStack Query / Table / Virtual、SCSS Modules、react-i18next（en / zh-TW / ja）、noVNC、xterm.js、@xyflow/react、Recharts、Monaco Editor、sonner、Vitest
+- **前端**：React 19（React Compiler）、Vite、React Router 8、TanStack Query / Table / Virtual、SCSS Modules、react-i18next（en / zh-TW / ja）、noVNC、xterm.js、@xyflow/react、Recharts、Monaco Editor、sonner、Vitest
 - **基礎設施**：Docker Compose、nginx、PgBouncer、PostgreSQL、Redis、MailCatcher（開發用）、選用的 Prometheus / Grafana / Loki / Alloy / InfluxDB
 - **AI**：vLLM（OpenAI 相容 API）經 LiteLLM 對外，後端另內建放置建議與範本推薦
 - **套件管理**：uv（Python）、Bun（前端）

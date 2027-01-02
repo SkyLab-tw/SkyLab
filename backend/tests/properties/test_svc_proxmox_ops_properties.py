@@ -234,6 +234,9 @@ def test_resolved_storage_is_always_usable(
 ) -> None:
     """挑出來的儲存區一定啟用、在線、能放這種內容；要求的那個可用就用它；都不行才拋錯。"""
     # 沒有受管紀錄時退回 PVE 清單第一個相容的；受管篩選另有單元測試
+    # 每個範例都換一份假清單：清掉 resolve_target_storage 的即時清單
+    # 快取，免得前一個範例的清單被當成命中。
+    ops._node_storage_cache.clear()
     with (
         mock.patch.object(ops, "list_node_storages", return_value=node_storages),
         mock.patch.object(

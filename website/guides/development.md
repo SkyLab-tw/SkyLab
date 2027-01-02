@@ -136,6 +136,8 @@ uv run mypy .                                # report-only in CI; check the file
 
 DB-backed tests use the `db` fixture, which refuses databases whose name does not look like a test database (`PYTEST_ALLOW_NON_TEST_DB=1` overrides). For a disposable local database run `postgres` and `redis` containers on spare ports and point `POSTGRES_*` / `REDIS_URL` at them. The backend image does not contain `tests/`, so the suite runs on the host, not inside the stack. Tests always disable Sentry.
 
+`test.sh` runs the tests in parallel with pytest-xdist, in at most 8 processes, and runs the stress tests on their own afterwards. Each process works on its own copy of the test database (`gw0_app_test`, `gw1_app_test`, …), so the PostgreSQL user needs permission to create databases, and on a local Redis it uses its own database number. To run part of the suite in parallel, add `-n 8 --dist loadfile` to `pytest`; tests that do not use PostgreSQL run without a server. When a test checks that a pure computation stays fast, measure it with `time.thread_time()` instead of the wall clock, because the processes compete for the CPU.
+
 Frontend:
 
 ```bash

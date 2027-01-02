@@ -136,6 +136,8 @@ uv run mypy .                                # CI 只回報不擋；只看自己
 
 需要資料庫的測試用 `db` fixture，它會拒絕名稱不像測試庫的資料庫（`PYTEST_ALLOW_NON_TEST_DB=1` 可覆蓋）。要用拋棄式本機資料庫時，在空閒 port 起 `postgres` 與 `redis` 容器並把 `POSTGRES_*`／`REDIS_URL` 指過去。backend 映像裡沒有 `tests/`，所以測試在主機上跑，不在 stack 內跑。測試一律停用 Sentry。
 
+`test.sh` 用 pytest-xdist 平行跑測試，最多開 8 個行程，跑完再單獨跑壓力測試。每個行程各用一份測試資料庫的複本（`gw0_app_test`、`gw1_app_test`…），所以 PostgreSQL 帳號要有建立資料庫的權限；用本機 Redis 時也各用一個資料庫編號。只想平行跑一部分測試時，在 `pytest` 後面加 `-n 8 --dist loadfile`；不用 PostgreSQL 的測試不需要資料庫伺服器。測試要檢查純計算夠不夠快時，用 `time.thread_time()` 計時，不要用實際經過的時間，因為各行程會互搶 CPU。
+
 前端：
 
 ```bash

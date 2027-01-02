@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+import skylab_native.guard as _native_guard
+
 # ---------------------------------------------------------------------------
 # 黑名單規則
 # ---------------------------------------------------------------------------
@@ -116,6 +118,25 @@ _COMPILED: list[tuple[re.Pattern, str]] = [
     (re.compile(pat, re.IGNORECASE | re.DOTALL), desc)
     for pat, desc in _BLACKLIST_RULES
 ]
+
+# Rust 預篩選（skylab_native.guard）可直接對應的黑名單 pattern：不含
+# lookaround、backreference 與指令位置判斷。預篩選只產生候選，命中後
+# 仍由下方迴圈用原 pattern 重新驗證；其餘規則直接走 Python 檢查。
+_PREFILTER_PATTERNS = frozenset(
+    {
+        r"\bmkfs\b",
+        r"\bdd\b.+of=/dev/",
+        r"chmod\s+[0-9]*7[0-9]*7\s+/(?:\s|$|[;&|)])|chmod\s+-R.+777\s+/",
+        r">\s*/dev/(?:sd[a-z]|vd[a-z]|xvd[a-z]|nvme\d+n\d+|mmcblk\d+)",
+        r"\bsystemctl\s+(?:--\S+\s+|-[A-Za-z]+\s+)*(?:stop|disable|mask)\s+(?:sshd|ssh|network|networking)\b",
+        r"\biptables\b[^;&|\n]*?(?:^|\s)(?:-F|--flush)\b|\bufw\s+(?:--force\s+)?disable\b|\bufw\s+--force\s+reset\b|\bnft\s+flush\b",
+        r">>?\s*~?/?(root|home/[^/\s]+)?/?\.ssh/authorized_keys",
+        r"\b(nc|ncat|netcat)\b.*\s-e\s|/dev/tcp/",
+        r"\b(useradd|adduser|usermod)\b",
+        r"\bchmod\s+[ug]?\+s\b|\bchmod\s+0?[2-7][0-9]{3}\b",
+        r"\$\{IFS\}|\$IFS",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -593,7 +614,16 @@ def _check_command(command: str, *, depth: int) -> GuardResult:
     cmd = command.strip()
     if not cmd:
         return GuardResult(allowed=True)
-    for pattern, desc in _COMPILED:
+    prefilter_hits = frozenset(
+        pattern
+        for pattern, _desc in _native_guard.dangerous_pattern_hits(cmd)
+        if pattern in _PREFILTER_PATTERNS
+    )
+    for (pattern_text, desc), (pattern, _compiled_desc) in zip(
+        _BLACKLIST_RULES, _COMPILED, strict=True
+    ):
+        if pattern_text in _PREFILTER_PATTERNS and pattern_text not in prefilter_hits:
+            continue
         if pattern.search(cmd):
             return GuardResult(
                 allowed=False,

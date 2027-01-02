@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { advance, flush, host, root, setupRoot } from "../../../testUtils";
 

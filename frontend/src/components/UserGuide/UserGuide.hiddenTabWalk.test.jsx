@@ -11,7 +11,7 @@ const navSearch = vi.hoisted(() => ({ current: "", set: () => {} }));
 const changes = vi.hoisted(() => []);
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => state }));
 vi.mock("../../services/account", () => ({ AccountService: { markUserGuideSeen: state.markSeen } }));
-vi.mock("react-router-dom", () => ({
+vi.mock("react-router", () => ({
   useLocation: () => ({ pathname: route.pathname }),
   useSearchParams: () => [new URLSearchParams(navSearch.current), (updater, opts) => navSearch.set(updater, opts)],
 }));

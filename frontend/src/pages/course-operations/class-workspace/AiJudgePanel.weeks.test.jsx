@@ -4,7 +4,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router";
 import { notifyManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import AiJudgePanel, { JUDGE_COLUMN_WIDTHS, JUDGE_SIDE_BY_SIDE_MIN_WIDTH, readStoredColumnWidths } from "./AiJudgePanel";

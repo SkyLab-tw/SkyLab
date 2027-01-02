@@ -103,3 +103,27 @@ def test_sections_report_skipped_capped_and_truncated_output(monkeypatch) -> Non
     assert sections["recent_logs"]["may_be_truncated"] is True
     assert sections["recent_logs"]["returned_entries"] == 1
     assert warnings
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["[" * 200_000, '{"PRIORITY": ' + "9" * 5000 + "}"],
+    ids=["deep-nesting", "huge-number"],
+)
+def test_parse_journal_entries_skips_hostile_lines(line: str) -> None:
+    """日誌內容由虛擬機決定，一行惡意內容不可讓整次診斷失敗。"""
+    parsed = gd.parse_journal_entries(f'{line}\n{{"MESSAGE": "still here"}}')
+
+    assert parsed.skipped_rows == 1
+    assert [entry["message"] for entry in parsed.entries] == ["still here"]
+
+
+@pytest.mark.parametrize("raw", ["9" * 23, "9" * 400, "-" + "9" * 23])
+def test_parse_journal_entries_out_of_range_timestamp_is_none(raw: str) -> None:
+    line = f'{{"__REALTIME_TIMESTAMP": "{raw}", "MESSAGE": "x"}}'
+
+    parsed = gd.parse_journal_entries(line)
+
+    assert parsed.skipped_rows == 0
+    assert parsed.entries[0]["timestamp"] is None
+    assert parsed.entries[0]["message"] == "x"

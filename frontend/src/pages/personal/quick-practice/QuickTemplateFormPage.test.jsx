@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { beforeEach, expect, it, vi } from "vitest";
 
 const { service, toast, i18n } = vi.hoisted(() => ({

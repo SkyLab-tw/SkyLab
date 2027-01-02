@@ -78,13 +78,13 @@ def test_pop_sse_line_scans_a_long_line_once_per_chunk() -> None:
     不可每塊都從頭逐字重掃整段緩衝（舊實作約 3 秒，這裡用 1 秒區分）。"""
     text = "a" * 960_000
     pieces = [text[i : i + 4096] for i in range(0, len(text), 4096)]
-    started = time.perf_counter()
+    started = time.thread_time()
     buffer = ""
     for piece in pieces:
         buffer += piece
         assert rs.pop_sse_line(buffer) is None
     parsed = rs.pop_sse_line(buffer + "\n", final=True)
-    elapsed = time.perf_counter() - started
+    elapsed = time.thread_time() - started
     assert parsed == (text, "")
     assert elapsed < 1.0
 

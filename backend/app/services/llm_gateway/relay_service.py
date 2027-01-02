@@ -1026,6 +1026,16 @@ def update_stream_usage(
     data = line[5:].strip()
     if not data or data == "[DONE]":
         return
+    # 預篩：首字時間與模型都記下了之後，delta 行只剩用量這件事，
+    # 沒有 "usage" 就不必解析。首字或模型還沒記下時仍要解析（第一筆
+    # delta 負責記下）；命中預篩也只是先解析，usage_details 驗證過
+    # 才寫入用量（delta 內容裡的 "usage" 一詞不是用量欄位）。
+    if (
+        not (started_at is not None and usage.get("first_token_ms") is None)
+        and usage.get("response_model")
+        and "usage" not in data
+    ):
+        return
     try:
         payload = json.loads(data)
         input_tokens, output_tokens, reported, response_model = usage_details(payload)

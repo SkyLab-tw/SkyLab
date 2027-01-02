@@ -170,11 +170,11 @@ class TestServerMessageSplitter:
         msg = _fb_update(
             _rect(0, 0, 1920, 1080, 5, _hextile_raw_payload(1920, 1080))
         )
-        started = time.perf_counter()
+        started = time.thread_time()
         out: list[bytes] = []
         for start in range(0, len(msg), 8192):
             out.extend(s.feed(msg[start : start + 8192]))
-        elapsed = time.perf_counter() - started
+        elapsed = time.thread_time() - started
         assert out == [msg]
         assert elapsed < 1.0
 

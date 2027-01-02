@@ -18,6 +18,7 @@ from app.domain.placement.schemas import (
 )
 from app.domain.placement.storage import select_best_storage_for_request
 from app.exceptions import NotFoundError, ProxmoxError
+from app.infrastructure.proxmox import operations as ops
 from app.services.vm import placement_support
 
 GIB = 1024**3
@@ -58,6 +59,10 @@ def _node(name: str, **overrides) -> NodeCapacity:
 def _isolate_module_caches(monkeypatch):
     monkeypatch.setattr(placement_support, "_template_nodes_cache", {})
     monkeypatch.setattr(placement_support, "_live_storage_cache", {})
+    # operations 的即時儲存清單快取與 placement_support 共用同一份原始清單
+    node_storage_cache = getattr(ops, "_node_storage_cache", None)
+    if node_storage_cache is not None:
+        node_storage_cache.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +407,39 @@ def _patch_storage_sources(monkeypatch, storages, live) -> None:
     monkeypatch.setattr(
         placement_support.proxmox_service, "list_node_storages", lambda node: live
     )
+
+
+def test_live_storage_capacities_and_resolve_target_storage_share_live_list(
+    monkeypatch,
+) -> None:
+    # _live_storage_capacities 與 resolve_target_storage 共用同一份即時
+    # 儲存清單：同一節點先算容量、再挑目標儲存區，只向 PVE 抓一次。
+    calls: list[str] = []
+
+    def _list(node: str) -> list[dict]:
+        calls.append(node)
+        return [
+            {
+                "storage": "local-lvm",
+                "total": 1000 * GIB,
+                "avail": 12 * GIB,
+                "content": "images,rootdir",
+                "enabled": 1,
+                "active": 1,
+            }
+        ]
+
+    monkeypatch.setattr(placement_support.proxmox_service, "list_node_storages", _list)
+    monkeypatch.setattr(ops, "_managed_enabled_storage_names", lambda _n: None)
+
+    result = placement_support._live_storage_capacities("pve1")
+    assert result is not None
+    assert result[0] == {"local-lvm": (1000.0, 12.0)}
+    assert (
+        ops.resolve_target_storage("pve1", "local-lvm", required_content="images")
+        == "local-lvm"
+    )
+    assert calls == ["pve1"]
 
 
 def test_build_storage_pool_state_overrides_capacity_from_live_pve(monkeypatch) -> None:

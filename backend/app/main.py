@@ -72,6 +72,7 @@ from app.infrastructure.ai.model_capabilities import warm_up as warm_up_ai_model
 from app.infrastructure.queue import close_arq_pool, init_arq_pool
 from app.infrastructure.redis import close_redis, init_redis
 from app.infrastructure.worker import init_background_runner, shutdown_background_runner
+from app.infrastructure.ws_shared_deflate import install_shared_deflate
 from app.services.llm_gateway.relay_service import (
     close_relay_runtime,
     start_relay_runtime,
@@ -301,6 +302,9 @@ def custom_generate_unique_id(route: APIRoute) -> str:
 
 
 init_sentry("backend")
+
+# 教室觀看廣播給全班的畫面只壓縮一次；要在 uvicorn 開始收連線之前換好
+install_shared_deflate()
 
 # 正式環境不對外掛 /docs、/redoc、openapi.json：schema 等於把所有端點、參數
 # 與權限缺口攤開給未登入的人看。nginx 不知道 ENVIRONMENT，所以在這裡關。

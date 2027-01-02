@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlparse, urlunparse
 from psycopg import ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
 
+from app.ai.teacher_judge.ast_utils import parse_script
 from app.ai.teacher_judge.execution_paths import (
     absolute_execution_path,
 )
@@ -4054,8 +4055,13 @@ def compile_check_plan(
     # 中性佔位字，免得「Git reset 練習」這類標題被 deny pattern 誤擋。
     # argv 已由 _command_argv_issue 逐步驗過，也以中性資料取代；URL 保留給網路檢查。
     policy_view = _render_script(_policy_view_plan(plan))
-    policy = dict(check_script_policy(policy_view))
-    quality = dict(check_script_quality(policy_view))
+    try:
+        parsed = parse_script(policy_view)
+    except SyntaxError:
+        # 交給兩支檢查各自回報語法錯誤
+        parsed = None
+    policy = dict(check_script_policy(policy_view, parsed=parsed))
+    quality = dict(check_script_quality(policy_view, parsed=parsed))
     if not policy.get("approved") or not quality.get("approved"):
         raise CheckPlanContractError(
             [

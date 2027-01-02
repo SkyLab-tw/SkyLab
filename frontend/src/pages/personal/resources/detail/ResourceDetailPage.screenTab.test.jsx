@@ -4,7 +4,7 @@
  * 重新整理或另開瀏覽器分頁要停在同一個分頁（畫面分頁尤其需要）。
  */
 import { act } from "react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { beforeEach, expect, test, vi } from "vitest";
 import ResourceDetailPage from "./ResourceDetailPage";
 import { createTestQueryClient, withQueryClient } from "../../../../queries/testing";

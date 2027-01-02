@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import UploadFile
 from pydantic import ValidationError
+from sqlalchemy import event
 from sqlmodel import Session, select
 
 from app.api.routes import teaching_classes as routes
@@ -192,6 +193,20 @@ def _file(db: Session, week, name: str = "lab.txt") -> TeachingClassTaskFile:
     return row
 
 
+def _batch_job(db: Session, item: TeachingClass) -> BatchProvisionJob:
+    job = BatchProvisionJob(
+        teaching_class_id=item.id,
+        resource_type="lxc",
+        hostname_prefix="t",
+        template_params={},
+        created_at=get_datetime_utc(),
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
+
+
 def _listed_file(db: Session, file_id: uuid.UUID) -> TeachingClassTaskFile | None:
     """一般查詢看得到的教材。用 select 而不是 session.get：
 
@@ -312,6 +327,78 @@ def test_serialize_full_class(db: Session) -> None:
     assert data["capacity_reservation"]["student_count"] == 1
     assert data["machine_nodes"][0]["template_name"] == "Ubuntu"
     assert data["weeks"][0]["files"][0]["filename"] == "lab.txt"
+
+
+def test_serialize_loads_week_files_and_jobs_in_batches(db: Session) -> None:
+    """週次教材檔與節點工作要批次載入：查詢次數不隨週次數／節點數成長。
+
+    內容要和逐筆查詢版相同：教材依週次分組且順序不變，工作依節點排序輸出。
+    """
+    small = _class(db)
+    small_job = _batch_job(db, small)
+    _node(db, small, "web", batch_job_id=small_job.id)
+    small_week = _week(db, small, 1, date(2026, 9, 1))
+    _file(db, small_week, "small.txt")
+
+    large = _class(db, name="Large")
+    large_jobs = [_batch_job(db, large), _batch_job(db, large)]
+    _node(db, large, "web", batch_job_id=large_jobs[0].id)
+    _node(db, large, "db", sort_order=1, batch_job_id=large_jobs[1].id)
+    large_weeks = [
+        _week(db, large, number, day)
+        for number, day in [
+            (1, date(2026, 9, 1)),
+            (2, date(2026, 9, 8)),
+            (3, date(2026, 9, 15)),
+        ]
+    ]
+    for index, week in enumerate(large_weeks, start=1):
+        _file(db, week, f"w{index}-a.txt")
+        _file(db, week, f"w{index}-b.txt")
+
+    # summary 讀的治理設定 singleton 第一次會建立列，兩次量測前先建好，
+    # 否則第一次量測會多算建立與重讀的查詢。
+    from app.repositories import governance as governance_repo
+
+    governance_repo.get_governance_config(session=db)
+    small_id, large_id = small.id, large.id
+    small_job_id = small_job.id
+    large_job_ids = [job.id for job in large_jobs]
+    db.expunge_all()
+    small = db.get(TeachingClass, small_id)
+    large = db.get(TeachingClass, large_id)
+
+    statements: list[str] = []
+
+    @event.listens_for(db.get_bind(), "before_cursor_execute")
+    def _record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    try:
+        statements.clear()
+        small_data = routes._serialize(db, small)
+        small_count = len(statements)
+        statements.clear()
+        large_data = routes._serialize(db, large)
+        large_count = len(statements)
+    finally:
+        event.remove(db.get_bind(), "before_cursor_execute", _record)
+
+    assert small_count == large_count, (
+        f"查詢次數隨週次／節點數成長：1 週/1 節點用了 {small_count} 次，3 週/2 節點用了 {large_count} 次"
+    )
+    assert [
+        [row["filename"] for row in week["files"]] for week in small_data["weeks"]
+    ] == [["small.txt"]]
+    assert [row["id"] for row in small_data["provision_jobs"]] == [small_job_id]
+    assert [
+        [row["filename"] for row in week["files"]] for week in large_data["weeks"]
+    ] == [
+        ["w1-a.txt", "w1-b.txt"],
+        ["w2-a.txt", "w2-b.txt"],
+        ["w3-a.txt", "w3-b.txt"],
+    ]
+    assert [row["id"] for row in large_data["provision_jobs"]] == large_job_ids
 
 
 def test_serialize_list_empty_and_with_environment(db: Session) -> None:
@@ -1004,6 +1091,68 @@ def test_record_week_file_removes_blob_when_commit_fails(
         )
     assert not (tmp_path / storage_key).exists()
     assert db.exec(select(TeachingClassTaskFile)).all() == []
+
+
+def test_class_resource_usage_only_queries_given_vmids(monkeypatch) -> None:
+    """資源用量只依該班 VMID 批次查詢，不拉整份叢集清單。
+
+    找不到的 VMID 仍回 unknown 列（由 class_resource_usage_items 處理），
+    不可因改用批次查詢而消失或拋錯。
+    """
+    class_id = uuid.uuid4()
+    enrollment_id = uuid.uuid4()
+    machine_rows = [
+        SimpleNamespace(class_student_id=enrollment_id, vmid=7300),
+        SimpleNamespace(class_student_id=enrollment_id, vmid=7301),
+        SimpleNamespace(class_student_id=enrollment_id, vmid=7302),
+    ]
+
+    class _Result:
+        def all(self):
+            return machine_rows
+
+    class _Session:
+        def exec(self, _statement):
+            return _Result()
+
+    calls: list[list[int]] = []
+
+    def _list_resources_by_vmids(vmids, **_kwargs):
+        calls.append(list(vmids))
+        return [
+            {"vmid": 7300, "status": "running", "cpu": 0.1, "mem": 1, "maxmem": 2},
+            {"vmid": 7301, "status": "stopped", "cpu": 0, "mem": 0, "maxmem": 2},
+        ]
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("resource usage must not call list_all_resources")
+
+    monkeypatch.setattr(
+        routes,
+        "_get_class",
+        lambda _session, _user, requested_id: SimpleNamespace(id=requested_id),
+    )
+    monkeypatch.setattr(
+        routes,
+        "_students",
+        lambda _session, _class_id: [SimpleNamespace(id=enrollment_id)],
+    )
+    monkeypatch.setattr(
+        routes.proxmox_service,
+        "list_resources_by_vmids",
+        _list_resources_by_vmids,
+    )
+    monkeypatch.setattr(routes.proxmox_service, "list_all_resources", _boom)
+
+    response = routes.get_class_resource_usage(
+        class_id=class_id,
+        session=_Session(),
+        current_user=SimpleNamespace(),
+    )
+
+    assert calls == [[7300, 7301, 7302]]
+    assert [item.vmid for item in response.items] == [7300, 7301, 7302]
+    assert response.items[-1].status == "unknown"
 
 
 def test_record_week_file_integrity_error_is_week_not_found(

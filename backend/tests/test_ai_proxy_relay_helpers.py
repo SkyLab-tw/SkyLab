@@ -1014,3 +1014,116 @@ async def test_generation_returns_503_when_admission_queue_is_full(
     assert response.status_code == 503
     assert response.headers["retry-after"] == "1"
     assert json.loads(response.body)["error"]["code"] == "server_busy"
+
+
+class _CountingJson:
+    """量 ``update_stream_usage`` 的 ``json.loads`` 次數，其餘屬性轉交真 json。"""
+
+    JSONDecodeError = json.JSONDecodeError
+
+    def __init__(self) -> None:
+        self.loads_calls = 0
+
+    def loads(self, *args, **kwargs):
+        self.loads_calls += 1
+        return json.loads(*args, **kwargs)
+
+    def dumps(self, *args, **kwargs):
+        return json.dumps(*args, **kwargs)
+
+
+def test_update_stream_usage_skips_non_usage_lines_once_first_token_and_model_are_known(
+    monkeypatch,
+) -> None:
+    # 首字時間與模型都已記下後，delta 行沒有 usage 就不值得解析。
+    usage = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "usage_reported": False,
+        "first_token_ms": 12,
+        "response_model": "resolved",
+    }
+    counting = _CountingJson()
+    monkeypatch.setattr(relay_service, "json", counting)
+
+    relay_service.update_stream_usage(
+        'data: {"model":"resolved","choices":[{"delta":{"content":"hi"}}]}',
+        usage,
+        started_at=time.monotonic(),
+    )
+
+    assert counting.loads_calls == 0
+    assert usage == {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "usage_reported": False,
+        "first_token_ms": 12,
+        "response_model": "resolved",
+    }
+
+
+def test_update_stream_usage_usage_word_inside_delta_content_is_not_usage(
+    monkeypatch,
+) -> None:
+    # 預篩只看字串裡有沒有 "usage"，命中也只是先解析：delta 內容裡
+    # 的 usage 一詞不是用量欄位，不能被寫入用量統計。
+    usage = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "usage_reported": False,
+        "first_token_ms": 12,
+        "response_model": "resolved",
+    }
+    counting = _CountingJson()
+    monkeypatch.setattr(relay_service, "json", counting)
+
+    relay_service.update_stream_usage(
+        'data: {"model":"resolved","choices":[{"delta":{"content":"usage"}}]}',
+        usage,
+        started_at=time.monotonic(),
+    )
+
+    assert counting.loads_calls == 1
+    assert usage["usage_reported"] is False
+    assert usage["input_tokens"] == 0
+    assert usage["output_tokens"] == 0
+
+
+def test_update_stream_usage_still_records_usage_after_prefilter(monkeypatch) -> None:
+    usage = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "usage_reported": False,
+        "first_token_ms": 12,
+        "response_model": "resolved",
+    }
+    counting = _CountingJson()
+    monkeypatch.setattr(relay_service, "json", counting)
+
+    relay_service.update_stream_usage(
+        'data: {"usage":{"prompt_tokens":3,"completion_tokens":2}}', usage
+    )
+
+    assert counting.loads_calls == 1
+    assert usage == {
+        "input_tokens": 3,
+        "output_tokens": 2,
+        "usage_reported": True,
+        "first_token_ms": 12,
+        "response_model": "resolved",
+    }
+
+
+def test_update_stream_usage_first_delta_still_records_first_token_and_model() -> None:
+    # 預篩不能漏掉第一個 delta：首字時間與模型要在第一筆輸出時就記下。
+    usage: dict = {}
+
+    relay_service.update_stream_usage(
+        'data: {"model":"resolved","choices":[{"delta":{"content":"ok"}}]}',
+        usage,
+        started_at=time.monotonic(),
+    )
+
+    assert usage["response_model"] == "resolved"
+    assert isinstance(usage["first_token_ms"], int)
+    assert usage["first_token_ms"] >= 0

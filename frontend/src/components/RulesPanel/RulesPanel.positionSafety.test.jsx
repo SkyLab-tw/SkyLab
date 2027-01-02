@@ -4,7 +4,7 @@
  * 畫面上的位置可能已經位移：重抓中要停用這兩個操作；確認刪除的視窗開著時清單變了，按確認也不可以照舊位置刪。
  */
 import { act } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const fw = vi.hoisted(() => ({

@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { Suspense, act } from "react";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router";
 import { expect, test, vi } from "vitest";
 import { AuthSessionStatus } from "./services/authSession";
 
@@ -11,7 +11,7 @@ vi.mock("./pages/setup/useSetupStatus", () => ({
   useSetupStatus: () => ({ status: { completed: true }, loading: false, setupRequired: false }),
 }));
 vi.mock("./layout/DashboardLayout", async () => {
-  const { Outlet } = await import("react-router-dom");
+  const { Outlet } = await import("react-router");
   return { default: () => <Suspense fallback={null}><Outlet /></Suspense> };
 });
 vi.mock("./pages/personal/courses/StudentCoursesPage", () => ({ default: () => <p data-testid="courses-page">courses</p> }));

@@ -843,3 +843,68 @@ def test_rebuild_reads_cluster_state_once_for_three_requests(
     assert all(selection.node is not None for selection in selections.values())
     # 三張申請的選點都重用範圍內第一次讀到的快照，不各讀一次 PVE
     assert fetch_count == 1
+
+
+# ---------------------------------------------------------------------------
+# 單一選點共用同一份叢集快照
+# ---------------------------------------------------------------------------
+
+
+def _patch_cluster_fetch_counting(monkeypatch) -> dict[str, int]:
+    """還原真的 ``load_cluster_state``，改換底層抓取來計數。
+
+    ``request_external_load`` 的替身模擬 ``approved_spec_change_machines``：
+    要找已核准未套用規格調整的機器所在節點，必須先抓一次叢集快照。
+    於是單一選點在 ``_external_load`` 與 ``_live_capacities`` 各抓一次，
+    除非整段決策包在 ``cluster_state_scope`` 裡。
+    """
+    fetch_count = {"count": 0}
+
+    def _fresh():
+        fetch_count["count"] += 1
+        return [], []
+
+    monkeypatch.setattr(
+        placement_support, "load_cluster_state", _REAL_LOAD_CLUSTER_STATE
+    )
+    monkeypatch.setattr(placement_support, "_load_cluster_state_fresh", _fresh)
+
+    def _external_load(_session, *, active_at):
+        placement_support.load_cluster_state()
+        return []
+
+    monkeypatch.setattr(
+        placement_service.pending_capacity, "request_external_load", _external_load
+    )
+    return fetch_count
+
+
+def test_single_selection_loads_cluster_state_once(env, monkeypatch) -> None:
+    fetch_count = _patch_cluster_fetch_counting(monkeypatch)
+
+    selection = placement_service.select_current_target_node(
+        session=None, db_request=_vm_request()
+    )
+
+    assert selection.node == "pve1"
+    assert fetch_count["count"] == 1
+    # 下一次決策不共用上一次的快照，仍要重新抓
+    placement_service.select_current_target_node(
+        session=None, db_request=_vm_request()
+    )
+    assert fetch_count["count"] == 2
+
+
+def test_feasible_nodes_over_window_loads_cluster_state_once(env, monkeypatch) -> None:
+    fetch_count = _patch_cluster_fetch_counting(monkeypatch)
+
+    window = placement_service._feasible_nodes_over_window(
+        session=None,
+        request=placement_service._to_placement_request(_vm_request()),
+        start_at=START,
+        end_at=END,
+        reserved_requests=[],
+    )
+
+    assert window.feasible_nodes == {"pve1", "pve2"}
+    assert fetch_count["count"] == 1

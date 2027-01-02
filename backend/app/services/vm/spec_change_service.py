@@ -970,6 +970,32 @@ def _node_capacity_issues(
     memory_mb: int,
     disk_gb: int,
 ) -> list[str]:
+    """整段檢查包在 ``cluster_state_scope`` 裡：節點容量與帳本（
+    ``approved_spec_change_machines``）各抓一次叢集快照時重用同一份，
+    不跨檢查共用。
+    """
+    with placement_support.cluster_state_scope():
+        return _node_capacity_issues_inner(
+            session,
+            db_request,
+            node=node,
+            resource_type=resource_type,
+            cores=cores,
+            memory_mb=memory_mb,
+            disk_gb=disk_gb,
+        )
+
+
+def _node_capacity_issues_inner(
+    session: Session,
+    db_request: Any,
+    *,
+    node: str,
+    resource_type: ResourceType,
+    cores: int,
+    memory_mb: int,
+    disk_gb: int,
+) -> list[str]:
     nodes, resources = placement_support.load_cluster_state()
     cpu_ratio, disk_ratio = placement_service.get_overcommit_ratios(session)
     capacities = placement_support.build_live_node_capacities(

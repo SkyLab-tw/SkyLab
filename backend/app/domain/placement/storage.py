@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+
 from app.domain.placement.models import (
     PlacementTuning,
     StorageSelection,
@@ -9,6 +11,26 @@ from app.domain.placement.schemas import ResourceType
 from app.domain.placement.scorer import projected_share, storage_contention_penalty
 
 STORAGE_SPEED_RANK = {"nvme": 0, "ssd": 1, "hdd": 2, "unknown": 3}
+
+
+def copy_storage_pools(
+    pools_by_node: dict[str, list[WorkingStoragePool]],
+) -> dict[str, list[WorkingStoragePool]]:
+    """複製各節點的儲存池清單，改動複本不影響原本的。
+
+    共享儲存在每個節點的清單裡是同一個物件（放一台扣一次，所有節點都要
+    看得到），複本之間也要維持同一個物件，不可逐節點各複製一份。
+    """
+    copies: dict[int, WorkingStoragePool] = {}
+    result: dict[str, list[WorkingStoragePool]] = {}
+    for node, pools in pools_by_node.items():
+        copied = []
+        for pool in pools:
+            if id(pool) not in copies:
+                copies[id(pool)] = copy.copy(pool)
+            copied.append(copies[id(pool)])
+        result[node] = copied
+    return result
 
 
 def _used_gb(pool: WorkingStoragePool) -> float:

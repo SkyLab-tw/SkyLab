@@ -272,9 +272,9 @@ def test_ssh_exec_sync_drains_large_output_before_exit_status(
 def test_redaction_stays_linear_on_long_unbroken_output(payload: str) -> None:
     # Unbounded scheme/flag prefixes backtracked over the whole run from every
     # start position: 256 KB took minutes and pinned the SSH worker thread.
-    started = time.monotonic()
+    started = time.thread_time()
     redacted, truncated = ssh_exec_module._redact_and_truncate(payload)
-    assert time.monotonic() - started < 10
+    assert time.thread_time() - started < 10
     assert truncated is True
     assert redacted.startswith(payload[:100])
 

@@ -1199,9 +1199,10 @@ class RestoreTask:
         self.waited: list[float] = []
         self.during_wait: Any = lambda: None
         self.at_boot: FakeGuestFirewall | None = None
+        self.config_writes: list[dict[str, Any]] = []
         self.power = "running"
         self.backup = FakeGuestFirewall()
-        for name in ("get_status", "control", "restore_backup"):
+        for name in ("get_status", "control", "restore_backup", "update_config"):
             monkeypatch.setattr(operations, name, getattr(self, f"_{name}"))
         monkeypatch.setattr(
             operations,
@@ -1249,6 +1250,11 @@ class RestoreTask:
         self, _node: str, vmid: int, _type: str, _volid: str, **_options: Any
     ) -> None:
         self.platform.firewalls[vmid] = self.backup
+
+    def _update_config(
+        self, _node: str, _vmid: int, _type: str, **values: Any
+    ) -> None:
+        self.config_writes.append(values)
 
     def run(self, vmid: int, backup: FakeGuestFirewall) -> dict[str, Any]:
         self.backup = backup
@@ -1303,6 +1309,8 @@ def test_restored_machine_never_boots_with_the_old_rules(
         assert restore_task.at_boot.rule_list == _gateway_rules()
     else:
         assert restore_task.at_boot is None
+        # 原本就關著的機器還原後不會跟著主機自動開起來
+        assert restore_task.config_writes == [{"onboot": 0}]
     assert restore_task.waited == []
 
 

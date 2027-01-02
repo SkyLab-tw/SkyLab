@@ -44,6 +44,7 @@ from app.infrastructure.vnc.messages import (
     RfbStreamError,
     ServerMessageSplitter,
 )
+from app.infrastructure.ws_shared_deflate import SharedMessage
 from app.services.proxmox import proxmox_service
 
 logger = logging.getLogger(__name__)
@@ -694,7 +695,9 @@ class VncSessionManager:
                 if state.splitter.size != size_before:
                     # 解析度變了，舊尺寸的快取畫面不能再給新訂閱者
                     state.drop_keyframe()
-                for message in messages:
+                for raw_message in messages:
+                    # 同一則會送給每位訂閱者（含之後拿快取補畫面的人），只壓縮一次
+                    message = SharedMessage(raw_message)
                     if message[0] == _SERVER_FRAMEBUFFER_UPDATE:
                         if state.keyframe_pending:
                             # 剛才要的是非增量更新 → 這張是完整畫面，留著給新訂閱者

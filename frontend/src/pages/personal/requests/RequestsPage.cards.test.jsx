@@ -3,7 +3,7 @@
    名稱＋一行說明、狀態徽章、一顆主要動作（其餘進 ⋮）；其他欄點卡片開申請詳情（跟點整列一樣）。
    放得下時的表格操作欄也是同一套：一顆主要動作＋⋮ */
 import { act } from "react";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { flush, host, root, setupRoot } from "../../../testUtils";
 

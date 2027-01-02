@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Outlet, useLocation } from "react-router-dom";
+import { Outlet, useLocation } from "react-router";
 import { useTranslation } from "react-i18next";
 import MIcon from "../components/MIcon";
 import LoadingState from "../components/LoadingState/LoadingState";

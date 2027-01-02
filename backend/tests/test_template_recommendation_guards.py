@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from time import perf_counter
+from time import thread_time
 from types import SimpleNamespace
 from typing import Any
 
@@ -149,9 +149,9 @@ def test_parse_duration_days(text: str | None, days: int | None) -> None:
     ids=["zeros", "cjk-then-spaces", "digit-spaces-ge"],
 )
 def test_parse_duration_days_is_linear_on_repetitive_input(text: str) -> None:
-    started = perf_counter()
+    started = thread_time()
     assert svc.parse_duration_days(text) is None
-    assert perf_counter() - started < 0.5
+    assert thread_time() - started < 0.5
 
 
 def _schedule_request(duration_days: int | None, lengths: list[int]) -> RecommendationRequest:

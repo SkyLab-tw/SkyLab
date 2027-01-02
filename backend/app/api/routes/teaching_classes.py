@@ -290,19 +290,23 @@ def _student_row(
 def _serialize(session: SessionDep, item: TeachingClass) -> dict:
     nodes = _class_nodes(session, item.id)
     slots = class_schedule_service.list_slots(session, item.id)
-    week_rows = []
-    for week in class_schedule_service.ordered_weeks(session, item.id):
-        files = session.exec(
+    weeks = class_schedule_service.ordered_weeks(session, item.id)
+    # 全部週次的教材一次查好再分組，查詢次數不隨週次數成長
+    files_by_week: dict[uuid.UUID, list[TeachingClassTaskFile]] = {}
+    if weeks:
+        for row in session.exec(
             select(TeachingClassTaskFile).where(
-                TeachingClassTaskFile.week_id == week.id
+                col(TeachingClassTaskFile.week_id).in_([week.id for week in weeks])
             )
-        ).all()
-        week_rows.append(
-            {
-                **_week_dump(week, slots),
-                "files": [row.model_dump() for row in files],
-            }
-        )
+        ).all():
+            files_by_week.setdefault(row.week_id, []).append(row)
+    week_rows = [
+        {
+            **_week_dump(week, slots),
+            "files": [row.model_dump() for row in files_by_week.get(week.id, [])],
+        }
+        for week in weeks
+    ]
 
     enrollments = _students(session, item.id)
     enrollment_ids = [row.id for row in enrollments]
@@ -339,10 +343,21 @@ def _serialize(session: SessionDep, item: TeachingClass) -> dict:
         else:
             student_rows.append(row)
 
+    # 節點的工作一次查好再對照，順序仍依節點；同一個工作被多個節點共用時
+    # 依舊各回一次，找不到的工作不回（和逐筆 session.get 版相同）
+    job_ids = [node.batch_job_id for node in nodes if node.batch_job_id]
+    jobs_by_id: dict[uuid.UUID, BatchProvisionJob] = {}
+    if job_ids:
+        jobs_by_id = {
+            row.id: row
+            for row in session.exec(
+                select(BatchProvisionJob).where(col(BatchProvisionJob.id).in_(job_ids))
+            ).all()
+        }
     jobs = [
-        session.get(BatchProvisionJob, node.batch_job_id)
+        jobs_by_id[node.batch_job_id]
         for node in nodes
-        if node.batch_job_id
+        if node.batch_job_id and node.batch_job_id in jobs_by_id
     ]
     ready = sum(
         1 for row in machine_rows if row.status == "completed" and row.vmid is not None
@@ -581,7 +596,7 @@ def get_class_resource_usage(
     enrollment_ids = [row.id for row in _students(session, item.id)]
     machine_rows = _class_machine_rows(session, enrollment_ids)
     vmids = [row.vmid for row in machine_rows if row.vmid is not None]
-    resources = proxmox_service.list_all_resources() if vmids else []
+    resources = proxmox_service.list_resources_by_vmids(vmids) if vmids else []
     return ClassResourceUsageResponse(
         collected_at=get_datetime_utc(),
         items=class_status_service.class_resource_usage_items(vmids, resources),

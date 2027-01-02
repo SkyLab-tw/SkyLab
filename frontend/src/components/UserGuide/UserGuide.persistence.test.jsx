@@ -7,7 +7,7 @@ import { root, setupRoot } from "../../testUtils";
 const state = vi.hoisted(() => ({ user: null, updateUser: vi.fn(), markSeen: vi.fn() }));
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => state }));
 vi.mock("../../services/account", () => ({ AccountService: { markUserGuideSeen: state.markSeen } }));
-vi.mock("react-router-dom", () => ({
+vi.mock("react-router", () => ({
   useLocation: () => ({ pathname: "/dashboard" }),
   useSearchParams: () => [new URLSearchParams(""), () => {}],
 }));

@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import React, { act } from "react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { CoursesService } from "../../../services/courses";
 import { withQueryClient } from "../../../queries/testing";

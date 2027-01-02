@@ -34,6 +34,11 @@ from tests.utils.gpu_change_fakes import persist_approved_gpu_move
 from tests.utils.placement import placement_tuning
 from tests.utils.sqlite import sqlite_engine
 
+# cluster fixture 會把 load_cluster_state 換成計數替身；模組載入時先存
+# 原函式，測 cluster_state_scope 共用快照的測試要還原它、改換底層的
+# _load_cluster_state_fresh 來計數。
+_REAL_LOAD_CLUSTER_STATE = placement_support.load_cluster_state
+
 GIB = 1024**3
 
 
@@ -403,3 +408,61 @@ def test_disk_storage_reads_the_main_disk(cluster) -> None:
     assert svc._disk_storage("node-a", 1, "qemu") == "local-lvm"
     cluster["disk"] = ""
     assert svc._disk_storage("node-a", 1, "qemu") is None
+
+
+def test_node_capacity_issues_loads_cluster_state_once(
+    db: Session, cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一筆檢查：先抓節點容量、再抓已核准未套用規格調整的帳本，兩次要用同一份快照。"""
+    user = _user(db)
+    target_vmid, other_vmid = _vmid(), _vmid()
+    _resource(db, user=user, vmid=target_vmid)
+    _resource(db, user=user, vmid=other_vmid)
+    cluster["guests"] = [
+        {"vmid": other_vmid, "node": "node-a", "resource_type": "qemu"},
+    ]
+    # 另一張已核准、還沒套用的規格調整：approved_spec_change_machines
+    # 會為它再抓一次叢集快照找機器所在節點。
+    _spec(
+        db,
+        user=user,
+        vmid=other_vmid,
+        status=SpecChangeRequestStatus.approved,
+        requested_cpu=4,
+    )
+    request = _spec(db, user=user, vmid=target_vmid, requested_cpu=3)
+
+    fetch_count = {"count": 0}
+
+    def _fresh():
+        fetch_count["count"] += 1
+        return [], [ResourceSnapshot(**guest) for guest in cluster["guests"]]
+
+    monkeypatch.setattr(
+        placement_support, "load_cluster_state", _REAL_LOAD_CLUSTER_STATE
+    )
+    monkeypatch.setattr(placement_support, "_load_cluster_state_fresh", _fresh)
+
+    issues = svc._node_capacity_issues(
+        db,
+        request,
+        node="node-a",
+        resource_type="qemu",
+        cores=1,
+        memory_mb=0,
+        disk_gb=0,
+    )
+
+    assert issues == []
+    assert fetch_count["count"] == 1
+    # 下一次檢查不共用上一次的快照，仍要重新抓
+    svc._node_capacity_issues(
+        db,
+        request,
+        node="node-a",
+        resource_type="qemu",
+        cores=1,
+        memory_mb=0,
+        disk_gb=0,
+    )
+    assert fetch_count["count"] == 2

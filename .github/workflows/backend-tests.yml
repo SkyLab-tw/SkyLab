@@ -66,7 +66,8 @@ jobs:
   pytest:
     name: pytest (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    # The suite runs serially against one database and takes about 25 minutes
+    # Workers run in parallel against per-worker databases cloned from
+    # app_test (see tests/conftest.py); the serial suite took about 25 minutes
     timeout-minutes: 45
 
     strategy:
@@ -131,6 +132,25 @@ jobs:
       - name: Sync dependencies (incl. dev)
         run: uv sync --frozen
 
+      # 生產程式碼無條件 import skylab_native（沒有 Python fallback），
+      # CI 也必須先建置擴充套件，否則 conftest 經 app.main 匯入時就失敗。
+      # 步驟與 backend/Dockerfile 的建置階段相同：Rust 1.89.0、maturin 1.17.3，
+      # maturin build 出 wheel 再裝進 workspace 的 .venv。
+      - name: Build and install skylab_native
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain 1.89.0 --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" "maturin==1.17.3"
+          "$GITHUB_WORKSPACE/.venv/bin/maturin" build --locked --release \
+            --manifest-path native/skylab_native/Cargo.toml \
+            --interpreter "$GITHUB_WORKSPACE/.venv/bin/python" \
+            --out /tmp/native-wheels
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" /tmp/native-wheels/*.whl
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c "import skylab_native; assert skylab_native.__version__() != ''"
+
       - name: Wait for Postgres
         run: |
           for i in {1..30}; do
@@ -163,16 +183,20 @@ jobs:
           echo "PROMTOOL_BIN=$RUNNER_TEMP/promtool" >> "$GITHUB_ENV"
 
       - name: Run pytest with coverage
-        # Stress tests run in the non-blocking performance job below
+        # Stress tests run in the non-blocking performance job below.
+        # --dist loadfile keeps one file's tests on one worker (file-local
+        # order and module-scoped fixtures are preserved); workers use
+        # per-worker databases prepared by tests/conftest.py. Workers are
+        # subprocesses, so COVERAGE_PROCESS_START makes each start coverage
+        # with its own data file; combine before reporting.
+        env:
+          COVERAGE_PROCESS_START: ${{ github.workspace }}/backend/pyproject.toml
         run: |
-          uv run coverage run -m pytest tests/ -v --tb=short -m "not performance"
+          uv run coverage run -m pytest tests/ -v --tb=short \
+            -m "not performance" -n auto --dist loadfile
+          uv run coverage combine
           uv run coverage xml -o coverage.xml
           uv run coverage report
-
-      - name: Run the offline tests of the live-check scripts
-        # scripts/AI_live_test imports backend modules, so it runs in this
-        # environment. These tests need no model server.
-        run: uv run pytest -c pyproject.toml --rootdir . ../scripts/AI_live_test/tests -q --tb=short
 
       - name: Upload coverage artifact
         if: always()
@@ -238,6 +262,25 @@ jobs:
       - name: Sync dependencies (incl. dev)
         run: uv sync --frozen
 
+      # 生產程式碼無條件 import skylab_native（沒有 Python fallback），
+      # CI 也必須先建置擴充套件，否則 conftest 經 app.main 匯入時就失敗。
+      # 步驟與 backend/Dockerfile 的建置階段相同：Rust 1.89.0、maturin 1.17.3，
+      # maturin build 出 wheel 再裝進 workspace 的 .venv。
+      - name: Build and install skylab_native
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain 1.89.0 --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" "maturin==1.17.3"
+          "$GITHUB_WORKSPACE/.venv/bin/maturin" build --locked --release \
+            --manifest-path native/skylab_native/Cargo.toml \
+            --interpreter "$GITHUB_WORKSPACE/.venv/bin/python" \
+            --out /tmp/native-wheels
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" /tmp/native-wheels/*.whl
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c "import skylab_native; assert skylab_native.__version__() != ''"
+
       - name: Wait for Postgres
         run: |
           for i in {1..30}; do
@@ -253,6 +296,83 @@ jobs:
 
       - name: Run performance tests
         run: uv run pytest tests/ -v --tb=short -m performance
+
+  # The live-check scripts import backend modules, so their offline tests need
+  # the same Python environment as the pytest job, but no database, Redis or
+  # model server. They take over a minute, so they run beside the suite.
+  live-scripts:
+    name: live-check scripts (offline tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Set up Python 3.15
+        run: uv python install 3.15
+      - name: Sync dependencies (incl. dev)
+        run: uv sync --frozen
+      # 與 pytest job 的同名步驟相同，改一邊要改另一邊
+      - name: Build and install skylab_native
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain 1.89.0 --profile minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" "maturin==1.17.3"
+          "$GITHUB_WORKSPACE/.venv/bin/maturin" build --locked --release \
+            --manifest-path native/skylab_native/Cargo.toml \
+            --interpreter "$GITHUB_WORKSPACE/.venv/bin/python" \
+            --out /tmp/native-wheels
+          uv pip install --python "$GITHUB_WORKSPACE/.venv/bin/python" /tmp/native-wheels/*.whl
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c "import skylab_native; assert skylab_native.__version__() != ''"
+      - name: Run the tests
+        run: uv run pytest -c pyproject.toml --rootdir . ../scripts/AI_live_test/tests -q --tb=short
+
+  # Independent of the pytest job (only needs the Rust toolchain and a
+  # venv for PYO3_PYTHON), so it runs in parallel with the test suite
+  # instead of serialising the pytest job behind it.
+  native:
+    name: cargo test + cargo audit (native)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Set up Python 3.15
+        run: uv python install 3.15
+      - name: Sync dependencies (incl. dev)
+        run: uv sync --frozen
+      - name: Install Rust 1.89.0
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain 1.89.0 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      # Rust 單元測試目前是 0 支，但要編譯驗證（PYO3_PYTHON 指 venv 的 Python，
+      # abi3 建置不需要 Python DLL，仍要讓 pyo3-build-config 找到直譯器）。
+      - name: cargo test (native)
+        run: |
+          export PYO3_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python"
+          cargo test --locked --manifest-path native/skylab_native/Cargo.toml
+      # cargo-audit 0.23.0 不支援 --manifest-path，改以 --file 指 Cargo.lock。
+      - name: cargo audit (native)
+        run: |
+          cargo install --locked cargo-audit@0.23.0
+          cargo audit --file native/skylab_native/Cargo.lock
 
   lint:
     name: ruff + mypy
@@ -281,7 +401,7 @@ jobs:
   ci-pass:
     name: Backend Tests
     runs-on: ubuntu-latest
-    needs: [pytest, lint]
+    needs: [pytest, live-scripts, lint, native]
     if: always()
     steps:
       - name: Check all jobs passed

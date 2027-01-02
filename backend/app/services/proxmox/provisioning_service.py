@@ -916,6 +916,13 @@ class _NoSuitableStorageError(ProxmoxError):
     """
 
 
+# 單次 plan_provision 內的儲存挑選快取：鍵為 (node, resource_type, disk_gb,
+# shared_only)。只在 plan_provision 建立並傳入；同一請求的 requested_storage
+# 與 required_content 固定，所以鍵不含這兩者。跨請求不共用，離開
+# plan_provision 後就丟棄；只快取成功結果，挑選失敗仍照舊往上拋。
+_StoragePickCache = dict[tuple[str, str, int, bool], str]
+
+
 def _resolve_managed_storage(
     *,
     session: Session,
@@ -925,7 +932,11 @@ def _resolve_managed_storage(
     disk_gb: int,
     required_content: str,
     shared_only: bool = False,
+    storage_cache: _StoragePickCache | None = None,
 ) -> str:
+    cache_key = (node, resource_type, disk_gb, shared_only)
+    if storage_cache is not None and cache_key in storage_cache:
+        return storage_cache[cache_key]
     preferred_storage = vm_request_placement_service.select_best_storage_name(
         session=session,
         node_name=node,
@@ -955,6 +966,8 @@ def _resolve_managed_storage(
             raise _NoSuitableStorageError(
                 f"Managed storage {preferred_storage} is unavailable on node {node}"
             )
+    if storage_cache is not None:
+        storage_cache[cache_key] = resolved
     return resolved
 
 
@@ -967,6 +980,7 @@ def _cross_node_template_storage(
     requested_storage: str | None,
     disk_gb: int,
     required_content: str,
+    storage_cache: _StoragePickCache | None = None,
 ) -> str | None:
     """範本要 clone 到別台節點時的目標儲存區；做不到就回 None（改在範本節點建）。
 
@@ -994,6 +1008,7 @@ def _cross_node_template_storage(
             disk_gb=disk_gb,
             required_content=required_content,
             shared_only=True,
+            storage_cache=storage_cache,
         )
     except (_NoSuitableStorageError, BadRequestError) as exc:
         # 明確的「沒有符合條件的共享儲存」才是退回範本節點的理由；連線不可用、
@@ -1659,6 +1674,10 @@ def plan_provision(*, session: Session, db_request) -> dict:
         "net_cfg": net_cfg,
     }
 
+    # 單次規劃內的儲存挑選快取：同一個 (node, resource_type, disk_gb,
+    # shared_only) 只挑一次；下面各分支共用同一份，離開本函式即丟棄。
+    storage_cache: _StoragePickCache = {}
+
     if db_request.resource_type == "lxc" and getattr(db_request, "template_id", None):
         # LXC 範本克隆路徑：平台範本一律 full clone，排程挑到同叢集的其他節點、
         # 而且那台有共享儲存時直接 clone 過去；做不到就在範本節點建。
@@ -1682,6 +1701,7 @@ def plan_provision(*, session: Session, db_request) -> dict:
             requested_storage=db_request.storage,
             disk_gb=rootfs_gb,
             required_content="rootdir",
+            storage_cache=storage_cache,
         )
         cross_node_storage = _cross_node_template_storage(
             session=session,
@@ -1691,6 +1711,7 @@ def plan_provision(*, session: Session, db_request) -> dict:
             requested_storage=db_request.storage,
             disk_gb=rootfs_gb,
             required_content="rootdir",
+            storage_cache=storage_cache,
         )
         plan["lxc_clone"] = True
         plan["template_id"] = db_request.template_id
@@ -1735,6 +1756,7 @@ def plan_provision(*, session: Session, db_request) -> dict:
             requested_storage=db_request.storage,
             disk_gb=int(db_request.rootfs_size or 8),
             required_content="rootdir",
+            storage_cache=storage_cache,
         )
         plan["ostemplate"] = db_request.ostemplate
         plan["rootfs_size"] = db_request.rootfs_size or 8
@@ -1762,6 +1784,7 @@ def plan_provision(*, session: Session, db_request) -> dict:
             requested_storage=db_request.storage,
             disk_gb=int(db_request.disk_size or 20),
             required_content="images",
+            storage_cache=storage_cache,
         )
         if (
             target_node != template["node"]
@@ -1781,6 +1804,7 @@ def plan_provision(*, session: Session, db_request) -> dict:
             requested_storage=db_request.storage,
             disk_gb=int(db_request.disk_size or 20),
             required_content="images",
+            storage_cache=storage_cache,
         )
         # Pre-resolve fallback storage for cross-node clone failure.
         if target_node != template["node"]:
@@ -1791,6 +1815,7 @@ def plan_provision(*, session: Session, db_request) -> dict:
                 requested_storage=db_request.storage,
                 disk_gb=int(db_request.disk_size or 20),
                 required_content="images",
+                storage_cache=storage_cache,
             )
 
     return plan

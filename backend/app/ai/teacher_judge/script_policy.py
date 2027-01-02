@@ -7,9 +7,11 @@ import ipaddress
 import json
 import math
 import re
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import urlparse
 
+import skylab_native.guard as _native_guard
 from pydantic import (
     BaseModel,
     Field,
@@ -18,8 +20,8 @@ from pydantic import (
     field_validator,
 )
 
+from app.ai.teacher_judge.ast_utils import ParsedScript, literal_str, parse_script
 from app.ai.teacher_judge.ast_utils import call_name as resolve_call_name
-from app.ai.teacher_judge.ast_utils import literal_str
 
 if TYPE_CHECKING:
     from app.ai.teacher_judge._types import CheckResult, FixHint, ScriptValidationResult
@@ -118,6 +120,25 @@ DENY_PATTERNS: tuple[tuple[str, str], ...] = (
 _COMPILED_DENY_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = tuple(
     (re.compile(pattern, re.IGNORECASE | re.DOTALL), pattern, message)
     for pattern, message in DENY_PATTERNS
+)
+
+# Rust 預篩選（skylab_native.guard）可直接對應的 deny pattern：不含
+# lookaround。預篩選只產生候選，命中後仍以原 pattern 對 scrub 過的
+# 文字重新驗證；其餘 pattern 直接走 Python 檢查。
+_PREFILTER_DENY_PATTERNS = frozenset(
+    {
+        r"\brm\s+-rf\b",
+        r"\bdel\s+/s\b",
+        r"\bdrop\s+database\b",
+        r"\btruncate\s+table\b",
+        r"\bshutdown\b",
+        r"\breboot\b",
+        r"\bapt(?:-get)?\s+install\b",
+        r"\bpip3?\s+install\b",
+        r"\bnpm\s+install\b",
+        r"\bchmod\b|\bchown\b|\bsystemctl\s+(?:enable|disable|restart|stop|start)\b",
+        r"\breset\b|\bcleanup\b|\bclean\s+up\b|\bfix\b|\brepair\b",
+    }
 )
 
 # 這些單字樣式在 dangerous_command_issue 裡只比對指令本身與子命令位置，
@@ -266,12 +287,12 @@ WRITE_NETWORK_CALLS = {
 }
 
 
-def _import_aliases(tree: ast.AST) -> dict[str, str]:
+def _import_aliases(nodes: Iterable[ast.AST]) -> dict[str, str]:
     aliases: dict[str, str] = {}
     tracked_modules = {"io", "os", "pathlib", "requests", "httpx", "socket", "shutil"}
     tracked_prefixes = ("subprocess", "urllib.request")
 
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name in tracked_modules or alias.name.startswith(tracked_prefixes):
@@ -355,7 +376,7 @@ def _request_call_url_and_method(node: ast.Call) -> tuple[str | None, str | None
 
 
 def _request_variable_urls(
-    tree: ast.AST, aliases: dict[str, str]
+    nodes: Iterable[ast.AST], aliases: dict[str, str]
 ) -> dict[str, tuple[str | None, str | None] | None]:
     """把 ``name = urllib.request.Request(url, method=...)`` 的字面值記下來。
 
@@ -363,7 +384,7 @@ def _request_variable_urls(
     呼叫端會把它當成非 literal URL 擋下。
     """
     found: dict[str, tuple[str | None, str | None] | None] = {}
-    for node in ast.walk(tree):
+    for node in nodes:
         if not isinstance(node, (ast.Assign, ast.AnnAssign)):
             continue
         value = node.value
@@ -670,14 +691,27 @@ def _scrub_url_paths(text: str) -> str:
     return _URL_PATTERN.sub(replace, text)
 
 
-def check_script_policy(script_content: str) -> CheckResult:
-    """Return deterministic allow/block result for a Python managed script."""
+def check_script_policy(
+    script_content: str, *, parsed: ParsedScript | None = None
+) -> CheckResult:
+    """Return deterministic allow/block result for a Python managed script.
+
+    ``parsed`` is the same script already parsed by the caller (optional).
+    """
     issues: list[str] = []
     fix_hints: list[FixHint] = []
     normalized = script_content.lower()
 
+    scrubbed = _scrub_url_paths(normalized)
+    prefilter_hits = frozenset(
+        pattern
+        for pattern, _message in _native_guard.dangerous_pattern_hits(script_content)
+        if pattern in _PREFILTER_DENY_PATTERNS
+    )
     for compiled, pattern, message in _COMPILED_DENY_PATTERNS:
-        if compiled.search(_scrub_url_paths(normalized)):
+        if pattern in _PREFILTER_DENY_PATTERNS and pattern not in prefilter_hits:
+            continue
+        if compiled.search(scrubbed):
             issues.append(message)
             fix_hints.append({"type": "remove_dangerous_pattern", "description": message, "pattern": pattern})
 
@@ -704,7 +738,7 @@ def check_script_policy(script_content: str) -> CheckResult:
         fix_hints.append({"type": "add_output_field", "field": "metadata.platform"})
 
     try:
-        tree = ast.parse(script_content)
+        parsed = parsed or parse_script(script_content)
     except SyntaxError as exc:
         return {
             "approved": False,
@@ -713,10 +747,10 @@ def check_script_policy(script_content: str) -> CheckResult:
             "issues": [f"Python 語法錯誤：{exc.msg}"],
             "fix_hints": [{"type": "fix_syntax_error", "description": f"Python 語法錯誤：{exc.msg}"}],
         }
-    aliases = _import_aliases(tree)
-    request_vars = _request_variable_urls(tree, aliases)
+    aliases = _import_aliases(parsed.nodes)
+    request_vars = _request_variable_urls(parsed.nodes, aliases)
 
-    for node in ast.walk(tree):
+    for node in parsed.nodes:
         if isinstance(node, ast.Call):
             call_name = resolve_call_name(node.func, aliases)
             if call_name in DENY_AST_CALLS:
@@ -858,7 +892,7 @@ def check_peer_runtime_policy(
         ):
             issues.append("peer runtime 必須處理 resolution_status=unavailable")
 
-        aliases = _import_aliases(tree)
+        aliases = _import_aliases(ast.walk(tree))
         # 汙染傳播必須逐函式作用域計算：編譯器每個步驟產生獨立的
         # ``_collect_N()``，但 peer_ping 與一般 command 都用 ``argv`` 這個
         # 名稱；若用全域變數名追蹤，peer_ping 裡的 argv 會把一般 command

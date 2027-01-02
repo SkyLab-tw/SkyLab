@@ -16,7 +16,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from app.domain.placement.schemas import NodeCapacity
+from app.domain.placement.schemas import NodeCapacity, PlacementRequest
 from app.exceptions import BadRequestError
 from app.models import UserRole
 from app.services.vm import placement_support as ps
@@ -342,33 +342,57 @@ def test_dominant_share_is_at_least_the_average(values) -> None:
     assert 0.0 <= average <= dominant + 1e-12 <= 1.0 + 1e-12
 
 
-# ── 熱門時段的保守調整 ────────────────────────────────────────────────────
+# ── 熱門時段只標示、不縮減容量 ────────────────────────────────────────────
 
 ratios = st.floats(min_value=0, max_value=5, allow_nan=False)
 
 
-@given(baseline=baselines(), demand=ratios, pressure=ratios, more=ratios)
-def test_slot_adjustment_does_not_shrink_capacities_for_pressure(
-    baseline, demand: float, pressure: float, more: float
+@given(
+    baseline=baselines(),
+    roomy=st.booleans(),
+    demand=ratios,
+    pressure=ratios,
+    instances=st.integers(1, 3),
+)
+def test_pressure_marks_slots_as_limited_without_changing_feasibility(
+    baseline, roomy: bool, demand: float, pressure: float, instances: int
 ) -> None:
-    """需求與待審壓力只標示熱門，不縮減可行性容量；調整只回傳複本、不改基準。"""
+    """需求與待審壓力只標示熱門，不影響放不放得下；計算也不改到傳入的容量。"""
+    update: dict[str, object] = {"guest_soft_limit": 10}
+    if roomy:
+        # 隨機容量多半放不下，另外保證一半的例子有空位
+        update |= {
+            "status": "online",
+            "allocatable_cpu_cores": 4.0,
+            "allocatable_memory_bytes": 4 * GIB,
+        }
+    baseline = [item.model_copy(update=update) for item in baseline]
     snapshot = [item.model_dump() for item in baseline]
-    low = av._adjust_node_capacities_for_slot(
-        baseline_capacities=baseline, demand_ratio=demand, pending_pressure=pressure
+    request = PlacementRequest(
+        resource_type="lxc", cores=2, memory_mb=2048, disk_gb=8, instance_count=instances
     )
-    high = av._adjust_node_capacities_for_slot(
-        baseline_capacities=baseline, demand_ratio=demand + more, pending_pressure=pressure
-    )
+
+    def slot(demand_ratio: float, pending_pressure: float):
+        return av._lite_slot_from_capacities(
+            request=request,
+            effective_resource_type="lxc",
+            adjusted_nodes=baseline,
+            storage_pools_by_node={},
+            has_managed_storage=False,
+            disk_overcommit_ratio=1.0,
+            tuning=None,
+            slot_start=ANCHOR,
+            slot_end=ANCHOR + timedelta(hours=1),
+            demand_ratio=demand_ratio,
+            pending_pressure=pending_pressure,
+            placement_strategy="balanced",
+        )
+
+    quiet, busy = slot(0.0, 0.0), slot(demand, pressure)
+    assert busy.feasible == quiet.feasible
+    assert busy.recommended_nodes == quiet.recommended_nodes
+    assert (busy.status == "unavailable") == (quiet.status == "unavailable")
     assert [item.model_dump() for item in baseline] == snapshot
-    for before, a, b in zip(baseline, low, high, strict=True):
-        assert a is not before
-        assert a.allocatable_cpu_cores == before.allocatable_cpu_cores
-        assert a.allocatable_memory_bytes == before.allocatable_memory_bytes
-        assert a.allocatable_disk_bytes == before.allocatable_disk_bytes
-        assert a.candidate == before.candidate
-        assert b.allocatable_cpu_cores == a.allocatable_cpu_cores
-        assert b.allocatable_memory_bytes == a.allocatable_memory_bytes
-        assert b.allocatable_disk_bytes == a.allocatable_disk_bytes
 
 
 # ── 推薦時段與每日摘要 ────────────────────────────────────────────────────

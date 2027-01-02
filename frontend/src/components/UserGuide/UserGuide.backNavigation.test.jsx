@@ -11,7 +11,7 @@ const route = vi.hoisted(() => ({ pathname: "/firewall" }));
 const nav = vi.hoisted(() => ({ search: "", setSearchParams: vi.fn() }));
 vi.mock("../../contexts/AuthContext", () => ({ useAuth: () => state }));
 vi.mock("../../services/account", () => ({ AccountService: { markUserGuideSeen: state.markSeen } }));
-vi.mock("react-router-dom", () => ({
+vi.mock("react-router", () => ({
   useLocation: () => ({ pathname: route.pathname }),
   useSearchParams: () => [new URLSearchParams(nav.search), nav.setSearchParams],
 }));

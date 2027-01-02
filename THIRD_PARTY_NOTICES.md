@@ -47,12 +47,19 @@ Licenses are taken from each package's own metadata (`License-Expression` / `Lic
 
 Development tooling (uv, pytest, pytest-xdist, Hypothesis, ruff, mypy, prek, coverage) is not distributed with the application.
 
+## Native extension (`backend/native/skylab_native/`, Rust)
+
+| Package | License | Link |
+| --- | --- | --- |
+| PyO3 | MIT OR Apache-2.0 | https://github.com/PyO3/pyo3 |
+| regex | MIT OR Apache-2.0 | https://github.com/rust-lang/regex |
+
 ## Frontend (`frontend/`, JavaScript)
 
 | Package | License | Link |
 | --- | --- | --- |
 | React, React DOM | MIT | https://github.com/facebook/react |
-| react-router-dom | MIT | https://github.com/remix-run/react-router |
+| react-router | MIT | https://github.com/remix-run/react-router |
 | i18next, react-i18next | MIT | https://github.com/i18next/i18next |
 | @novnc/novnc (noVNC) | MPL-2.0 | https://github.com/novnc/noVNC |
 | @xterm/xterm, addon-fit, addon-web-links | MIT | https://github.com/xtermjs/xterm.js |

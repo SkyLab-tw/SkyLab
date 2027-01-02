@@ -1,14 +1,9 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import * as monaco from "monaco-editor";
-import Editor, { loader } from "@monaco-editor/react";
+import Editor from "@monaco-editor/react";
 import styles from "./ConfigCodeEditor.module.scss";
 import MIcon from "../../../components/MIcon";
-
-/* ── Monaco 本地打包（不走 CDN，離線環境可用）──────────
-   worker 由 monaco 0.5x ESM 內建的 new URL(..., import.meta.url)
-   交給 vite 打包，毋須手動設定 MonacoEnvironment */
-loader.config({ monaco });
+import { monaco } from "../../../utils/monaco";
 
 /* nginx 沒有內建語言，註冊一個極簡 Monarch tokenizer：
    區塊名（http/server/location…）標成 type、行首指令標成 keyword、$變數獨立上色 */

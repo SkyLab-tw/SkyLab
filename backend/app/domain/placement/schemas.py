@@ -103,6 +103,7 @@ class ResourceSnapshot(BaseModel):
 
 
 class NodeCapacity(BaseModel):
+    # 欄位只放數字、字串、布林：選點會大量複製這個物件，用的是淺複製
     node: str
     status: str
     gpu_count: int = Field(default=0, ge=0)

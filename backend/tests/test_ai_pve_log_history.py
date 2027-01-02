@@ -7,10 +7,14 @@ import time
 import pytest
 
 from app.ai.pve_log import chat as pve_chat_module
+from app.ai.pve_log import history as history_module
 from app.ai.pve_log import ssh_exec as ssh_exec_module
 from app.ai.pve_log.history import (
     MAX_TOOL_RESULT_CHARS,
     PveHistoryValidationError,
+    _bounded_processes,
+    _bounded_value,
+    _trim_history_to_char_limit,
     compact_tool_result,
     merge_pve_messages,
     shrink_history_to_char_limit,
@@ -771,3 +775,157 @@ def test_confirmation_result_with_token_rejects_truncated_shape() -> None:
             )
     finally:
         ssh_exec_module._completed_store.pop("tok-ssh-1", None)
+
+
+class _CountingJson:
+    """量 history 模組的 ``json.dumps`` 輸出總長，其餘屬性轉交真 json。"""
+
+    JSONDecodeError = json.JSONDecodeError
+
+    def __init__(self) -> None:
+        self.dumps_output_chars = 0
+
+    def dumps(self, *args, **kwargs):
+        result = json.dumps(*args, **kwargs)
+        self.dumps_output_chars += len(result)
+        return result
+
+    def loads(self, *args, **kwargs):
+        return json.loads(*args, **kwargs)
+
+
+def _shrink_history_fixture() -> list[dict]:
+    messages: list[dict] = [{"role": "user", "content": "查日誌"}]
+    for index in range(8):
+        call_id = f"ssh-{index + 1}"
+        messages.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "ssh_exec",
+                            "arguments": '{"vmid":102,"command":"journalctl -n 100"}',
+                        },
+                    }
+                ],
+            }
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": json.dumps({"stdout": str(index) * 12000, "exit_code": 0}),
+            }
+        )
+    return messages
+
+
+def test_shrink_history_uses_incremental_length_accounting(monkeypatch) -> None:
+    # 每縮一筆就重算整份 history 是 O(工具數 × 64 KB)；增量記帳只
+    # 扣被縮的那筆差額，整份序列化不該在迴圈裡反覆產生。
+    messages = _shrink_history_fixture()
+    assert len(json.dumps(messages)) > 64 * 1024
+    counting = _CountingJson()
+    monkeypatch.setattr(history_module, "json", counting)
+
+    shrunk = shrink_history_to_char_limit(messages)
+
+    assert len(json.dumps(shrunk)) <= 64 * 1024
+    tool_messages = [item for item in shrunk if item["role"] == "tool"]
+    assert len(tool_messages) == 8
+    assert all(
+        json.loads(item["content"]).get("truncated") is True
+        for item in tool_messages[:3]
+    )
+    assert all(
+        json.loads(item["content"]).get("truncated") is not True
+        for item in tool_messages[3:]
+    )
+    assert counting.dumps_output_chars < 250_000
+
+
+def test_trim_history_uses_incremental_length_accounting(monkeypatch) -> None:
+    normalized: list[dict] = []
+    for index in range(5):
+        normalized.append({"role": "user", "content": f"第 {index + 1} 輪"})
+        normalized.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": f"ssh-{index + 1}",
+                        "type": "function",
+                        "function": {
+                            "name": "ssh_exec",
+                            "arguments": '{"vmid":102,"command":"journalctl -n 100"}',
+                        },
+                    }
+                ],
+            }
+        )
+        normalized.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"ssh-{index + 1}",
+                "content": json.dumps({"stdout": "x" * 20000, "exit_code": 0}),
+            }
+        )
+    assert len(json.dumps(normalized)) > 64 * 1024
+    counting = _CountingJson()
+    monkeypatch.setattr(history_module, "json", counting)
+
+    trimmed = _trim_history_to_char_limit(normalized)
+
+    assert len(json.dumps(trimmed)) <= 64 * 1024
+    contents = [item["content"] for item in trimmed if item["role"] == "user"]
+    assert contents == ["第 3 輪", "第 4 輪", "第 5 輪"]
+    assert counting.dumps_output_chars < 200_000
+
+
+def test_bounded_value_keeps_warnings_and_error_before_large_field() -> None:
+    # warnings／error 排在前面：預算只夠 warnings 時，大欄位不能先吃掉。
+    bounded = _bounded_value(
+        {"evidence": "x" * 5000, "warnings": ["注意"], "error": "boom"}, 60
+    )
+    assert bounded == {"warnings": ["注意"]}
+
+
+def test_bounded_processes_keeps_first_entries_and_marks_truncation() -> None:
+    processes = {
+        "collection_status": "ok",
+        "top_cpu": [
+            {
+                "pid": pid,
+                "user": "root",
+                "comm": "worker",
+                "cpu_pct": 90.0 - pid,
+                "mem_pct": 1.0,
+                "uptime_seconds": 60,
+                "args": "a" * 180,
+            }
+            for pid in range(1, 11)
+        ],
+        "top_memory": [
+            {
+                "pid": pid,
+                "user": "root",
+                "comm": "worker",
+                "cpu_pct": 1.0,
+                "mem_pct": 80.0 if pid == 1 else 9.0,
+                "uptime_seconds": 60,
+                "args": "b" * 180,
+            }
+            for pid in range(1, 11)
+        ],
+    }
+    bounded = _bounded_processes(processes, 1200)
+    assert len(json.dumps(bounded)) <= 1200
+    assert bounded["top_cpu"][0]["pid"] == 1
+    assert bounded["top_memory"][0]["pid"] == 1
+    assert bounded["top_memory"][0]["mem_pct"] == 80.0
+    assert bounded.get("may_be_truncated") is True

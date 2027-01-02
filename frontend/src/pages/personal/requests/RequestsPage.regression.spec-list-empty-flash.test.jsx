@@ -11,7 +11,7 @@
  * 從「我的資源」切過來時 VM 申請單已在快取裡，空狀態會從第一個畫面就出現。
  */
 import React, { act } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter } from "react-router";
 import { beforeEach, expect, it, vi } from "vitest";
 import { flush, host, root, setupRoot } from "../../../testUtils";
 

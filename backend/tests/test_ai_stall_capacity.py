@@ -33,7 +33,8 @@ def test_seed_guard_skips_units_and_rejects_non_test_target(monkeypatch):
     seed(
         SimpleNamespace(
             session=SimpleNamespace(items=[SimpleNamespace(fixturenames=[])])
-        )
+        ),
+        None,
     )
     monkeypatch.delenv("PYTEST_ALLOW_NON_TEST_DB", raising=False)
     monkeypatch.setattr(settings, "POSTGRES_SERVER", "example.invalid")
@@ -48,11 +49,11 @@ def test_seed_guard_skips_units_and_rejects_non_test_target(monkeypatch):
 
     local_db_item = item_for(lambda: None)
     assert not conftest._uses_application_db(local_db_item)
-    seed(SimpleNamespace(session=SimpleNamespace(items=[local_db_item])))
+    seed(SimpleNamespace(session=SimpleNamespace(items=[local_db_item])), None)
     canonical_db_item = item_for(conftest.db.__wrapped__)
     assert conftest._uses_application_db(canonical_db_item)
     with pytest.raises(RuntimeError, match="non-test database"):
-        seed(SimpleNamespace(session=SimpleNamespace(items=[canonical_db_item])))
+        seed(SimpleNamespace(session=SimpleNamespace(items=[canonical_db_item])), None)
     assert not touched
 
 

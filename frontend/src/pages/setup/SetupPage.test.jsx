@@ -42,7 +42,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
     },
   }),
 }));
-vi.mock("react-router-dom", () => ({ useNavigate: () => mocks.navigate }));
+vi.mock("react-router", () => ({ useNavigate: () => mocks.navigate }));
 vi.mock("../../services/setup", () => ({
   SetupService: {
     getPlatformEntry: mocks.getPlatformEntry,

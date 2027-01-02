@@ -3,13 +3,13 @@ from __future__ import annotations
 import logging
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlmodel import Session, select
+from sqlalchemy import case
+from sqlmodel import Session, col, func, select
 
 from app.core.authorizers import require_vm_request_access
 from app.core.i18n import t
@@ -17,6 +17,7 @@ from app.core.permissions import is_admin
 from app.domain.placement import advisor as placement_advisor
 from app.domain.placement.schemas import NodeCapacity, PlacementRequest, ResourceType
 from app.domain.placement.storage import (
+    copy_storage_pools,
     reserve_storage_pool,
     select_best_storage_for_request,
 )
@@ -572,8 +573,8 @@ def _build_availability_response(
         return tuple(indices), tuple(machines)
 
     # 預放後的儲存池與其快取鍵依（段編號, 重疊預約索引組）重用：同一組合
-    # 的格子扣量相同，不必每格深拷貝基礎池再 preplace 一次。快取裡的池子
-    # 之後只會被 _lightweight_fit_nodes 深拷貝使用，不會被就地修改。
+    # 的格子扣量相同，不必每格複製基礎池再 preplace 一次。快取裡的池子
+    # 之後只給 _lightweight_fit_nodes 用，它不會就地修改傳入的池子。
     preplaced_storage_cache: dict[
         tuple[int, tuple[int, ...]], tuple[dict, tuple[object, ...]]
     ] = {}
@@ -627,8 +628,7 @@ def _build_availability_response(
                 )
                 # lite 模式的儲存池：該段基礎池（帳本待建量）之外，該時段生效
                 # 的已核准未建預留也要先扣磁碟，否則月曆顯示有空、送出時
-                # 儲存池已被預留佔走。_lightweight_fit_nodes 會再複製一份，
-                # 這裡先複製是為了不污染基礎池。
+                # 儲存池已被預留佔走。預放會就地扣量，先複製才不會污染基礎池。
                 segment_storage_pools = segment.storage_pools_by_node or {}
                 slot_storage_pools_by_node = segment_storage_pools
                 slot_storage_key: tuple[object, ...] | None = None
@@ -644,7 +644,7 @@ def _build_availability_response(
                     cached = preplaced_storage_cache.get(cache_key)
                     if cached is None:
                         if overlap_machines:
-                            slot_storage_pools_by_node = deepcopy(
+                            slot_storage_pools_by_node = copy_storage_pools(
                                 segment_storage_pools
                             )
                             pending_capacity.preplace_storage(
@@ -670,7 +670,7 @@ def _build_availability_response(
                 ) = None
                 if reserved_adjusted_nodes is None:
                     reserved_adjusted_nodes = [
-                        item.model_copy(deep=True)
+                        item.model_copy()
                         for item in segment.baseline_capacities
                     ]
                 elif not source_request.detail:
@@ -685,16 +685,9 @@ def _build_availability_response(
                         if gpu_free_by_node is not None
                         else None,
                     )
-                lite_hit = lite_key is not None and lite_key in lite_fit_cache
-                adjusted_nodes = (
-                    []
-                    if lite_hit
-                    else _adjust_node_capacities_for_slot(
-                        baseline_capacities=reserved_adjusted_nodes,
-                        demand_ratio=demand_ratio,
-                        pending_pressure=pending_pressure,
-                    )
-                )
+                # 需求係數與待審壓力只用來標示「熱門」（limited），不縮減判斷
+                # 可行與否的容量：送出與核准選點都不套這兩個折扣，月曆縮了
+                # 就會把放得下的規格標成額滿。下游只讀這份容量，不必再複製
                 if source_request.detail:
                     # 與 lite 模式一致：該時段生效的已核准未建預留磁碟也要
                     # 併進 ledger_machines，build_plan 才會先扣儲存區。
@@ -707,7 +700,7 @@ def _build_availability_response(
                     plan = vm_request_placement_service.build_plan(
                         session=session,
                         request=placement_request,
-                        node_capacities=adjusted_nodes,
+                        node_capacities=reserved_adjusted_nodes,
                         effective_resource_type=effective_resource_type,
                         resource_type_reason=resource_type_reason,
                         placement_strategy=placement_strategy,
@@ -722,7 +715,7 @@ def _build_availability_response(
                         within_policy=True,
                         demand_ratio=demand_ratio,
                         pending_pressure=pending_pressure,
-                        adjusted_nodes=adjusted_nodes,
+                        adjusted_nodes=reserved_adjusted_nodes,
                         node_priorities=node_priorities,
                         resource_stack_by_node=resource_stack_by_node,
                         stack_label=stack_label,
@@ -732,7 +725,7 @@ def _build_availability_response(
                     slot = _lite_slot_from_capacities(
                         request=placement_request,
                         effective_resource_type=effective_resource_type,
-                        adjusted_nodes=adjusted_nodes,
+                        adjusted_nodes=reserved_adjusted_nodes,
                         storage_pools_by_node=slot_storage_pools_by_node,
                         has_managed_storage=segment.has_managed_storage,
                         disk_overcommit_ratio=disk_overcommit_ratio,
@@ -878,7 +871,7 @@ def _build_availability_segments(
             *non_class_ledger,
         ]
         baseline_capacities = [
-            item.model_copy(deep=True) for item in live_capacities
+            item.model_copy() for item in live_capacities
         ]
         pending_capacity.subtract_from_capacities(
             baseline_capacities, ledger_machines
@@ -985,7 +978,7 @@ def _build_reserved_capacity_timeline(
         if current is not None and signature == current_signature:
             capacities_by_slot[slot_start] = current
             return
-        adjusted = [item.model_copy(deep=True) for item in baseline_capacities]
+        adjusted = [item.model_copy() for item in baseline_capacities]
         by_node = {item.node: item for item in adjusted}
         for node_name, (
             cpu_cores,
@@ -1162,8 +1155,14 @@ def _lightweight_fit_nodes(
         request
     )
     clone_source_node = placement_support.template_source_node(request)
-    working_nodes = [item.model_copy(deep=True) for item in adjusted_nodes]
-    working_storage = deepcopy(storage_pools_by_node)
+    instance_count = int(request.instance_count or 1)
+    # 放完最後一台就回傳、不再扣容量，所以只放一台時不會改到傳入的資料，
+    # 不必先複製（月曆每一種容量組合都會走到這裡，幾乎都只放一台）
+    working_nodes = adjusted_nodes
+    working_storage = storage_pools_by_node
+    if instance_count > 1:
+        working_nodes = [item.model_copy() for item in adjusted_nodes]
+        working_storage = copy_storage_pools(storage_pools_by_node)
     placed_nodes: list[str] = []
     # 逐 mapping 剩餘名額：呼叫端依該格時段算好（None = 只看節點總槽數）。
     # 放一台扣一次，和 build_plan 的 gpu_free_remaining 同規則，否則多台
@@ -1172,7 +1171,7 @@ def _lightweight_fit_nodes(
         dict(gpu_free_by_node) if gpu_free_by_node is not None else None
     )
 
-    for _ in range(int(request.instance_count or 1)):
+    for index in range(instance_count):
         candidates = []
         for node in working_nodes:
             if (
@@ -1224,6 +1223,9 @@ def _lightweight_fit_nodes(
                 required_disk=node_disk_bytes,
             ),
         )
+        placed_nodes.append(chosen.node)
+        if index == instance_count - 1:
+            break
         chosen.allocatable_cpu_cores = max(
             round(chosen.allocatable_cpu_cores - required_cpu, 2),
             0.0,
@@ -1258,7 +1260,6 @@ def _lightweight_fit_nodes(
                 disk_gb=int(request.disk_gb),
                 disk_overcommit_ratio=disk_overcommit_ratio,
             )
-        placed_nodes.append(chosen.node)
 
     return placed_nodes
 
@@ -1414,17 +1415,17 @@ def _to_placement_request(
 
 def _load_hourly_demand_profile(*, session: Session, timezone: ZoneInfo) -> dict[int, float]:
     recent_window_start = datetime.now(UTC) - timedelta(days=30)
-    rows = list(
-        session.exec(
-            select(VMRequest).where(VMRequest.created_at >= recent_window_start)  # type: ignore[operator]
-        ).all()
-    )
-    counts = Counter()
-    for row in rows:
-        created_at = normalize_datetime(row.created_at)
-        if created_at is None:
+    # 只查 created_at 欄位，不載入整批 VMRequest 物件；小時仍依目標時區
+    # 在 Python 分桶（SQL 對 timestamptz 取小時會受資料庫 session 時區影響）
+    created_ats = session.exec(
+        select(VMRequest.created_at).where(VMRequest.created_at >= recent_window_start)
+    ).all()
+    counts: Counter[int] = Counter()
+    for created_at in created_ats:
+        normalized = normalize_datetime(created_at)
+        if normalized is None:
             continue
-        counts[created_at.astimezone(timezone).hour] += 1
+        counts[normalized.astimezone(timezone).hour] += 1
 
     peak = max(counts.values(), default=0)
     if peak <= 0:
@@ -1440,24 +1441,41 @@ def _pending_pressure_ratio(
     session: Session,
     baseline_capacities,
 ) -> float:
-    pending_requests = list(
-        session.exec(
-            select(VMRequest).where(VMRequest.status == VMRequestStatus.pending)
-        ).all()
-    )
-    if not pending_requests or not baseline_capacities:
+    if not baseline_capacities:
         return 0.0
 
     total_alloc_cpu = sum(max(item.allocatable_cpu_cores, 0.0) for item in baseline_capacities)
     total_alloc_mem = sum(max(item.allocatable_memory_bytes, 0) for item in baseline_capacities)
     total_alloc_disk = sum(max(item.allocatable_disk_bytes, 0) for item in baseline_capacities)
 
-    requested_cpu = sum(max(float(item.cores or 0), 0.0) for item in pending_requests)
-    requested_mem = sum(max(int(item.memory or 0), 0) * 1024 * 1024 for item in pending_requests)
-    requested_disk = sum(
-        max(int(item.disk_size or item.rootfs_size or 0), 0) * 1024**3
-        for item in pending_requests
+    # 在資料庫端加總待審核申請的三種資源，只回傳一列聚合結果，不載入
+    # 整批 VMRequest 物件。三欄都只加正值，與舊版逐筆 max(..., 0) 相同；
+    # 磁碟的 ``disk_size or rootfs_size or 0`` 用 nullif(..., 0) 還原：
+    # disk_size 為 None 或 0 時改用 rootfs_size，負值仍夾成 0。
+    effective_disk = func.coalesce(
+        func.nullif(VMRequest.disk_size, 0),
+        VMRequest.rootfs_size,
+        0,
     )
+    cpu_sum, memory_sum, disk_sum = session.exec(
+        select(
+            func.coalesce(
+                func.sum(case((col(VMRequest.cores) > 0, VMRequest.cores), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((col(VMRequest.memory) > 0, VMRequest.memory), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(case((effective_disk > 0, effective_disk), else_=0)),
+                0,
+            ),
+        ).where(VMRequest.status == VMRequestStatus.pending)
+    ).one()
+    requested_cpu = float(cpu_sum or 0)
+    requested_mem = int(memory_sum or 0) * 1024 * 1024
+    requested_disk = int(disk_sum or 0) * 1024**3
 
     ratios = [
         (requested_cpu / total_alloc_cpu) if total_alloc_cpu > 0 else 0.0,
@@ -1465,18 +1483,6 @@ def _pending_pressure_ratio(
         (requested_disk / total_alloc_disk) if total_alloc_disk > 0 else 0.0,
     ]
     return round(min(max(ratios, default=0.0), 1.0), 4)
-
-
-def _adjust_node_capacities_for_slot(
-    *,
-    baseline_capacities,
-    demand_ratio: float,
-    pending_pressure: float,
-):
-    # 需求係數與待審壓力只用來標示「熱門」（limited），不縮減判斷可行與否的
-    # 容量：送出與核准選點都不套這兩個折扣，月曆縮了就會把放得下的規格
-    # 標成額滿。只回傳複本，下游不會改到基準容量。
-    return [item.model_copy(deep=True) for item in baseline_capacities]
 
 
 def _slot_from_plan(
