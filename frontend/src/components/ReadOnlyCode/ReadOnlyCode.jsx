@@ -1,8 +1,5 @@
-import * as monaco from "monaco-editor";
-import Editor, { loader } from "@monaco-editor/react";
-
-// Use the same locally bundled Monaco runtime as the gateway configuration editor.
-loader.config({ monaco });
+import Editor from "@monaco-editor/react";
+import "../../utils/monaco";
 
 const OPTIONS = {
   readOnly: true,
