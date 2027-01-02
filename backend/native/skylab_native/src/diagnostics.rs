@@ -9,6 +9,8 @@
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use regex::Regex;
+use std::sync::OnceLock;
 
 const MAX_ARGS_CHARS: usize = 200;
 const MAX_MESSAGE_CHARS: usize = 300;
@@ -17,19 +19,41 @@ const DEFAULT_PROCESS_LIMIT: i64 = 10;
 const DEFAULT_JOURNAL_LIMIT: i64 = 100;
 
 // ---------------------------------------------------------------------------
-// 字元類別（對齊 Python 的 Unicode 語意，差異見 is_py_whitespace）
+// 字元類別（對齊 Python `re` 的 Unicode 語意）
 // ---------------------------------------------------------------------------
 
 fn is_py_whitespace(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
+/// Python 的 `\w`：字母、數字與底線。
+///
+/// 不可用 `char::is_alphanumeric`：它把組合符號也算成字母，
+/// 緊接在後面的 `Bearer` 會被當成同一個單字而漏遮。
+/// regex 的 Unicode 版本比 Python 舊時，新收錄的字不算字母，結果是多遮。
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    static LETTER_OR_NUMBER: OnceLock<Regex> = OnceLock::new();
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || c == '_';
+    }
+    LETTER_OR_NUMBER
+        .get_or_init(|| Regex::new(r"[\p{L}\p{N}]").expect("字元類別必須可編譯"))
+        .is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Python `(?i)` 的大小寫折疊，只處理會對到 ASCII 的字元：
+/// 除了 A-Z，`İ`／`ı`、`ſ`、`K`（U+212A）也分別等同 i、s、k。
+fn fold_ci(c: char) -> char {
+    match c {
+        '\u{130}' | '\u{131}' => 'i',
+        '\u{17f}' => 's',
+        '\u{212a}' => 'k',
+        _ => c.to_ascii_lowercase(),
+    }
 }
 
 fn is_flag_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+    fold_ci(c).is_ascii_alphanumeric() || c == '_' || c == '-'
 }
 
 fn chars_to_string(chars: &[char]) -> String {
@@ -46,7 +70,7 @@ fn match_literal_ci(chars: &[char], pos: usize, literal: &str) -> Option<usize> 
     window
         .iter()
         .zip(literal.bytes())
-        .all(|(c, expected)| c.to_ascii_lowercase() == char::from(expected))
+        .all(|(c, expected)| fold_ci(*c) == char::from(expected))
         .then_some(end)
 }
 
@@ -448,14 +472,14 @@ fn try_cli_space(chars: &[char], pos: usize) -> Option<(usize, String)> {
 // -- URI -----------------------------------------------------------------------
 
 fn try_uri_credentials(chars: &[char], pos: usize) -> Option<(usize, String)> {
-    if !chars[pos].is_ascii_alphabetic() {
+    if !fold_ci(chars[pos]).is_ascii_alphabetic() {
         return None;
     }
     let mut i = pos + 1;
     let mut count = 0usize;
     while i < chars.len()
         && count < 31
-        && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '+' | '.' | '-'))
+        && (fold_ci(chars[i]).is_ascii_alphanumeric() || matches!(chars[i], '+' | '.' | '-'))
     {
         i += 1;
         count += 1;
@@ -544,11 +568,11 @@ fn try_authorization(chars: &[char], pos: usize) -> Option<(usize, String)> {
 // -- Bearer / Basic ---------------------------------------------------------------
 
 fn try_bearer(chars: &[char], pos: usize) -> Option<(usize, String)> {
+    let kw_end = match_literal_ci(chars, pos, "bearer")
+        .or_else(|| match_literal_ci(chars, pos, "basic"))?;
     if pos > 0 && is_word_char(chars[pos - 1]) {
         return None;
     }
-    let kw_end = match_literal_ci(chars, pos, "bearer")
-        .or_else(|| match_literal_ci(chars, pos, "basic"))?;
     if kw_end >= chars.len() || !is_py_whitespace(chars[kw_end]) {
         return None;
     }
@@ -608,7 +632,7 @@ fn try_env_secret(chars: &[char], pos: usize) -> Option<(usize, String)> {
     let candidates: Vec<usize> = (0..=max_prefix)
         .filter(|prefix_len| {
             matches!(
-                chars.get(pos + *prefix_len).map(|c| c.to_ascii_lowercase()),
+                chars.get(pos + *prefix_len).map(|c| fold_ci(*c)),
                 Some('p' | 'a' | 's' | 't')
             )
         })

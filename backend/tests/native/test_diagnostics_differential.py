@@ -9,6 +9,8 @@ Python 側），差異測試以參考版同一支 ``t()`` 的結果傳入，兩�
 
 import json
 import random
+import sys
+import unicodedata
 
 import pytest
 import skylab_native.diagnostics
@@ -180,6 +182,61 @@ def test_redact_sensitive_text_matches_python_reference(sample: str) -> None:
     for secret in ("hunter2", "sk-123", "xyz", "s3cret-value", "supersecretvalue"):
         if secret in sample and secret not in expected:
             assert secret not in actual
+
+
+# Python 的 ``(?i)`` 把這四個字母當成 i、i、s、k：關鍵字與旗標名稱裡夾了它們，
+# 後面的值仍要遮蔽。
+_FOLDED_LETTERS = {"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"}
+
+
+@pytest.mark.parametrize("letter", _FOLDED_LETTERS, ids=lambda c: f"U+{ord(c):04X}")
+def test_redact_folds_the_same_letters_as_python(letter: str) -> None:
+    plain = _FOLDED_LETTERS[letter]
+    samples = [
+        f"DB_{letter}PASSWORD=hunter2",
+        f"PASSWORD{letter}=hunter2",
+        f"--{letter}-token=hunter2",
+        f"--{letter}-token hunter2",
+        f"{letter}a://user:hunter2@host",
+        f"a{letter}://user:hunter2@host",
+    ]
+    for keyword in (
+        "password=hunter2",
+        "passwd=hunter2",
+        "private_key=hunter2",
+        "access-key=hunter2",
+        "api_key=hunter2",
+        "apikey=hunter2",
+        "secret=hunter2",
+        "token=hunter2",
+        "pass=hunter2",
+        "Authorization: hunter2",
+        "Basic hunter2",
+    ):
+        name, rest = keyword[:-7], keyword[-7:]
+        samples += [
+            name[:index] + letter + name[index + 1 :] + rest
+            for index, char in enumerate(name)
+            if char == plain
+        ]
+    for sample in samples:
+        actual = skylab_native.diagnostics.redact_sensitive_text(sample)
+        assert actual == reference_diagnostics.redact_sensitive_text(sample)
+        assert "hunter2" not in actual, ascii(sample)
+
+
+def test_redact_bearer_word_boundary_matches_python() -> None:
+    # 組合符號、圈圈字母等不算 Python 的 \w，緊接在後面的 Bearer 仍是新的單字。
+    # 字母與數字只取樣：兩邊的 Unicode 版本不同時，新收錄的字 Rust 會多遮。
+    marks = [
+        char
+        for char in map(chr, range(sys.maxunicode + 1))
+        if unicodedata.category(char) in {"Mn", "Mc", "Me", "So", "Pc"}
+    ]
+    sample = "\n".join(f"{char}Bearer hunter2" for char in [*marks, *"a5_é密²Ⅷ "])
+    expected = reference_diagnostics.redact_sensitive_text(sample).split("\n")
+    actual = skylab_native.diagnostics.redact_sensitive_text(sample).split("\n")
+    assert [ascii(a) for a, e in zip(actual, expected, strict=True) if a != e] == []
 
 
 def test_redact_sensitive_text_returns_str() -> None:
