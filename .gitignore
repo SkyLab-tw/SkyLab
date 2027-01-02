@@ -81,3 +81,4 @@ monitoring/prometheus/targets/*.json
 
 # System AI 模型能力判斷的生成檔與寫檔用的鎖檔、暫存檔（後端自動寫入，每個環境各自判斷）
 backend/config/model-capabilities.json*
+docs/superpowers
