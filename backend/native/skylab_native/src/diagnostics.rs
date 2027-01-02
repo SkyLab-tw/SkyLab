@@ -36,17 +36,18 @@ fn chars_to_string(chars: &[char]) -> String {
     chars.iter().collect()
 }
 
+/// 從 `pos` 起不分大小寫比對 `literal`（一律是小寫 ASCII），回傳結尾位置。
+///
+/// 長文字的每個位置都會呼叫上百次，這裡不可配置記憶體。
 fn match_literal_ci(chars: &[char], pos: usize, literal: &str) -> Option<usize> {
-    let lit: Vec<char> = literal.chars().collect();
-    if pos + lit.len() > chars.len() {
-        return None;
-    }
-    for (offset, expected) in lit.iter().enumerate() {
-        if chars[pos + offset].to_ascii_lowercase() != *expected {
-            return None;
-        }
-    }
-    Some(pos + lit.len())
+    debug_assert!(literal.is_ascii());
+    let end = pos + literal.len();
+    let window = chars.get(pos..end)?;
+    window
+        .iter()
+        .zip(literal.bytes())
+        .all(|(c, expected)| c.to_ascii_lowercase() == char::from(expected))
+        .then_some(end)
 }
 
 fn trim_py(s: &str) -> &str {
