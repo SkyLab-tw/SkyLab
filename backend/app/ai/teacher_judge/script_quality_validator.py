@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
-from app.ai.teacher_judge.ast_utils import call_name, literal_str
+from app.ai.teacher_judge.ast_utils import (
+    ParsedScript,
+    call_name,
+    literal_str,
+    parse_script,
+)
 from app.ai.teacher_judge.script_policy import ALLOWED_RESULT_STATUSES
 
 if TYPE_CHECKING:
@@ -31,10 +37,10 @@ UNKNOWN_ONLY_EXCEPTIONS = {
     "PermissionError",
 }
 
-def _import_aliases(tree: ast.AST) -> dict[str, str]:
+def _import_aliases(nodes: Iterable[ast.AST]) -> dict[str, str]:
     aliases: dict[str, str] = {}
 
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 local_name = alias.asname or alias.name.split(".", 1)[0]
@@ -114,11 +120,11 @@ def _first_call_arg(
 
 
 def _scan_calls_once(
-    tree: ast.AST,
+    nodes: list[ast.AST],
     aliases: dict[str, str],
 ) -> tuple[list[ast.Call], set[str], set[str], set[str], bool]:
     """Collect call-derived facts (json.dumps calls, subprocess commands,
-    shutil.which commands, helper calls) in a single AST walk.
+    shutil.which commands, helper calls) in a single pass over the nodes.
 
     All calls are inspected, including those inside helper definitions.
     ``uses_external_command`` is True for any ``subprocess.run`` call outside
@@ -133,10 +139,10 @@ def _scan_calls_once(
     helper_calls: set[str] = set()
     uses_external_command = False
     run_command_definition_nodes: set[int] = set()
-    for definition in ast.walk(tree):
+    for definition in nodes:
         if isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)) and definition.name == "run_command":
             run_command_definition_nodes.update(id(descendant) for descendant in ast.walk(definition))
-    for node in ast.walk(tree):
+    for node in nodes:
         if not isinstance(node, ast.Call):
             continue
         name = call_name(node.func, aliases)
@@ -176,11 +182,11 @@ def _scan_calls_once(
 
 
 def _function_definitions(
-    tree: ast.AST,
+    nodes: Iterable[ast.AST],
 ) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
     return {
         node.name: node
-        for node in ast.walk(tree)
+        for node in nodes
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
 
@@ -450,14 +456,6 @@ def _except_handler_appends_errors(handler: ast.ExceptHandler, aliases: dict[str
     )
 
 
-def _parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
-    parents: dict[ast.AST, ast.AST] = {}
-    for parent in ast.walk(tree):
-        for child in ast.iter_child_nodes(parent):
-            parents[child] = parent
-    return parents
-
-
 def _enclosing_function_name(
     node: ast.AST,
     parents: dict[ast.AST, ast.AST],
@@ -564,14 +562,19 @@ def _is_generic_check_id(check_id: str) -> bool:
     )
 
 
-def check_script_quality(script_content: str) -> CheckResult:
-    """Return quality validation results for a generated managed script."""
+def check_script_quality(
+    script_content: str, *, parsed: ParsedScript | None = None
+) -> CheckResult:
+    """Return quality validation results for a generated managed script.
+
+    ``parsed`` is the same script already parsed by the caller (optional).
+    """
     issues: list[str] = []
     fix_hints: list[FixHint] = []
     warnings: list[str] = []
 
     try:
-        tree = ast.parse(script_content)
+        parsed = parsed or parse_script(script_content)
     except SyntaxError as exc:
         return {
             "approved": False,
@@ -582,13 +585,13 @@ def check_script_quality(script_content: str) -> CheckResult:
         }
 
     script_lines = script_content.splitlines()
-    aliases = _import_aliases(tree)
-    parents = _parent_map(tree)
-    helper_defs = _function_definitions(tree)
+    nodes, parents = parsed.nodes, parsed.parents
+    aliases = _import_aliases(nodes)
+    helper_defs = _function_definitions(nodes)
 
     # Single-pass call scan (json.dumps / subprocess commands / which commands / helper calls).
     json_dumps_calls, commands, which_commands, helper_calls, uses_external_command = (
-        _scan_calls_once(tree, aliases)
+        _scan_calls_once(nodes, aliases)
     )
 
     # Command helpers are only required when the script actually invokes
@@ -709,7 +712,7 @@ def check_script_quality(script_content: str) -> CheckResult:
     # the errors-completeness check, instead of a second full-tree walk. Order
     # matches `ast.walk` BFS in both cases, and the first-hit `break` is kept.
     except_handlers: list[ast.ExceptHandler] = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Call) and call_name(node.func, aliases) == "record_check":
             check_id = _record_check_literal_arg(node, 0, "check_id")
             if check_id and _is_generic_check_id(check_id):

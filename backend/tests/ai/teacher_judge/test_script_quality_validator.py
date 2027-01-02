@@ -6,6 +6,8 @@ import ast
 from textwrap import dedent
 
 from app.ai.teacher_judge import script_quality_validator as sqv
+from app.ai.teacher_judge.ast_utils import parse_script
+from app.ai.teacher_judge.script_policy import check_script_policy
 
 
 def _parse(source: str) -> ast.Module:
@@ -25,7 +27,7 @@ def _call(source: str) -> ast.Call:
 
 
 def test_import_aliases_skip_star_imports() -> None:
-    aliases = sqv._import_aliases(_parse("from os.path import *\nfrom os import sep"))
+    aliases = sqv._import_aliases(ast.walk(_parse("from os.path import *\nfrom os import sep")))
     assert aliases == {"sep": "os.sep"}
 
 
@@ -119,3 +121,28 @@ def test_check_script_quality_command_available_without_which_and_no_json() -> N
     result = sqv.check_script_quality(script)
     assert "command_available 必須使用 shutil.which 檢查工具可用性" in result["issues"]
     assert "腳本必須使用 json.dumps 輸出 JSON" in result["issues"]
+
+
+def test_parse_script_keeps_ast_walk_order_and_parents() -> None:
+    """節點順序決定問題清單的順序，要和 ast.walk 一致；父節點指向上一層。"""
+    source = "def outer():\n    try:\n        run()\n    except Exception:\n        pass\nx = 1\n"
+
+    parsed = parse_script(source)
+
+    assert [ast.dump(node) for node in parsed.nodes] == [
+        ast.dump(node) for node in ast.walk(ast.parse(source))
+    ]
+    handler = next(n for n in parsed.nodes if isinstance(n, ast.ExceptHandler))
+    assert isinstance(parsed.parents[handler], ast.Try)
+    assert isinstance(parsed.parents[parsed.parents[handler]], ast.FunctionDef)
+    assert parsed.nodes[0] not in parsed.parents
+
+
+def test_checks_give_the_same_result_with_a_shared_parsed_script() -> None:
+    script = "import subprocess\ntry:\n    subprocess.run(['rm', '-rf', '/x'])\nexcept Exception:\n    pass\n"
+    parsed = parse_script(script)
+
+    assert check_script_policy(script, parsed=parsed) == check_script_policy(script)
+    assert sqv.check_script_quality(
+        script, parsed=parsed
+    ) == sqv.check_script_quality(script)

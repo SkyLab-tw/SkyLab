@@ -401,11 +401,11 @@ print(json.dumps({{"schema_version": "teacher_judge_result.v1", "metadata": {{"t
 
 
 def test_import_aliases_without_asname_binds_top_level_package() -> None:
-    assert _import_aliases(ast.parse("import urllib.request\n")) == {"urllib": "urllib"}
-    assert _import_aliases(ast.parse("import urllib.request as req\n")) == {
+    assert _import_aliases(ast.walk(ast.parse("import urllib.request\n"))) == {"urllib": "urllib"}
+    assert _import_aliases(ast.walk(ast.parse("import urllib.request as req\n"))) == {
         "req": "urllib.request"
     }
-    assert _import_aliases(ast.parse("import subprocess\n")) == {"subprocess": "subprocess"}
+    assert _import_aliases(ast.walk(ast.parse("import subprocess\n"))) == {"subprocess": "subprocess"}
 
 
 def test_check_script_policy_blocks_urllib_urlopen_to_non_localhost() -> None:
