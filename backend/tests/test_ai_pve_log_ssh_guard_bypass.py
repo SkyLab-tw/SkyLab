@@ -239,9 +239,9 @@ def test_guard_blocks_split_rm_flags_in_more_writings(command: str) -> None:
 
 def test_guard_sudo_flag_storm_does_not_backtrack() -> None:
     # -u 後面沒有值時，旗標解析要直接失敗，不能指數回溯卡住呼叫端。
-    start = time.monotonic()
+    start = time.thread_time()
     check_command("sudo " + "-u " * 200 + "x")
-    assert time.monotonic() - start < 1.0
+    assert time.thread_time() - start < 1.0
 
 
 @pytest.mark.parametrize(
@@ -308,14 +308,14 @@ def test_guard_allows_readonly_diagnostics_with_pipes_and_quoted_separators(
 
 
 def test_guard_shutdown_long_sudo_storm_is_fast() -> None:
-    start = time.monotonic()
+    start = time.thread_time()
     result = check_command("reboot " + "sudo " * 2000 + "-u " * 2000)
     assert result.allowed is False
-    assert time.monotonic() - start < 1.0
+    assert time.thread_time() - start < 1.0
 
 
 def test_guard_unterminated_quotes_long_input_is_fast() -> None:
-    start = time.monotonic()
+    start = time.thread_time()
     result = check_command("\"reboot '" * 3000)
     assert result.allowed is False
-    assert time.monotonic() - start < 1.0
+    assert time.thread_time() - start < 1.0

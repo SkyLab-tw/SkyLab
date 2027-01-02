@@ -520,9 +520,9 @@ def test_redaction_stays_linear_on_long_unterminated_and_authorization_input() -
         "a://" + ":" * 100_000,
     ]
     for payload in payloads:
-        started = time.monotonic()
+        started = time.thread_time()
         redact_sensitive_text(payload)
-        assert time.monotonic() - started < 2, payload[:20]
+        assert time.thread_time() - started < 2, payload[:20]
 
 
 def test_redaction_stays_linear_on_long_glued_tail_after_closing_quote() -> None:
@@ -533,9 +533,9 @@ def test_redaction_stays_linear_on_long_glued_tail_after_closing_quote() -> None
         r"--password='abc'\''def'" * 5000,
     ]
     for payload in payloads:
-        started = time.monotonic()
+        started = time.thread_time()
         redacted = redact_sensitive_text(payload)
-        assert time.monotonic() - started < 2, payload[:20]
+        assert time.thread_time() - started < 2, payload[:20]
         assert "def" not in redacted
         assert "b" * 10 not in redacted
 
@@ -555,9 +555,9 @@ def test_redact_private_key_blocks_stays_linear_on_repeated_begin_markers() -> N
     import time
 
     payload = "-----BEGIN PRIVATE KEY-----" * 4096
-    started = time.monotonic()
+    started = time.thread_time()
     redacted = redact_sensitive_text(payload)
-    assert time.monotonic() - started < 2
+    assert time.thread_time() - started < 2
     assert redacted == "[REDACTED PRIVATE KEY]"
 
 

@@ -200,9 +200,9 @@ def test_redact_stays_linear_on_long_inputs() -> None:
         "--" + "a" * 100_000 + "=hunter2",
     ]
     for payload in payloads:
-        started = time.monotonic()
+        started = time.thread_time()
         actual = skylab_native.diagnostics.redact_sensitive_text(payload)
-        assert time.monotonic() - started < 2, payload[:20]
+        assert time.thread_time() - started < 2, payload[:20]
         assert actual == reference_diagnostics.redact_sensitive_text(payload)
     # "--aaa...=hunter2" 前綴超過 CLI 64 字元上限、鍵名又沒有敏感
     # 核心字詞，參考版不遮蔽，Rust 版必須同樣不遮（已由上面的

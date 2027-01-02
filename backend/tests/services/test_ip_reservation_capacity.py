@@ -51,11 +51,11 @@ def test_reserve_on_a_huge_subnet_does_not_enumerate_every_host(
     )
     ip_db.commit()
 
-    started = time.perf_counter()
+    started = time.thread_time()
     result = ip_management_service.reserve_ips(
         ip_db, teaching_class_id=None, reservation_keys=_keys(5)
     )
-    elapsed = time.perf_counter() - started
+    elapsed = time.thread_time() - started
 
     assert sorted(result.values()) == [f"10.0.0.{n}" for n in range(3, 8)]
     # 展開 /8 的一千六百多萬個 host 要好幾秒；惰性走訪只看前幾個。

@@ -1061,9 +1061,9 @@ def test_message_content_redacts_escaped_json_secret_with_space() -> None:
 def test_message_content_redaction_handles_long_whitespace_quickly() -> None:
     # 關鍵字後面接長串空白時，分隔符不該二次方回溯。
     for content in ("password" + " " * 19000, "authorization" + " " * 19000):
-        started = time.perf_counter()
+        started = time.thread_time()
         redacted = session_service.redact_message_content(content)
-        assert time.perf_counter() - started < 0.5
+        assert time.thread_time() - started < 0.5
         assert redacted == content
 
 
