@@ -355,12 +355,11 @@ def _journal_timestamp(record: Mapping[str, Any]) -> str | None:
     if raw is None:
         return None
     try:
-        micros = int(str(raw))
-    except ValueError:
+        moment = datetime.fromtimestamp(int(str(raw)) / 1_000_000, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        # 不是數字，或超出可表示的日期範圍（平台不同丟的例外也不同）
         return None
-    return datetime.fromtimestamp(micros / 1_000_000, tz=timezone.utc).strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
-    )
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _journal_priority(record: Mapping[str, Any]) -> int | None:
@@ -436,7 +435,8 @@ def parse_journal_entries(
             break
         try:
             record = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
+            # 內容由虛擬機決定：除了格式錯誤，還可能是位數過長的數字或極深的巢狀
             skipped += 1
             continue
         if not isinstance(record, dict):
