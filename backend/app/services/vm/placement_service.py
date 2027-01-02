@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import logging
 import uuid
 from dataclasses import dataclass
@@ -29,6 +28,7 @@ from app.domain.placement.schemas import (
     PlacementRequest,
     ResourceType,
 )
+from app.domain.placement.storage import copy_storage_pools
 from app.domain.placement.storage import (
     select_best_storage_for_request as _select_best_storage_for_request,
 )
@@ -567,7 +567,7 @@ def _feasible_nodes_over_window_inner(
             start_capacities = adjusted_capacities
             # 開始時間點的儲存狀態（含生效預留的磁碟）給預覽用；後面每個
             # 檢查點各自複製一份，不污染這份。
-            start_storage_pools_by_node = copy.deepcopy(storage_pools_by_node)
+            start_storage_pools_by_node = copy_storage_pools(storage_pools_by_node)
             start_reserved_machines = _reserved_request_storage_machines(
                 reserved_requests, at_time=checkpoint
             )
@@ -584,7 +584,7 @@ def _feasible_nodes_over_window_inner(
             checkpoint_pools_by_node = (
                 start_storage_pools_by_node
                 if index == 0
-                else copy.deepcopy(storage_pools_by_node)
+                else copy_storage_pools(storage_pools_by_node)
             )
             if index != 0:
                 reserved_machines = _reserved_request_storage_machines(
@@ -1051,7 +1051,7 @@ def _preview_breakdown_for_node(
 
     回傳 None 代表該節點在儲存層面放不下（節點層的可行性已由呼叫端過濾）。
     """
-    working = [item.model_copy(deep=True) for item in projected_baseline]
+    working = [item.model_copy() for item in projected_baseline]
     node = next((item for item in working if item.node == candidate_node), None)
     if node is None:
         return None

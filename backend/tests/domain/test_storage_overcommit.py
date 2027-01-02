@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from app.domain.placement.models import PlacementTuning, WorkingStoragePool
 from app.domain.placement.storage import (
+    copy_storage_pools,
     reserve_storage_pool,
     select_best_storage_for_request,
 )
@@ -79,3 +80,17 @@ def test_physical_placements_do_not_touch_overcommit_budget() -> None:
     assert pool.placed_count == 5
     assert pool.overcommit_placed_count == 2
     assert pool.overcommit_used_gb == 40
+
+
+def test_copied_pools_are_independent_but_keep_shared_storage_shared() -> None:
+    """複製後扣量不影響原本的；共享儲存在複本的各節點之間仍是同一份。"""
+    shared, local = _pool(total=100, avail=100), _pool(total=50, avail=50)
+    original = {"a": [shared, local], "b": [shared], "c": []}
+
+    copied = copy_storage_pools(original)
+    copied["a"][0].avail_gb = 10
+    copied["a"][1].avail_gb = 5
+
+    assert copied["b"][0].avail_gb == 10
+    assert (shared.avail_gb, local.avail_gb) == (100, 50)
+    assert copied["c"] == []
